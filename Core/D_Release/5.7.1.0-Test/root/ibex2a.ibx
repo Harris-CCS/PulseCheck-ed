@@ -1,0 +1,343 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Ward;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex2a');
+
+my $IBEX;
+foreach (IBEX::Utils::get_params()) {
+  if ($_->{'name'} eq 'p') {
+    $IBEX = $_->{'val'};
+    $IBEX =~ tr/0-9//dc;
+  }
+}
+
+my $DRS  = $MP->drs();
+my $SITE = $DRS->get_field('site');
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') unless $DRS->permissions->is_write(IBEX::Permission::TRIAGE());
+
+my $NOW = time();
+my $SYSDATE = IBEX::Time::timestamp();
+my $TRXDATE = substr($SYSDATE, 0, 12);
+my $DEPTDATE = substr($IBEX, 0, 12);
+my $DUEDATE = IBEX::Time::subtract_days(1) . '00';
+
+my @ED_MESSAGES;
+my $HST = $MP->pat($IBEX)->get_all_fields();
+top('This patient is not in the archive') unless $HST->{'ibex'};
+
+my $COMMENT = '24 hour readmit';
+$HST->{'drextender'} = '0' unless $HST->{'drextender'} =~ /\S/;
+$HST->{'extender'} = '0' unless $HST->{'extender'} =~ /\S/;
+$HST->{'scribe'} = '0' unless $HST->{'scribe'} =~ /\S/;
+$HST->{'regperson'} ||= 0;
+
+my $DEPT = $HST->{'dept'};
+if ($DEPT !~ /\S/) {
+  my $res = $IDB->select_row("SELECT dept FROM trx WHERE ibex=? AND site=? AND type=? AND service=?", $IBEX, $SITE, 'B', 30);
+  $DEPT = ($res->{'dept'} =~ /\S/) ? $res->{'dept'} : $DRS->get_field('dept');
+}
+my $res = $IDB->select_row("SELECT doctor FROM trx WHERE ibex=? AND site=? AND type=? AND service=?", $IBEX, $SITE, 'S', 20);
+my $FIRSTDOCTOR = ($res->{'doctor'}) ? $res->{'doctor'} : $HST->{'doctor'};
+
+my $ward_info;
+# Get default holding area for the department
+$ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'dept' => $DEPT, 'type' => IBEX::Ward::HOLDING_AREA(), 'status' => IBEX::Ward::DEFAULT()});
+ 	 	 	 		
+# If no default holding area, get the active holding areas for the department
+unless(keys %{$ward_info}) {
+ $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'dept' => $DEPT, 'type' => IBEX::Ward::HOLDING_AREA(), 'status' => IBEX::Ward::ACTIVE()});
+}
+my $ward = (sort { lc $b cmp lc $a } keys %{$ward_info})[0]; # Sort in reverse alpha, giving default holding areas first
+my $WARD = $ward_info->{$ward}->{'ward'};
+
+unless ($WARD) {
+  push(@ED_MESSAGES, 'No waiting or holding area to put this patient');
+}
+if ($HST->{'exitdate'} lt $DUEDATE) {
+  push(@ED_MESSAGES, 'More than 24 hours since this patient was removed from ER');
+}
+if ($HST->{'bill'} eq 'Y') {
+  push(@ED_MESSAGES, 'Billing for this patient has already been sent');
+}
+if (@ED_MESSAGES) {
+  push(@ED_MESSAGES, 'Use triage to readmit this patient');
+  top(\@ED_MESSAGES);
+}
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{ root };
+
+$res = $IDB->select_row("SELECT id,misc,misc2 FROM idx WHERE type=? AND id=? AND site=?", 'Z', $HST->{'eun'}, $ORG->{'urgcs'});
+my $EUNCOLOR = $res->{'misc'};
+my ($RNTIMER, $EDWIN) = split(/\|/, $res->{'misc2'});
+my $RNTIMERSET = $RNTIMER > 0 ? $RNTIMER : 0;
+
+my $READMIT = 'N';
+{
+  my $acrossfield = 'medrec';
+  my $acrossval = $HST->{'medrec'};
+  if (substr($ORG->{'opts'}, 175, 1) eq 'P') {
+    $acrossfield = 'person';
+    $acrossval = $HST->{'person'};
+  }
+  if ($acrossval =~ /\S/) {
+    my $datelimit;
+    if ($ORG->{'oldpatient'} > 0) {
+      $datelimit = " AND ibex > '" . substr(IBEX::Time::subtract_days(30 * $ORG->{'oldpatient'}), 0, 6) . "' ";
+    }
+    my $siteshare = $SITE;
+    if ($ORG->{'siteshare'} eq 'Y') {
+      my @siteshare;
+      my $sql = "SELECT site FROM org WHERE status=? AND siteshare=?";
+      while (my $res = $IDB->select_rows($sql, 'A', 'Y')) {
+        push(@siteshare, $res->{'site'});
+      }
+      $siteshare = join ',', @siteshare;
+    }
+    my $res = $IDB->select_row("SELECT ibex FROM hst WHERE ibex<>? AND $acrossfield=? AND site IN ($siteshare) $datelimit", $IBEX, $acrossval);
+    $READMIT = 'Y' if ($res->{'ibex'} ne '');
+  }
+}
+
+$IDB->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+
+if ($HST->{'medrec'} =~ /\S/) {
+  my $res = $IDB->select_row("SELECT ibex,bed,ward FROM pat WHERE medrec=? AND site=?", $HST->{'medrec'}, $SITE);
+  if ($res->{'ibex'} ne '') {
+    top("This medical record number is already in $res->{'ward'} $res->{'bed'}");
+  }
+}
+$res = $IDB->select_row("SELECT ibex,bed,ward FROM pat WHERE ibex=? AND site=?", $IBEX, $SITE);
+if ($res->{'ibex'} ne '') {
+  top("This patient is already in $res->{'ward'} $res->{'bed'}");
+}
+
+my $greet_time = $IDB->select_row("SELECT trxdate FROM trx WHERE ibex=? AND site=? AND type=? AND service=?", $IBEX, $SITE, 'S', 1)->{'trxdate'} || $DEPTDATE;
+
+use IBEX::EMR;
+use IBEX::EMR::Line;
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+
+# Broselow color coding
+my $BROSELOW;
+my $ABSWEIGHT = abs($HST->{'weight'});
+if (substr($ORG->{ opts }, 215, 1) eq 'Y') {
+
+  # Readmitted patient had a weight, use that to calculate Broselow code
+  if ($ABSWEIGHT > 2.4 && $ABSWEIGHT < 36.1) {
+    my @BROSELOW = (3.5, 4.5, 5.5, 7.5, 9.5, 11.5, 14.5, 18.5, 23.5, 29.5, 36.1);
+    for (my $IX = 0; $IX < @BROSELOW; $IX++) {
+      if ($ABSWEIGHT < $BROSELOW[$IX]) {
+        $BROSELOW = sprintf('%02d', $IX + 1);
+        last;
+      }
+    }
+
+  # Readmitted patient did not have a weight, but may have had a Broselow code.
+  # This is probably a very rare occurrence.  Look in the chart and find the
+  # Broselow code.
+  } elsif (!int($ABSWEIGHT)) {
+    my %codes = (
+      'gray 3k' => '01',
+      'gray 4k' => '02',
+      'gray 5k' => '03',
+      'pink'    => '04',
+      'red'     => '05',
+      'purple'  => '06',
+      'yellow'  => '07',
+      'white'   => '08',
+      'blue'    => '09',
+      'orange'  => '10',
+      'green'   => '11',
+    );
+
+    # Reverse the chart entries so we find the most recent code first, and only
+    # read active chart entries.
+    foreach (reverse @{$EMR->get_active_emr_lines(IBEX::EMR::NCT_PATIENT_DATA_CHANGE)}) {
+      # The Broselow code can only be set without a weight by going to the
+      # Broselow screen.  When the code is changed from that screen, a single
+      # 9|ADMIN|PATIENT DATA CHANGE entry is written...  So this regex does not
+      # need to be very smart to find it.
+      for my $data_segment (@{IBEX::EMR::Line->new($_)->data()}) {
+        next unless $data_segment->chart_writer() =~ /^s$/i && $data_segment->value() =~ /^Broselow Color Code:\s*(.+)/i;
+        $BROSELOW = $codes{lc $1};
+        last;
+      }
+    }
+  }
+}
+
+# Some kind of a hash of pat table column names and their values for the
+# readmitted patient
+my %params = (
+  'admdoc'      => '',
+  'admid'       => '',
+  'attdoc'      => '',
+  'attid'       => '',
+  'bed'         => ' ',
+  'broselow'    => $BROSELOW,
+  'cmt1'        => $COMMENT,
+  'cmt2'        => '',
+  'cmt3'        => '',
+  'dept'        => $DEPT,
+  'deptdate'    => $DEPTDATE,
+  'dispo'       => 0,
+  'firstdoctor' => $FIRSTDOCTOR,
+  'flag'        => '',
+  'follow'      => '',
+  'greet_time'  => $greet_time,
+  'naalert'     => '',
+  'ptrack'      => '',
+  'readmit'     => $READMIT,
+  'readytogo'   => (($HST->{'exitcode'} =~ /\S/ || $HST->{'exittype'} =~ /\S/) ? 'Y' : 'N'),
+  'refdoc'      => '',
+  'refid'       => '',
+  'rntimer'     => $NOW,
+  'rntimerset'  => $RNTIMERSET,
+  'rntimerusr'  => $USER,
+  'roomtimer'   => $NOW,
+  'tstatus'     => '',
+  'vsdate'      => ' ',
+  'vsdia'       => ' ',
+  'vso2'        => '',
+  'vspain'      => ' ',
+  'vspulse'     => ' ',
+  'vsresp'      => ' ',
+  'vssys'       => ' ',
+  'vstemp'      => ' ',
+  'vsuser'      => 0,
+  'ward'        => $WARD,
+  'ward2'       => '',
+);
+
+my @columns = qw(
+  acctnum acuity admitarea admitcode admitday admitroom age ageunits bilstatus
+  bilstatus2 carebridge ccd_confirmation chargenurse cms complaint concode
+  diagnosis dob doctor drextender dtranscode eun exitcode exittype extender
+  facilitycoder fname ibex id_image language lname medrec
+  medrecon_needed mname paycode person phone present_prob_1 present_prob_2
+  present_prob_3 present_prob_4 present_prob_5 primarynurse profeecoder race
+  regperson resident site ssn suffix survey triagenurse ttranscode unit weight
+  withdraw zip scribe erx_med_hst_consent ethnicity custom_insurance_id
+);
+@params{@columns} = @{$HST}{@columns};
+@params{IBEX::Patient::GENDER(), IBEX::Patient::GENDER_SYSTEM()} = @{IBEX::Patient::get_gender_map($HST->{IBEX::Patient::GENDER()})}{'gender',
+                                                                                                                                     'system',
+                                                                                                                                    };
+
+for (0 .. 33, 42 .. 55) {
+  # Apparently this is important...  ord0 through ord10 must default to a
+  # space, not an empty string!
+  $params{'ord' . $_} = ($_ < 11) ? ' ' : '';
+}
+$params{'ord42'} = $EUNCOLOR;
+$params{'ord45'} = $HST->{'patnotes'};
+
+my $SQL = 'INSERT INTO pat(' . join(',', keys %params) . ') VALUES (' . join(',', (('?') x keys %params)) . ')';
+$IDB->execute('BEGIN TRANSACTION');
+$IDB->execute($SQL, values %params);
+my $ERR = $IDB->error();
+rbk($SQL, $ERR) if ($ERR->num() > 0);
+
+$SQL = "DELETE FROM hst WHERE ibex=? AND site=?";
+$IDB->execute($SQL, $IBEX, $SITE);
+$ERR = $IDB->error();
+rbk($SQL, $ERR) if ($ERR->num() > 0);
+
+# If this site uses core admission request, check to see if there was a
+# non-canceled admission request entered for this patient, and flip it back
+# to pending if so.
+if (substr($ORG->{'opts'}, 204, 1) =~ /[CI]/) {
+  my $res = $IDB->select_row("SELECT id FROM admission_request WHERE ibex=? AND site=? AND status=?", $IBEX, $SITE, 'A');
+  if ($res->{'id'}) {
+    $IDB->execute("UPDATE admission_request SET status=?, admdoc=?, refdoc=?, attdoc=? WHERE id=?", 'P', '', '', '', $res->{'id'});
+    $IDB->execute("UPDATE admission_request_diagnosis SET status=? WHERE id=?", 'P', $res->{'id'});
+  }
+}
+
+$IDB->execute('COMMIT');
+trx();
+$IDB->execute("UPDATE drs SET ibex=? WHERE num=?", $IBEX, $USER);
+
+# Outbound ADT cancel admission message
+if ($ORG->{'gottriadt'} eq 'Y') {
+  foreach my $type ('A13', '2a_') {
+    my $trifile = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . $type . $IBEX;
+    open my $TX, '>', $trifile;
+    print $TX $USER;
+    close $TX;
+  }
+}
+
+my @lines = (
+  IBEX::EMR::Line->new({
+    'sys_time' => $SYSDATE,
+    'user'     => $USER,
+    'nct'      => 12,
+    'section'  => IBEX::EMR::SECT_ADMIN(),
+    'part'     => 'READMIT',  
+  }),
+);
+my $move = {
+  'site'    => $SITE,
+  'user'    => $USER,
+  'start'   => 'Readmit',
+  'newdept' => $DEPT,
+  'newward' => $WARD,
+  'newbed'  => '',  
+};
+push(@lines, IBEX::Bed::transfer_event($move));
+$EMR->write_lines(@lines);
+$EMR->move_chart_on_readmit();
+
+IBEX::Utils::loc($DRS->get_field('home'));
+
+sub trx {
+  my $PAT = {
+    'drextender' => $HST->{'drextender'},
+    'extender'   => $HST->{'extender'},
+    'resident'   => $HST->{'resident'},
+    'doctor'     => $HST->{'doctor'},
+    'nurse'      => $HST->{'primarynurse'},
+    'scribe'     => $HST->{'scribe'},
+    'ward'       => $WARD,
+    'dept'       => $DEPT
+  };
+  my $trxhash = {
+    'service' => 40,
+    'type'    => 'B',
+    'name'    => $COMMENT
+  };
+
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, $trxhash);
+}
+
+sub top {
+  my $messages = shift;
+  
+  $MP->editchecks($messages);
+  print $MP->get_display();
+  exit 0;
+}
+
+sub rbk {
+  my ($SQL, $ERR) = @_;
+
+  $IDB->execute('ROLLBACK');
+  IBEX::Utils::dtfl($SQL, $ERR->text(), $ROOT, $SITE);
+  IBEX::Utils::wlr('F');
+}

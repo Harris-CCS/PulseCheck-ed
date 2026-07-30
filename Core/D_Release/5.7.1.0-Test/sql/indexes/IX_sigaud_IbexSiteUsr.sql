@@ -1,0 +1,15 @@
+USE [IBEX]
+GO
+
+SET ANSI_PADDING ON
+GO
+
+/****** Object:  Index [IX_sigaud_IbexSiteUsr]    Script Date: 8/28/2018 12:35:26 PM ******/
+CREATE NONCLUSTERED INDEX [IX_sigaud_IbexSiteUsr] ON [dbo].[sigaud]
+(
+	[ibex] ASC,
+	[site] ASC,
+	[usr] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY]
+GO
+

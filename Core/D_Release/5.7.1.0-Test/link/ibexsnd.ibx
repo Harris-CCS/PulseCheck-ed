@@ -1,0 +1,837 @@
+#########################################################################
+### copyright 2000 IBEX SYSTEMS GROUP LTD, all rights reserved        ###
+### tech@ibex-systems.com  773-549-IBEX                               ###
+### outbound chrg interface                                           ###
+#########################################################################
+use Socket;
+use Win32::DBIODBC;
+use Win32::Service;
+use XML::Simple;
+use Time::Local;
+#$ESC    = chr(27);
+#$BOLD   = $ESC . '(s1B';
+#$NORM   = $ESC . '(s0B';
+$SB     = chr(11);
+$C12    = chr(12);
+$CR     = chr(13);
+$LD     = chr(15);
+$EB     = chr(28);
+$QM     = chr(34);
+$D1 	= '|';
+$D1e 	= '\\'.$D1;
+# Order face values to ord columns mapping
+%pat_ord = (
+  'X' => 'ord0',
+  'L' => 'ord1',
+  'R' => 'ord2',
+  'E' => 'ord3',
+  'Q' => 'ord4',
+  'C' => 'ord20',
+  'N' => 'ord22',
+  'D' => 'ord25',
+  'H' => 'ord26',
+  'Z' => 'ord46'
+);
+&dte;
+
+&opn;
+$DB->Sql('SELECT root FROM org WHERE site=1');
+$DB->FetchRow();
+$ROOT = $DB->Data('root');
+my %ORDENTS;my $SVCCSS;my %SVCSITE;my %GOTOE;
+$DB->Sql('SELECT svccs,orderentry,site,gotrad,gotord FROM org ORDER BY site ASC');
+while($DB->FetchRow()){
+	$ORDENTS{$DB->Data('site')} = $DB->Data('orderentry');
+	$GOTOE{$DB->Data('site')} = $DB->Data('gotord').'|'.$DB->Data('gotrad');
+	$SVCCSS{$DB->Data('site')} = $DB->Data('svccs');
+	$SVCSITE{$DB->Data('svccs')} = 1;
+	$HOSPITALS{$DB->Data('site')}=$DB->Data('site');	
+}	
+
+my %order_codes;
+push (@INC, $ROOT.'root');
+require $ROOT . 'root'.$IBEX::DIR.'lib11.ibx';
+require $ROOT . 'root'.$IBEX::DIR.'lib12.ibx';
+
+foreach $st (sort keys %SVCSITE){
+	$order_defaults{$st} = IBEX::OE::load_query_info( $st, $DB );
+  if(substr($ORDENTS{$st},2,1) eq 'Y'){
+    $order_codes{$st} = load_order_codes( undef, $st );
+  }else{
+    $order_codes{$st} = load_order_codes( $ROOT, $st );
+  }
+}	
+$DB->Close();
+our $PROG = $0;
+my @PATH = split(/$IBEX::DIR/, $PROG);
+$PROG = pop @PATH;
+my ($progname,$ext) = split(/\./, $PROG);
+### 7 characters in string "ibexsnd" #####
+our $num = substr($progname,7);  
+my $now = localtime( time() );
+set_log_root( $ROOT );
+
+##  Set all of the switches  #############
+my $CONFIGPATH=$ROOT.'inc'.$IBEX::DIR.'1'.$IBEX::DIR.'ip.xml';
+my $CONFIG = XMLin($CONFIGPATH,KeyAttr=>{'face'=>'name','set'=>'name'},
+          ForceArray=>['face'],
+          SuppressEmpty=>'');
+my $xmlopts = $CONFIG->{'options'}->{'ibexsnd'.$num}->{'set'};
+###### site ids ##############################
+foreach $opt (sort keys %{ $xmlopts }){ $HOSPITALS{$opt} = $xmlopts->{$opt}->{'val'} if $opt !~ /\D/; }
+##############################################
+$VERSIONFLAG    = $xmlopts->{versionflag}->{val} ? $xmlopts->{versionflag}->{val} : '2.3';
+$HL7PRODFLAG    = $xmlopts->{hl7prodflag}->{val} ? $xmlopts->{hl7prodflag}->{val} : 'P';
+$SENDAPP = $xmlopts->{sendapp}->{val} ? $xmlopts->{sendapp}->{val} : 'IBEX';
+$RECAPP = $xmlopts->{recapp}->{val} ? $xmlopts->{recapp}->{val} : 'ED';
+$DEBUG = $xmlopts->{debug}->{val} ? $xmlopts->{debug}->{val} : 0;
+$ONEHEADER = $xmlopts->{oneheader}->{val} ? $xmlopts->{oneheader}->{val} : 'N';
+if($DEBUG == 1){
+  open( STDERR, ">> ${ROOT}link${IBEX::DIR}${SYSDATE}ibexsnd${num}.err" );
+  select( STDERR );
+  $| = 1;
+  select( STDOUT );
+  print STDERR "[$now] Error log opened\n";
+}
+
+my $BEGFONT = '<SPAN CLASS="strong_info">';
+my $ENDFONT = '</SPAN>';
+my $ERRCOUNT = " <!--Errors: -->";
+
+print_log( 'snd'.$num, 'SND'.$num.' Interface started' );
+print_log( 'snd'.$num, "Process ID: $$" );
+@SINFO = &socketinfo( 'ibexsnd'.$num, $ROOT );
+$SNDIP = $SINFO[0];
+$SNDPORT = $SINFO[1];
+&rsock;
+&dte;
+print_log( 'snd'.$num, "Connected to $SNDIP on $SNDPORT" );
+$SNDDIR = $ROOT . 'link'.$IBEX::DIR.'snd';
+$LOOP   = 0;
+
+while (1)
+{
+    &opn;
+    my $now = localtime( time() );
+    undef %CUSTOMDEPTS;
+    foreach $st (sort keys %SVCCSS){
+		$sql = "SELECT id,misc,misc2 FROM idx WHERE site=$st AND type='8'";
+		#if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+		$DB->Sql( $sql );
+		while( $DB->FetchRow() )
+		{
+			if($DB->Data('misc') gt ' '){
+				$CUSTOMDEPTS{$st}{$DB->Data('id')} = $DB->Data('misc').'|'.$DB->Data('misc2');
+			}
+		}	
+    	my %timeouts;
+    	$sql = "SELECT code,timeout FROM svc WHERE site=$SVCCSS{$st}";
+    	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	$DB->Sql( $sql );
+    	while($DB->FetchRow()){$timeouts{$DB->Data('code')}=$DB->Data('timeout');}
+    	my @pats;	
+    	$sql = "SELECT ibex FROM pat WHERE site=$st";
+		if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+		$DB->Sql( $sql );
+		while( $DB->FetchRow() ){push (@pats, $DB->Data('ibex'));}
+		foreach $ibx (@pats){&results_timeout($st,$ibx,\%timeouts);}	
+    }	
+    
+    undef %doctors;
+    $sql = "SELECT drs.num,drs.hospid,drs.first,drs.last FROM drs,org WHERE org.site = drs.site";
+    $DB->Sql($sql);
+    #if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    while ( $DB->FetchRow() )
+    {
+        $doctors{ $DB->Data( 'num' ) } = $DB->Data( 'hospid' ) . '^' . $DB->Data( 'last' ) . '^' . $DB->Data( 'first' ) . '^^^^';
+    }
+    undef $BUF;
+    &snd(\%order_codes);
+    #update_expire_status();
+    $DB->Close();
+    sleep(30);
+}
+close(STDERR);
+close(S);
+exit 0;
+sub snd
+{
+    # handle repeat orders
+    dte();
+    my %order_codes = %{ $_[0] };
+    # collect repeat orders
+    my @repeat_orders;
+    foreach $st (sort keys %SVCCSS){
+    	my $ordtable;
+    	if($GOTOE{$st} !~ /S/){next;}
+    	if(substr($ORDENTS{$st},1,1) eq 'Y'){$ordtable='ord_details';}else{$ordtable='ord';}
+    	my $sql = "SELECT
+                  pat.primarynurse AS pat_nurse, pat.resident AS pat_resident, pat.ward AS pat_ward, pat.dept AS pat_dept, pat.bed AS pat_bed, $ordtable.*
+               FROM
+                  $ordtable, pat
+               WHERE
+                  $ordtable.status = '21' AND $ordtable.dteend > $SYSTIME AND $ordtable.dteagain < $SYSTIME AND $ordtable.ibex = pat.ibex";
+    	$DB->Sql( $sql );
+    	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	
+    	while( $DB->FetchRow() )
+    	{
+    		my %repeat_order = $DB->DataHash();
+    		push( @repeat_orders, \%repeat_order );
+    	}
+    }	
+    # insert new orders
+    foreach my $repeat_order ( @repeat_orders )
+    {
+		my $sql = "SELECT * FROM trx WHERE ibex = '$repeat_order->{'ibex'}' AND losecs = $repeat_order->{'losecs2'}";
+    	$DB->Sql( $sql );
+    	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	$DB->FetchRow();
+    	my %transaction = $DB->DataHash();
+    	# begin transaction
+    	$DB->Sql( "BEGIN TRANSACTION" );
+    	# insert new trx record
+    	# calculate current timestamp
+    	my ( $seconds, $minute, $hour, $day, $month, $year, $transaction_day ) = localtime( time() );
+    	$year += 1900;
+    	$month++;
+    	my $transaction_date = sprintf( '%d%02d%02d%02d%02d', $year, $month, $day, $hour, $minute );
+    	# calculate beginning losecs
+    	my $losecs = time_elapsed( 'minutes', $transaction{'ibex'}, $transaction_date );
+    	$losecs = $losecs * 100 + $seconds;
+    	my ( $insert_error, $try_losecs );
+    	for( $try_losecs = $losecs; $try_losecs < ( $losecs + 200 ); $try_losecs += 20 )
+    	{
+			$sql = "INSERT INTO trx
+					   (ibex,service,type,name,resident,doctor,nurse,trxdate,thrudate,bed,mins,usr,
+					   site,trxday,qty,tid,alienkey,dispense,status,usrchg,datechg,amt,face,svctype,
+					   losecs,riskred,riskgreen,apc,lvlpts,ward,dept)
+					VALUES
+					   ('$transaction{'ibex'}',$transaction{'service'},'Q','$transaction{'name'}',$repeat_order->{'pat_resident'},$transaction{'doctor'},$repeat_order->{'pat_nurse'},'$transaction_date',' ','$repeat_order->{'pat_bed'}',0,$transaction{'usr'},
+					   $transaction{'site'},$transaction_day,$transaction{'qty'},'$transaction{'tid'}','$transaction{'alienkey'}',' ','A',0,' ',$transaction{'amt'},'$transaction{'face'}',$transaction{'svctype'},
+					   $try_losecs,0,0,'$transaction{'apc'}',$transaction{'lvlpts'},'$repeat_order->{'pat_ward'}','$repeat_order->{'pat_dept'}')";
+			$DB->Sql( $sql );
+			if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+			( $insert_error ) = $DB->Error();
+			unless( $insert_error )
+			{
+				last;
+			}
+		}
+		if( $insert_error )
+		{
+			$DB->Sql( "ROLLBACK TRANSACTION" );
+			next;
+		}
+		$losecs = $try_losecs;
+    	# insert new order
+    	my $ordtable;
+    	if(substr($ORDENTS{$transaction{'site'}},1,1) eq 'Y'){$ordtable='ord_details';}else{$ordtable='ord';}
+    	my %new_order = %{$repeat_order};
+    	delete $new_order{'pat_nurse'};
+    	delete $new_order{'pat_resident'};
+    	delete $new_order{'pat_ward'};
+    	delete $new_order{'pat_dept'};
+    	delete $new_order{'pat_bed'};
+    	delete $new_order{'order_number'};
+    	$new_order{'losecs'} = $losecs;
+    	$new_order{'status'} = 20;
+    	$new_order{'dtestart'} = $transaction_date;
+    	$new_order{'dtesend'} = $transaction_date;
+    	$new_order{'dteagain'} = '';
+    	$new_order{'dteend'} = '';
+    	my $insert_columns = join( ',', keys %new_order );
+    	my $insert_values = "'" . join( "','", values %new_order ) . "'";
+    	$sql = "INSERT INTO $ordtable ( $insert_columns ) VALUES ( $insert_values )";
+    	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	$DB->Sql( $sql );
+    	# update repeat order master
+    	( $year, $month, $day, $hour, $minute ) = ( $repeat_order->{'dteagain'} =~ /(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/ );
+		my $date;
+		eval
+		{
+			$date = timelocal( 0, $minute, $hour, $day, ( $month - 1 ), ( $year - 1900 ) );
+		};
+		$date += $repeat_order->{'repeatintervals'} * 60;
+		( undef, $minute, $hour, $day, $month, $year ) = localtime( $date );
+		$year += 1900;
+		$month++;
+		my $dteagain = sprintf( '%d%02d%02d%02d%02d', $year, $month, $day, $hour, $minute );
+    	$sql = "UPDATE $ordtable SET dteagain = '$dteagain' WHERE ibex = '$repeat_order->{'ibex'}' and losecs = '$repeat_order->{'losecs'}'";
+    	$DB->Sql( $sql );
+    	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	# add patient to queue
+    	$order_file = "${ROOT}link${IBEX::DIR}snd${IBEX::DIR}$new_order{'ibex'}";
+		open( ORDERQUEUE, "> $order_file" );
+        close( ORDERQUEUE );
+    	# commit transaction
+    	$DB->Sql( "COMMIT TRANSACTION" );
+    }
+    # send orders
+    &dte;
+    opendir( DR, $SNDDIR );
+    foreach $TIL ( readdir(DR) )
+    {
+        if ( substr( $TIL, 0, 1 ) eq '.' ) { next; }
+        $FIL = $SNDDIR . $IBEX::DIR . $TIL;
+        $IBEX = substr( $TIL, 0, 14 );
+        &dte;
+        undef $BUF;
+        my $now = localtime( time() );
+        $sql = "SELECT ibex,medrec,dob,unit,lname,fname,mname,acctnum,gender,race,zip,phone,admitcode,language,ssn,
+		           site,resident,primarynurse,doctor FROM pat WHERE ibex='$IBEX'";
+		  $DB->Sql( $sql );         
+        $DB->FetchRow();
+        if ( $DB->Data('ibex') eq '' )
+        {
+            $sql = "SELECT ibex,medrec,dob,unit,lname,fname,mname,acctnum,gender,race,zip,phone,admitcode,language,ssn,
+		               site,resident,primarynurse,doctor FROM hst WHERE ibex='$IBEX'";
+		      $DB->Sql( $sql );         
+            $DB->FetchRow();
+            if ( $DB->Data('ibex') eq '' ) {
+            	print_log( 'snd'.$num, "$BEGFONT Patient doesn't exist = $FIL $ENDFONT $ERRCOUNT" );
+            	unlink($FIL);
+            	next;
+            }
+        }
+        %patient = $DB->DataHash();
+        if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+        my $PATNAME = $DB->Data('lname') . '^' . $DB->Data('fname') . '^' . $DB->Data('mname') . '^';
+        my $LOGPATNAME = $DB->Data('fname') . ' ' . $DB->Data('mname') . ' ' . $DB->Data('lname');
+        my $SITE = $DB->Data('site');
+        my $MEDREC  = $DB->Data('medrec');
+        my $ACCTNUM = $DB->Data('acctnum');
+        #my $DOB     = $DB->Data('dob');
+        #my $GENDER  = $DB->Data('gender');
+        #my $RACE    = $DB->Data('race');
+        #my $LANG    = $DB->Data('language');
+        my $PATDEPT    = $DB->Data('dept');
+        my $RES     = $DB->Data('resident');
+        my $VSTNUM     = $DB->Data('unit');
+        if ( $RES < 1 ) { $RES = 0; }
+        my $ATTDR = $DB->Data('doctor');
+        my $NUR   = $DB->Data('primarynurse');
+        if ( $NUR < 1 )   { $NUR   = 0; }
+        if ( $ATTDR < 1 ) { $ATTDR = 0; }
+        if ( $MEDREC le ' ' )  { print_log( 'snd'.$num, "$BEGFONT No medical record number for patient $LOGPATNAME ibex number $IBEX $ENDFONT $ERRCOUNT" ); unlink($FIL); next; }
+        if ( $ACCTNUM le ' ' ) { print_log( 'snd'.$num, "$BEGFONT No account number for patient $LOGPATNAME ibex number $IBEX $ENDFONT $ERRCOUNT" ); unlink($FIL); next; }
+        my $NEWINSFILE = $ROOT . 'link' . $IBEX::DIR . 'ins' . $IBEX::DIR . $SITE . '_' . $ACCTNUM . '.txt';
+        my $OLDINSFILE = $ROOT . 'link' . $IBEX::DIR . 'ins' . $IBEX::DIR . $SITE . $ACCTNUM . '.txt';
+        my $CT = -e $NEWINSFILE ? $NEWINSFILE : $OLDINSFILE;
+        $PV1_PATIENT_CLASS = '';
+		$PV1_ATTDR = '';$PV1_REFDR = '';$PV1_CONSDR = '';$PV1_ADMDR = '';
+		$PV1_SERVICE = '';$PV1_AMB_STATUS = '';$PV1_PAT_TYPE = '';
+		if(-e $CT && $ACCTNUM gt ' '){
+			open( INS, $CT ) || print_log('snd'.$num,  "Cannot open insurance data for patient $LOGPATNAME Account Number $ACCTNUM ibex number $IBEX file=$CT");
+		  	while(<INS>){
+				chomp;my $LN = $_;my $TYP=substr($LN,0,3);
+				my @FLDS=split(/\|/, $LN);
+    			if($TYP eq 'PV1'){
+    				$PV1_PATIENT_CLASS = $FLDS[2];
+    				$PV1_ATTDR = $FLDS[7];
+    				$PV1_REFDR = $FLDS[8];
+    				$PV1_CONSDR = $FLDS[9];
+    				$PV1_SERVICE = $FLDS[10];	
+    				$PV1_AMB_STATUS = $FLDS[15];	
+    				$PV1_ADMDR = $FLDS[17];
+    				$PV1_PAT_TYPE = $FLDS[18];
+    				if($patient{'paycode'} le ' '){
+    					$patient{'paycode'} = $FLDS[20];
+    				}	
+				}
+			}
+			close(INS);
+		}
+        my $ORDERCOUNT = 0;
+        my %order_flags;
+        my @ORDS;
+        my @ORDS1;
+        my $OLDFACE;
+        my $OLDSTATUS;
+        my $OLDDEPT;
+        my $ALIENKEY;
+		  my ($ordtable,$flag);
+    	  if(substr($ORDENTS{$SITE},1,1) eq 'Y'){
+    	  		$ordtable='ord_details';
+    	  		$flag = " AND (flag IS NULL OR flag <>'I')";
+    	  }else{
+    	  	$ordtable='ord';
+    	  	$flag = "";
+    	  }
+    	my $SORTFLD ='face';
+    	if($ONEHEADER eq 'D'){ $SORTFLD = 'department'; }  
+        $sql = "SELECT * FROM $ordtable WHERE site=$SITE AND ibex='$IBEX' AND status IN ('20','50') AND face <> 'S' AND face > ' '$flag ORDER BY status,$SORTFLD,name ASC";
+        if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+        $DB->Sql( $sql );
+        while ( $DB->FetchRow() )
+        {
+            $ORDERCOUNT++;
+            my %custom_fields;
+            my %order = $DB->DataHash();
+            for( my $count = 1; $count < 30; $count++ )
+			{
+					last unless $order{"field${count}name"};
+					$custom_fields{$order{"field${count}name"}} = $order{"field${count}data"};
+			}
+            my $TRXNAME = $DB->Data('name');
+            my $TRXDATE = $DB->Data('dteorder');
+            my $STATUS  = $DB->Data('status');
+            if ( ( $STATUS == 50 ) || ( $STATUS == 52 ) ) { $TRXDATE = $DB->Data('dtedone'); }
+            my $LOSECS   = $DB->Data('losecs');
+            
+            $ALIENKEY = $DB->Data('alienkey');
+            my $FACE     = $DB->Data('face');
+            my $MSG_INV = $DB->Data('unit');
+            my $DEPT     = $DB->Data('department');
+            
+            my $DOCTOR   = $DB->Data('doctor');
+            my $STARTDT  = $DB->Data('dtestart');
+			my $QTY = $custom_fields{'quantity'} || 1;
+            if ( $STATUS == 20 ) { 
+            	$TRXUSER = $DB->Data('usrsend'); 
+            	$ORDSTATUS = '30'; 
+            	$NOCA = 'NEW ORDER'; 
+            	$ORDSTAT = 'NW'; 
+            	$ORDSTAT1 = 'IP'; 
+            }
+            if ( ( $STATUS == 50 ) || ( $STATUS == 52 ) ) { 
+            	$TRXUSER = $DB->Data('usrdone');  
+            	$ORDSTATUS = '52'; 
+            	$NOCA = 'CANCELED ORDER'; 
+            	$ORDSTAT = 'CA'; 
+            	$ORDSTAT1 = 'CA'; 
+            }
+            my $DRINIT = $doctors{$DOCTOR};
+            my $PATDRINIT = $doctors{$ATTDR};
+            my $USRINIT = $doctors{$order{'usrorder'}};
+            my $SENDINIT = $doctors{$order{'usrsend'}};
+            my $SPECIMENDESC;
+            my %od = %{ $order_defaults{$SVCCSS{$SITE}} };
+            my %oc = %{ $order_codes{$SVCCSS{$SITE}} };
+            
+            if($od{'spec'}{'type'} eq 'code'){
+            	my $spec_t_o = $od{'spec'}{'type_options'};
+            	my %cd = %{ $oc{$spec_t_o}{$custom_fields{'spec'}} };
+            	$SPECIMENDESC = $cd{'name'};
+            	if($DEBUG == 1){print_log('snderr'.$num, "specdesc: $spec_t_o|$SPECIMENDESC|$custom_fields{'spec'}");}
+            }
+			my ( $message_type, $cancel_type, $cancel_code );
+			if( $ORDSTAT eq 'NW' )
+			{
+				$message_type = 'ORM^O01';
+			}
+			else
+			{
+				$message_type = 'ORM^O02';
+			}	
+			if( $order{'cancelreason'} gt ' ' && $STATUS == 50 ){
+				$custom_fields{'REASON'} = $order{'cancelreason'};
+			}	
+			my $order_number = 'IBEX' . sprintf( '%09d', $order{'order_number'} );
+            my $current_timestamp = get_current_timestamp();
+            if($DEBUG == 1){print_log('snderr'.$num, "oc: $ORDERCOUNT : $ONEHEADER : $STATUS - $OLDSTATUS : $FACE - $OLDFACE : $DEPT - $OLDDEPT");}
+            if(($ORDERCOUNT > 0) && ($ONEHEADER gt ' ') && ($ONEHEADER ne 'N')){
+            	if( 
+            		($ONEHEADER eq 'F' && $FACE ne $OLDFACE) || 
+            		($ONEHEADER eq 'D' && $DEPT ne $OLDDEPT) ||
+            		($ONEHEADER eq 'Y' && $STATUS ne $OLDSTATUS)
+            	){	
+            		if($ORDERCOUNT > 1 && @ORDS1 > 0){
+            			$OLDFACE = $FACE;
+            			$OLDSTATUS = $STATUS;
+            			$OLDDEPT = $DEPT;
+       					$BUF .= $EB . $CR;
+            			print_log( 'sndcpy'.$num, "Sent1:\n$BUF" );
+            			$LOOP++;
+            			&sockwrite($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY);
+            			undef $BUF;
+            			unless(process_ack($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY)){
+            				$EXF = 1;
+            				$IX1F = 1;
+            				next;
+            			}	
+            			foreach (@ORDS1){ push(@ORDS, $_); }
+            			undef @ORDS1;	
+            		}	
+            		$OLDFACE = $FACE;
+            		$OLDSTATUS = $STATUS;
+            		$OLDDEPT = $DEPT;
+            		if($STATUS == 20){
+            			$BUF = $SB . 'MSH|^~\&|'.$SENDAPP.'|'.$HOSPITALS{$SITE}.'|'.$RECAPP.'|'.$HOSPITALS{$SITE}.'|'.$current_timestamp.'||'.$message_type.'|'.$order{'order_number'}.'|'.$HL7PRODFLAG.'|'.$VERSIONFLAG.'||'.$CR;
+            			$BUF .= "PID|1|$patient{'person'}|$MEDREC||$PATNAME||$patient{'dob'}|$patient{'gender'}||$patient{'race'}|^^^^$patient{'zip'}||$patient{'phone'}||$patient{'language'}|||$ACCTNUM|$patient{'ssn'}$CR";
+            			$BUF .= "PV1|1|$PV1_PATIENT_CLASS|$PATDEPT^$patient{'ward'}^$patient{'bed'}^$HOSPITALS{$SITE}||||$PATDRINIT|$PV1_REFDR|$PV1_CONSDR|$PV1_SERVICE|||||$PV1_AMB_STATUS||$PV1_ADMDR|$PV1_PAT_TYPE||$patient{'paycode'}|||||||||||||||||||$HOSPITALS{$SITE}|||||$IBEX|$CR";
+            		}	
+            	}	
+            }	
+            $OLDFACE = $FACE;
+            $OLDSTATUS = $STATUS;
+            $OLDDEPT = $DEPT;
+            if($ONEHEADER eq 'N' || $ONEHEADER le ' ' || $STATUS == 50){
+            	$BUF = $SB . 'MSH|^~\&|'.$SENDAPP.'|'.$HOSPITALS{$SITE}.'|'.$RECAPP.'|'.$HOSPITALS{$SITE}.'|'.$current_timestamp.'||'.$message_type.'|'.$order{'order_number'}.'|'.$HL7PRODFLAG.'|'.$VERSIONFLAG.'||'.$CR;
+            	$BUF .= "PID|1|$patient{'person'}|$MEDREC||$PATNAME||$patient{'dob'}|$patient{'gender'}||$patient{'race'}|^^^^$patient{'zip'}||$patient{'phone'}||$patient{'language'}|||$ACCTNUM|$patient{'ssn'}$CR";
+            	$BUF .= "PV1|1|$PV1_PATIENT_CLASS|$PATDEPT^$patient{'ward'}^$patient{'bed'}^$HOSPITALS{$SITE}||||$PATDRINIT|$PV1_REFDR|$PV1_CONSDR|$PV1_SERVICE|||||$PV1_AMB_STATUS||$PV1_ADMDR|$PV1_PAT_TYPE||$patient{'paycode'}|||||||||||||||||||$HOSPITALS{$SITE}|||||$IBEX|$CR";
+            }	
+            $BUF .= "ORC|$ORDSTAT|$order{'order_number'}^IBEX|||$ORDSTAT1||$QTY^$custom_fields{'frequency'}^$custom_fields{'duration'}^$STARTDT^^$custom_fields{'prio'}||$current_timestamp|$USRINIT||$DRINIT|$PATDEPT||$STARTDT|||$PATDEPT|$SENDINIT||$CR";
+            $BUF .= "OBR||$order{'unit'}|$order_number^IBEX|$order{'alienkey'}^$order{'name'}^$DEPT||||||$custom_fields{'nurscoll'}|||||$custom_fields{'spec'}~$SPECIMENDESC^^^^|$DRINIT|||||||||||$QTY^$custom_fields{'frequency'}^$custom_fields{'duration'}^$STARTDT^^$custom_fields{'prio'}|||$custom_fields{'trans'}|$custom_fields{'REASON'}$CR";
+			if( $custom_fields{'COMMENT'} )
+			{
+				$BUF .= "NTE|||$custom_fields{'COMMENT'}$CR";
+			}
+			my $tx = 0;	
+			my %nonobx = ('prio'=>1,'trans'=>1,'nurscoll'=>1,'COMMENT'=>1,'REASON'=>1,'spec'=>1,'frequency'=>1,'duration'=>1,'quantity'=>1);
+			foreach $form_field ( sort { $od{$a}{'priority'} <=> $od{$b}{'priority'} or $od{$a}{'name'} cmp $od{$b}{'name'} } keys %custom_fields )
+			{		
+				my $tp;
+				if($nonobx{$form_field}){next;}
+				if(substr($form_field,0,8) eq 'Mnemonic'){next;}
+				if($od{$form_field}{'type'} eq 'instruction'){next;}
+				if($od{$form_field}{'type'} eq 'code' || $od{$form_field}{'type'} eq 'other'){$tp = 'CE';}
+				else{$tp='TX';}
+				$tx++;
+				$BUF .= "OBX|$tx|$tp|$form_field^$od{$form_field}{'name'}||$custom_fields{$form_field}|$CR";
+			}	
+            if($ONEHEADER eq 'N' || $ONEHEADER le ' ' || $STATUS == 50){
+        		$BUF .= $EB . $CR;
+        		print_log( 'sndcpy'.$num, "Sent:\n$BUF" );
+        		$LOOP++;
+        		&sockwrite($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY);
+        		undef $BUF;
+        		unless(process_ack($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY)){
+        			$EXF = 1;
+            		$IX1F = 1;
+            		next;
+        		}
+        		my $CT = $ORDSTATUS . '|' . $LOSECS . '|' . $NOCA . '|' . $ALIENKEY . '|' . $TRXNAME . '|' . $MSG_INV . '|' . $ordtable;
+            	my $update_code = $FACE;
+				if($CUSTOMDEPTS{$SITE}{$DEPT}){
+					$update_code = $DEPT.'|'.$CUSTOMDEPTS{$SITE}{$DEPT};
+				}	
+            	$order_flags{$update_code}++;
+            	push ( @ORDS, $CT );    #### adding entry to ords array	
+        	}else{
+            	my $CT = $ORDSTATUS . '|' . $LOSECS . '|' . $NOCA . '|' . $ALIENKEY . '|' . $TRXNAME . '|' . $MSG_INV . '|' . $ordtable;
+            	my $update_code = $FACE;
+				if($CUSTOMDEPTS{$SITE}{$DEPT}){
+					$update_code = $DEPT.'|'.$CUSTOMDEPTS{$SITE}{$DEPT};
+				}	
+            	$order_flags{$update_code}++;
+            	push ( @ORDS1, $CT );    #### adding entry to ords array
+            }	
+        }    ### end of going through ord records for one patient
+        if ( $ORDERCOUNT == 0 ) { unlink($FIL); next; }
+        if($ONEHEADER ne 'N' && $ONEHEADER gt ' ' && @ORDS1 > 0){
+        	$BUF .= $EB . $CR;
+        	print_log( 'sndcpy'.$num, "Sent:\n$BUF" );
+        	$LOOP++;
+        	&sockwrite($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY);
+        	undef $BUF;
+        	if(process_ack($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY)){
+        		foreach (@ORDS1){ push(@ORDS, $_); }
+        	} else {	
+        		$EXF = 1;
+            	$IX1F = 1;
+            	#next;
+        	}
+            undef @ORDS1;	
+        }	
+        if ( $IX1F > 0 || $EXF > 0 )
+        {
+            print_log( 'snd'.$num, "$BEGFONT Error sending orders for patient $LOGPATNAME Account Number: $ACCTNUM $ENDFONT $ERRCOUNT" );
+            $EXF  = 0;
+            $IX1F = 0;
+        }
+        if ( $LOOP == 0 ) { $DB->Sql("UPDATE org SET alert=' ' WHERE site=$SITE"); }
+        for ( $IX = 0 ; $IX < @ORDS ; $IX++ )
+        {
+        	my @FLDS = split ( /\|/, $ORDS[$IX] );
+        	my $sql = "UPDATE $FLDS[6] SET status='$FLDS[0]' WHERE site=$SITE AND ibex='$IBEX' AND losecs=$FLDS[1]";
+       		$DB->Sql( $sql );
+       		if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+        	print_log( 'snd'.$num, "$LOOP $FLDS[2]: $FLDS[3] $FLDS[4] Name: $LOGPATNAME Account Number: $ACCTNUM Medical Record Number: $MEDREC ibex number $IBEX" );
+        }
+        
+        $sql = "SELECT COUNT(1) AS ord_count FROM $ordtable WHERE site = $SITE AND ibex = '$IBEX'
+                   AND status IN ( '20', '50' ) AND face <> 'S' AND face <> 'Q'";
+        $DB->Sql( $sql );
+        if($DEBUG == 1){print_log('snderr'.$num, "$sql");}           
+        $DB->FetchRow();
+        unless( $DB->Data('ord_count') )
+        {
+        	unlink( $FIL );
+        }
+        	
+        foreach my $order_flag ( keys %order_flags )
+        {
+        	my $sql;
+        	if($order_flag =~ /\|/){
+        		my ($dept,$number,$letter) = split(/\|/, $order_flag);
+        		$number = $number + 47;
+        		$sql = "UPDATE pat SET ord$number = 'S$letter' WHERE site = $SITE AND ibex = '$IBEX'";
+        	}else{	
+        		$sql = "UPDATE pat SET $pat_ord{$order_flag} = 'S' WHERE site = $SITE AND ibex = '$IBEX'";
+        	}	
+        	$DB->Sql( $sql );
+        	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+        }
+        &indcheck;
+    }
+    close(DR);
+}
+
+sub dte
+{
+    ( $SS, $MN, $HH, $DD, $MM, $YY,,, ) = localtime(time);
+    $MM++;
+    if ( $MM > 12 ) { $MM = 01; }
+    $CENT = '19';
+    if ( length($YY) > 2 ) { $YY = substr( $YY, 1, 2 ); $CENT = '20'; }
+    if ( length($MM) < 2 ) { $MM = '0' . $MM; }
+    if ( length($DD) < 2 ) { $DD = '0' . $DD; }
+    if ( length($HH) < 2 ) { $HH = '0' . $HH; }
+    if ( length($MN) < 2 ) { $MN = '0' . $MN; }
+    if ( length($SS) < 2 ) { $SS = '0' . $SS; }
+    $ACKDATE = $CENT . $YY . $MM . $DD . $HH . $MN . $SS;
+    $SYSTIME = substr( $ACKDATE, 0, 12 );
+    $SYSDATE = substr( $ACKDATE, 0, 8 );
+}
+
+sub opn
+{
+    until ( $DB = new Win32::ODBC('ibex') )
+    {
+        print STDERR "Could not connect to database, Retrying in 5 seconds...\n";
+        sleep(5);
+    }
+}
+
+sub sockwrite
+{
+    undef $GOODWRITE;
+    my ($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY) = @_;
+    while (1)
+    {
+        $BWR = syswrite( S, $BUF, length($BUF) );
+        if ( $BWR != length($BUF) ) {
+        	print_log( 'snd'.$num, $BEGFONT.'Cannot send order (Socket write fail) for test '.$ALIENKEY.' '.$TRXNAME.' patient: '.$LOGPATNAME.' Account number '.$ACCTNUM.' ibex number '.$IBEX.'. Restarting... '.$ENDFONT.' '.$ERRCOUNT );
+        	close(S);
+        	sleep(60);
+        	&rsock;
+        }
+        else { $GOODWRITE = 1; last; }
+    }
+}
+
+sub process_ack
+{
+	my ($LOGPATNAME,$ACCTNUM,$TRXNAME,$ALIENKEY) = @_;
+	my $EOF = 1;
+    my $MSG = '';
+    my $RX  = 0;
+    my $AX;
+    my $EX;
+    while ( $EOF > 0 )
+    {
+                $AX         = 0;
+                $timeoutsec = 60;
+                ## is data ready to read?
+                if ( !select( $rout = $rin, undef, undef, $timeoutsec ) )
+                {
+
+                    ## code to handle waiting too long (exit/restart program or connection)
+                    print_log( 'snd'.$num, $BEGFONT.'Cannot send order for test '.$ALIENKEY.' '.$TRXNAME.' patient '.$LOGPATNAME.' Account Number: '.$ACCTNUM.' ibex number '.$IBEX.' - Socket not ready; restarting...'.$ENDFONT.' '.$ERRCOUNT );
+                    $AX++;
+                    close(S);
+                    sleep(60);
+                    &rsock;
+                }
+                if ( $AX == 0 ) { $EOF = sysread( S, $BUF, 400 ); }
+                else { last; }
+                $MSG = $MSG . $BUF;
+                if ( $EOF == 0 ) {
+                	print_log( 'snd'.$num, "$BEGFONT Cannot read acknowledgement for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" ); 
+                	$EX++; 
+                	last; 
+                }
+                else { $EX = 0; }
+                $RX++;
+                if ( $RX > 999 ) { last; }
+                if ( index( $BUF, $EB ) > -1 ) { last; }
+	}
+	print_log( 'sndcpy'.$num, "Received:\n$MSG" );
+    if ( $AX > 0 ) { return 0; }
+    if ( $EX > 0 ) { return 0; }
+    if ( $MSG !~ /MSH/ ) { print_log( 'snd'.$num, "$BEGFONT Empty acknowledgement for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" ); $EX++; }
+    if ( $RX > 999 ) { print_log( 'snd'.$num, "$BEGFONT Bad acknowledgement (EOB not found) for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" ); $EX++; }
+    $MSG =~ s/$C12//g;
+    #$MSG =~ s/$CR//g;
+    $MSG =~ s/$QM//g;
+    $MSG =~ s/$SB//g;
+    my $IX1 = 1;
+    #my @LNS = split ( /\015/, $MSG );
+    my @LNS = split ( /$CR/, $MSG );
+	my ($MSH_TYPE,$MSH_IBX,$MSA_ACK);
+    for ( $RX = 0 ; $RX < @LNS ; $RX++ )
+    {
+    	if(substr($LNS[$RX],0,3) eq 'MSH'){
+        	$D1 = substr($LNS[$RX],3,1);
+            $D1e = '\\'.$D1;
+        }	
+        my @FLDS = split ( /$D1e/, $LNS[$RX] );
+        my $TYP = $FLDS[0];
+        if ( $TYP eq 'MSH' ) {
+        	$MSH_TYPE = $FLDS[8];
+            $MSH_IBX = $FLDS[9];
+            $IX1 = 0;
+        }
+        if ( $TYP eq 'MSA' ) {
+        	$MSA_ACK = $FLDS[1];
+            #$MSA_IBX = $FLDS[2];
+        }
+    }
+            
+    if ( $MSH_TYPE ne 'ACK' ) {
+    	$IX1++;
+        print_log( 'snd'.$num, "$BEGFONT Bad acknowledgement (MSH_TYPE NOT ACK = $MSH_TYPE) for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" );
+    }
+    if ( $MSA_ACK ne 'AA' ) {
+    	$IX1++;
+        print_log( 'snd'.$num, "$BEGFONT Bad acknowledgement (MSA_ACK NOT AA = $MSA_ACK) for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" );
+    }
+    #if ( $MSH_IBX ne $IBEX ) {
+    #	$IX1++;
+    #	print_log( 'snd'.$num, "$BEGFONT Bad acknowledgement (MSH_IBX = $MSH_IBX NOT IBXNUM: $IBEX) for test $ALIENKEY $TRXNAME patient $LOGPATNAME Account Number: $ACCTNUM ibex number $IBEX $ENDFONT $ERRCOUNT" );
+    #}
+    if($IX1 > 0){ return 0; }
+	#undef $MSG;
+	return 1;
+}            
+
+sub indcheck
+{
+    my %CNT;
+    $sql = "SELECT face, COUNT(ibex) as cnt FROM trx
+		       WHERE site=$SITE AND ibex='$IBEX' AND type='Q' AND service=210 AND status='A' GROUP BY face";
+    $DB->Sql($sql);
+    if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    while ( $DB->FetchRow() )
+    {
+        my $FACE = $DB->Data('face');my $CNT = $DB->Data('cnt');
+        if($CNT==0){$CNT = '0';}
+        $CNT{$FACE} = $CNT;
+    }
+    foreach $fc (sort keys %CNT){
+    	if($CNT{$fc} eq '0'){
+        	$sql = "UPDATE pat SET $pat_ord{$fc}=' ' WHERE ibex='$IBEX' AND site=$SITE";
+        	$DB->Sql( $sql );
+    	  	if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    	}  
+    }
+}
+
+sub update_expire_status
+{
+    dte();
+    my $sql = "UPDATE pat SET pat.ord29 = ''";
+    $DB->Sql($sql);
+    if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+    $sql = "UPDATE pat SET pat.ord29 = 'Y' WHERE pat.ibex IN
+	       ( SELECT DISTINCT ord.ibex FROM ord WHERE ord.expiretime < '$ACKDATE'
+	       AND LEN(ord.expiretime) = 12 AND ord.status IN ( '20', '30' ) )";
+    $DB->Sql($sql);
+    if($DEBUG == 1){print_log('snderr'.$num, "$sql");}
+}
+
+sub rsock
+{
+    print_log( 'snd'.$num, 'Outbound Order Entry interface started' );
+    unless ($SNDPORT) { print_log( 'snd'.$num, $BEGFONT.'Cannot open ip info file'.$ENDFONT.' '.$ERRCOUNT ); exit 0; }
+    unless ( socket( S, PF_INET, SOCK_STREAM, getprotobyname('tcp') ) ) {
+    	print_log( 'snd'.$num, "$BEGFONT Socket fail = $! $ENDFONT $ERRCOUNT" );
+    	exit 0;
+    	}
+    $CT = sockaddr_in( $SNDPORT, inet_aton($SNDIP) );
+    $IX = 0;
+    until ( connect( S, $CT ) )
+    {
+        print_log( 'snd'.$num, "$BEGFONT Connect retry = $! $ENDFONT $ERRCOUNT" );
+        sleep(120);
+    }
+    select(S);
+    $| = 1;
+    select(STDOUT);
+
+    #setup the socket check
+    vec( $rin, fileno(S), 1 ) = 1;
+
+    if ( select( $rout = $rin, undef, undef, 30 ) )
+    {
+        my $BUF = '';
+        while ( sysread( S, $BUF, 4096 ) ) { 1; }
+    }
+}
+
+sub time_elapsed
+{
+	return 0 unless @_ == 3;
+	my $units = shift;
+	my $date1 = shift;
+	my $date2 = shift;
+	my ( $year1, $month1, $day1, $hour1, $minute1 ) = ( $date1 =~ /(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/ );
+	eval
+	{
+		$date1 = timelocal( 0, $minute1, $hour1, $day1, ( $month1 - 1 ), ( $year1 - 1900 ) );
+	};
+	return 0 if $@;
+	my ( $year2, $month2, $day2, $hour2, $minute2 ) = ( $date2 =~ /(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/ );
+	eval
+	{
+		$date2 = timelocal( 0, $minute2, $hour2, $day2, ( $month2 - 1 ), ( $year2 - 1900 ) );
+	};
+	return 0 if $@;
+	my $difference = abs( $date1 - $date2 );
+	return $difference if $units eq 'seconds';
+	return int( $difference / 60 ) if $units eq 'minutes';
+	return int( $difference / 3600 ) if $units eq 'hours';
+	return int( $difference / 86400 ) if $units eq 'days';
+}
+
+sub get_current_timestamp
+{
+    my ( $sec, $min, $hour, $mday, $mon, $year ) = localtime( time() );
+    $mon++;
+    $year += 1900;
+    return ( sprintf( '%d%02d%02d%02d%02d%02d', $year, $mon, $mday, $hour, $min, $sec ) );
+}
+
+sub results_timeout{
+	&dte;
+	my $SITE = $_[0];
+	my $IBEX = $_[1];
+	my %timeouts = %{ $_[2] };
+	my $ordtable = '';
+	if(substr($ORDENTS{$SITE},1,1) eq 'Y'){
+    	$ordtable='ord_details';
+    }else{
+      	$ordtable='ord';
+    }
+	my $pattimeout = '';
+	$sql = "SELECT alienkey,dtesend FROM $ordtable
+		       WHERE ibex = '$IBEX' AND site = $SITE AND status < '40'";
+	$DB->Sql( $sql );
+    if($DEBUG == 1){print_log('snderr'.$num, "$sql");}	       
+	while($DB->FetchRow()){
+		my $code = $DB->Data('alienkey');
+		my $svctimeout = $timeouts{$code};
+		if($DEBUG == 1){print_log('snderr'.$num, "$code : $svctimeout");}	       
+		if($svctimeout>0){
+			my $time_passed	= time_elapsed('minutes', $DB->Data('dtesend'), $SYSTIME);
+			if($DEBUG == 1){print_log('snderr'.$num, "$time_passed - $svctimeout");}
+			if(($time_passed - $svctimeout) > 0){
+				$pattimeout = 'Y';
+			}	
+		}	
+	}	
+	$sql = "UPDATE pat SET ord29 = '$pattimeout' WHERE ibex = '$IBEX' AND site = $SITE";
+	$DB->Sql( $sql );
+    if($DEBUG == 1 && $pattimeout gt ' '){print_log('snderr'.$num, "$sql");}		   
+}

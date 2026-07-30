@@ -1,0 +1,396 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::Drug::Search;
+use IBEX::DrugDB;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants;
+use IBEX::Permission;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex5j' );
+
+# Permission values
+use constant READ_PERM    => IBEX::Permission::READ_PERM();
+use constant WRITE_PERM   => IBEX::Permission::WRITE_PERM();
+use constant EXCLUDE_PERM => IBEX::Permission::EXCLUDE_PERM();
+
+# Specific permissions we are concerned about
+use constant CODES => IBEX::Permission::CODES();
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex5j.tmpl' );
+
+my (
+     $NDC,   $SVC,    $HSP,    $WHAT,      $NUM,
+     $INPAT, $OUTPAT, $PYXIS,  $ALIENCODE, $SVCCODE,
+     $ADD,   $DELETE, $DELALL, $CHANGE,    $UPERR,
+   );
+my ( $PARAMS, $BRAND, $SEARCH, @NDC_LIST );
+
+my $valid_svc_id_chars = IBEX::Utils::FORM_SVC_ID_VALID_CHARS();
+my $valid_alien_chars  = IBEX::Utils::FORM_ALIEN_VALID_CHARS();
+
+foreach ( IBEX::Utils::get_params() ) {
+  $PARAMS = 1;
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'ndc' ) {
+    $NDC = $VAL;
+  }
+  elsif ( $NAM eq 'svc' ) {
+    $SVC = $VAL;
+  }
+  elsif ( $NAM eq 'hsp' ) {
+    $HSP = $VAL;
+  }
+  elsif ( $NAM eq 'w' ) {
+    $WHAT = $VAL;
+  }
+  elsif ( $NAM eq 'n' ) {
+    $VAL =~ tr/0-9//dc;
+    $NUM = $VAL;
+  }
+  elsif ( $NAM eq 'inpat' ) {
+    $INPAT = $VAL;
+  }
+  elsif ( $NAM eq 'outpat' ) {
+    $OUTPAT = $VAL;
+  }
+  elsif ( $NAM eq 'pyxis' ) {
+    $PYXIS = $VAL;
+  }
+  elsif ( $NAM eq 'ac' ) {
+    $VAL =~ s/^\s+//;
+    $VAL =~ s/\s+$//;
+    $VAL =~ s/%27/'/g;
+    $VAL =~ s/[^${valid_alien_chars}]//g;
+    $ALIENCODE = $VAL;
+  }
+  elsif ( $NAM eq 'sc' ) {
+    $VAL =~ s/^\s+//;
+    $VAL =~ s/\s+$//;
+    $VAL =~ s/%27/'/g;
+    $VAL =~ s/[^${valid_svc_id_chars}]//g;
+    $SVCCODE = $VAL;
+  }
+  elsif ( $NAM eq 'add' ) {
+    $ADD = 1;
+  }
+  elsif ( $NAM eq 'del' ) {
+    $DELETE = 1;
+  }
+  elsif ( $NAM eq 'delall' ) {
+    $DELALL = 1;
+  }
+  elsif ( $NAM eq 'chg' ) {
+    $CHANGE = 1;
+  }
+  elsif ( $NAM eq 'uperr' ) {
+    $UPERR = $VAL;
+  }
+  # The following parameters are for the Supersearch of names in the Formulary.
+  elsif ( $NAM eq 'brand' ) {
+    $BRAND = ( split( '\|', $VAL ) )[0];
+  }
+  elsif ( $NAM eq 'rxsearch' ) {
+    $SEARCH = substr( $VAL, 0, 255 );
+  }
+}
+
+my $DRS = $MP->drs();
+my $SITE = $MP->site();
+
+my $ORG = $MP->org();
+my $formulary_cs = $ORG->get_field('frmcs');
+
+my $drugdb  = IBEX::DrugDB->new($ORG, $IDB);
+my $main_drug_code_mnemonic = $drugdb->main_drug_code_mnemonic();
+
+if($ADD) {
+    my (@ED_MESSAGES);
+    push (@ED_MESSAGES, 'Please provide the '.$main_drug_code_mnemonic) unless $NUM;
+    push (@ED_MESSAGES, 'Please check atleast one formulary type for the '.$main_drug_code_mnemonic) unless ($PYXIS eq 'Y' || $INPAT eq 'Y' || $OUTPAT eq 'Y'); 
+    editchecks(\@ED_MESSAGES) if @ED_MESSAGES;
+}
+
+# Create supersearch fields using autocomplete class
+foreach my $field ('name','ndc','svc','aliencode') {
+  my $autocmplt = IBEX::Autocomplete->new(
+                    'name'              => 'formulary_' . $field,
+                    'api_path'          => '/pcng/api/drugs/formulary/' . ($field eq 'name' ? "" : $field),
+                    'search_term'       => $field eq 'name' ? 'name' : 'term',
+                    'select_action'     => 'load_results',
+                    'remote_params'     => { 'includeIcd' => 'true',  'resultLimit' => 80 },
+                    'presentation_keys' => [{'template' => 'text',        'item' => 'value'},
+                                            {'template' => 'description', 'item' => 'meta'}],
+                    'presentation_type' => 'autocomplete.list-with-description-bold-template',
+  );
+
+  my $rendering = $autocmplt->render();
+  $tmpl->param( $field . '_field' => $rendering );
+}
+
+if ( $BRAND || $SVC || $HSP ) {
+  my ( $field, $param );
+  if ( $BRAND ) {
+    $field = 'brand';
+    $param = $BRAND;
+  } elsif ( $SVC ) {
+    $field = 'svc';
+    $param = $SVC;
+  } else {
+    $field = 'aliencode';
+    $param = $HSP;
+  }    
+  while ( my $res = $IDB->select_rows( "SELECT ndc FROM frm WHERE $field=? AND site=?", $param, $formulary_cs ) ) {
+    push @NDC_LIST, $res->{ 'ndc' };
+  }
+  if ( @NDC_LIST == 1 ) {
+    $NUM = $NDC_LIST[0];
+  }
+} elsif ( $NDC ) {
+  $NUM = $NDC;
+}
+
+my $GRID = IBEX::Permission->new( $DRS->get_field('grid') );
+my $codes_perm = $GRID->get_perm( CODES );
+IBEX::Utils::wlr( 'G' ) if $codes_perm eq EXCLUDE_PERM;
+
+$tmpl->param(
+              'find_label'             => 'Find',
+              'add_label'              => 'Add',
+              'upload_label'           => 'Upload',
+              'go_label'               => 'Go',
+              'find_name_label'        => 'Find Name',
+              'find_ndc_label'         => 'Find '.$main_drug_code_mnemonic,
+              'find_svc_label'         => 'Find SVC',
+              'find_hospital_id_label' => 'Find Hospital ID',
+              'ndc_label'              => $main_drug_code_mnemonic,
+              'svc_label'              => 'SVC',
+              'doseform_label'         => 'Doseform',
+              'svc_chars'              => js_escape_single_quotes($valid_svc_id_chars),
+              'alien_chars'            => js_escape_single_quotes($valid_alien_chars),
+            );
+
+# Set the current label link status's
+$tmpl->param( 'no_find_link'   => (!$WHAT && $NUM && !$CHANGE && !$DELETE) ? 0 : (!$WHAT ? 1 : $ADD),
+              'no_add_link'    => $WHAT eq 'a' ,
+              'no_upload_link' => $WHAT eq 'u' );
+
+# Determine if site is code sharing the formulary
+# If so, restrict access to add and upload features
+my $is_code_sharing_formulary = ( $SITE != $formulary_cs );
+$tmpl->param(
+            'is_code_sharing_formulary' => $is_code_sharing_formulary );
+
+$MP->set_all_params('screen_name' => 'Formulary');
+if ( $WHAT eq 'a' ) {
+  $MP->focus('n');
+}
+print $MP->get_display(), '<CENTER>';
+
+if ( $codes_perm eq WRITE_PERM ) {
+  $tmpl->param(
+                'has_write_perms'   => 1,
+                'replace_msg'       => "Clear the current formulary.",
+                'delete_func_label' => 'Delete'
+              );
+  if ( $DELALL and not $is_code_sharing_formulary ) {
+    $IDB->execute( 'delete from frm WHERE site=?', $formulary_cs );
+  }
+}
+require 'lib05.ibx';
+my $FORM = IBEX::FORMULARY->new( $formulary_cs, $IDB, $USER );
+if ( $CHANGE or $ADD or $DELETE ) {
+  if ( $DELETE ) {
+    $INPAT  = 'N';
+    $OUTPAT = 'N';
+    $PYXIS  = 'N';
+  }
+  $FORM->update( $NUM, $SVCCODE, $ALIENCODE, $PYXIS, $INPAT, $OUTPAT );
+    
+  if ( $CHANGE or $DELETE ) {
+    $WHAT = '';
+    $NUM  = 0;
+  }
+}
+
+if (     $WHAT eq 'u'
+     and $codes_perm eq WRITE_PERM
+     and not $is_code_sharing_formulary )
+{
+  my $res = $IDB->select_row(
+       'SELECT COUNT(*) AS cnt FROM frm where site = ?', $formulary_cs );
+  $tmpl->param(
+                'upload'             => 1,
+                'upload_enter_label' => "Enter",
+                'upload_err_msg'     => $UPERR,
+                'delall_text'        => 'Total entries in Formulary = '
+                  . $res->{ 'cnt' }
+                  . '.\\nThis will erase all formulary records.'
+              );
+  
+  bye();
+}
+
+if (     $WHAT eq 'd'
+     and not $is_code_sharing_formulary )
+{
+
+  # This code is executed by manually changing the 'w=' value
+  my $res = $IDB->select_row(
+       'SELECT COUNT(*) AS cnt FROM frm where site = ?', $formulary_cs );
+  $tmpl->param(
+        'dump'           => 1,
+        'dump_ndc_label' => 'Save '.$main_drug_code_mnemonic.'NDC codes',
+        'dump_err_msg'   => $UPERR,
+        'dump_text' => 'Total entries in Formulary = ' . $res->{ 'cnt' }
+  );
+  bye();
+}
+
+LOOKUP_BLOCK: {
+  if (     ( $WHAT eq 'a' or $NUM > 0 )
+       and $codes_perm eq WRITE_PERM
+       and not $is_code_sharing_formulary )
+  {
+    $tmpl->param( 
+      'add'               => 1, 
+      'route_label'       => 'Route',
+      'dose_label'        => 'Dose',
+      'strength_label'    => 'Strength',
+      'formulary_label'   => 'Formulary',
+      'change_label'      => 'Change',
+      'delete_label'      => 'Delete',
+      'add_button_label'  => 'Add',
+      'inpatient_label'   => 'Inpatient',
+      'outpatient_label'  => 'Outpatient',
+      'hospital_id_label' => 'Hospital ID',
+      'adm_label'         => 'Automated Dispensing Machine',
+    );
+
+    if ( $NUM > 0 ) {
+      my $res = $IDB->select_row(
+        'SELECT ndc,dnum,svc,aliencode,multum,inpat,outpat,pyxis FROM frm WHERE ndc=? AND site=?', $NUM, $formulary_cs
+      );
+      my %FRM = %{ $res };
+      for ( qw/ inpat outpat pyxis / ) {
+        delete $FRM{ $_ } unless $FRM{ $_ } eq 'Y';
+      }
+      last LOOKUP_BLOCK if $FRM{ 'ndc' } eq '';
+      if ( $FRM{ 'multum' } ) {
+        my $MLT = $drugdb->get_drug_info_by_ndc([$NUM])->[0] || {};
+        $MLT->{'brand'} = '*** UNKNOWN ***' unless $MLT->{'brand'};
+        %FRM = ( %FRM, %{$MLT} );    # Merge hashes
+      }
+      $tmpl->param(
+                    'active_label_1' => 'Active',
+                    'active_label_2' => 'Ingredient',
+                    %FRM
+                  );
+      if ( $FRM{ 'svc' } =~ /\S/ ) {
+        my $res = $IDB->select_row(
+          'SELECT name FROM svc WHERE code=? and site=?', $FRM{'svc'}, $formulary_cs 
+        );
+        $tmpl->param( 'svc_name' => $res->{ 'name' } );
+      }
+    }
+    my $reason = $FORM->get_reasons( $NUM );
+    $reason =~ s/\n/<BR>/g;
+    my $icon = $FORM->get_icon_formulary( $NUM );
+    $tmpl->param( 'icon'   => $icon,
+                  'reason' => ( $NUM =~ /\d/ ) ? $reason : '' );
+    
+    bye();
+  }
+}
+
+$tmpl->param( 'find' => 1, 'find_header' => "Find in Formulary" );
+my $cnt = 0;
+my ( $WC, $label );
+if ( $SVC =~ /\S/ ) {
+  $WC    = "svc like '%$SVC%' order by svc";
+  $label = 'SVC';
+}
+elsif ( $HSP =~ /\S/ ) {
+  $WC    = "aliencode like '%$HSP%' order by aliencode";
+  $label = 'Hospital ID';
+}
+elsif ( $NDC =~ /\S/ ) {
+  $WC    = "ndc like '%$NDC%' order by ndc";
+  $label = 'NDC';
+}
+elsif ( @NDC_LIST > 1 ) {
+  $WC = 'ndc IN (' . join( ',', map { "'$_'" } @NDC_LIST ) . ')';
+  $label = 'Name';
+}
+if ( $WC ) {
+  my @results;
+  $tmpl->param( 'brand_label'       => 'Brand',
+                'hospital_id_label' => 'Hospital ID', );
+  my $sql =
+    "SELECT ndc,brand,svc,aliencode,multum FROM frm WHERE site=? AND $WC";
+  my @frms;
+  while ( my $res = $IDB->select_rows( $sql, $formulary_cs ) ) {
+    push @frms, $res;
+  }
+  foreach my $res ( @frms ) {
+    my $drug = $drugdb->get_drug_info_by_ndc([$res->{'ndc'}])->[0] || {};
+    my $doseform = $drug->{'dose_form'} ? "$drug->{'dose_form'} : $drug->{'strength'} : $drug->{'route'}" : '';
+    push @results,
+      {
+        'has_write_perms' => ( $codes_perm eq WRITE_PERM ),
+        'ndc'             => $res->{ 'ndc' },
+        'brand'           => $res->{ 'brand' } || '*** UNKNOWN ***',
+        'svc'             => $res->{ 'svc' },
+        'hid'             => $res->{ 'aliencode' },
+        'doseform'        => $doseform, 
+      };
+    last if ++$cnt > 999;
+  }
+  $tmpl->param( 'results' => \@results );
+}
+
+$tmpl->param( 'not_found_label' => 'Not found' );
+$tmpl->param( 'cnt' => $cnt ) if ( $cnt );
+if ( $cnt > 999 ) {
+  $tmpl->param( 'too_many_results_text' =>
+    'Showing 1000 results. Too many results to continue display. Please refine search.'
+  );
+}
+elsif ( ( $NDC || $HSP || $SVC ) && !$cnt ) {
+  $tmpl->param( 'label' => $label );
+}
+bye();
+
+sub bye {
+  print $tmpl->output();
+  print $MP->bottom();
+  exit 0;
+}
+
+sub edt {
+  my $VAL = shift;
+  $VAL =~ tr/'"^|&//d;
+  $VAL =~ s/^\s+//;
+  $VAL =~ s/\s+$//;
+  return $VAL;
+}
+
+sub editchecks {
+    my $messages = shift;
+    $MP->set_all_params('editchecks' => $messages);
+    print $MP->get_display();
+    exit 0;
+}
+
+# Formulary service id and aliencode (hospital id) might contain single quotes; these need to be escaped when interpolated in javascript code.
+sub js_escape_single_quotes {
+  my $val = shift;
+  $val =~ s/'/\\'/g;
+  return $val;
+}

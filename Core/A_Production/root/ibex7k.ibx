@@ -1,0 +1,316 @@
+use strict;
+
+
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::Constants;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use JSON;
+
+use constant ROLE_PERMISSIONS => {
+  IBEX::Constants::ROLE_PHYSC() => IBEX::Permission::DOCTORS(),
+  IBEX::Constants::ROLE_NURSE() => IBEX::Permission::NURSES(),
+  IBEX::Constants::ROLE_ASSOC() => IBEX::Permission::ASSOCIATES(),
+  IBEX::Constants::ROLE_ADMIN() => IBEX::Permission::ADMINISTRATORS(),
+};
+
+use constant MAIL_TYPES => [
+  {'text' => 'Current',        'value' => 'C'},
+  {'text' => 'All',            'value' => 'Z'},
+  {'text' => 'Doctors',        'value' => 'D'},
+  {'text' => 'Nurses',         'value' => 'N'},
+  {'text' => 'Associates',     'value' => 'S'},
+  {'text' => 'Administrators', 'value' => 'A'},
+];
+
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex7k');
+
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+IBEX::Utils::wlr('G') if $OPTS->is_OFF(IBEX::OrgOptions::DIRECT_MESSAGING());
+
+my $DRS = $MP->drs();
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if $PERM->is_exclude(IBEX::Permission::DIRECT_MESSAGING());
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+my $IBEX;
+my $PAT;
+foreach my $param (IBEX::Utils::get_params()) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'p') {
+    $IBEX = $value;
+    $PAT = $MP->pat($IBEX);
+  }
+}
+
+if ($IBEX) {
+  require 'lib34.ibx';
+  my $ROOT = $ORG->get_field('root');
+  my $PAT_HASH = $PAT->get_all_fields();
+  my $ORG_HASH = $ORG->get_all_fields();
+  $MP->no_pulsecheck_header(1);
+  $MP->javascript('javascript/chart_menu.js');
+  $MP->header_content(IBEX::CHARTING::menu($ROOT, $USER, $SITE, $IBEX, $PERM, $PAT_HASH, $ORG_HASH));
+}
+else {
+  my $got_mail = $ORG->get_field('gotmail');
+  $MP->header_content(get_mail_links($got_mail));
+}
+
+
+$MP->body_content(get_html());
+$MP->execute_js(get_js());
+$MP->onload('addDefaultAddresses()');
+$MP->javascript('javascript/validate.js');
+print $MP->get_display();
+
+# Generate the HTML
+sub get_html {
+  my $html;
+  if (my $direct_address = $DRS->get_field('direct_address')) {
+    my $from_address = $DRS->get_field('first').' '.$DRS->get_field('last').' ('.$direct_address.')';
+    my $address_searcher = get_address_searcher();
+    $html = <<HTML;
+    <style>
+    .email-holder {
+      padding:2px;
+      overflow: auto;
+      width: 400px;
+    }
+    .email {
+      float: left;
+      white-space: nowrap;
+      background-color: #c0c0c0;
+      border: 1px solid black;
+      padding: 2px;
+      margin: 2px;
+    }
+    .email-removable {
+    }
+    .email-remove {
+      margin-left: 5px;
+      border: none;
+      width: 15px;
+      height: 13px;
+      cursor: pointer;
+    }
+    </style>
+    <center>
+      <div id="message">
+      <table class="grid">
+        <tbody>
+          <tr class="grid_header"><th colspan="2">Send Message</th></tr>
+          <tr class="template_row">
+            <td class="rowlabel text-right"><span>From:</span></td>
+            <td class="template nowrap">
+              $from_address
+            </td>
+          </tr>
+          <tr class="template_row">
+            <td class="rowlabel text-right"><span class="required_field">To:</span></td>
+            <td class="template">
+              <div id="to_addresses" class="email-holder"></div>
+              $address_searcher
+            </td>
+          </tr>
+          <tr class="template_row">
+            <td class="rowlabel text-right"><span>Subject:</span></td>
+            <td class="template"><input id="subject" maxlength="80" style="width:400px"></td>
+          </tr>
+HTML
+    if ($IBEX) {
+      $html .= <<HTML;
+          <tr class="template_row">
+            <td class="rowlabel text-right"><span>Attach:</span></td>
+            <td class="template"><input id="attach_ccd" type="checkbox"> CCD</td>
+          </tr>
+HTML
+    }
+    $html .= <<HTML;
+          <tr class="template_row">
+            <td class="template" colspan="2"><textarea id="body" style="width:450px;height:150px;"></textarea></td>
+          </tr>
+        </tbody>
+        <tfoot>
+          <tr class="grid_footer">
+            <th class="template_footer" colspan="2"><input id="send-button" type="button" value="Send" onclick="sendMessage();"></th>
+          </tr>
+        </tfoot>
+      </table>
+      </div>
+HTML
+  }
+  else {
+    $html .= '<div class="required_field bold">A Direct Address is required to send a Direct Message.</div>';
+    my $PERM = $DRS->permissions();
+    if ( $PERM->is_write(ROLE_PERMISSIONS()->{$DRS->get_field('type')}) ) {
+      $html .= '<input type="button" onclick="window.location.href=\'ibex25.ibx?n='.$DRS->user().'\'" value="Edit User">';
+    }
+    else {
+      $html .= '<div class="bold">Contact your administrator to create one.</div>';
+    }
+  }
+  $html .= '</center>';
+  return $html;
+}
+
+# Generate the JS
+sub get_js {
+  my $default_addresses = get_follow_ups();
+  my $js = <<JS;
+var ibex = '$IBEX';
+var defaultAddresses = $default_addresses;
+function sendMessage() {
+  var message = {
+    directMessage: {
+      recipientAddresses: [],
+      subject: jQuery("#subject").val(),
+      body: jQuery("#body").val()
+    }
+  };
+  jQuery("#to_addresses").children().each(function() {
+    message.directMessage.recipientAddresses.push(jQuery(this).data("directAddress"));
+  });
+  if (ibex) {
+    message.directMessage.patientId = ibex;
+    if (jQuery("#attach_ccd:checked").length) {
+      message.directMessage.attachCcd = true;
+    }
+  }
+
+  jQuery.ajax({
+    type: "POST",
+    url: "pcng/api/messages/direct",
+    data: JSON.stringify(message),
+    contentType: "application/json",
+    beforeSend: function() {
+      jQuery("#send-button").prop("disabled", true);
+    }
+  })
+  .always(function() {
+    jQuery("#send-button").prop("disabled", false);
+  })
+  .done(function() {
+    alert('done\\n'+JSON.stringify(message));
+  })
+  .fail(function() {
+    alert('fail\\n'+JSON.stringify(message));
+  });
+}
+function addDefaultAddresses() {
+  jQuery('#to_address_search').keydown(function(event) {
+    var address = jQuery(this).val();
+    if (event.which == 13 && validate.isEmailAddress(address)) {
+      selectAddress(event, {'item':{'lastName':'','firstName':'','directAddress':address}});
+      jQuery(this).val('');
+    }
+  });
+  for (var i=0; i<defaultAddresses.length; i++) {
+    var add = defaultAddresses[i];
+    addAddress(add.email_holder_id, add.data, add.removable);
+  }
+}
+function selectAddress(event, ui) {
+  addAddress('to_addresses', ui.item, true);
+  return;
+}
+function changeAddress(event, ui) {
+}
+function addAddress(email_holder_id, data, removable) {
+  var exists = false;
+  var \$emailHolder = jQuery('#'+email_holder_id);
+  \$emailHolder.children('div.email').each(function() {
+    if (jQuery(this).data('directAddress') == data.directAddress) {
+      exists = true;
+      return false;
+    }
+  });
+  if (!exists) {
+    var \$address = jQuery('<div>')
+    .addClass('email')
+    .data(data)
+    .html(data.firstName+' '+data.lastName+' ('+data.directAddress+')');
+    if (removable) {
+      jQuery('<img>')
+      .attr('src', 'rmi/images/close.gif')
+      .addClass('email-remove')
+      .click(function() {
+        jQuery(this).parent().remove();
+      })
+      .appendTo(\$address.addClass('email-removable'));
+    }
+    \$emailHolder.append(\$address);
+  }
+  return;
+}
+JS
+  return $js;
+}
+
+sub get_address_searcher {
+  my $address_searcher = IBEX::Autocomplete->new(
+    'name'              => 'to_address_search',
+    'data_location'     => 'remote',
+    'api_path'          => 'pcng/api/addressbook/contacts',
+    'remote_params'     => {'requireDirectAddress'=>'true', 'resultLimit'=>50},
+    'search_term'       => 'name',
+    'min_length'        => 1,
+    'width'             => '400',
+    'select_action'     => 'selectAddress',
+    'change_action'     => 'changeAddress',
+    'presentation_type' => 'autocomplete.list-with-description-bold-template',
+    'presentation_keys' => [{'template' => 'text', 'item' => 'fullName'},
+                            {'template' => 'description', 'item' => 'directAddress'}],
+    'value_key'         => 'directAddress',
+  );
+  return $address_searcher->render(0);
+}
+
+sub get_follow_ups {
+  my @default_addresses;
+  if ($IBEX) {
+    my $sql = 'SELECT f.num as id, f.first as firstName, f.last as lastName, f.direct_address as directAddress
+    FROM fax f, trx t
+    WHERE f.num = t.alienkey
+    AND f.site = t.site
+    AND t.site=?
+    AND t.ibex=?
+    AND t.type=?
+    AND t.status=?
+    ORDER BY name';
+    while ( my $data = $IDB->select_rows($sql, $SITE, $IBEX, 'F', 'A') ) {
+      if ($data->{'directAddress'}) {
+        push @default_addresses, {
+          'email_holder_id' => 'to_addresses',
+          'removable'       => 1,
+          'data'            => $data,
+        };
+      }
+    }
+  }
+  return to_json(\@default_addresses);
+}
+
+sub get_mail_links {
+  my $got_mail = shift;
+
+  my @links;
+  if ($got_mail) {
+    foreach my $type (@{MAIL_TYPES()}) {
+      push @links, '<a class="standard_link" style="white-space:nowrap" href="ibex60.ibx?t='.$type->{'value'}.'">'.$type->{'text'}.'</a>';
+    }
+  }
+
+  push @links, '<span style="white-space:nowrap;font-weight:bold;">Direct Message</span>';
+  return '<div style="text-align:center;padding:5px;">'.join('&nbsp;|&nbsp;', @links).'</div>';
+}

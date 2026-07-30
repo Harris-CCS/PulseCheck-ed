@@ -1,0 +1,1027 @@
+my $VERSION = '5.7';
+################################################################################
+################################################################################
+#################  T E X T   I N D E X I N G   L I B R A R Y  ##################
+################################################################################
+################################################################################
+
+# This library contains the text indexing common routines used by textindex.ibx
+# and rep02.ibx. 
+
+# Copywright 2003 ibex HealthData Systems
+
+# Functions: connect_db
+#            create_db
+#            get_not_matches
+#            get_roots
+#            get_string_matches
+#            get_years_range         
+#            good_word_in_pattern
+#            inc_word_counter
+#            index_fill
+#            logit
+#            parse_query
+#            prc
+#            read_filelist
+#            write_filelist_header
+#            _prc
+#
+
+# Tests:     libtextindex.t
+#
+
+use strict;
+use DBI;
+use Text::ParseWords;
+
+# Constants
+use constant {
+  # filelist constants
+  FILELIST_RAW_FILENAME      => q/filelist.idx/,
+  FILELIST_DB_FILENAME       => q/filelist.db/,
+  # extension constants
+  DB_EXT                     => q/.db/,
+  RAW_EXT                    => q/.idx/,
+  TXT_EXT                    => q/.txt/,
+  # header string constants
+  HEADER_FILENAME            => q/header.db/,
+  # word range size constants
+  MIN_WORD_LENGTH            => 3,
+  MAX_WORD_LENGTH            => 25,
+  # invalid character constant
+  BADCHAR                    => qr/[^a-z]/,
+  # debug constant
+  DEBUG                      => 0,
+  # skipscreen constant
+  SKIPSCREEN                 => 1,
+  # query parsing constants
+  AND                        => q/AND/,
+  OR                         => q/OR/,
+  NOT                        => q/NOT/,
+  # length constants
+  IBEX_STRING_LEN            => 14,
+  YEAR_LEN                   => 4,
+  MONTH_LEN                  => 2,
+  YEAR_MONTH_LEN             => 6,
+  # site number constants
+  MIN_SITE                   => 1,
+  MAX_SITE                   => 255,
+  # skiplist constant
+  SKIPLIST                   => q/skiplist/,
+  # filename constants
+  LOG_FILE_NAME              => q/textindex.log/,
+  IBEX_FILE_NAME             => q/ibexlist.txt/,
+  # chart scanning constants
+  CHART_EXCLUDES             => qr/^[^\|]+\|[^\|]+\|(?:FORM|INSTRUCTION|ADMIN\|CHART (?:PRINT|VIEW))/,
+  CHART_INCLUDES             => qr/^[^\|]+\|[^\|]+\|(?:ALLERGY|CURRENT MEDICATIONS)/,
+  # year to start indexing
+  FIRST_YEAR_TO_INDEX        => 1998,
+  # max rows for bulk transaction
+  MAX_BULK_ROWS              => 10000,
+  # Stop words
+  STOPWORDS                  => ['filelist',],
+  # normal type
+  NORMAL_TYPE                => 'n',
+  # abnormal type
+  ABNORMAL_TYPE              => 'u',
+  # data counter
+  COUNT                      => '|count|',
+  # database handle
+  DB_HANDLE                  => '|dbh|',
+  # header
+  HEADER                     => '|header|',
+};
+
+use constant  TYPES          => [ NORMAL_TYPE, ABNORMAL_TYPE ];
+
+use constant SQLITE_TABLES => {
+  'filelist'     => {
+                     'name'    => 'filelist',
+                     'columns' => [
+                                   {'name' => 'ibex', 'type' => 'char', 'size' => IBEX_STRING_LEN},
+                                   {'name' => 'size', 'type' => 'int'},
+                                   {'name' => 'total_words', 'type' => 'int'},
+                                   {'name' => 'normal_words', 'type' => 'int'},
+                                   {'name' => 'abnormal_words', 'type' => 'int'},
+                                  ],
+                      'extra'   => 'PRIMARY KEY (ibex ASC)',
+                    },
+  'filelist_hdr' => {
+                     'name'    => 'header',
+                     'columns' => [
+                                   {'name' => 'total_files', 'type' => 'int'},
+                                   {'name' => 'site', 'type' => 'tinyint'},
+                                   {'name' => 'year', 'type' => 'smallint'},
+                                  ],
+                    },
+  'data'         => {
+                     'name'    => 'data',
+                     'columns' => [
+                                   {'name' => 'word', 'type' => 'varchar', 'size' => MAX_WORD_LENGTH},
+                                   {'name' => 'ibex', 'type' => 'char', 'size' => IBEX_STRING_LEN},
+                                   {'name' => 'count', 'type' => 'smallint'},
+                                  ],
+                      'extra'   => 'PRIMARY KEY (word ASC,ibex ASC)',
+                    },
+  'data_hdr'     => {
+                     'name'    => 'header',
+                     'columns' => [
+                                   {'name' => 'word', 'type' => 'varchar', 'size' => MAX_WORD_LENGTH},
+                                   {'name' => 'unique_ibex', 'type' => 'int'},
+                                   {'name' => 'site', 'type' => 'tinyint'},
+                                   {'name' => 'year', 'type' => 'smallint'},
+                                   {'name' => 'type', 'type' => 'char', 'size' => 1},
+                                   {'name' => 'total_words', 'type' => 'int'},
+                                  ],
+                      'extra'   => 'PRIMARY KEY (word ASC)',
+                    },
+};
+
+################################################################################
+#
+# Function: connect_db
+# Purpose:  connect a DBI driven database
+# Params:   file - full path to database file
+#           params - optional paramters to utilize during connection
+# Returns:  dbh - database handle
+#
+################################################################################
+sub connect_db {
+  my ( $file, $params ) = @_;
+
+  my $dbh = DBI->connect("dbi:SQLite:$file", undef, undef, $params)
+    or die "Cannot get database handle for $file: $DBI::errstr, $!\n";
+
+  return $dbh;
+}
+
+################################################################################
+#
+# Function: create_db
+# Purpose:  Create a database based upon type
+# Params:   type - type of database to create
+#           db_handle - database handle to use
+#           begin - flag to begin a transaction(s)
+#           commit - flag to end/commit a transaction(s)
+# Returns:  None
+#
+################################################################################
+sub create_db {
+  my ( $type, $db_handle, $begin, $commit ) = @_;
+
+  my $table = SQLITE_TABLES()->{$type};
+  my $sql = 'CREATE TABLE ' . $table->{'name'} . ' (';
+  foreach my $col ( @{$table->{'columns'}} ) {
+    $sql .= $col->{'name'} . ' ' . $col->{'type'} . ($col->{'size'} ? "($col->{'size'})" : '') . ' NOT NULL,';
+  }
+  if ( $table->{'extra'} ) {
+    $sql .= $table->{'extra'};
+  } else {
+    chop $sql;
+  }
+  $sql .= ')';
+
+  $db_handle->do('BEGIN') if $begin;
+  my $sth = $db_handle->do($sql) or die "Cannot create table $type: $DBI::errstr, $!\n";
+  $db_handle->do('COMMIT') if $commit;
+
+  return;
+}
+
+################################################################################
+#
+# Function: get_not_matches
+# Purpose:  Get the not'd phrase matches from the db and place in results hash
+# Params:   string - multi-term string to search
+#           range_data - hash ref of range data
+#           argv - hash ref of search args
+#           types - hash ref of types to check
+# Returns:  results - hash ref of found results
+#
+################################################################################
+sub get_not_matches {
+  my ( $string, $range_data, $argv, $types ) = @_;
+
+  my %results = ();
+  # get the separate terms in the string/phrase
+  my @terms = split /\s+/, $string;
+
+  # Check if more than one term (phrase)
+  if ( @terms > 1 ) {
+    # repeat for each type
+    foreach my $type ( @{ $types } ) {
+      # Since more than one term (phrase), call get_string_matches
+      my $rmatch = get_string_matches( $string, $range_data, $argv, $type );
+      # revisit use of $rmatch
+      foreach my $ibex ( keys %{ $rmatch } ) {
+        $results{ $ibex } = 1;
+        logit("get_not_matches: $string in $results{$ibex}") if ( DEBUG );
+      }
+    }
+  } else {
+    # Only one term being not'd, find matches
+    # Validate the terms length
+    unless ( good_word_in_pattern( $string ) ) {
+      # invalid word, immediately return
+      return \%results;
+    }
+    # repeat for each type
+    foreach my $type ( @{ $types } ) {
+      # define the full file path
+      my $file = $argv->{ 'idxroot' } . $argv->{ 'site'} . '/' . $range_data->{ 'year' } . '/' .
+                 $type . '/' . substr( $string, 0, 1 ) . DB_EXT;
+      # skip files/terms that don't exist
+      next unless ( -e $file );
+
+      # Find the keys within the range and add to results
+      # connect to ibex db and prepare and execute query
+      if (my $dbh = connect_db( $file, { 'PrintError' => 0 , 'AutoCommit' => 1,
+                                         'ChopBlanks' => 1, 'sqlite_see_if_its_a_number' => 1} )) {
+        logit( "DB search $file" ) if ( DEBUG );
+        my $sth;
+        unless ($sth = $dbh->prepare('SELECT ibex, count FROM data WHERE word=? AND ibex BETWEEN ? AND ?')) {
+          logit("Cannot prepare select: $DBI::errstr, $!\n") if ( DEBUG );
+          next;
+        }
+        unless ($sth->execute($string, $range_data->{'start'}, $range_data->{'end'})) {
+          logit("Cannot execute prepare: $DBI::errstr, $!\n") if ( DEBUG );
+          next;
+        }
+        while (my $row = $sth->fetchrow_hashref()) {
+          $results{ $row->{'ibex'} } = 1;
+          logit("get_not_matches: $string ($type) in $row->{'ibex'}") if ( DEBUG );
+        }
+        $sth->finish;
+        undef $sth;
+        $dbh->disconnect();
+      }
+      else {
+        # db error. Shouldn't happen.
+        if ( DEBUG ) {
+          logit( "Cannot get database handle: $DBI::errstr, $!\n" );
+        }
+      }
+    }
+  }
+
+  return \%results;
+}
+
+################################################################################
+#
+# Function: get_roots
+# purpose:  Get the appropriate root values from the ibex db
+# Params:   disconnect - zero for no disconnect, nonzero for disconnect
+# Returns:  root - full ibex root path
+#           idxroot - full ibex index path
+#           dbh - database handle
+#
+################################################################################
+sub get_roots {
+  my $disconnect = shift;
+
+  # connect to ibex db and prepare and execute query
+  my $dbh = DBI->connect( "dbi:ODBC:ibex", undef, undef,
+                         { 'PrintError' => 0 , 'AutoCommit' => 1} )
+              or die "Cannot get database handle: $DBI::errstr, $!\n";
+  my $sth = $dbh->prepare( 'SELECT root,idxroot FROM org WHERE status=?' )
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute('A') or die "Cannot execute prepare: $DBI::errstr, $!\n";
+  my $row = $sth->fetchrow_hashref();
+  $sth->finish;
+
+  my $root = $row->{ 'root' };
+  # replace backward slashes with forward slash
+  $root =~ s/^\\\\/\/\//;
+  $root =~ s/\\+/\//g;
+  # Clean up trailing spaces
+  $root =~ s/\s*$//;
+  my $idxroot = $row->{ 'idxroot' };
+  $dbh->disconnect if ( $disconnect );
+
+  return ( $root, $idxroot, $dbh );
+}
+
+################################################################################
+#
+# Function: get_string_matches
+# Purpose:  Get the quoted phrase matches from the db and place in results hash
+# Params:   string - multi-term string to search
+#           range_data - hash ref of range data
+#           argv - hash ref of search args
+#           type - type to check
+# Returns:  results - hash ref to found results
+#
+################################################################################
+sub get_string_matches {
+  my ( $string, $range_data, $argv, $type ) = @_;
+
+  my %results = ();
+  my %working_hash = ();
+  # initialize skipped terms counter
+  my $skip = 0;
+  # get the separate terms in the string/phrase
+  my @terms = split /\s+/, $string;
+
+  # Process each term by getting matches within the date range
+  # These matches are put in a working hash and the count of occurrences is kept
+  foreach my $term ( @terms ) {
+    my @ibexes = ();
+    # validate term and if failure, then increment skip counter
+    unless ( good_word_in_pattern( $term ) ) {
+      # use of $skip allows invalid length terms to be part of quoted phrase
+      $skip++;
+      next;
+    }
+
+    # define the full file path
+    my $file = $argv->{ 'idxroot' } . $argv->{ 'site' } . '/' . $range_data->{ 'year' } . '/' .
+               $type . '/' . substr( $term, 0, 1 ) . DB_EXT;
+    # Once a term cannot be found, return empty hash
+    return \%results unless ( -e $file );
+
+    # connect to ibex db and prepare and execute query
+    if (my $dbh = connect_db( $file, { 'PrintError' => 0 , 'AutoCommit' => 1,
+                                       'ChopBlanks' => 1, 'sqlite_see_if_its_a_number' => 1 } )) {
+      logit( "DB search $file" ) if ( DEBUG );
+      my $sth;
+      unless ($sth = $dbh->prepare('SELECT ibex, count FROM data WHERE word=? AND ibex BETWEEN ? AND ?')) {
+        logit("Cannot prepare select: $DBI::errstr, $!\n") if ( DEBUG );
+        next;
+      }
+      unless ($sth->execute($term, $range_data->{'start'}, $range_data->{'end'})) {
+        logit("Cannot execute prepare: $DBI::errstr, $!\n") if ( DEBUG );
+        next;
+      }
+      while (my $row = $sth->fetchrow_hashref()) {
+        push @ibexes, $row->{'ibex'};
+        logit("$term found in $row->{'ibex'}") if ( DEBUG );
+      }
+      $sth->finish;
+      undef $sth;
+      $dbh->disconnect();
+    }
+    else {
+      # db error. Shouldn't happen.
+      if ( DEBUG ) {
+        logit( "Cannot get database handle: $DBI::errstr, $!\n" );
+      }
+      next;
+    }
+
+    # Is this the first pass (word in the string)?
+    unless ( keys %working_hash ) {
+      # Assign a 1 for each ibex found
+      foreach ( @ibexes ) {
+        $working_hash{ $_ } = 1;
+      }
+      # If multiple terms, go to next term
+      if ( @terms > 1 ) {
+        next;
+      } else {
+        # only one term so exit foreach term loop
+        last;
+      }
+    }
+    # Increment hash for repeat ibexes
+    foreach ( @ibexes ) {
+      if ( $working_hash{ $_ } ) {
+        $working_hash{ $_ }++;
+      }
+    }
+  }
+
+  # To get a successful match, the count for a specific ibex must match the
+  # number of terms in the string. In addition, a regexp match must be found
+  # for the related chart file.
+  #
+  # Repeat for every key/value pair in the working hash
+  while ( my ( $k, $v ) = each %working_hash ) {
+    # If the hash count (plus any skipped terms) is not equal to the number of
+    #   terms, then skip ibex and go to next one
+    next if ( ( $v + $skip ) < @terms );
+    # set file to full path of chart
+    my $file = $argv->{ 'root' } . 'inc/' . $argv->{ 'site' } . '/nct/'
+               . $range_data->{ 'year' } . '/' . substr( $k, 4, 2 ) . '/' . $k . TXT_EXT;
+    # check if file exists
+    unless ( -e $file ) {
+      # what to do here if file not found? Something went wrong with indexing.
+      if ( DEBUG ) {
+       logit( "chart file $file not found in get_string_matches" );
+      }
+      next;
+    }
+    # open the chart file
+    logit( "get_string_matches: looking in $file for $string" ) if ( DEBUG );
+    open my $chart, '<', $file;
+    # Try to find quoted phrase in chart
+    my @matches = grep { ( ( index( $_, '=' ) > 16 && !/${\CHART_EXCLUDES}/ )
+                           || /${\CHART_INCLUDES}/ ) && /$string/ig } <$chart>;
+    close $chart;
+    # If a match found, put the number of matches in the hash for that key
+    if ( @matches ) {
+      $results{ $k } = @matches;
+    }
+  }
+
+  return \%results;
+}
+
+################################################################################
+#
+# Function: get_years_range
+# Purpose:  Get the start and end dates within a given year
+# Params:   year - year to check
+#           start_ibex - beginning ibex in range
+#           end_ibex - ending ibex in range
+# Returns:  start - beginning date within the given year
+#           end - ending date within the given year
+#
+################################################################################
+sub get_years_range {
+  my ( $year, $start_ibex, $end_ibex ) = @_;
+
+  my ( $start, $end );
+  if ( substr( $start_ibex, 0, 4 ) eq $year ) {
+    $start = $start_ibex;
+  } else {
+    $start = $year . '0101000000';
+  }
+  if ( substr( $end_ibex, 0, 4 ) eq $year ) {
+    $end = $end_ibex;
+  } else {
+    $end = $year . '1231235959';
+  }
+
+  return ( $start, $end );
+}
+
+################################################################################
+#
+# Function: good_word_in_pattern
+# Purpose:  Validate the word's length in a pattern
+# Params:   word - word to check
+# Returns:  0 - invalid, 1 - valid
+#
+################################################################################
+sub good_word_in_pattern {
+  my $word = shift;
+
+  if ( length( $word ) >= MIN_WORD_LENGTH &&
+       length( $word ) <= MAX_WORD_LENGTH )
+  {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+
+################################################################################
+#
+# Function: inc_word_counter
+# Purpose:  increments an ibex results hash ref a specified amount 
+# Params:   hash_ref - hash ref being worked on
+#           ibex - key value to increment
+#           value - amount to increment 
+# Returns:  None
+#
+################################################################################
+sub inc_word_counter {
+  my ( $hash_ref, $ibex, $value ) = @_;
+
+  $hash_ref->{ $ibex } += $value;
+
+  return;
+}
+
+################################################################################
+#
+# Function: index_fill
+# Purpose:  Fill the target hash ref with the pattern matching results of a
+#           logical operation performed between the input hash ref and an input
+#           pattern
+# Params:   argv - hash ref of search related data
+#           range_data - hash ref of range data to search in
+#           data - hash ref of processed search term data
+#           res - results hash ref
+# Returns:  None
+#
+################################################################################
+sub index_fill {
+  my ( $argv, $range_data, $data, $res ) = @_;
+
+  my $phrase = $data->{ 'word' };
+  # get the separate terms in the phrase
+  my @terms = split /\s+/, $phrase;
+  # get the types
+  my @types = @{ $argv->{ 'type' } };
+  # declare a hash ref for matches from get_string_matches and get_not_matches
+  my $rmatch;
+  # declare a temporary results hash
+  my %tres = ();
+
+  # First, the phrase data results are retrieved from the db and placed in a
+  # hash, %tres. Then the logical operation is applied against the new data (by
+  # the existing data, $res) and stored in the $res hash ref.
+
+  # Check if pattern is a single term and it isn't not'd
+  if ( @terms == 1 && !$data->{ 'not' } ) { 
+    # If the length of the term is outside the boundaries then return
+    return unless ( good_word_in_pattern( $phrase ) );
+    # repeat for each of the types
+    foreach my $type ( @types ) {
+      # set the full file path
+      my $file = $argv->{ 'idxroot' } . $argv->{ 'site' } . '/' . $range_data->{ 'year' } . '/' .
+                 $type . '/' . substr( $phrase, 0, 1 ) . DB_EXT;
+      # check if the db database exists
+      if ( -e $file  ) {
+        # connect to ibex db and prepare and execute query
+        
+        if (my $dbh = connect_db( $file, { 'PrintError' => 0 , 'AutoCommit' => 1,
+                                           'ChopBlanks' => 1, 'sqlite_see_if_its_a_number' => 1 } )) {
+          logit( "DB search $file" ) if ( DEBUG );
+          my $sth;
+          unless ($sth = $dbh->prepare('SELECT ibex, count FROM data WHERE word=? AND ibex BETWEEN ? AND ?')) {
+            logit("Cannot prepare select: $DBI::errstr, $!\n") if ( DEBUG );
+            next;
+          }
+          unless ($sth->execute($phrase, $range_data->{'start'}, $range_data->{'end'})) {
+            logit("Cannot execute prepare: $DBI::errstr, $!\n") if ( DEBUG );
+            next;
+          }
+          while (my $row = $sth->fetchrow_hashref()) {
+            # increment word counter the appropriate amount
+            inc_word_counter( \%tres, $row->{'ibex'}, $row->{'count'} );
+            logit( "index_fill: $phrase in $row->{'ibex'}" ) if ( DEBUG );
+          }
+          $sth->finish;
+          undef $sth;
+          $dbh->disconnect();
+        } else {
+          # db error. Shouldn't happen.
+          if ( DEBUG ) {
+            logit( "Cannot get database handle: $DBI::errstr, $!\n" );
+          }
+          next;
+        }
+      } else {
+        # term doesn't exist therefore return
+        if ( DEBUG ) {
+          logit( "$file does not exist" );
+        }
+      }
+    }
+  } elsif ( @terms > 1 && !$data->{ 'not' } ) { 
+    # phrase of two or more terms and it isn't not'ed
+    # repeat for each type
+    foreach my $type ( @types ) {
+      # call get_string_matches to process phrase
+      $rmatch = get_string_matches( $phrase, $range_data, $argv, $type );
+      # store the matches in temp results hash
+      foreach my $ibex ( keys %{ $rmatch } ) {
+        # increment word counter the appropriate amount
+        inc_word_counter( \%tres, $ibex, $rmatch->{$ibex} );
+        logit( "index_fill: $phrase in $ibex" ) if ( DEBUG );
+      }
+    }
+  } else {
+    # not'ed phrase
+    # call get_not_matches to process not operation
+    $rmatch = get_not_matches( $phrase, $range_data, $argv, \@types );
+    # store the matches in temp results hash
+    foreach my $ibex ( keys %{ $rmatch } ) {
+      # increment word counter the appropriate amount
+      inc_word_counter( \%tres, $ibex, $rmatch->{$ibex} );
+      logit( "index_fill: $phrase in $ibex" ) if ( DEBUG );
+    }
+  }
+
+  # Apply the operation - if one exists
+  #
+  # If no operation type, then this is the first term in pattern and just move
+  # data to $res
+  unless ( $data->{ 'op_type' } ) {
+    # look at each ibex
+    foreach my $ibex (keys %tres) {
+      # the returned count data is the starting count + the working count
+      $res->{ $ibex } = $tres{ $ibex } + $res->{ $ibex };
+    }
+  # If NOT operation, then delete common keys in $res hash ref
+  } elsif ( $data->{ 'not' } ) {
+    foreach my $ibex ( keys %{ $res } ) {
+      delete $res->{ $ibex } if ( $tres{ $ibex } );
+    }
+  # If AND operation, then just keep common keys
+  } elsif ( $data->{ 'op_type' } eq AND ) {
+    # if the %tres hash is empty, then delete everything in $res hash ref
+    unless ( keys %tres ) {
+      foreach (keys %{ $res } ) {
+        delete $res->{ $_ };
+      }
+      # done processing so return 
+      return;
+    }
+    # look at each ibex
+    foreach my $ibex ( keys %{ $res } ) {
+      # if ibex not in both hashes, delete it from hash ref to be returned 
+      unless ( $tres{ $ibex } ) {
+        delete $res->{ $ibex };
+      }
+    }
+  # If OR operation, then keep all keys
+  } elsif ( $data->{ 'op_type' } eq OR ) {
+    # look at each binary ibex
+    foreach my $ibex ( keys %tres ) {
+      # if ibex not in hash to be returned, add it to hash ref to be returned 
+      unless ( $res->{ $ibex } ) {
+        $res->{ $ibex } = $tres{ $ibex };
+      }
+    }
+  } else {
+    # Error! Invalid type. Something went wrong in parse_query 
+    if ( DEBUG ) {
+      logit( "Invalid op type: " . $data->{'op_type'} );
+    }
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: logit
+# Purpose:  General purpose logging function
+#           Mostly used for saving specific details of the scheduled incremental
+#           updates. It can also be used to save debugging info (via the DEBUG
+#           constant being nonzero).
+#
+#           logging levels
+#           ------------
+#           0 - fundamental messages (e.g., engine start and stop)
+#           1 - common helpful messages (e.g., configuration settings)
+#           2 - helpful messages (e .g., dump threshold, file being scanned) 
+#           3 - detailed messages (e.g., file sizes)
+#           4 - very detailed msgs (e.g., raw chart lines with matches) 
+#
+# Params:   string - string to log
+#           no_new_line - no new line
+#           dbg_lvl - debug level
+# Returns:  None
+#
+################################################################################
+sub logit {
+  my $string = shift;
+  my $no_new_line = shift;
+  my $dbg_lvl = shift;
+
+  # check if debug threshold exceeded in textindex.ibx or debug constant set
+  if ( $main::CONFIG{ 'debug' } >= $dbg_lvl || DEBUG ) {
+    my $time = localtime( time );
+    $time =~ s/\s+/\//g;
+    my $out = '[' . $time . ']';
+    my $dbgLvl = ( $dbg_lvl > 0 ) ? " DEBUGLVL $dbg_lvl:" : '';
+    $out .= $dbgLvl . ' ' . $string;
+    $out .= "\n" unless ( $no_new_line );
+
+    my $fh;
+    # check where logit being called from
+    if ( $main::CONFIG{ 'logfilehandle' } ) {
+      # being called from textindex.ibx
+      $fh = $main::CONFIG{ 'logfilehandle' };
+    } elsif ( $::logfile ) {
+      # being called from rep02.ibx/prc() 
+      $fh = $::logfile;
+    }
+    print $fh $out;
+
+    # if skipscreen not set, then send to std out
+    unless ( SKIPSCREEN ) {
+      print STDOUT $out;
+    }
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: parse_query
+# Purpose:  Parse the user entered query into an array of hash refs
+#           The following are the parsing rules:
+#             pattern is read from left to right
+#             only [a-zA-Z] and '+', '|', '-', ''', '"' are acceptable chars
+#             word length must be greater than 2 and less than 26 chars long
+#             + means a logical AND operation
+#             | means a logical OR operation
+#             - means a logical NOT operation
+#             quotes (single and double) require an exact match of a phrase
+#             pattern cannot begin with a logical expression symbol/word
+#             not case sensitive
+#             not (#) space sensitive
+# Params:   str - string to parse
+# Returns:  terms - array ref to parsed term data
+#
+################################################################################
+sub parse_query {
+  my $str = shift;
+
+  # Call Text::ParseWords::parse_line to tokenize the string, $str
+  # use whitespace as the delimiter and remove quotes and backslashes
+  my @words = parse_line( '\s+', 0, $str );
+
+  my ($i, $j) = (-1, 0);
+  my @terms = ();
+  # Repeat for each token/word
+  for my $word (@words) {
+    $i++;
+    # If the word 'AND' or 'OR' is given, define as appropriate operation type
+    if ( $word eq AND || $word eq OR ) {
+      $terms[$j]->{'op_type'} = $word if ( $j && $i < $#words );
+    }
+    # If the word 'NOT' is given, define as AND operation type and set not flag
+    elsif ( $word eq NOT ) {
+      $terms[$j]->{'op_type'} = AND if ( $j && $j < $#words );
+      $terms[$j]->{'not'} = 1 if ( $j && $j < $#words );
+    }
+    # If the char '|', '+' or '-' is given, define as appropriate operation type
+    elsif ( $word =~ /^(\||\+|\-)([a-z]+(?:\s+[a-z]+)*)/i ) {
+      if ( $1 eq '|' ) {      # OR op type
+        $terms[$j]->{'op_type'} = OR if ( $j );
+      } elsif ( $1 eq '+' ) { # AND op type
+        $terms[$j]->{'op_type'} = AND if ( $j );
+      } elsif ( $1 eq '-' ) { # NOT op type
+        $terms[$j]->{'op_type'} = AND if ( $j );
+        $terms[$j]->{'not'} = 1 if ( $j );
+      }
+      $terms[$j]->{'word'} = lc $2;
+      $j++;
+    }
+    # If the phrase is composed of letters and spaces, define the word/phrase
+    elsif ( $word =~ /^(?:[a-z]+(?:\s+[a-z]+)*)/i ) {
+      $terms[$j]->{'word'} = lc $word;
+      $j++;
+    }
+  }
+
+  # Assign empty op types - AND is the default operation when none defined
+  for my $k (1 .. $#terms ) {
+    $terms[$k]->{'op_type'} = AND unless ( $terms[$k]->{'op_type'} );
+  }
+
+  return \@terms;
+}
+
+################################################################################
+#
+# Function: prc
+# Purpose:  Main search engine request function
+#           Sets up necessary %argv values and calls internal processing
+#           function, _prc(). All input and output data contained in argv hash
+# Params:   argv - hash of search arguments
+# Returns:  ret - number of matches or -1 if invalid search data
+#
+################################################################################
+sub prc {
+  my %argv = @_;
+
+  # if root or idxroot not defined, get from ibex db
+  unless ( $argv{ 'root' } && $argv{ 'idxroot' } ) {
+    ( $argv{ 'root' }, $argv{ 'idxroot' }, undef ) = get_roots( 1 );
+  }
+
+  our $logfile;
+  # if DEBUG set, then open log and write basic info
+  if ( DEBUG ) {
+    # open log file 
+    open $logfile, '>' . $argv{ 'idxroot' } . 'prc.log';
+    logit( "PRE pre-process pattern:$argv{pattern}" );
+    logit( "PRE pre-preprocess arguments:" );
+    # Keep the argv hash data
+    foreach my $key ( keys %argv ) {
+      if ( ref $argv{$key} eq ref [] ) {
+        logit( '  ' . $key . '=>' . $_ ) foreach ( @{$argv{$key}} );
+      }
+      elsif ( ref $argv{$key} eq ref {} ) {
+        logit( '  ' . $key . '=>' . $_ . '=>' . $argv{$key}->{$_}) foreach ( keys %{$argv{$key}} );
+      }
+      else {
+        logit( '  ' . $key . '=>' . $argv{$key} );
+      }
+    }
+  }
+
+  # break up daterange into start and end dates
+  my ( $start_date, $end_date ) = (
+                                  substr( $argv{ 'daterange' }, 0, IBEX_STRING_LEN ),
+                                  substr( $argv{ 'daterange' }, IBEX_STRING_LEN )
+                                  );
+
+  # swap the dates if not in sequence
+  if ( $start_date > $end_date ) {
+    ( $start_date, $end_date ) = ( $end_date, $start_date );
+    $argv{ 'daterange' } = $start_date . $end_date;
+  }
+  $argv{ 'start' } = $start_date;
+  $argv{ 'end' }   = $end_date;
+
+  # store the years covered in the argv hash
+  my @years;
+  my ($start_year, $end_year) = (substr( $start_date, 0, 4 ), substr( $end_date, 0, 4 ) );
+  for ( $start_year .. $end_year ) {
+    push @years, $_;
+  }
+  $argv{ 'years' } = \@years;
+
+  # store the types in the argv hash
+  unless ( ref $argv{ 'type' } ) {
+    $argv{ 'type' } = TYPES;
+  }
+
+  # Call the internal processing function
+  my $ret = &_prc( \%argv );
+
+  # close the logfile if in debug mode
+  if ( DEBUG ) {
+    # write out the results to the logfile
+    logit( "Found $ret results as follows:" );
+    foreach my $ibex ( sort keys %{ $argv{'res'} } ) {
+      logit( '  ' . $ibex . ' ' . $argv{'res'}->{$ibex} );
+    }
+    close $logfile;
+  }
+
+  return $ret;
+}
+
+################################################################################
+#
+# Function: read_filelist
+# Purpose:  Read the filelist into memory
+# Params:   dir - full path of directory to open/read
+#           rfilelist - hash ref to filelist data
+# Returns:  none
+#
+################################################################################
+sub read_filelist {
+  my ( $dir, $rfilelist ) = @_;
+
+  my $filelist = $dir . FILELIST_DB_FILENAME;
+  my $header = $dir . HEADER_FILENAME;
+ 
+  # if file doesn't exist then create
+  unless ( -e $filelist ) {
+    my $dbh_f = connect_db($filelist,{'PrintError' => 0, 'AutoCommit' => 0,
+                                      'sqlite_see_if_its_a_number' => 1,});
+    create_db('filelist',$dbh_f,1,1);
+    $dbh_f->do('BEGIN');
+    $rfilelist->{ DB_HANDLE() } = $dbh_f;
+    $rfilelist->{ COUNT() } = 0;
+    my $dbh_h = connect_db($header,{'PrintError' => 0, 'AutoCommit' => 1,});
+    create_db('filelist_hdr',$dbh_h);
+    $dbh_h->disconnect;
+  }
+  else {
+    # Get the filelist data
+    my $sql = 'SELECT * FROM filelist';
+    my $dbh_f = connect_db($filelist, {'PrintError' => 0, 'AutoCommit' => 0,});
+    $rfilelist->{ DB_HANDLE() } = $dbh_f;
+    $rfilelist->{ COUNT() } = 0;
+    my $sth_f = $dbh_f->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_f->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+    while (my $row = $sth_f->fetchrow_hashref()) {
+      $rfilelist->{$row->{'ibex'}} = $row;
+    }
+    $sth_f->finish();
+    undef $sth_f;
+    $dbh_f->do('BEGIN');
+
+    # Get the header data
+    $sql = 'SELECT * FROM header';
+    my $dbh_h = connect_db($header,{'PrintError' => 0, 'AutoCommit' => 1,});
+    my $sth_h = $dbh_h->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_h->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+    my $row = $sth_h->fetchrow_hashref();
+    $rfilelist->{'header'} = $row;
+    $sth_h->finish();
+    undef $sth_h;
+    # disconnect here caused error, so code removed - $dbh_h->disconnect;
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: write_filelist_header
+# Purpose:  Rewrite the filelist header
+# Params:   site - site
+#           year - year
+#           rfilelist - hash ref of filelist data 
+# Returns:  None
+#
+################################################################################
+sub write_filelist_header {
+  my ( $site, $year, $rfilelist ) = @_;
+
+  logit( "Updating filelist for site:$site year:$year... ", 0, 2 );
+  # total number(int) of ibex numbers in the filelist hash ref
+  # subtract 2 for the dbhandle and the count
+  my $tot = scalar( keys( %{ $rfilelist } ) ) - 2;
+  # subtract 1 more if header key was used
+  $tot-- if ( $rfilelist->{'header'} );
+  # subtract 1 more if found key was used
+  $tot-- if ( $rfilelist->{'found'} );
+
+  # Get the header data
+  my $header = $main::CONFIG{ 'idxroot' } . $site . '/' . $year . '/' . HEADER_FILENAME;
+  my $sql = "SELECT count(*) AS 'count' FROM header";
+  my $dbh = connect_db($header,{'PrintError' => 0, 'AutoCommit' => 1,});
+  my $sth = $dbh->prepare($sql)
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+  my $count = $sth->fetchrow_hashref()->{'count'};
+  $sth->finish();
+  undef $sth;
+
+  # If something found, then update else insert
+  if ( $count ) {
+    $sql = 'UPDATE header SET total_files = ?';
+    my $sth_u = $dbh->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_u->execute($tot) or die "Cannot execute select: $DBI::errstr, $!\n";
+  } else {
+    $sql = 'INSERT INTO header (total_files,site,year) VALUES (?,?,?)';
+    my $sth_i = $dbh->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_i->execute($tot,$site,$year) or die "Cannot execute select: $DBI::errstr, $!\n";
+  }
+
+  # disconnect here caused error, so code removed - $dbh->disconnect;
+
+  # commit the uncommitted filelist data
+  $rfilelist->{ DB_HANDLE() }->do('COMMIT');
+  $rfilelist->{ DB_HANDLE() }->disconnect;
+
+  logit( $tot . ' written', 0, 2 );
+
+  return;
+}
+
+################################################################################
+#
+# Function: _prc
+# Purpose:  Called by prc() to perform search based upon a pattern, site, type, 
+#           daterange, and idxroot
+# Params:   rargv - hash ref of search arguments
+# Returns:  number of matches or -1 if invalid search data
+#
+################################################################################
+sub _prc {
+  my $rargv   = shift;
+
+  my $pattern = $rargv->{ 'pattern' };
+  my $site    = $rargv->{ 'site' };
+
+  if ( DEBUG ) {
+    logit( 'original pattern:' . $pattern );
+  }
+  # check if invalid character(s) in search pattern
+  return ( -1 ) if ( $pattern !~ /^[a-z\"\'\s\+\|\-]+$/i );
+
+  # Parse the pattern into term data (array ref)
+  my $terms = parse_query( $pattern );
+
+  # Repeat for each year
+  foreach my $year ( @{ $rargv->{ 'years' } } ) {
+    # Calculate the range within the particular year
+    my ( $start, $end ) = get_years_range( $year, $rargv->{ 'start' },
+                                           $rargv->{ 'end' } );
+    my $range_data = {'start' => $start, 'end' => $end, 'year' => $year};
+
+    # declare the results hash
+    my %res = ();
+    # Process each term one at a time
+    foreach my $term_data ( @{ $terms } ) {
+      # fill the results hash with found data
+      index_fill( $rargv, $range_data, $term_data, \%res );
+    }
+
+    # put the returned data from results hash in the results key of rargv
+    foreach my $ibex (keys %res) {
+      # check if there is only a single term
+      if ( @{ $terms } == 1 ) {
+        # put the actual count in the results
+        $rargv->{ 'res' }->{ $ibex } = $res{ $ibex } + $rargv->{ 'res' }->{ $ibex };
+      } else {
+        # since this is a compound search, just put in a 1
+        $rargv->{ 'res' }->{ $ibex } = 1;
+      }
+    }
+  }
+
+  return scalar( keys %{ $rargv->{ 'res' } } );
+}
+
+1;

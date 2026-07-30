@@ -1,0 +1,1590 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+##################################################################
+use strict;
+
+use XML::Simple;
+use Time::Local;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::Dashboards;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+
+use constant {
+  # Tab identifiers
+  PULSECHECK => 'P',
+  DASHBOARDS => 'D',
+
+  # Default dashboard filtering dispo type keys/values
+  ALL_DISPO_ID => 'all',
+  ALL_DISPO_NAME => 'All',
+
+  BLANK_DISPO_ID => 'blank',
+  BLANK_DISPO_NAME => 'None',
+
+  # Some labels
+  TOTAL_LABEL    => 'Total',
+  AVG_STAY_LABEL => 'Avg Stay',
+  PATIENTS_LABEL => 'Patients',
+
+  # Chart types
+  AREA2D   => 'area',
+  BAR2D    => 'bar',
+  COLUMN3D => 'column',
+  DIAL     => 'dial',
+  LINE     => 'line',
+  PIE3D    => 'pie',
+
+  # Chart file directories
+  FUSION_CHART_DIR  => 'fusion/FusionCharts/Charts/',
+  FUSION_WIDGET_DIR => 'fusion/FusionWidgets/Charts/',
+};
+
+use constant {
+  # Supported chart types and their chart files
+  CHART => {
+    AREA2D()    => 'Area2D.swf',
+    BAR2D()     => 'Bar2D.swf',
+    COLUMN3D()  => 'Column3D.swf',
+    DIAL()      => 'AngularGauge.swf',
+    LINE()      => 'Line.swf',
+    PIE3D()     => 'Pie3D.swf',
+  },
+};
+
+my ( $USER, undef, $IDB, $page ) = IBEX::AUTH::ibexinit('ibex34', undef, 1);
+$page->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my ( $COMMANDLINE, $params, @dept, $EMVAL, $RULESENG_CHECK, $tab, $tab_number,
+     $SHARE_RANGE,  $SHARE_THRU );
+
+# Default date range for dashboards
+my $date_range = IBEX::Dashboards::DEFAULT_DATE_RANGE();
+
+# Default debug mode value for dashboards
+my $debug_mode = 0;
+
+#
+#  WARNING  --  WARNING  --  WARNING
+#
+#  PLEASE READ BEFORE YOU MAKE ANY MODIFICATIONS!!!!
+#
+#
+#  It is imperative that any modifications to this script do not affect the XML output.
+#  Please make sure that any changes you make to template generation are also made in the XML template (if applicable).
+#
+if ( $ARGV[0] ) {
+  $COMMANDLINE = 1;
+  $params      = $ARGV[0];
+} else {
+  IBEX::Utils::wlr( 'C' ) if ( $USER == 0 );
+  $params = IBEX::Utils::get_params();
+}
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+
+  if ( $NAM eq 'd' ) {
+    push @dept, $VAL;
+  }
+  elsif ( $NAM eq 'emst' ) {
+    $EMVAL = $VAL;
+  }
+  elsif ( $NAM eq 'ruleseng_check' ) {
+    $RULESENG_CHECK = 1;
+  }
+  elsif ( $NAM eq 'tab' ) {
+    $tab = $VAL;
+    if ($tab =~ /(\d+)$/) {
+      $tab_number = $1;
+    }
+  }
+  elsif ( $NAM eq 'dr' ) {
+    $date_range = $VAL;
+  }
+  elsif ( $NAM eq 'share_tab' ) {
+    $tab_number = $tab = $VAL;
+    $date_range = 'S';
+  }
+  elsif ( $NAM eq 'share_range' ) {
+    $SHARE_RANGE = $VAL;
+  }
+  elsif ( $NAM eq 'share_thru' ) {
+    $VAL =~ tr/0-9//dc;
+    $SHARE_THRU = $VAL;
+  }
+  elsif ( $NAM eq 'debug' ) {
+    $debug_mode = $VAL if ($VAL == 1);
+  }
+}
+
+unless ( ( grep { $_->{'value'} eq $date_range } @{IBEX::Dashboards::DATE_RANGE_OPTIONS()} ) || ( $date_range eq 'S' && $SHARE_RANGE ) ) {
+  $date_range = IBEX::Dashboards::DEFAULT_DATE_RANGE();
+}
+
+$tab = PULSECHECK unless $tab;
+
+my ( $DRS, $SITE, %DRSINFO );
+
+if ( !$COMMANDLINE ) {
+  $DRS = $page->drs->get_all_fields();
+  $SITE = $DRS->{ 'site' };
+  push @dept, $DRS->{ 'deptview' } unless @dept;
+} else {
+  $SITE = $ARGV[0];
+  $DRS->{ 'grid' } = 'WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWXWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
+  $DRS->{ 'timeout' }  = 'N';
+  $DRS->{ 'deptview' } = 'ED';
+  $page->site($SITE);
+}
+
+my $dept_info = IBEX::Department::get_dept({'site' => $SITE});
+if ($COMMANDLINE) {
+  @dept = grep { $dept_info->{$_}->{'status'} eq IBEX::Department::ACTIVE() } keys %{$dept_info};
+}
+
+# User accessed dashboards without a tab number specified (they came from the
+# 'All' drop down.) Determine which dashboard tab to direct them to.
+if ($tab eq DASHBOARDS && !$tab_number) {
+  $tab_number = $DRS->{'dashboard_tab'} ? $DRS->{'dashboard_tab'} : 1;
+}
+
+IBEX::Utils::wlr( 'U' ) unless $DRS->{'grid'};
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+if ( ($GRID->is_exclude( IBEX::Permission::PULSECHECK() ) && $tab eq PULSECHECK) ||
+     ($GRID->is_exclude( IBEX::Permission::DASHBOARDS() ) && $tab_number) ) {
+  IBEX::Utils::wlr( 'G' );
+}
+
+our (%db_tabs, %EMS) = ();
+our $ems_perm = $GRID->is_write(IBEX::Permission::PULSECHECK()) ? 1 : 0;
+
+my $ORG  = $page->org->get_all_fields();
+my $OPTS = $ORG->{'opts'};
+my $EMST = substr( $OPTS, 111, 1 );
+
+my ( $from_date, $thru_date, $range );
+my $dashboards_dir = "$ORG->{'root'}${IBEX::DIR}inc${IBEX::DIR}$SITE${IBEX::DIR}dashboards";
+my ($tab_data, $tab_error, $db_width, $db_height, @tab_names);
+if ( !$COMMANDLINE ) {
+  my ( $db_per_tab, $max_dbs );
+  if ($GRID->is_at_least_read(IBEX::Permission::DASHBOARDS())) {
+    my $dashboards = IBEX::Dashboards->new($ORG);
+
+    $db_per_tab = $dashboards->get_dashboards_per_tab(),
+    $max_dbs    = $dashboards->get_dashboard_max();
+    $db_width   = $dashboards->get_dashboard_width();
+    $db_height  = $dashboards->get_dashboard_height();
+    @tab_names  = @{$dashboards->get_tab_names()};
+
+    if ($date_range eq 'S') {
+      $range = $SHARE_RANGE;
+      $thru_date = $SHARE_THRU;
+
+      # When viewing 'shared' dashboards, we need to add some time to the
+      # provided "Week"/"Month"/"Quarter" range provided, so that when the
+      # "last/previous" calculation runs, it falls back to the expected value.
+      # Otherwise we start within the desired range, so the "last/previous"
+      # calculation pushes it back even more.
+      $thru_date = IBEX::Time::add_minutes(1, $thru_date) if ($range =~ /\D/);
+    } else {
+      $range = $date_range;
+      $thru_date = IBEX::Time::timestamp();
+    }
+    ($from_date, $thru_date) = IBEX::Dashboards::get_date_range($range, $thru_date);
+
+    my $dashboard_files = $dashboards->get_dashboard_files();
+    foreach my $xml_file ( sort { lc $a cmp lc $b } @{$dashboard_files} ) {
+      my $dashboard_xml = $dashboards->get_dashboard_config($xml_file);
+      my $tnum = $dashboard_xml->{'tab'};
+
+      # Tab is assigned at config - do not show dashboard if a tab was never set
+      next if (ref $tnum || !$tnum);
+
+      $dashboard_xml->{'xml_file'} = $xml_file; ## unique id for chart
+      my $title = $xml_file;
+      $title =~ s/\.xml$//;
+      $dashboard_xml->{'id'} = $title;
+      $dashboard_xml->{'dash_title'} = IBEX::Escape::url_unescape($title);
+
+      $db_tabs{$tnum} = [] unless exists $db_tabs{$tnum};
+
+      # Put dashboard into assigned tab if it will fit
+      if (@{$db_tabs{$tnum}} < $db_per_tab) {
+        push @{$db_tabs{$tnum}}, $dashboard_xml;
+
+      # Otherwise find an available tab to put it in, starting at the next tab
+      # and looping around to the previous tab. We are pretty sure it has to
+      # fit in one of them, since sites are limited to a certain number of dashboards
+      } else {
+        my $max_tabs = ($max_dbs / $db_per_tab);
+        my @possible_tabs = ($tnum + 1 .. $max_tabs, 1 .. $tnum - 1);
+        foreach my $possible_tab (@possible_tabs) {
+          $db_tabs{$possible_tab} = [] unless exists $db_tabs{$possible_tab};
+          if (@{$db_tabs{$possible_tab}} < $db_per_tab) {
+            push @{$db_tabs{$possible_tab}}, $dashboard_xml;
+            last;
+          }
+        }
+      }
+    }
+
+    # If the user attempted to access a tab that does not have any dashboards,
+    # (shenanigans!) send them to the first tab that does have dashboards
+    if ($tab_number && !exists $db_tabs{$tab_number}) {
+      $tab_number = (sort { $a <=> $b } keys %db_tabs)[0];
+    }
+  }
+
+  # If a user chose the 'Dashboards' link but here are no dashboards configured,
+  # add a message letting them know.
+  if (!$tab_number || !keys %db_tabs) {
+    $tab_error = "No Dashboards Configured.";
+  }
+
+  my $share_range = $SHARE_RANGE ? '&share_range='.$SHARE_RANGE.'&share_thru='.$SHARE_THRU : '';
+
+  $tab_data = '<div style="display:inline-block;white-space:nowrap;width:100%">';
+  my $tab_style = "float:left";
+  if ( $GRID->is_at_least_read(IBEX::Permission::PULSECHECK())) {
+    if ( $tab eq PULSECHECK ) {
+      $tab_data .= '<span class="headerTab_Selected" style="' . $tab_style . '">PulseCheck</span>' . "\n";
+    } else {
+      $tab_data .= '<span class="headerTab border2" style="' . $tab_style . '">' . '&nbsp;<a href="ibex34.ibx?tab=' . PULSECHECK . '" class="tabbed_link2">PulseCheck</a>&nbsp;</span>' . "\n";
+    }
+  }
+
+  my $tab_id = 0;
+  foreach my $tab_name (@tab_names) {
+    $tab_id++;
+    next unless exists $db_tabs{$tab_id};
+    my $tab_title = "Contains dashboard" . (@{$db_tabs{$tab_id}} > 1 ? 's' : '')  . ': ' . IBEX::Escape::html_escape(join(', ', map { ($_->{'caption'} =~ /\S/ && !ref $_->{'caption'}) ? $_->{'caption'} : $_->{'dash_title'} } @{$db_tabs{$tab_id}}));
+    $tab_data .= '<span class="headerTab' . ($tab_id == $tab_number ? '_Selected' : ' border2') . '" style="' . $tab_style . '" title="' . $tab_title . '">&nbsp;';
+    my $tab_text = IBEX::Escape::html_escape($tab_name);
+    if ($tab_id != $tab_number) {
+      $tab_text = '<a href="ibex34.ibx?tab=' . DASHBOARDS . $tab_id . '&dr=' . $date_range . $share_range . '" class="tabbed_link2">' . $tab_text . '</a>';
+    }
+    $tab_data .= $tab_text . '&nbsp;</span>' . "\n";
+  }
+
+  if ($tab_number) {
+    if ($tab_number != $DRS->{'dashboard_tab'}) {
+      $IDB->execute('UPDATE drs SET dashboard_tab=? WHERE num=?', $tab_number, $USER);
+    }
+    my $time_filter = '<select name="dr" style="font-size:' . $page->fontsize . '" onchange="timeFilter(this)">' . "\n";
+    if ( $SHARE_RANGE ) {
+      $time_filter .= '<option value="S"' . ($date_range eq 'S' ? ' selected' : '') . '>Share</option>';
+    }
+    foreach my $opt (@{IBEX::Dashboards::DATE_RANGE_OPTIONS()}) {
+      $time_filter .= '<option value="' . $opt->{'value'} . '"' . ($date_range eq $opt->{'value'} ? ' selected' : '') . '>' . $opt->{'text'} . '</option>';
+    }
+    $time_filter .= '</select>';
+    $tab_data .= '<span style="' . $tab_style . '" valign="top">' . $time_filter . '</span>';
+  } else {
+    $tab_data .= '<span style="' . $tab_style . '"></span>';
+  }
+  $tab_data .= '</div>';
+
+  if ( $date_range eq 'S' ) {
+    $tab_data .=
+        '<table class="grid" width="100%"><tr><td align="right">'
+      . IBEX::Time::date2str ( $from_date ) . ' through ' . IBEX::Time::date2str ( $thru_date )
+      . '</td></tr></table>';
+  }
+}
+
+$page->stylesheets('/stylesheet/Charting.css');
+
+if ( $tab eq PULSECHECK ) {
+  if ( $RULESENG_CHECK ) {
+    # Provide the results using AJAX to avoid delaying the display of the PulseCheck screen
+    # when there is a delay in the response from the rules engine
+    my $site_setting = substr( $OPTS, 214, 1 );
+    my $res = $IDB->select_row( "SELECT rules_path, rules_port, rules_ip FROM org WHERE site=1" );
+    require $res->{ 'rules_path' } . '\\libruleset.ibx';
+    my %client = (
+                   'server' => $res->{ 'rules_ip' },
+                   'portno' => $res->{ 'rules_port' }
+                 );
+    $client{ 'config_set' } = $site_setting =~ /[BCD]/ ? "pulsecheck dept 1" : 'pulsecheck patients';
+
+    my $validator = new RULE::CLIENT( %client );
+    my $rules_state = $validator ? 'Running' : 'Not Running';
+
+    print "Content-type:text/plain\n";
+    print IBEX::MasterPage::HTTP_NO_CACHE . "\n\n";
+    print "{'rules_state' : '$rules_state'}";
+    exit;
+  }
+
+  my %FACE = (
+    'C' => 'CVT',
+    'D' => 'Nutritional Services',
+    'E' => 'EKG',
+    'H' => 'Physical Therapy',
+    'L' => 'Lab',
+    'N' => 'EEG',
+    'P' => 'Pharmacy',
+    'Q' => 'Nurse Order',
+    'R' => 'Respiratory',
+    'S' => 'Supply',
+    'X' => 'Radiology',
+    'Z' => 'Consults',
+  );
+
+  if ( length( $EMVAL ) == 1 ) {
+    if ($ORG->{'gotextel'} eq 'Y' && $EMST ne $EMVAL) {
+      $IDB->execute('INSERT INTO etl_emstate_audit(site,state) VALUES (?,?)', $SITE, $EMVAL);
+    }
+
+    $EMVAL = 0 if ( $EMVAL == 4 );
+    substr( $OPTS, 111, 1, $EMVAL );
+    $IDB->execute('UPDATE org SET opts=? WHERE site=?', $OPTS, $SITE);
+
+    IBEX::Utils::loc( 'index.mpex' );
+  }
+
+  *OUT = *STDOUT;    # Copy filehandle for later use
+  if ( $COMMANDLINE ) {
+    my $FILE = $ARGV[1] || $ORG->{'root'} . 'temp' . $IBEX::DIR . 'temp.xml';
+    close STDOUT;
+    open XFL, '>', $FILE;
+    *OUT = *XFL;     # Copy filehandle for later use
+  }
+
+  my ( %urgname, %urgcolor, %urgedwin );
+  my $sql = 'SELECT id,name,misc,misc2 FROM idx WHERE site=? AND type=? AND status<>?';
+  while ( my $res = $IDB->select_rows( $sql, $ORG->{'urgcs'}, 'Z', 'I' ) ) {
+    my $ID       = $res->{ 'id' };
+    my $URG_NAME = $res->{ 'name' };
+    $URG_NAME =~ s/^\s+//;
+    $urgname{ $ID }  = $URG_NAME;
+    $urgcolor{ $ID } = $res->{ 'misc' };
+    $urgedwin{ $ID } = ( split( /\|/, $res->{ 'misc2' } ) )[1];
+  }
+
+  my ( $filename, $escape ) = ( 'ibex34.tmpl', '' );
+  my $rules_state;
+  my $check_rules_state;
+  if ( $COMMANDLINE ) {
+    $filename = $ORG->{'root'} . 'root' . $IBEX::DIR . 'ibex34.xml.tmpl';
+    $escape   = 'HTML';
+  }
+  else {
+    my $site_setting = substr( $OPTS, 214, 1 );
+    if ( $site_setting =~ /[ABCDP]/ ) {
+  	  if ( $ENV{'IBEX_INTERFACE'} ) {
+        $rules_state       = 'Checking';
+        $check_rules_state = 1;
+  	  }
+      else {
+	      use Win32::Service;
+	      my %NTSVC;
+	      Win32::Service::GetStatus( '', 'InSight ED Rules Engine', \%NTSVC );
+
+	      if ( $NTSVC{ 'CurrentState' } == 4 ) {
+	        $rules_state       = 'Checking';
+	        $check_rules_state = 1;
+	      }
+	      elsif ( $NTSVC{ 'CurrentState' } == 1 ) {
+	        $rules_state = 'Stopped';
+	      }
+	      else {
+	        $rules_state = "Bad State ($NTSVC{'CurrentState'})";
+	      }
+	    }
+    }
+  }
+
+  my $tmpl = IBEX::HTML::TEMPLATE::create( $filename, $escape );
+  $tmpl->param(
+    'time_in_seconds' => time,
+    'site'            => $SITE,
+    'current_time'    => scalar localtime,
+  );
+  my %bed_status = (
+   'A' => 'Empty',
+   'H' => 'Environmental Services',
+   'M' => 'Maintenance',
+   'R' => 'Reserved'
+  );
+
+  my @department_data;
+
+  foreach my $DEPT ( @dept ) {
+    my (
+      $DEPTNAME, $WARDNAME, $BEDS, $PATS, $DCTRS, $NURS, $WARD, $EDWINBEDS, $ATTENDINGS,
+      $MAXMINS, $MAXHRS, $HRS, $MINS, $ALLPATS, $PATNODR, $PATNORES, $PATNODREXT, $PATNORN, $PATNOEXT, $PATNODR,
+      $PATNORES, $PATNODREXT, $PATNORN, $PATNOEXT, $PATDOC, $PATRES, $PATDREXT, $PATNUR, $PATEXT, $HOLDS, $ACUITY,
+      %WARDNAM, %DOCTOR, %RESIDENT, %DREXTENDER, %NURSE, %EXTENDER, %DOCTORS_WARD, %DOCTORS, %DOCTORES, %RESIDENTS,
+      %DRSNUM, %NURSES_WARD, %NURSES, %NURSEES, %urgcount,
+    );
+
+    my $LIMIT_DEPT;
+    my ($DEPTSQL, $TRXSQL) = (' ', ' ');
+    my $urgency_txt = $ORG->{ 'urglabel' };
+    my %dept_hash = (
+      'rules_label'              => 'Insight Rules',
+      'rules_state'              => $rules_state ? $rules_state : '',
+      'check_rules_state'        => $check_rules_state,
+      'urgency_txt'              => $urgency_txt,
+      'patients_label'           => PATIENTS_LABEL,
+      'percentage_label'         => "Percentage (%)",
+      'holding_area_label'       => "Holding Area",
+      'avg_stay_label'           => AVG_STAY_LABEL,
+      'timestamp'                => scalar localtime,
+      'area_urgency'             => "Capacity / $urgency_txt",
+      'caseload'                 => "Care Giver Caseload",
+      'evnt_qi'                  => "Time to Events / Quality Indicators",
+      'em_state'                 => "Emergency States",
+      'department_label'         => 'Department',
+      'bed_area_label'           => "Bed Area",
+      'beds_label'               => 'Beds',
+      'rn_ratio_label'           => 'RN Ratio',
+      'md_ratio_label'           => 'MD Ratio',
+      'quality_indicators_label' => 'Quality Indicators',
+      'bed_status_label'         => 'Bed Status',
+      'bed_status_group'         => 'bed_status',
+      'total_label'              => TOTAL_LABEL
+    );
+
+    my( $bed_info, $occupied_beds );
+    if ( $DEPT eq 'all' ) {
+      $DEPTNAME = 'All Departments';
+      $bed_info = IBEX::Bed::get_bed({'site' => $SITE});
+      $occupied_beds = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE});
+    } else {
+      $DEPTNAME = $dept_info->{$DEPT}->{'name'};
+      $bed_info = IBEX::Bed::get_bed({'site' => $SITE, 'dept' => $DEPT});
+      $occupied_beds = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE, 'dept' => $DEPT});
+
+      IBEX::Utils::wlr('K') if ((!$COMMANDLINE) && ($DEPTNAME !~ /\S/));
+
+      $LIMIT_DEPT = $DEPT;
+      $DEPTSQL = " AND dept='" . $DEPT . "'";
+      $TRXSQL  = " AND pat.dept='" . $DEPT . "'";
+    }
+
+    $DEPTNAME = 'PulseCheck&#153;' if $ORG->{ 'maxdepts' } < 2;
+
+    if ( !$COMMANDLINE ) {
+      $page->set_all_params(
+        'screen_name' => $DEPTNAME,
+        'javascript'  => {
+          FUSION_CHART_DIR() . 'FusionCharts.js' => 'load',
+          '/javascript/dashboards.js'            => 'load',
+        },
+        'unload' => ['disposeAllFusionCharts()'],
+      );
+      print $page->get_display;
+    }
+
+    my $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'inactive_dept' => 1});
+    foreach my $dept_ward (keys %{$ward_info}) {
+      my $info = $ward_info->{$dept_ward};
+      next if ($LIMIT_DEPT =~ /\S/ && $ward_info->{$dept_ward}->{'dept'} ne $LIMIT_DEPT);
+      my $name = $info->{'name'};
+      $name =~ s/ /&nbsp;/g if !$COMMANDLINE;
+      $WARDNAM{$info->{'dept'}}{$info->{'ward'}}{$info->{'type'}} = $name;
+    }
+
+    my %status_rows;
+    foreach my $dept_ward_bed (keys %{$bed_info}) {
+      next if ($LIMIT_DEPT =~ /\S/ && $bed_info->{$dept_ward_bed}->{'dept'} ne $LIMIT_DEPT);
+      my $key = join('|', @{$bed_info->{$dept_ward_bed}}{'dept','ward','bed'});
+      my $ward_key = join('|', @{$bed_info->{$dept_ward_bed}}{'dept','ward'});
+      next if (exists $occupied_beds->{$key} ||
+               $bed_info->{$dept_ward_bed}->{'status'} eq IBEX::Bed::INACTIVE() ||
+               $bed_info->{$dept_ward_bed}->{'type'} eq IBEX::Ward::HOLDING_AREA() ||
+               !exists($ward_info->{$ward_key}) || # deleted area
+               $ward_info->{$ward_key}->{'status'} eq IBEX::Ward::INACTIVE() # inactive area
+              );
+      $status_rows{$bed_info->{$dept_ward_bed}->{'status'}}++;
+    }
+
+    my @status_rows;
+    my $bed_cnt = 0;
+    foreach (sort keys %status_rows) {
+      push(@status_rows, {
+          'status_id'         => $_,
+          'status_text'       => ($_ eq IBEX::Bed::EMPTY() ? 'Empty' : (IBEX::Bed::bed_status_name($_) || 'Unknown')),
+          'status_cnt'        => $status_rows{ $_ },
+          'unused_beds_label' => 'unused_beds'
+        }
+      );
+      $bed_cnt += $status_rows{$_};
+    }
+
+    $dept_hash{ 'bed_status' } = \@status_rows;
+    $dept_hash{ 'total_unused_beds' } = $bed_cnt if ( $bed_cnt > 0 );
+    $dept_hash{ 'total_unused_beds_label' } = 'total_unused_beds';
+
+    $sql = "SELECT ibex,doctor,resident,extender,drextender,primarynurse,eun,dispo,ward FROM pat WHERE site=? $DEPTSQL";
+    while ( my $res = $IDB->select_rows( $sql, $SITE ) ) {
+      my ($DOC, $RES, $DREXT, $NUR, $EXT, $WARD) =
+        @{$res}{'doctor','resident','drextender','primarynurse','extender','ward'};
+
+      if ( $DOC == 0 ) {
+        $PATNODR++;
+      } else {
+        $PATDOC++;
+        $DOCTORS_WARD{ $WARD }{ $DOC }++;
+        $DOCTORS{ $DOC }++;
+        $DRSNUM{ $DOC } = 1;
+      }
+
+      if ( $RES == 0 ) {
+        $PATNORES++;
+      } else {
+        $RESIDENTS{ $RES }++;
+        $DRSNUM{ $RES } = 1;
+        $PATRES++;
+      }
+
+      if ( $EXT == 0 ) {
+        $PATNOEXT++;
+      } else {
+        $NURSEES{ $EXT }++;
+        $DRSNUM{ $EXT } = 1;
+        $PATEXT++;
+      }
+
+      if ( $DREXT == 0 ) {
+        $PATNODREXT++;
+      } else {
+        $DOCTORES{ $DREXT }++;
+        $DRSNUM{ $DREXT } = 1;
+        $PATDREXT++;
+      }
+
+      if ( $NUR == 0 ) {
+        $PATNORN++;
+      } else {
+        $PATNUR++;
+        $NURSES_WARD{ $WARD }{ $NUR }++;
+        $NURSES{ $NUR }++;
+        $DRSNUM{ $NUR } = 1
+      }
+
+      my $cur_ibex = $res->{ 'ibex' };
+      my $time1    = IBEX::Time::diff_minutes( $cur_ibex );
+      push @{ $DOCTOR{ $DOC } },       $time1;
+      push @{ $RESIDENT{ $RES } },     $time1;
+      push @{ $EXTENDER{ $EXT } },     $time1;
+      push @{ $DREXTENDER{ $DREXT } }, $time1;
+      push @{ $NURSE{ $NUR } },        $time1;
+
+      if ( $res->{ 'dispo' } > 0 ) {
+        $HOLDS++ if IBEX::Time::diff_minutes( $res->{ 'dispo' } ) > 30;
+      }
+
+      $ACUITY += $urgedwin{ $res->{ 'eun' } };
+      $urgcount{ $res->{ 'eun' } }++;
+      $ALLPATS++;
+    }
+
+    $sql = 'SELECT type,num,last,first,init,status FROM drs  WHERE type IN (?,?,?) AND num IN (' . (join ',',(('?') x keys %DRSNUM)) . ') AND site=?';
+    while ( my $res = $IDB->select_rows( $sql, 'D', 'N', 'S', keys %DRSNUM, $SITE ) ) {
+      $DRSINFO{ $res->{ 'num' } } = {
+        'init' => ($res->{ 'status' } eq 'A' ? $res->{ 'init' } : '(' . $res->{ 'init' } . ')'),
+        'name' => ($res->{ 'last' } . ' ' . $res->{ 'first' }),
+      }
+    }
+
+    $dept_hash{ 'deptname' } = xmlesc( $DEPT );
+
+    my ( %bed_info, %wait_info );
+
+    foreach my $dept_ward_bed (keys %{ $bed_info }) {
+      push @{ $bed_info{ $bed_info->{$dept_ward_bed}->{ 'dept' } }{ $bed_info->{$dept_ward_bed}->{ 'ward' } } }, $bed_info->{$dept_ward_bed};
+    }
+
+    foreach my $dept_ward (keys %{ $ward_info }) {
+      if ( exists $occupied_beds->{"$ward_info->{$dept_ward}->{'dept'}$ward_info->{$dept_ward}->{'ward'}" } ) {
+        next;
+      }
+      push @{ $wait_info{ $ward_info->{$dept_ward}->{ 'dept' } }{ $ward_info->{$dept_ward}->{ 'ward' } } }, $ward_info->{$dept_ward};
+    }
+
+    my @ward;
+    my ( $TOTMDS, $TOTRNS, $TOTBEDS, $TOTPATS, $TOTHRS, $TOTMINS );
+    foreach my $DPT ( sort keys %bed_info ) {
+      my ( $DPTMDS, $DPTRNS, $DPTBEDS, $DPTPATS, $DPTHRS, $DPTMINS );
+      $DEPTNAME = $dept_info->{$DPT}->{'name'};
+      if ($DEPTNAME !~ /\S/ || $dept_info->{$DPT}->{'status'} eq IBEX::Department::INACTIVE()) {
+        next;
+      }
+
+      foreach my $WARD ( sort keys %{ $bed_info{ $DPT } } ) {
+        my ( $BEDS, $PATS, $HRS, $MINS );
+        my $WARDNAME = $WARDNAM{ $DPT }{ $WARD }{ 'A' };
+        next unless $WARDNAME =~ /\S/;
+        next if $ward_info->{"$DPT|$WARD"}->{'status'} eq IBEX::Ward::INACTIVE();
+        my $DCTRS    = scalar keys %{ $DOCTORS_WARD{ $WARD } };
+        my $NURS     = scalar keys %{ $NURSES_WARD{ $WARD } };
+
+        foreach my $BED ( @{ $bed_info{ $DPT }{ $WARD } } ) {
+          my $key = join('|', @{$BED}{'dept','ward','bed'});
+          next if $BED->{'type'} eq IBEX::Ward::HOLDING_AREA();
+          $BEDS++ unless @{$occupied_beds->{$key} || []} > 1 || $BED->{'status'} eq IBEX::Bed::INACTIVE();
+          next unless exists $occupied_beds->{$key};
+
+          $PATS++;
+          my ( $TMPHRS, $TMPMINS ) = IBEX::Time::length_of_stay($occupied_beds->{$key}->[0]);
+          $HRS  += $TMPHRS;
+          $MINS += $TMPMINS;
+
+          if ( $TMPHRS > $MAXHRS || ( $TMPHRS == $MAXHRS && $TMPMINS > $MAXMINS ) ) {
+            $MAXHRS  = $TMPHRS;
+            $MAXMINS = $TMPMINS;
+          }
+        }
+
+        push @ward, census( '', $WARDNAME, $WARD, $DCTRS, $NURS, $BEDS, $PATS, $HRS, $MINS );
+
+        $DPTMDS  += $DCTRS;
+        $DPTRNS  += $NURS;
+        $DPTBEDS += $BEDS;
+        $DPTPATS += $PATS;
+        $DPTHRS  += $HRS;
+        $DPTMINS += $MINS;
+        $EDWINBEDS += $BEDS;
+      }
+
+      if ($DEPT eq 'all') {
+        push @ward, census( $DEPTNAME, '', '', $DPTMDS, $DPTRNS, $DPTBEDS, $DPTPATS, $DPTHRS, $DPTMINS );
+      }
+
+      $TOTMDS  += $DPTMDS;
+      $TOTRNS  += $DPTRNS;
+      $TOTBEDS += $DPTBEDS;
+      $TOTPATS += $DPTPATS;
+      $TOTHRS  += $DPTHRS;
+      $TOTMINS += $DPTMINS;
+    }
+
+    if ($TOTPATS > 0) {
+      push @ward, census( '', '', '', $TOTMDS, $TOTRNS, $TOTBEDS, $TOTPATS, $TOTHRS, $TOTMINS );
+    }
+
+    $dept_hash{ 'ward' } = \@ward;
+
+    my @holding;
+    $TOTPATS = $TOTHRS = $TOTMINS = 0;
+    foreach my $DPT ( sort keys %bed_info ) {
+      my ( $DPTPATS, $DPTHRS, $DPTMINS );
+      my $DEPTNAME = $dept_info->{$DPT}->{'name'};
+      if ($DEPTNAME !~ /\S/ || $dept_info->{$DPT}->{'status'} eq IBEX::Department::INACTIVE()) {
+        next;
+      }
+
+      foreach my $WARD ( sort keys %{ $wait_info{ $DPT } } ) {
+        my ( $PATS, $HRS, $MINS );
+        my $WARDNAME = $WARDNAM{ $DPT }{ $WARD }{ 'H' };
+        if ($WARDNAME !~ /\S/) {
+          next;
+        }
+        next unless exists $occupied_beds->{"$DPT|$WARD|"};
+        foreach my $ibex (@{$occupied_beds->{"$DPT|$WARD|"}}) {
+          $PATS++;
+          my ( $TMPHRS, $TMPMINS ) = IBEX::Time::length_of_stay($ibex);
+          $HRS  += $TMPHRS;
+          $MINS += $TMPMINS;
+
+          if ( $TMPHRS > $MAXHRS || ( $TMPHRS == $MAXHRS && $TMPMINS > $MAXMINS ) ) {
+            $MAXHRS  = $TMPHRS;
+            $MAXMINS = $TMPMINS;
+          }
+        }
+
+        push @holding, nonbeds( '', $WARDNAME, $WARD, $PATS, $ALLPATS, $HRS, $MINS );
+
+        $DPTPATS += $PATS;
+        $DPTHRS  += $HRS;
+        $DPTMINS += $MINS;
+      }
+
+      if ($DEPT eq 'all') {
+        push @holding, nonbeds( $DEPTNAME, '', '', $DPTPATS, $ALLPATS, $DPTHRS, $DPTMINS );
+      }
+
+      $TOTPATS += $DPTPATS;
+      $TOTHRS  += $DPTHRS;
+      $TOTMINS += $DPTMINS;
+    }
+
+    if ( $TOTPATS ) {
+      push @holding, nonbeds( '', '', '', $TOTPATS, $ALLPATS, $TOTHRS, $TOTMINS );
+    }
+
+    $dept_hash{ 'holding' } = \@holding;
+
+    my ( @ATIMES, @GTIMES );
+    $sql = 'SELECT type,dept,t FROM grt WHERE site=?';
+    while ( my $res = $IDB->select_rows( $sql, $SITE ) ) {
+      if ( $res->{ 'type' } eq 'A' ) {
+        if ( $res->{ 'dept' } eq $DEPT or $DEPT eq 'all' ) {
+          push @ATIMES, $res->{ 't' };
+        }
+      }
+      else {
+        push @GTIMES, $res->{ 't' };
+      }
+    }
+
+    my @greet;
+    if ( substr( $OPTS, 65, 1 ) ne 'N' ) {
+      push @greet, greet( 'Greet', @GTIMES );
+    }
+
+    if ( substr( $OPTS, 81, 1 ) ne 'N' ) {
+      push @greet, greet( 'Ambulance', @ATIMES );
+    }
+
+    $dept_hash{ 'greet' } = \@greet if @greet;
+
+    # Gather the info to be displayed
+    my ( @event_info, @events );
+    $sql = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED\n" .
+           "BEGIN TRANSACTION\n" .
+           "SELECT trx.service,trx.name,AVG(CASE WHEN trx.thrudate='' THEN convert (bigint, " .
+           IBEX::Time::timestamp_no_seconds() .
+           ' - trx.trxdate) ELSE trx.mins END) as avgmins,COUNT(trx.service) as cnt FROM trx,pat ' .
+           'WHERE pat.ibex=trx.ibex AND pat.site=trx.site ' . $TRXSQL . ' AND trx.type=? AND pat.site=? ' .
+           "GROUP BY trx.service,trx.name ORDER BY trx.service\n" .
+           'COMMIT TRANSACTION';
+    while ( my $info = $IDB->select_rows( $sql, 'S', $SITE ) ) {
+      push @event_info, $info;
+    }
+
+    $sql = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED\n" .
+           "BEGIN TRANSACTION\n" .
+           'SELECT face, COUNT(pat.ibex) AS cnt , AVG(mins) AS avgmins FROM trx,pat WITH (nolock) ' .
+           "WHERE trx.ibex=pat.ibex AND pat.site=trx.site $TRXSQL AND trx.type=? AND " .
+           'trx.service IN (?,?) AND trx.thrudate > ? AND trx.face IN (' . (join ',',(('?') x keys %FACE)) . ') AND ' .
+           "trx.status<>? AND pat.site=? GROUP BY face\n" .
+           'COMMIT TRANSACTION';
+    while ( my $info = $IDB->select_rows( $sql, 'Q', '210', '230', ' ', keys %FACE, 'I', $SITE ) ) {
+      push @event_info, $info;
+    }
+
+    foreach my $info ( @event_info ) {
+      my $service = $info->{ 'service' };
+      my $CUR_NAME = exists $info->{ 'face' } ?
+                       (
+                         exists $FACE{ $info->{ 'face' } } ?
+                           "$FACE{$info->{'face'}} turnaround time" :
+                           "OBSOLETE INTERFACE ID ($info->{'face'})"
+                       ) :
+                           $info->{ 'name' };
+
+      my $MINS = $info->{ 'avgmins' };
+      my $HRS  = int( $MINS / 60 );
+      $MINS = $MINS % 60;
+      $MINS = sprintf '%02d', $MINS;
+      my $h = {
+             'name'       => $CUR_NAME,
+             'count'      => $info->{ 'cnt' },
+             'hours'      => $HRS,
+             'mins'       => $MINS,
+             'hours_mins' => (
+                               ( $HRS > 0 || $MINS > 0 ) ? ( $HRS > 0 ? $HRS : "" ) . ":$MINS" : ':00'
+                             ),
+             'fill'     => 0,
+             'event_id' => length( $service ) ? $service : lc( $CUR_NAME )
+      };
+
+      my @fields;
+      push @fields, fld( 'count', 'int', 'sum', $info->{ 'cnt' } );
+      push @fields, fld( 'avgtime', 'int', 'average', $info->{ 'avgmins' } );
+      $h->{ 'fields' } = \@fields;
+      my $fill = fill_events_time( $HRS, $MINS );
+      $h->{ 'fill' } = $fill;
+
+      my @events_time;
+      $fill = 48 if $fill > 48;
+      $h->{ 'colspan' } = $fill if $fill > 0;
+
+      for my $x ( 1 .. 48 ) {
+        my $j = { number => $x, fill => $fill };
+        my @fields;
+
+        push @fields, fld( 'number', 'int', 'sum', $x );
+        $j->{ 'fields' } = \@fields;
+
+        if ( scalar( @events_time ) < ( 48 - $fill ) ) {
+          $j->{ 'look_for_odd' } = 1 if ( $fill % 2 ) == 0;
+          push @events_time, $j;
+        }
+      }
+
+      $h->{ 'events_time' } = \@events_time;
+      push @events, $h;
+    }
+
+    $dept_hash{ 'events' } = \@events;
+
+    my @hours;
+    for ( 1 .. 24 ) {
+      push( @hours, { number => $_ } );
+    }
+
+    $dept_hash{ 'hours' } = \@hours;
+
+    my @doctors;
+    my $doc_info = staff( 'Doctor', $PATDOC, \%DOCTOR, $ALLPATS );
+
+    $ATTENDINGS = scalar keys %DOCTOR;
+
+    push @doctors, $doc_info;
+
+    if ( $ORG->{ residents } eq 'Y' ) {
+      push @doctors, staff( 'Resident', $PATRES, \%RESIDENT, $ALLPATS );
+    }
+
+    if ( $ORG->{ drextender } eq 'Y' ) {
+      push @doctors,
+        staff( 'Doctor Extender', $PATDREXT, \%DREXTENDER, $ALLPATS );
+    }
+
+    @doctors = grep { defined } @doctors;
+    $dept_hash{ 'doctors' } = \@doctors if @doctors;
+
+    my @nurses;
+    push @nurses, staff( 'Primary Nurse', $PATNUR, \%NURSE, $ALLPATS );
+    if ( $ORG->{ extender } eq 'Y' ) {
+      push @nurses, staff( 'Nurse Extender', $PATEXT, \%EXTENDER, $ALLPATS );
+    }
+
+    @nurses = grep { defined } @nurses;
+    $dept_hash{ 'nurses' } = \@nurses if @nurses;
+
+    my $PW = 'Patients without ';
+    push @{ $dept_hash{ 'qual_ind' } }, qin( $PW . 'Doctor', $PATNODR || 0, $ALLPATS );
+    push @{ $dept_hash{ 'qual_ind' } }, qin( $PW . 'Resident', $PATNORES || 0, $ALLPATS ) if $ORG->{ residents } eq 'Y';
+    push @{ $dept_hash{ 'qual_ind' } }, qin( $PW . 'Doctor Extender', $PATNODREXT || 0, $ALLPATS ) if $ORG->{ drextender } eq 'Y';
+    push @{ $dept_hash{ 'qual_ind' } }, qin( $PW . 'Nurse', $PATNORN || 0, $ALLPATS );
+    push @{ $dept_hash{ 'qual_ind' } }, qin( $PW . 'Nurse Extender', $PATNOEXT || 0, $ALLPATS ) if $ORG->{ extender } eq 'Y';
+
+    push @{ $dept_hash{ 'ratio' } },
+      qin( 'Doctor Ratio', ( $PATDOC ? sprintf( "%.2f", ( $ALLPATS / ( scalar keys %DOCTORS ) ) ) : 0 ), $ALLPATS );
+
+    push @{ $dept_hash{ 'ratio' } },
+      qin( 'Resident Ratio', ( $PATRES ? sprintf( "%.2f", ( $ALLPATS / ( scalar keys %RESIDENTS ) ) ) : 0 ), $ALLPATS )
+      if $ORG->{ residents } eq 'Y';
+
+    push @{ $dept_hash{ 'ratio' } },
+      qin( 'Doctor Extender Ratio', ( $PATDREXT ? sprintf( "%.2f", ( $ALLPATS / ( scalar keys %DOCTORES ) )) : 0 ), $ALLPATS )
+      if $ORG->{ drextender } eq 'Y';
+
+    push @{ $dept_hash{ 'ratio' } },
+      qin( 'Nurse Ratio', ( $PATNUR ? sprintf( "%.2f", ( $ALLPATS / ( scalar keys %NURSES ) ) ) : 0 ), $ALLPATS );
+
+    push @{ $dept_hash{ 'ratio' } },
+      qin( 'Nurse Extender Ratio', ( $PATEXT ? sprintf( "%.2f", ( $ALLPATS / ( scalar keys %NURSEES ) ) ) : 0), $ALLPATS )
+      if $ORG->{ extender } eq 'Y';
+
+    my $avgstay = ( $MAXHRS * 60 ) + $MAXMINS;
+    $MAXMINS = sprintf '%02d', $MAXMINS;
+    $MAXHRS = '' if $MAXHRS == 0;
+    $dept_hash{ 'ls_label' }         = 'Longest Stay';
+    $dept_hash{ 'edwinr_label' }     = 'EDWIN-R';
+    $dept_hash{ 'acuity_label' }     = 'ACUTITY';
+    $dept_hash{ 'epatients_label' }  = 'PATIENTS';
+    $dept_hash{ 'attendings_label' } = 'ATTENDINGS';
+    $dept_hash{ 'total_beds_label' } = 'TOTAL BEDS';
+    $dept_hash{ 'holds_label' }      = 'HOLDS';
+    $dept_hash{ 'time_to_label' }    = 'Time-To Events';
+    $dept_hash{ 'count_label' }      = 'Count';
+    $dept_hash{ 'avg_time_label' }   = 'Avg Time';
+    $dept_hash{ 'hours_label' }      = 'HOURS';
+
+    $dept_hash{ 'ls_hours' } = $MAXHRS;
+    $dept_hash{ 'ls_mins' }  = $MAXMINS;
+    $dept_hash{ 'avgstay' }  = $avgstay;
+
+    $dept_hash{ 'acuity' }     = $ACUITY;
+    $dept_hash{ 'allpats' }    = $ALLPATS;
+    $dept_hash{ 'allatt' }     = $ATTENDINGS;
+    $dept_hash{ 'edwin_beds' } = $EDWINBEDS;
+    $dept_hash{ 'totholds' }   = $HOLDS;
+
+    $dept_hash{ 'edwin_r' } = sprintf '%02.2f', (  $ACUITY / ( ( $ATTENDINGS * ( $EDWINBEDS - $HOLDS ) ) || 1 ) );
+
+    #need to reverse the actual numeric value so the engine can determine which is high and which is low
+    my %em_translate = ( 1 => 3, 3 => 1 );
+    $dept_hash{ 'ems_val' }   = $em_translate{ $EMST } || $EMST;
+
+    $dept_hash{ 'ems' } = [
+      ems( 9, 'Bypass',  'embypass' ),
+      ems( 1, 'Level 1', 'emlevel1' ),
+      ems( 2, 'Level 2', 'emlevel2' ),
+      ems( 3, 'Level 3', 'emlevel3' ),
+      ems( 4, 'Level 4', 'emlevel4' ),
+    ];
+
+    if ( scalar %urgname > 0 ) {
+      my %COLORS = (
+                     'R' => '#FF0000',
+                     'Y' => '#FBEC5D',
+                     'G' => '#60D760',
+                     'B' => '#64AAF5',
+                     'P' => '#CC33CC',
+                     'Z' => '#FC9A39',
+                     'X' => 'BLACK',
+                     'K' => '#C2C7CC',
+                     'Q' => '#FFC6FF',
+                     'N' => 'WHITE'
+                   );
+
+      my @urgencies;
+      my @sets;
+      my $cnt          = 0;
+      my $total_urgpat = 0;
+
+      for ( sort { lc( $urgname{ $a } ) cmp lc( $urgname{ $b } ) } keys %urgname, '' ) {
+        my $count = $urgcount{ $_ } || 0;
+        my $percent = 0;
+
+        if ( $ALLPATS > 0 ) {
+          $percent = sprintf( "%.2f", ( $count / $ALLPATS * 100 ) );
+        }
+
+        my @fields;
+        push @fields, fld( 'patients', 'int', 'sum', $count );
+        push @fields, fld( 'percent',  'int', 'sum', $percent );
+        my $h = {
+                  urgname  => $urgname{ $_ }  || 'Not Specified',
+                  urgcount => $urgcount{ $_ } || 0,
+                  fields   => \@fields,
+                  urg_id   => $_              || -1
+                };
+
+        $h->{ 'urgcolor' } = (
+                               ( $urgcolor{ $_ } =~ /^[RYGBPZXKQN]$/ )
+                               ? 'URGENCY ' . $urgcolor{ $_ }
+                               : 'URGENCY N'
+                             );
+        push @sets, {
+          'value' => $percent,
+          'label' => ( $urgname{ $_ } || 'Not Specified' ),
+          'color' => ( $COLORS{ $urgcolor{ $_ } } || '#FFFFFF' ),
+        };
+        push @urgencies, $h;
+        $total_urgpat += $count;
+        $cnt++;
+      }
+
+      $urgencies[0]->{ 'sets' }  = \@sets;
+      $urgencies[0]->{ 'count' }   = $cnt;
+      $dept_hash{ 'total_urgpat' } = $total_urgpat;
+      $dept_hash{ 'urgencies' } = \@urgencies if @urgencies;
+
+      if ( $COMMANDLINE ) {
+        my @fields;
+        push @fields, fld( 'total_patients', 'int', 'sum', $ALLPATS, 1, 0 );
+        push @fields, fld( 'patients', 'int', 'sum', $ALLPATS, 0, 1 );
+        push @fields, fld( 'percent', 'int', 'sum', '100' );
+        $dept_hash{ 'urgency_totals' } = \@fields;
+      }
+    }
+
+    if ( $ORG->{ maxdepts } > 1 and $GRID->get_perm( IBEX::Permission::CHANGE_DEPT() ) ne IBEX::Permission::EXCLUDE_PERM() ) {
+      my @departments;
+      foreach my $dept (sort { lc $dept_info->{$a}->{'name'} cmp lc $dept_info->{$b}->{'name'} } (keys %{$dept_info})) {
+        next if $dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE();
+        push(@departments, {
+          'dept'     => $dept,
+          'deptname' => $dept_info->{$dept}->{ 'name' },
+          'selected' => $dept eq $DEPT,
+        });
+      }
+
+      # Prepends "All Depts" dropdown selection only if there are more than one department
+      unshift @departments, { dept => 'all', deptname => 'All Depts' } if @departments > 1;
+      $dept_hash{ 'departments' } = \@departments if @departments;
+    }
+
+    push @department_data, \%dept_hash;
+
+  }    # end foreach
+
+  $tmpl->param( 'tab_data' => $tab_data, 'department_data' => \@department_data );
+
+  # Filter out extraneous blank lines
+  print OUT join "\n", grep { !/^\s*$/ } split(/\n/, $tmpl->output);
+
+# Dashboards
+} else {
+  require JSON;
+
+  my $can_do_config = $GRID->is_write(IBEX::Permission::DASHBOARDS());
+
+  my (@chart_html, @dashboard_render_js);
+  my %exittypes = (
+    BLANK_DISPO_ID() => BLANK_DISPO_NAME(),
+    ALL_DISPO_ID()   => ALL_DISPO_NAME(),
+  );
+
+  while ( my $res = $IDB->select_rows('SELECT id, name FROM idx WHERE site = ? AND type = ? AND status<>?', $ORG->{'exitcs'}, 'ET', 'I')) {
+    $exittypes{$res->{'id'}} = $res->{'name'};
+  }
+
+  foreach my $dash ( @{ $db_tabs{$tab_number} } ) {
+    my ( $sql, $dispo_type_filter, $chart, $chart_type, $yaxis, $xaxis );
+
+    foreach my $key ( keys %{ $dash } ) {
+      if ( $key eq 'sql' ) {
+        $sql = $dash->{$key};
+        delete $dash->{$key};
+      } elsif ( $key eq 'dispo_type_filter' ) {
+        if ( ref $dash->{$key} ne ref {} && $dash->{$key} == 1 ) {
+          $dispo_type_filter = $dash->{'dispofilter'} if (ref $dash->{'dispofilter'} ne ref {});
+        }
+        delete $dash->{$key};
+      } elsif ( $key eq 'date_range' ) {
+        $date_range = $dash->{$key} if !$date_range;
+        delete $dash->{$key};
+      } elsif ( $key eq 'yaxisname' ) {
+        $yaxis = $dash->{$key};
+      } elsif ( $key eq 'xaxisname' ) {
+        $xaxis = $dash->{$key};
+      } elsif ( $key eq 'charttype' ) {
+        $chart_type = $dash->{$key};
+        if ($dash->{$key} eq DIAL) {
+          $chart = FUSION_WIDGET_DIR . CHART()->{$dash->{$key}};
+        } else {
+          $chart = FUSION_CHART_DIR  . CHART()->{$dash->{$key}};
+        }
+      }
+    }
+
+    my $chart_id = $dash->{'dash_title'};
+    $chart_id =~ tr/A-Za-z0-9/_/c;
+
+    my $caption_text;
+    if ($chart_type ne DIAL && $chart_type ne PIE3D) {
+      ($xaxis, $yaxis) = ($yaxis, $xaxis);
+
+    # Dial gauges do a bad job of supporting captions, so we're adding our own.
+    } elsif ($chart_type eq DIAL && !ref $dash->{'caption'}) {
+      my %style = (
+        'margin-top'  => '-282px',
+        'font-size'   => int($dash->{'basefontsize'} * 1.20) . 'px',
+        'color'       => '#' . $dash->{'basefontcolor'},
+        'font-weight' => 'bold',
+        'width'       => $db_width . 'px',
+        'overflow-x'  => 'hidden',
+        'overflow-y'  => 'hidden',
+      );
+      $caption_text = '<div style="' . (join(';', map { $_ . ':' . $style{$_} } keys %style)) . '" id="caption_' . $chart_id . 'ChartId">' . $dash->{'caption'} . '</div><br>';
+      delete $dash->{'caption'};
+    }
+
+    # Set attributes to autoscale the chart properly, and hide the border
+    $dash->{'autoscale'} = 1;
+    $dash->{'origh'} = $db_height;
+    $dash->{'origw'} = $db_width;
+    $dash->{'showborder'} = 0;
+
+    # Default settings for trendpoints - we decided the user does not need to
+    # be able to configure all of this stuff.
+    if ($dash->{'trendpoints'}->{'point'}) {
+      my $root = $dash->{'trendpoints'}->{'point'};
+      $root->{'thickness'} = 2;
+      $root->{'dashed'} = 1;
+      $root->{'usemarker'} = 1;
+      $root->{'markerradius'} = 7;
+      $root->{'markertooltext'} = (($root->{'displayvalue'} =~ /\S/ && !ref $root->{'displayvalue'}) ? $root->{'displayvalue'} . ': ' : '') . $root->{'startvalue'};
+      $root->{'displayvalue'} = ' ';
+    }
+
+    my $dashboard_basic = JSON::to_json($dash);
+
+    my %exit_types = %exittypes;
+
+    my $placeholder_count = $sql =~ tr/\?/\?/;
+    my @placeholder_values;
+    foreach ( 1 .. ($placeholder_count/2) ) {
+      push @placeholder_values, $from_date, $thru_date;
+    }
+
+    my $label_col = $yaxis;
+    if ($chart_type eq DIAL) {
+      $label_col = $dispo_type_filter ? $dispo_type_filter : $xaxis;
+    }
+    my ($count_col, $checked_count_cols);
+    while ( my $res = $IDB->select_rows( $sql, @placeholder_values ) ) {
+      unless($checked_count_cols) {
+        $checked_count_cols = 1;
+        foreach my $col (keys %{$res}) {
+          if ($col =~ /^(?:Patients|Count|Cases)?$/i) {
+            $count_col = $col;
+            last;
+          }
+        }
+      }
+      my $label = $res->{$label_col};
+      if ( $dispo_type_filter ) {
+        my $key = BLANK_DISPO_ID;
+        if ($res->{$dispo_type_filter} =~ /\S/) {
+          # For dashboards using dispo type code - map it to dispo type name
+          # when storing the value
+          $key = $res->{$dispo_type_filter};
+          if ($exittypes{$key} =~ /\S/) {
+            $key = $exittypes{$key};
+          }
+        }
+        my $count = $count_col ? $res->{$count_col} : 1;
+        $label = BLANK_DISPO_NAME unless $label =~ /\S/;
+        push @{ $dash->{ $key }->{'data'} }, { 'value' => $res->{$xaxis}, 'label' => $label, 'count' => $count };
+      }
+      my $count = $count_col ? $res->{$count_col} : 1;
+      $label = 'None/Blank' unless $label =~ /\S/;
+      push @{ $dash->{ALL_DISPO_ID()}->{'data'} }, { 'value' => $res->{$xaxis}, 'label' => $label, 'count' => $count };
+    }
+
+    # Add/average values together for 'All Dispo Types' and 'No Dispo Type' when
+    # allowing dispo type filtering, so that values broken down in the PIR appear
+    # grouped in the dashboard.
+    if ($dispo_type_filter) {
+      foreach my $group_key (ALL_DISPO_ID, BLANK_DISPO_ID) {
+        next unless exists $dash->{$group_key}->{'data'};
+        my (%new_values, @order, %divide_by);
+        foreach my $entry (@{$dash->{$group_key}->{'data'}}) {
+          push(@order, $entry->{'label'}) unless exists $new_values{$entry->{'label'}};
+          if ($count_col && $xaxis =~ /Avg|Average/i) {
+            $divide_by{$entry->{'label'}} += $entry->{'count'};
+            $new_values{$entry->{'label'}} += ($entry->{'value'} * $entry->{'count'});
+          } else {
+            $new_values{$entry->{'label'}} += $entry->{'value'};
+          }
+        }
+        delete $dash->{$group_key}->{'data'};
+        foreach my $label (@order) {
+          my $value = $new_values{$label};
+          if (exists $divide_by{$label}) {
+            $value = sprintf('%.2f', ($value / $divide_by{$label}));
+          }
+          push(@{$dash->{$group_key}->{'data'}}, {'value' => $value, 'label' => $label});
+        }
+      }
+    }
+
+    if ( $dispo_type_filter ) {
+      foreach my $exttype ( keys %exit_types, values %exit_types ) {
+        $dash->{$exttype}->{'json'} = JSON::to_json($dash->{$exttype} || {});
+      }
+    } else {
+      unless(exists $dash->{$xaxis}->{'data'}) {
+        push @{ $dash->{$xaxis}->{'data'} }, { 'value' => 0,  'label' => $label_col };
+      }
+      $dash->{$xaxis}->{'json'} = JSON::to_json($dash->{$xaxis} || {});
+      $dash->{ALL_DISPO_ID()}->{'json'} = JSON::to_json($dash->{ALL_DISPO_ID()} || {});
+    }
+
+    my @filter_list = (ALL_DISPO_ID, BLANK_DISPO_ID, (grep { $_ ne ALL_DISPO_ID && $_ ne BLANK_DISPO_ID } sort { lc $exittypes{$a} cmp lc $exittypes{$b} } keys %exittypes));
+    my %filter_data = ();
+    foreach my $k (@filter_list) {
+      my $use_key = ($k eq ALL_DISPO_ID || $k eq BLANK_DISPO_ID) ? $k : $exit_types{$k};
+      if (ref $dash->{$use_key} && exists $dash->{$use_key}->{'json'}) {
+        next unless keys %{$dash->{$use_key}->{'data'}->[0]};
+        if ($chart_type eq DIAL) {
+          $filter_data{$exit_types{$k}} = [{'dial' => $dash->{$use_key}->{'data'}}];
+        } else {
+          $filter_data{$exit_types{$k}} = $dash->{$use_key}->{'data'};
+        }
+      }
+    }
+
+    my $data_key = ($chart_type eq DIAL ? 'dials' : 'data');
+
+    my $filter_data = JSON::to_json(\%filter_data);
+    my $container_id = $chart_id . 'Container';
+
+    # Make JS variable name different from container ID, or else FusionCharts gets upset
+    my $var_chart_id = $chart_id . '1';
+    my $position_chart_js = <<EJS;
+    var $var_chart_id = new FusionCharts( "$chart", "${chart_id}ChartId", "$db_width", "$db_height", "$debug_mode", "1" );
+    $var_chart_id.initJSON = $dashboard_basic;
+    $var_chart_id.filterData = $filter_data;
+    $var_chart_id.initJSON['$data_key'] = $var_chart_id.filterData["@{[ ALL_DISPO_NAME ]}"];
+    $var_chart_id.setJSONData($var_chart_id.initJSON);
+    $var_chart_id.render("$container_id");
+EJS
+
+    my $dispo_types = '&nbsp;';
+    if ( $dispo_type_filter ) {
+
+      # When we have more than a certain number of dispo types to show,
+      # display them in a drop down instead of as radio buttons
+      my $input_type = '<input type="radio" name="df_' . $chart_id. 'ChartId" onclick="updateChart(this, \'' . $data_key . '\')"';
+      my $input_end = '';
+      my $selected_attr = 'checked';
+      my $radio_limit = 5;
+      if (@filter_list > $radio_limit) {
+        $input_type = '<option';
+        $dispo_types .= '<select name="df_' . $chart_id . '" onchange="updateChart(this, \'' . $data_key . '\')">';
+        $input_end = '</option>';
+        $selected_attr = 'selected';
+      }
+      my $selected_value = ALL_DISPO_ID;
+      foreach my $et (@filter_list) {
+        $dispo_types .= $input_type . ' value="' . IBEX::Escape::html_escape($exittypes{$et}) . '"' . ($et eq $selected_value ? " $selected_attr" : '') . '>' . $exittypes{$et} . $input_end;
+      }
+      $dispo_types .= '</select>' if (@filter_list > $radio_limit);
+    }
+
+    my $opacity = 'filter:alpha(opacity=20);opacity:.2';
+    my $config_img;
+    if ($can_do_config) {
+      $config_img = qq(<img src="/rmi/images/cog.gif" class="hand" onmouseover="flipOpacity(this, true)" style="$opacity;margin-right:3px" title="Configure Dashboard" onclick="configIframe = displayConfig('$dash->{'id'}'); configIframe.onclose = function(){location.reload()};">);
+    }
+
+    # Do not add the caption to dials if there is no data
+    $caption_text = undef unless %filter_data;
+
+    push @chart_html, <<EOS;
+      <table align="center" style="border:1px solid black;background-color:white;border-collapse:collapse" padding="0" cellpadding="0" id="tbl_${chart_id}ChartId">
+        <tr>
+          <td style="padding:0px;height:25px;"><span style="float:right;padding:2px;border-left:1px solid #DDDDDD;border-bottom:1px solid #DDDDDD">$config_img<img src="/rmi/images/zoom_in.gif" class="hand" style="$opacity" onmouseover="flipOpacity(this, true)" title="Zoom In" onclick="expandDashboard('${chart_id}ChartId', this);"></span>$dispo_types</td>
+        </tr>
+        <tr>
+          <td align="center">
+            <span id="$container_id" style="width:$db_width;height:$db_height">
+              Dashboard will load here
+            </span><br>
+            $caption_text
+          </td>
+        </tr>
+      </table>
+EOS
+
+    push(@dashboard_render_js, $position_chart_js);
+  }
+
+  my $tmpl = IBEX::HTML::TEMPLATE::create('ibex34.tmpl');
+  $tmpl->param('tab_data' => $tab_data, 'dashboards' => 1, 'tab_error' => $tab_error);
+  $page->set_all_params(
+    'screen_name' => 'Dashboards',
+    'javascript'  => {
+      FUSION_CHART_DIR() . 'FusionCharts.js' => 'load',
+      '/javascript/dashboards.js'            => 'load',
+      '/javascript/popup_iframe.js'          => 'load',
+      '/javascript/clipboard.js'             => 'load',
+    },
+    'unload' => ['disposeAllFusionCharts()'],
+  );
+
+  print $page->get_display(), $tmpl->output(), '<table align="center" id="dashboards_table">';
+
+  my $screen_width = 900;
+  my $dashboards_per_row = int($screen_width / $db_width) || 1;
+  my $cell_percentage_width = int((100 / $dashboards_per_row) + .5);
+  my $dashboard_number;
+  foreach my $html ( @chart_html ) {
+    $dashboard_number++;
+    print '  <tr>' if ($dashboard_number % $dashboards_per_row) == 1;
+    print '  <td align="center" valign="top" width="', $cell_percentage_width, '%">', $html, '</td>', "\n";
+    print '  </tr>', "\n" if ($dashboard_number % $dashboards_per_row) == 0;
+  }
+  # fill the remainder of the cells for the row if not yet complete
+  while ( $dashboard_number % $dashboards_per_row > 0 ) {
+    $dashboard_number++;
+    print '<td> </td>', "\n";
+    print '  </tr>', "\n" if ($dashboard_number % $dashboards_per_row) == 0;
+  }
+
+  my $url = $ORG->{'url'} || '?';
+  my $target .= 'ibex23.mpex?s=' . $SITE . '&db_tab=' . $tab_number . '&db_range=' . $range . '&db_thru='  . $thru_date;
+  my $span_count = $dashboards_per_row + 1;
+
+  print
+    '<tr><td align="right" colspan="', $span_count, '">', "\n",
+    '<img class="icon hand" src="rmi/images/print2.gif" title="Print (locally installed or PDF printer required)" onmouseover="flipOpacity(this, true)" onclick="window.print();">&nbsp;',
+    '<img class="icon hand" src="rmi/images/share.gif" title="Copy/Share Link" onmouseover="flipOpacity(this, true)" onclick="clipboardCopy(\'Copy link\',\'', $url, '\',\'', $target, '\');">',"\n";
+
+  if ($GRID->is_write(IBEX::Permission::MAIL()) && ($ORG->{'smtpserver'} =~ /\S/ || $ORG->{'gotmail'} =~ /^\d+$/)) {
+    print '<img class="icon hand" src="rmi/images/email.gif" title="Email Link" onmouseover="flipOpacity(this, true)" onclick="mailLink(\'', $url, '\',\'', $target, '\');">',"\n";
+  }
+  print '</td></tr></table>', "\n";
+
+  print join("\n", '<script type="text/javascript">', @dashboard_render_js, '</script>'), "\n";
+}
+
+print $page->bottom();
+
+sub census {
+  my (
+       $DEPTNAME, $WARDNAME, $WARD, $DCTRS, $NURS,
+       $BEDS,     $PATS,     $HRS,  $MINS
+     ) = @_;
+  my ( $AVG, $NURSR, $DCTRR );
+  if ( !$PATS ) {
+    $PATS = $AVG = $NURSR = $DCTRR = 0;
+  }
+  else {
+    $AVG = int( ( $PATS / ( $BEDS || 1 ) ) * 100 );
+    $NURSR = ( $NURS > 0 ) ? sprintf( "%.2f", ( $PATS / $NURS ) ) : ' ';
+    $DCTRR =
+      ( $DCTRS > 0 ) ? sprintf( "%.2f", ( $PATS / $DCTRS ) ) : ' ';
+  }
+  my $avgstay = int( ( $MINS + ( $HRS * 60 ) ) / ( $PATS || 1 ) );
+
+  my %h = (
+       'total_label'  => TOTAL_LABEL,
+       'beds'         => $BEDS,
+       'pats'         => $PATS,
+       'avg'          => $AVG,
+       'nurse_ratio'  => ( $NURSR > 0 ? "$NURSR/1" : '' ),
+       'doctor_ratio' => ( $DCTRR > 0 ? "$DCTRR/1" : '' ),
+       'hours_mins'   => (
+         $avgstay
+         ? int( $avgstay / 60 ) . ':' . sprintf( "%02d", $avgstay % 60 )
+         : ''
+       )
+  );
+
+  my $totdisp = 0;
+  if ( $DEPTNAME ) {
+    $h{ 'deptname' } = $DEPTNAME;
+  }
+  elsif ( $WARDNAME ) {
+    $h{ 'wardname' } = $WARDNAME;
+    $h{ 'w_name' }   = $WARDNAME;
+    $h{ 'w_id' }     = $WARD;
+  }
+  else {
+    $totdisp = 1;
+    $h{ 'totdisp' } = 1;
+  }
+  $h{ 'fields' } = [
+    fld( 'beds', 'int', 'sum', $BEDS, 0, $totdisp ),
+    fld( 'patients', 'int', 'sum', $PATS, $totdisp, 0 ),
+    fld( 'nurse_ratio', 'float', 'average', $NURSR, 0, 0 ),
+    fld( 'doctor_ratio', 'float', 'average', $DCTRR, 0, 0 ),
+    fld( 'percent', 'int', 'sum',     $AVG ),
+    fld( 'avgstay', 'int', 'average', $avgstay ),
+  ];
+
+  return \%h;
+}
+
+sub ems {
+  my ( $VAL, $NAM, $EMS_COLOR ) = @_;
+  $VAL = 0 if $VAL == 4;
+
+  unless(%EMS) {
+    my $sql = 'SELECT id, name FROM idx WHERE site=? AND type=?';
+    while(my $res = $IDB->select_rows($sql, $SITE, 'ES')) {
+      $EMS{$res->{'id'}} = IBEX::Escape::html_escape($res->{'name'});
+    }
+  }
+
+  my $DESC = $EMS{$NAM} =~ /\S/ ? $EMS{$NAM} : $NAM;
+
+  my $h = {
+    'ems_name'  => $DESC,
+    'ems_color' => $EMS_COLOR,
+    'set_label' => "Set",
+    'ems_perm'  => $ems_perm,
+  };
+  $h->{ 'ems_val' } = $VAL || 4 if ( $EMST != $VAL );
+  return $h;
+}
+
+sub fill_events_time {
+  my ( $HRS, $MINS ) = @_;
+  my $fill = $HRS;
+  if ( $MINS > 0 ) {
+    if ( ( $MINS > 15 && $MINS < 30 ) || ( $MINS > 30 && $MINS < 45 ) )
+    {
+      $fill += 0.5;
+    }
+    elsif ( $MINS > 45 ) {
+      $fill += 1;
+    }
+  }
+  return $fill * 2;
+}
+
+sub fld {
+  my ($name, $type, $aggregate, $value, $numerator, $denominator) = @_;
+
+  return {
+    'f_name'      => $name,
+    'f_type'      => $type,
+    'f_aggregate' => $aggregate,
+    'f_value'     => (xmlesc( $value ) || 0),
+    'f_numer'     => $numerator,
+    'f_denom'     => $denominator,
+  };
+}
+
+sub greet {
+  my ( $name, @times ) = @_;
+  my $tot = 0;
+  my $tim = 0;
+  foreach my $t ( @times ) {
+    $tot++;
+    $tim += int( ( time() - $t ) / 60 );
+  }
+  $tim /= $tot if ( $tot > 0 );
+  my $avgstay = $tim;
+  my $hr      = int( $tim / 60 );
+  my $min     = sprintf( "%02d", $tim % 60 );
+  $tim = int( $hr ) . ':' . $min;
+  return {
+    'name'   => $name,
+    'g_name' => lc $name,
+    'pats'   => $tot,
+    'hours'  => $hr,
+    'mins'   => $min,
+    'fields' => [
+      fld( 'patients', 'int', 'max', $tot ),
+      fld( 'avgstay',  'int', 'max', $avgstay ),
+    ],
+  };
+}
+
+sub nonbeds {
+  my ( $DEPTNAME, $WARDNAME, $WARD, $PATS, $ALLPATS, $HRS, $MINS ) = @_;
+  my $totdisp = 0;
+  my $avgstay = ( $MINS + ( $HRS * 60 ) ) / ( $PATS || 1 );
+  my %h = (
+            'total_label' => TOTAL_LABEL,
+            'pats'        => $PATS,
+            'hours'       => int( $avgstay / 60 ),
+            'mins'        => sprintf( "%02d", $avgstay % 60 )
+          );
+  if ( $DEPTNAME ) {
+    $h{ 'deptname' } = $DEPTNAME;
+  }
+  elsif ( $WARDNAME ) {
+    $h{ 'wardname' }  = $WARDNAME;
+    $h{ 'hold_name' } = $WARDNAME;
+    $h{ 'hold_id' }   = $WARD;
+  }
+  else {
+    $totdisp = 1;
+    $h{ 'totdisp' } = 1;
+  }
+
+  my $percent = ( $ALLPATS > 0 ) ? int( ( $PATS / $ALLPATS ) * 100 ) : 0;
+  my @fields = (
+                 fld(
+                      'patients', 'int',
+                      'sum',      $PATS,
+                      ( $totdisp ? 1 : 0 ), 0
+                    ),
+                 fld( 'percent', 'int', 'sum',     $percent ),
+                 fld( 'avgstay', 'int', 'average', $avgstay )
+               );
+  push @fields, fld( 'all_patients', 'int', 'sum', $ALLPATS, 0, 1 )
+    if $totdisp;
+
+  $h{ 'fields' } = \@fields;
+  return \%h;
+}
+
+sub qin {
+  my ( $cat, $val, $allpats ) = @_;
+
+  my $percent = $allpats > 0 ? ( $val / $allpats ) * 100 : 0;
+
+  return {
+    'category'    => $cat,
+    'category_lc' => lc $cat,
+    'value'       => $val,
+    'fields'      => [
+      fld( 'count', 'int', 'sum', $val ),
+      fld( 'percent', 'float', 'sum', $percent ),
+    ],
+    'totalfields' => [
+      fld( 'count', 'int', 'sum', $val, 1, 0 ),
+      fld( 'total_patients', 'int', 'sum', $allpats, 0, 1 ),
+      fld( 'percent', 'float', 'sum', $percent ),
+    ],
+  };
+}
+
+sub staff {
+  my ( $type, $patstaff, $staffsel, $allpats ) = @_;
+
+  return undef unless $patstaff;
+
+  my ( @drs, $totalpats, $totaltime );
+  foreach my $drnum ( sort { $DRSINFO{ $a }->{'name'} cmp $DRSINFO{ $b }->{'name'} } keys %{ $staffsel } ) {
+    next unless $drnum;
+    my $pats = @{ $staffsel->{ $drnum } };
+    my $pattime;
+    $pattime += $_ for @{ $staffsel->{ $drnum } };
+    next unless $pats;
+
+    $totalpats += $pats;
+    $totaltime += $pattime;
+    my $avgpattime = int( $pattime / $pats );
+    push @drs, {
+      'drname' => $DRSINFO{ $drnum }->{'name'},
+      'dr_id'  => $drnum,
+      'inits'  => $DRSINFO{ $drnum }->{'init'},
+      'pats'   => $pats,
+      'pct'    => int( ( $pats / $allpats ) * 100 ),
+      'hours'  => int( $avgpattime / 60 ),
+      'mins' => sprintf( '%02d', int( $avgpattime % 60 ) ),
+      'fields' => [
+        fld( 'patients', 'int', 'sum', $pats ),
+        fld( 'percent', 'int', 'sum', int( ( $pats / $allpats ) * 100 ) ),
+        fld( 'avgstay', 'int', 'average', $avgpattime ),
+      ],
+    };
+  }
+
+  my %h = (
+    'title'          => $type,
+    'title_lc'       => lc( $type ),
+    'total_label'    => TOTAL_LABEL,
+    'avg_stay_label' => AVG_STAY_LABEL,
+    'patients_label' => PATIENTS_LABEL,
+    'drs'            => \@drs,
+  );
+
+  if ( $totalpats > 0 ) {
+    $h{ 'totalpats' }  = $totalpats;
+    $h{ 'totalpct' }   = int( ( $totalpats / $allpats ) * 100 );
+    my $totalavgtime   = int( $totaltime / $totalpats );
+    $h{ 'totalhours' } = int( $totalavgtime / 60 );
+    $h{ 'totalmins' }  = sprintf( '%02d', int( $totalavgtime % 60 ) );
+    $h{ 'totalfields' } = [
+      fld( 'total_patients', 'int', 'sum', $totalpats, 0, 1 ),
+      fld( 'patients', 'int', 'sum', $totalpats, 1, 0 ),
+      fld( 'percent', 'float', 'sum', int( ( $totalpats / $allpats ) * 100 ) ),
+      fld( 'avgstay', 'int', 'average', int( $totaltime / $totalpats ) ),
+    ];
+  }
+
+  return keys %h ? \%h : undef;
+}
+
+sub xmlesc {
+  my $VAL = shift;
+
+  $VAL =~ s/\&/\&amp;/g;
+  $VAL =~ s/\</\&lt;/g;
+  $VAL =~ s/\>/\&gt;/g;
+  $VAL =~ s/^\s+//;
+  $VAL =~ s/\s+$//;
+
+  return $VAL;
+}

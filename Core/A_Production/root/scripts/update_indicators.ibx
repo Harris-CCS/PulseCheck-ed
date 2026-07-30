@@ -1,0 +1,274 @@
+#!/c/Perl/bin/perl
+
+use strict;
+use warnings;
+
+use Data::Dumper; $Data::Dumper::Sortkeys = 1;
+use DBI;
+use JSON;
+
+my %data; # store our data in this hash
+my %lookup = (
+	'AD' => '1', '1' => 'AD',
+	'AE' => '2', '2' => 'AE',
+	'AF' => '3', '3' => 'AF',
+	'AG' => '4', '4' => 'AG',
+	'AR' => '5', '5' => 'AR',
+	'AS' => '6', '6' => 'AS',
+	'AT' => '7', '7' => 'AT',
+	'AU' => '8', '8' => 'AU',
+);
+
+my $dbh = DBI->connect('dbi:ODBC:ibex') or die "Cannot connect to ibex: $DBI::errstr: $!";
+my ($sql, $sth);
+
+## Nuke tables for a fresh build
+$dbh->do('delete from custom_indicators') or die $dbh->errstr();
+$dbh->do('delete from pat_indicators')    or die $dbh->errstr();
+
+## Grab custom codes from... all over the place (org, idx, pat)
+$sql = "
+  select site,
+         rtrim(anyname1) 'anyname1', rtrim(anyname2) 'anyname2', rtrim(anyname3) 'anyname3',
+         rtrim(anyname4) 'anyname4', rtrim(anyname5) 'anyname5', rtrim(anyname6) 'anyname6',
+         rtrim(anyname7) 'anyname7', rtrim(anyname8) 'anyname8',
+         anycs1, anycs2, anycs3, anycs4, anycs5, anycs6, anycs7, anycs8
+  from   org
+  -- where  site in (1, 4, 255)
+  order  by site asc
+";
+$sth = $dbh->prepare($sql) or die $dbh->errstr();
+$sth->execute() or die $sth->errstr();
+$data{org} = $sth->fetchall_hashref('site');
+
+#print "org data: " . Dumper $data{org};
+
+## Grab the data from the idx table
+$sql = "
+  select type, site, rtrim(id) 'id', status,
+         rtrim(name) 'name', rtrim(misc) 'misc', rtrim(misc2) 'misc2', rtrim(misc3) 'misc3', rtrim(misc4) 'misc4'
+  from   idx
+  where  type in ('AD', 'AE', 'AF', 'AG', 'AR', 'AS', 'AT', 'AU')
+  order  by site, type, id;
+";
+$sth = $dbh->prepare($sql) or die $dbh->errstr();
+$sth->execute() or die $sth->errstr();
+$data{idx} = $sth->fetchall_hashref([ qw[site type id] ]);
+
+#print "idx data: " . Dumper $data{idx};
+
+
+### coalesce the data into something resembling normalcy
+## Set up the lookup table for codeshare redirection
+my %codeshare; # hold values of where to get our info
+foreach my $site (sort {$a <=> $b} keys %{ $data{org} }) {
+	my %s = %{ $data{org}{$site} };
+	#print "site $site: " . Dumper \%s;
+	my $sharedsite = $site; # default to our own site
+	foreach my $key (keys %s) {
+		next if $key !~ /^anycs/; # skip all but anycs fields
+		$key =~ /^anycs(\d)$/;
+		my $csfield = $1; # returns the numeric portion of anycs{1..8}
+		my $val = $s{$key}; # value is the site they are sharing from
+		$sharedsite = $s{$key} if $val != 0 and $val != $site;
+		$codeshare{$site}{$csfield} = $sharedsite;
+	}
+}
+#print "Codeshares: " . Dumper \%codeshare;
+foreach my $site (keys %{ $data{idx} }) {
+	foreach my $key (keys %{ $data{idx}{$site} }) {
+		my $code = $data{org}{$site}{ 'anyname' . $lookup{$key} };
+		#print "testing site $site, key $key, code $code\n";
+		#print "site: " . Dumper $data{idx}{$site}{$key};
+		my $sharedsite = $codeshare{$site}{ $lookup{$key} };
+		my $fields = {
+			'site'        => $site,
+			'code'        => $code,
+			'description' => $code,
+			'template'    => get_template($sharedsite, $lookup{$key}),
+			'status'      => 'A', # default to active
+			'pullthru'    => 'Y',
+			'position'    => $lookup{$key},
+		};
+		write_table($fields); # write to table
+	}
+
+}
+
+
+## Grab data from the pat table, if any are using anycodes
+$sql = "
+  select ibex, site,
+         rtrim(anycode1) 'anycode1', rtrim(anycode2) 'anycode2',
+         rtrim(anycode3) 'anycode3', rtrim(anycode4) 'anycode4',
+         rtrim(anycode5) 'anycode5', rtrim(anycode6) 'anycode6',
+         rtrim(anycode7) 'anycode7', rtrim(anycode8) 'anycode8'
+  from   pat
+  where  (anycode1 is not null and anycode1 != '') or
+         (anycode2 is not null and anycode2 != '') or
+         (anycode3 is not null and anycode3 != '') or
+         (anycode4 is not null and anycode4 != '') or
+         (anycode5 is not null and anycode5 != '') or
+         (anycode6 is not null and anycode6 != '') or
+         (anycode7 is not null and anycode7 != '') or
+         (anycode8 is not null and anycode8 != '')
+";
+$sth = $dbh->prepare($sql) or die $dbh->errstr();
+$sth->execute() or die $sth->errstr();
+$data{pat} = $sth->fetchall_hashref('ibex');
+#print "pat data: " . Dumper $data{pat};
+convert_patients($data{pat});
+
+## Grab data from the hst table, if any are using anycodes
+$sql = "
+  select ibex, site,
+         rtrim(anycode1) 'anycode1', rtrim(anycode2) 'anycode2',
+         rtrim(anycode3) 'anycode3', rtrim(anycode4) 'anycode4',
+         rtrim(anycode5) 'anycode5', rtrim(anycode6) 'anycode6',
+         rtrim(anycode7) 'anycode7', rtrim(anycode8) 'anycode8'
+  from   hst
+  where  (anycode1 is not null and anycode1 != '') or
+         (anycode2 is not null and anycode2 != '') or
+         (anycode3 is not null and anycode3 != '') or
+         (anycode4 is not null and anycode4 != '') or
+         (anycode5 is not null and anycode5 != '') or
+         (anycode6 is not null and anycode6 != '') or
+         (anycode7 is not null and anycode7 != '') or
+         (anycode8 is not null and anycode8 != '')
+";
+$sth = $dbh->prepare($sql) or die $dbh->errstr();
+$sth->execute() or die $sth->errstr();
+$data{hst} = $sth->fetchall_hashref('ibex');
+#print "hst data: " . Dumper $data{hst};
+convert_patients($data{hst});
+
+
+$sth->finish();
+print "Done.\n";
+exit 0;
+
+
+# Translate pat/hst data into pat_indicators
+sub convert_patients {
+	my %d = %{ shift() }; # hashref to hash
+	#print "patient data: " . Dumper \%d;
+	foreach my $ibex (keys %d) {
+		#print "patient: " . Dumper $d{$ibex};
+		my $site = $d{$ibex}{site};
+		foreach my $key (sort keys %{ $d{$ibex} }) {
+			next if $key !~ /^anycode/; # skip non-anycodeX fields
+			my $type = $d{$ibex}{$key};
+			next if !defined $type or $type eq ''; # skip blanks
+			#$type = only4($type);
+			$key =~ /^anycode(\d)$/;
+			my $field = $1; # grab numeric portion
+			my $cs_site = $codeshare{$site}{$field}; # adjust for codesharing
+			my $code = only20($data{org}{$cs_site}{'anyname' . $field});
+			#print "found $code:$type in field $field\n";
+			my $fields = {
+				'ibex'    => $ibex,
+				'site'    => $site,
+				'code'    => $code,
+				'type'    => $type,
+				'triaged' => 'Y', # this is the default
+			};
+			write_pat_table($fields);
+		}
+	}
+}
+
+# Get the indicator for a specified site number and field
+sub get_template {
+	my ($site, $field) = (shift, shift);
+	my $anyname = "anyname$field";
+	my %s = %{ $data{org}{$site} };
+	my $name = $data{org}{$site}{$anyname};
+	$name =~ s/\s+$//;
+	return if $name eq ''; # skip blanks
+	return if !exists $data{idx}{$site};
+	my $type = $lookup{$field};
+	return if !exists $data{idx}{$site}{$type};
+	#print "  site $site $anyname: found '$name' type($type)\n";
+	my %new = ('list' => []); # store this site's data here
+	#print "  the data: " . Dumper $data{idx}{$site}{$type};
+	foreach my $c ( keys %{ $data{idx}{$site}{$type} } ) {
+		my $code = only20($c);
+		my %i = %{ $data{idx}{$site}{$type}{$c} };
+		push @{$new{list}}, {
+			'code'        => $code,
+			'description' => $i{name},
+			'image'       => old_image($i{misc}),
+		}
+	}
+
+	return to_json \%new; # return data to requestor
+}
+
+sub only4 {
+	my $text = shift;
+	my $c = $text;
+	if (length $c > 4) {
+		my $tmp = substr($c, 0, 4);
+		#print "  Text '$text' too long, truncating to '$tmp'...\n";
+		$text = $tmp;
+	}
+	return $text;
+}
+sub only20 {
+	my $text = shift;
+	my $c = $text;
+	if (length $c > 20) {
+		my $tmp = substr($c, 0, 20);
+		#print "  Text '$text' too long, truncating to '$tmp'...\n";
+		$text = $tmp;
+	}
+	return $text;
+}
+
+# Do the inserts into the new custom_indicators table
+sub write_table {
+	my %d = %{ shift() }; # d for data
+	#print "fields: " . Dumper \%d;
+	$sql = '
+	    insert into custom_indicators (
+	        site, code, description, template,
+	        status, pullthru, modified_user
+	    ) values (?, ?, ?, ?, ?, ?, ?)
+	';
+	$d{code} = only20($d{code});
+	#print "site ($d{site}) len: " . length($d{site}) . "\n";
+	#print "code ($d{code}) len: " . length($d{code}) . "\n";
+	#print "desc ($d{description}) len: " . length($d{description}) . "\n";
+	#print "status ($d{status}) len: " . length($d{status}). "\n";
+	#print "pullthru ($d{pullthru}) len: " . length($d{pullthru}). "\n";
+	#print "len template: " . length($d{template}) . "\n";
+	#print "Template: " . Dumper $d{template} . "\n\n";
+	$sth = $dbh->prepare($sql) or die $dbh->errstr();
+	$sth->execute(
+		$d{site}, $d{code}, $d{description}, $d{template},
+		$d{status}, $d{pullthru}, 0
+	) or die $sth->errstr(), $dbh->errstr();
+}
+
+sub write_pat_table {
+	my %d = %{ shift() }; # d for data
+	#print "fields: " . Dumper \%d;
+	$d{code} = only4($d{code});
+	$d{type} = only4($d{type});
+	$sql = '
+	    insert into pat_indicators (
+	        ibex, site, code, type, triaged, modified_user
+	    ) values (?, ?, ?, ?, ?, ?)
+	';
+	$sth = $dbh->prepare($sql) or die $dbh->errstr();
+	$sth->execute(
+		$d{ibex}, $d{site}, $d{code}, $d{type}, $d{triaged}, 0
+	) or die $sth->errstr();
+}
+
+# get image for old-style custom indicator
+sub old_image {
+	my $code = lc(shift);
+	return undef if $code =~ /^0/; # no image for 0-type
+	return "/rmi/images/${code}.gif";
+}

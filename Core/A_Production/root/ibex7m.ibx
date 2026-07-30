@@ -1,0 +1,687 @@
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AdmissionRequest;
+use IBEX::AUTH;
+use IBEX::CareCoordinator;
+use IBEX::Codes;
+use IBEX::CodeSystem;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::Mail::External;
+use IBEX::OrgOptions;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use constant {
+  ACTIVE     => 'A',
+};
+
+use constant PAGER_FIELDS => {
+  IBEX::CareCoordinator::ENTRY()  => 'care_coordinator_entry_text',
+  IBEX::CareCoordinator::UPDATE() => 'care_coordinator_update_text',
+  IBEX::CareCoordinator::CANCEL() => 'care_coordinator_cancel_text',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit( 'ibex7m' );
+
+my $IBEX;
+my $PAT_UPDATES = {};
+my @CHART_UPDATES;
+my $chart_data;
+my $VIEW;
+my $SUBMIT;
+my $RISKS = {
+  'red'   => {},
+  'green' => {},
+};
+my $PAGE;
+my $PRINTER;
+
+foreach my $param ( IBEX::Utils::get_params() ) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ( $name eq 'p' ) {
+    $IBEX = $value;
+  }
+  elsif ($name =~ /^submit/) {
+    my @name = split '-', $name;
+    $VIEW = $name[1];
+    $SUBMIT = IBEX::CareCoordinator::TITLES()->{$VIEW};
+    $PAGE = $name[2];
+  }
+  elsif ($name eq 'risks') {
+    foreach my $risk (split(',', $value)) {
+      $RISKS->{'red'}->{$risk} = 1;
+    }
+  }
+  elsif ($name eq 'print') {
+    $PRINTER = 0 if $value ne 'Y';
+  }
+  elsif ($name eq 'printer') {
+    $PRINTER = $value;
+  }
+  elsif (substr($name, 0, 1) eq '^') {
+    my $type = substr($name, 1);
+    if ($type eq 'HNAME') {
+      $chart_data = {
+        'hname' => $value,
+        'data'  => [],
+      };
+      push @CHART_UPDATES, $chart_data;
+    }
+    elsif ($type eq 'TNAME') {
+      $chart_data->{'tname'} = $value;
+    }
+    elsif ($type eq 'NUM') {
+      $chart_data->{'num'} = $value;
+    }
+    elsif ($value =~ /\S/) {
+      $name =~ s/&/<AMP>/g;
+      if ($name =~ /^\^[uc]/i) {
+        $value = IBEX::Escape::chart_escape($value);
+      }
+      push @{$chart_data->{'data'}}, $name.'='.$value;
+    }
+  }
+  else {
+    $PAT_UPDATES->{$name} = $value;
+  }
+}
+
+my $DRS = $MP->drs();
+my $DRS_HASH = $DRS->get_all_fields();
+
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('G') if !$PERM->is_write(IBEX::Permission::CARE_COORD_REQUEST());
+
+
+IBEX::Utils::wlr('K') if !$IBEX;
+
+my $SITE = $MP->site();
+
+my $PAT = $MP->pat($IBEX);
+my $PAT_HASH = $PAT->get_all_fields();
+
+my $ORG = $MP->org();
+my $ORG_HASH = $ORG->get_all_fields();
+my $OPTS = $ORG->org_options();
+
+my $ROOT = $ORG->get_field('root');
+my $NCTCS = $ORG->get_field('nctcs');
+my $SVCCS = $ORG->get_field('svccs');
+
+my $INLINE_CHARGING = $OPTS->is_YES(IBEX::OrgOptions::INLINE_CHARGING());
+my $ICD9_SITE = $OPTS->is_ICD9(IBEX::OrgOptions::ICD_REVISION());
+my $LYNX = $OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $EM_LEVEL_CALC = $OPTS->get_option(IBEX::OrgOptions::EM_LEVEL_CALC());
+my $FIRE_CPT_CODES =$OPTS->is_YES(IBEX::OrgOptions::FIRE_CPT_CODES());
+
+my $CHANGE_WRITE = $PERM->is_write(IBEX::Permission::CHANGE_PATIENT());
+my $DISPO_WRITE = $PERM->is_write(IBEX::Permission::DISPOSITION());
+my $DIAG_WRITE = $PERM->is_write(IBEX::Permission::FINAL_DIAGNOSIS());
+
+my $SYSDATE = IBEX::Time::timestamp();
+
+my $DATA_ITEMS = get_data_items();
+my $DISPLAY_TEXT = get_display_text();
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+my $CHART = {};
+
+my $STATUS = $PAT->get_field('care_coordinator_status');
+
+my @CHART_ENTRY;
+my @CHART_LINES;
+my $pat_indicators;
+
+if ($VIEW eq IBEX::CareCoordinator::CANCEL()) {
+  $PAT_UPDATES->{'care_coordinator_status'} = IBEX::CareCoordinator::CANCELED();
+}
+else {
+  check_required_fields();
+  if ($VIEW eq IBEX::CareCoordinator::ENTRY() && (!$STATUS || $STATUS eq IBEX::CareCoordinator::CANCELED())) {
+    $PAT_UPDATES->{'care_coordinator_status'} = IBEX::CareCoordinator::REQUESTED();
+  }
+
+  my @pat_changes;
+  if (my @changes = get_dispo_change()) {
+    push @CHART_ENTRY, @changes;
+    push @CHART_LINES, make_chart_line(IBEX::CareCoordinator::DISPO_NCT_NUM(), IBEX::CareCoordinator::PATIENT_HNAME(), \@changes);
+  }
+  if (my @changes = get_diag_change()) {
+    push @CHART_ENTRY, @changes;
+  }
+  if (my @changes = get_pcp_change()) {
+    push @CHART_ENTRY, @changes;
+    push @pat_changes, @changes;
+  }
+  if (my @changes = get_indicator_change()) {
+    push @CHART_ENTRY, @changes;
+    push @pat_changes, @changes;
+  }
+  if (@pat_changes) {
+    push @CHART_LINES, make_chart_line(IBEX::CareCoordinator::ADMIN_NCT_NUM(), IBEX::CareCoordinator::PAT_DATA_HNAME(), \@pat_changes);
+  }
+  # call create timer for non-cancel submissions
+  my $los = create_timer(IBEX::Timers::CARE_COORD_REQ());
+}
+
+my %changes;
+my @data_items = grep { substr($_,0,3) ne 'ci_' } keys %{$DATA_ITEMS};
+my @fields = (@data_items, @{IBEX::CareCoordinator::SAVE_FIELDS()});
+push @fields, @{IBEX::CareCoordinator::PAT_SAVE_FIELDS()} if !$PAT->archived();
+foreach my $field (@fields) {
+  if (exists $PAT_UPDATES->{$field}) {
+    $changes{$field} = $PAT_UPDATES->{$field};
+  }
+}
+$PAT->set_fields(\%changes) if keys %changes;
+
+# update custom indicators
+my $ci_hash = {};
+foreach my $type (keys %{$ci_vals}) {
+  $ci_hash->{$type} = $PAT_UPDATES->{'ci_'.$type} if $PAT_UPDATES->{'ci_'.$type} =~ /\S/;
+}
+if (keys %{$pat_indicators}) {
+  foreach my $indicators (values %{$pat_indicators}) {
+    $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} if $DATA_ITEMS->{'ci_'.$indicators->{'type'}} eq IBEX::CareCoordinator::ABSENT() ## set ci_hash for absent
+                                                              || !$ci_vals->{$indicators->{'type'}};                                ## set ci_hash for non current codes
+  }
+}
+my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB},{'type'=>$ci_hash});
+
+$EMR->write_lines(@CHART_LINES) if @CHART_LINES;
+
+remove_previous_clinical_ids();
+
+if (my @entries = get_chart_entries()) {
+  foreach my $entry (@entries) {
+    process_data_segment($entry);
+  }
+  save_risks();
+  push @CHART_ENTRY, @entries;
+}
+my $prev_entry;
+my $last;
+foreach my $entry (@CHART_ENTRY) {
+  if ($entry->chart_writer() eq 'H') {
+    $last = 1;
+    next;
+  }
+  elsif ($prev_entry && $entry->value() =~ /\S/) {
+    $prev_entry->value($prev_entry->value()."\n");
+  }
+  last if $last;
+  $prev_entry = $entry;
+}
+
+$EMR->write_lines(make_chart_line(IBEX::CareCoordinator::CC_NCT_NUM(), uc($SUBMIT), \@CHART_ENTRY));
+IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG_HASH);
+
+if (my $pager = $ORG->get_field('care_coordinator_pager')) {
+  my $text_field = PAGER_FIELDS()->{$VIEW};
+  my $text = $ORG->get_field($text_field);
+  my $server = $ORG->get_field('smtpserver');
+  my $port = $ORG->get_field('smtpport');
+  my @errors;
+  if ($text) {
+    if ($server =~ /\S/) {
+      my $mail = IBEX::Mail::External->new({
+        'db'         => $IDB,
+        'site'       => $SITE,
+        'smtpserver' => $server,
+        'smtpport'   => $port,
+      });
+      my $sent = $mail->send_message({
+        'to'      => $pager,
+        'from'    => $pager,
+        'subject' => IBEX::CareCoordinator::CC_TNAME().': '.$SUBMIT,
+        'message' => $text,
+      });
+      if (!$sent) {
+        push @errors, 'Alpha page to "'.$pager.'" failed';
+      }
+    }
+    else {
+      push @errors, 'Alpha page failed due to unconfigured SMTP server';
+    }
+    if (@errors) {
+      $MP->screen_name('Care Coordinator Request');
+      $MP->editchecks(\@errors);
+      print $MP->get_display();
+      exit;
+    }
+  }
+}
+
+my $LOC;
+if ($PRINTER) {
+  my $print_view = $OPTS->get_option(IBEX::OrgOptions::CARE_COORD_PRINT_VIEW());
+  $print_view = '' if $print_view == 1;
+  $LOC = 'ibex4h.mpex?w=B&n=CC'.$PAGE.'&p='.$IBEX.'&w2=P'.$print_view.'&print_to='.$PRINTER;
+}
+elsif ($PAGE eq 'D') {
+  $LOC = 'ibex11.ibx?p='.$IBEX;
+}
+elsif ($PAGE eq 'B') {
+  $LOC = 'ibex7n.ibx';
+}
+elsif ($PAGE eq 'C') {
+  $LOC = 'ibex70.mpex?f=d&p='.$IBEX;
+}
+else {
+  $LOC = 'ibex7l.ibx?p='.$IBEX;
+}
+
+IBEX::Utils::loc($LOC);
+
+sub check_required_fields {
+  foreach my $id (@{IBEX::FinalDiagnosis->get_primary_ids()}) {
+    if ($PAT_UPDATES->{$id} =~ /\S/) {
+      $PAT_UPDATES->{'diagnosis'} = $PAT_UPDATES->{$id};
+      last;
+    }
+  }
+  my @editchecks;
+  foreach my $field (keys %{$DATA_ITEMS}) {
+    if ($DATA_ITEMS->{$field} eq IBEX::CareCoordinator::REQUIRED() && exists $PAT_UPDATES->{$field} && $PAT_UPDATES->{$field} !~ /\S/ && $DISPLAY_TEXT->{$field} =~ /\S/) {
+      push @editchecks, $DISPLAY_TEXT->{$field}.' is required';
+    }
+  }
+  if (@editchecks) {
+    $MP->screen_name('Care Coordinator Request');
+    $MP->editchecks(\@editchecks);
+    print $MP->get_display();
+    exit;
+  }
+  return;
+}
+
+sub create_timer {
+  my $timer = shift;
+  
+  return IBEX::Timers::create_auto_timer({
+    'timer'   => $timer,
+    'patient' => $PAT_HASH,
+    'db'      => $IDB,
+    'site'    => $SITE,
+    'user'    => $DRS_HASH,
+  });
+}
+
+sub get_data_items {
+  my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::CARE_COORDINATOR_REQUEST()});
+  return $di_obj->get_hash();
+}
+
+sub get_display_text {
+  my $display_text = {
+    'exitcode'  => 'Disposition',
+    'exittype'  => 'Disposition Type',
+    'diagnosis' => 'Final Diagnosis',
+    'concode'   => 'Condition',
+  };
+  foreach my $pcp ('admdoc','attdoc','refdoc') {
+    $display_text->{$pcp} = $ORG->get_field($pcp);
+  }
+  foreach my $type (keys %{$ci_vals}) { # keep if change mind
+    $display_text->{'ci_'.$type} = $ci_vals->{$type}->{'description'};
+  }
+  return $display_text;
+}
+
+sub get_dispo_change {
+  return if !$DISPO_WRITE;
+  my @fields;
+  if ($DATA_ITEMS->{IBEX::DataItems::EXITCODE()} ne IBEX::CareCoordinator::ABSENT()) {
+    push @fields, 'exittype', 'exitcode';
+    if (($PAT_UPDATES->{'exittype'} =~ /\S/ || $PAT_UPDATES->{'exitcode'} =~ /\S/)) {
+      if (!$PAT->archived()) {
+        $PAT_UPDATES->{'dispo'} = time() if !$PAT->get_field('dispo');
+        $PAT_UPDATES->{'readytogo'} = 'Y';
+      }
+      if (!$PAT->get_field('exittype') && !$PAT->get_field('exitcode')) {
+        IBEX::Timers::create_auto_timer({
+          'db'      => $IDB,
+          'patient' => $PAT_HASH,
+          'timer'   => IBEX::Timers::DISPO(),
+          'user'    => $DRS_HASH,
+        });
+      }
+    }
+  }
+  if ($DATA_ITEMS->{IBEX::DataItems::CONDITION()} ne IBEX::CareCoordinator::ABSENT()) {
+    push @fields, 'concode';
+  }
+  my @changes;
+  foreach my $field (@fields) {
+    if ($PAT->field_changed($field, $PAT_UPDATES->{$field})) {
+      push @changes, IBEX::EMR::Line::DataSegment->new({
+        'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+        'value' => $DISPLAY_TEXT->{$field}.': '.get_code_name($field, $PAT_UPDATES->{$field}),
+      });
+    }
+  }
+  return @changes;
+}
+
+sub get_diag_change {
+  return if !$DIAG_WRITE || $DATA_ITEMS->{IBEX::DataItems::DIAGNOSIS()} eq IBEX::CareCoordinator::ABSENT();
+  my $diagnoses = IBEX::FinalDiagnosis->process_params($PAT_UPDATES);
+  if (@{$diagnoses}) {
+    my $fd = IBEX::FinalDiagnosis->new('pat'=>$PAT,'org'=>$ORG,'drs'=>$DRS);
+    if (my $fd_chart = $fd->save_diagnoses($diagnoses)) {
+      require 'lib34.ibx';
+      IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG_HASH);
+      foreach my $data (@{$fd_chart}) {
+        $data->abnormal(0);
+      }
+      return @{$fd_chart};
+    }
+  }
+  return;
+}
+
+sub get_pcp_change {
+  return if $PAT->archived() || !$CHANGE_WRITE;
+
+  my @changes;
+  foreach my $pcp ('adm', 'att', 'ref') {
+    my $id_key = $pcp.'id';
+    my $doc_key = $pcp.'doc';
+    next if $DATA_ITEMS->{$doc_key} eq IBEX::CareCoordinator::ABSENT();
+
+    IBEX::AdmissionRequest::provider_fax($ORG_HASH, $IBEX, $PAT_HASH, {
+      'type' => $pcp,
+      'num'  => $PAT_UPDATES->{$pcp.'follow'},
+      'name' => $PAT_UPDATES->{$doc_key},
+      'prev' => $PAT->get_field($doc_key),
+    });
+    if (exists $PAT_UPDATES->{$doc_key} && !$PAT_UPDATES->{$doc_key}) {
+      $PAT_UPDATES->{$id_key} = '';
+    }
+    if ($PAT->field_changed($id_key, $PAT_UPDATES->{$id_key})) {
+      push @changes, IBEX::EMR::Line::DataSegment->new({
+        'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+        'value' => $DISPLAY_TEXT->{$doc_key}.': '.$PAT_UPDATES->{$doc_key},
+      });
+    }
+  }
+  return @changes;
+}
+
+sub get_indicator_change {
+  return if !$CHANGE_WRITE;
+  
+  my @changes;
+  unless ( ref $pat_indicators ) {
+    $pat_indicators = IBEX::PatientIndicators::get_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB});
+  }
+  foreach my $type (keys %{$ci_vals}) {
+    next if $DATA_ITEMS->{'ci_'.$type} eq IBEX::CareCoordinator::ABSENT();
+    my $exists = ref $pat_indicators->{$type} eq ref {};
+    if (($PAT_UPDATES->{'ci_'.$type} =~ /\S/ || $pat_indicators->{$type}->{'code'} =~ /\S/) && $PAT_UPDATES->{'ci_'.$type} ne $pat_indicators->{$type}->{'code'}) {
+      my $label = $ci_vals->{$type}->{'description'};
+      my $template = $ci_obj->get_code_data($type, $PAT_UPDATES->{'ci_'.$type});
+      my $desc;
+      if ($pat_indicators->{$type}->{'code'} =~ /\S/) {
+        $desc = $PAT_UPDATES->{'ci_'.$type} =~ /\S/ ? $template->{'description'} : '(none)';
+      } else {
+        $desc = $template->{'description'};
+      }
+      push @changes, IBEX::EMR::Line::DataSegment->new({
+        'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+        'value' => $label.': '.$desc,
+      });
+    }
+    delete $pat_indicators->{$type} unless $exists;
+  }
+
+  return @changes;
+}
+
+sub get_code_name {
+  my $code_type = shift;
+  my $code = shift;
+
+  if ($code !~ /\S/) {
+    return IBEX::Codes::NONE_TEXT();
+  }
+  my $code_lookup = {
+    'exittype' => {'type'=>'ET', 'cs'=>'exitcs'},
+    'exitcode' => {'type'=>'E',  'cs'=>'exitcs'},
+    'concode'  => {'type'=>'D',  'cs'=>'concs'},
+  };
+
+  my $codes = IBEX::Codes->new($IDB, $PAT_HASH, $ORG_HASH, $DATA_ITEMS, $DRS_HASH);
+  if (my $lookup = $code_lookup->{$code_type}) {
+    my $found = $codes->get_idx_codes($code, $lookup->{'type'}, $ORG->get_field($lookup->{'cs'}));
+    foreach my $match (@{$found}) {
+      if ($match->{'selected'}) {
+        return $match->{'name'};
+      }
+    }
+    return $code;
+  }
+  return;
+}
+
+sub get_emr_line {
+  my $num = shift;
+  my $hname = shift;
+
+  if (!exists $CHART->{$num}) {
+    $CHART->{$num} = {};
+    foreach my $line (@{$EMR->get_active_emr_lines($num)}) {
+      my $emr_line = IBEX::EMR::Line->new($line);
+      next if $emr_line->user() ne $USER;
+      $CHART->{$num}->{$emr_line->part()} = $emr_line;
+    }
+  }
+  return $CHART->{$num}->{$hname};
+}
+
+sub get_chart_entries {
+  return if !@CHART_UPDATES;
+
+  my @entries;
+  foreach my $entry (@CHART_UPDATES) {
+    my $data = $entry->{'data'};
+    next if !@{$data};
+
+    foreach my $entry (@{$data}) {
+      push @entries, IBEX::EMR::Line::DataSegment->new($entry);
+    }
+  }
+  return @entries;
+}
+
+sub remove_previous_clinical_ids {
+  my $sql = 'DELETE FROM clinical_id WHERE site=? AND ibex=? AND drs_num=? AND tname=? AND nct_num=?';
+  return $IDB->execute($sql, $SITE, $IBEX, $USER, IBEX::CareCoordinator::CC_TNAME(), IBEX::CareCoordinator::CC_NCT_NUM());
+}
+
+sub process_data_segment {
+  my $entry = shift;
+
+  my $sql = 'INSERT INTO clinical_id (site, ibex, drs_num, sysdate, usrdate, id, label, value, tname, hname, nct_num) VALUES (?,?,?,?,?,?,?,?,?,?,?)';
+  if (my $clin_id = $entry->clinical_id()) {
+    $IDB->execute($sql, $SITE, $IBEX, $USER, $SYSDATE, $SYSDATE, $clin_id, substr($entry->chart_writer(),1), $entry->value(), IBEX::CareCoordinator::CC_TNAME(), uc($SUBMIT), IBEX::CareCoordinator::CC_NCT_NUM());
+  }
+  if (my $cbd = $entry->cbd()) {
+    process_cbd($cbd);
+  }
+  if (my $risk = $entry->risk()) {
+    $RISKS->{'green'}->{$risk} = 1;
+  }
+  return;
+}
+
+sub make_chart_line {
+  my $nct_num = shift;
+  my $part = shift;
+  my $data = shift;
+
+  return IBEX::EMR::Line->new({
+    'sys_time' => $SYSDATE,
+    'user'     => $USER,
+    'nct'      => $nct_num,
+    'section'  => IBEX::CareCoordinator::NCT_SECTIONS()->{$nct_num},
+    'part'     => $part,
+    'data'     => $data,
+    'no_link'  => 1,
+  });
+}
+
+sub process_cbd {
+  my $cbd = shift;
+
+  my $type = substr $cbd, 1, 2;
+  my $code = substr $cbd, 2;
+  my $trxdate = substr $SYSDATE, 0, 12;
+
+  if ($type eq 'X') {
+    if ($INLINE_CHARGING) {
+      my $charges = get_charges($code);
+      foreach my $charge (@{$charges}) {
+        fire_charge($charge, $trxdate);
+      }
+    }
+  }
+  else {
+    fire_charge({
+      'type'    => $type,
+      'code'    => $code,
+      'trxdate' => $trxdate,
+    });
+  }
+  return;
+}
+
+sub fire_charge {
+  my $data = shift;
+  $data->{'trxdate'} = shift if @_;
+
+  my $type = delete $data->{'type'};
+  my $code = delete $data->{'code'};
+  my $service = IBEX::CareCoordinator::CHARGE_SERVICE()->{$type};
+  return if !$service; 
+  my $trx = {
+    %{$data},
+    'type'     => 'Q',
+    'service'  => $service,
+    'alienkey' => $code,
+    'qty'      => 1,
+  };
+  if ($type eq 'S') {
+    if (my $svc = get_service($code)) {
+      @{$trx}{keys %{$svc}} = values %{$svc};
+    }
+  }
+  elsif ($type eq 'C') {
+    if (my $cpt = get_cpt($code)) {
+      @{$trx}{keys %{$cpt}} = values %{$cpt};
+    }
+  }
+  return if $data->{'name'} !~ /\S/;
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT_HASH, $trx);
+}
+
+sub get_charges {
+  my $code = shift;
+
+  my @charges;
+  my $sql = <<SQL;
+    SELECT grp.type,grp.code,icd.code_system,icd.name
+    FROM grp
+    INNER JOIN cde ON cde.num=grp.num
+    LEFT JOIN icd ON grp.code=icd.code
+    AND grp.svctype=icd.code_system
+    WHERE cde.altcode=? AND grp.type<>? AND cde.status=?
+    AND cde.site=? AND grp.site=? AND cde.type=?
+SQL
+  while (my $res = $IDB->select_rows($sql, $code, 'X', ACTIVE(), $SVCCS, $SVCCS, 'G')) {
+    my $type = $res->{'type'};
+    if ($type eq 'I') {
+      my $code_system = delete $res->{'code_system'};
+      my $icd9_diag = $code_system eq IBEX::CodeSystem::ICD9_DIAG();
+      if (($ICD9_SITE != $icd9_diag) && !($ICD9_SITE && !$code_system)) {
+        next;
+      }
+    }
+    push @charges, $res;
+  }
+  return \@charges;
+}
+
+sub get_service {
+  my $code = shift;
+
+  return if !$INLINE_CHARGING;
+  my $sql = 'SELECT name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE code=? AND SITE=?';
+  my $service = $IDB->select_row($sql, $code, $SVCCS);
+  if (!$LYNX) {
+    $service->{'riskgreen'} = $EM_LEVEL_CALC;
+    if ($EM_LEVEL_CALC ne IBEX::OrgOptions::POINT_ADDITION()) {
+      $service->{'riskred'} = $IDB->select_row('SELECT id FROM svc_level WHERE site=? AND code=? AND misc2=?', $SVCCS, $code, $EM_LEVEL_CALC)->{'id'};
+    }
+  }
+  return $service;
+}
+
+sub get_cpt {
+  my $code = shift;
+
+  return if !$INLINE_CHARGING;
+  return if !$FIRE_CPT_CODES;
+  my $sql = 'SELECT name,apc,lvlpts,rvu,code AS cpt FROM cpt WHERE code=?';
+  return $IDB->select_row($sql, $code);
+}
+
+sub save_risks {
+  my $date = substr($SYSDATE,0,12);
+
+  my $where = 'ibex=? AND site=? AND usr=? AND status=? AND type=? AND service=?',
+  my @params = ($IBEX, $SITE, $USER, ACTIVE(), 'I');
+  my $last_sign = $IDB->select_row('SELECT sysdate FROM trx WHERE '.$where.' ORDER BY sysdate desc', @params, 302)->{'sysdate'} || 0;
+  my $risks = $IDB->select_row('SELECT ibex,losecs,riskred,riskgreen FROM trx WHERE '.$where.' AND sysdate>?', @params, IBEX::CareCoordinator::CC_NCT_NUM(), $last_sign);
+
+
+  if ($risks->{'ibex'}) {
+    foreach my $color ('red','green') {
+      foreach my $risk (split ',', $risks->{'risk'.$color}) {
+        $RISKS->{$color}->{$risk} = 1;
+      }
+    }
+  }
+
+  my $riskred = join ',', keys %{$RISKS->{'red'}};
+  my $riskgreen = join ',', keys %{$RISKS->{'green'}};
+
+  if ($risks->{'ibex'}) {
+    $IDB->execute('UPDATE trx SET riskred=?, riskgreen=?, usrchg=?, datechg=? WHERE ibex=? AND site=? AND losecs=?', $riskred, $riskgreen, $USER, $date, $IBEX, $SITE, $risks->{'losecs'});
+  }
+  else {
+    IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT_HASH, {
+      'service'   => IBEX::CareCoordinator::CC_NCT_NUM(),
+      'type'      => 'I',
+      'name'      => IBEX::CareCoordinator::CC_TNAME(),
+      'alienkey'  => IBEX::CareCoordinator::CHART_TYPE(),
+      'riskred'   => $riskred,
+      'riskgreen' => $riskgreen,
+    });
+  }
+  return;
+}

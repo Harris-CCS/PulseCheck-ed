@@ -1,0 +1,11 @@
+IF NOT EXISTS(SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'fingerprints')
+BEGIN
+	CREATE TABLE fingerprints (
+		id				BIGINT IDENTITY(1, 1)	NOT NULL,
+		site			INT						NOT NULL,
+		usr				INT						NOT NULL,
+		finger_index	INT						NULL,
+		data			VARCHAR(MAX)			NULL,
+		PRIMARY KEY CLUSTERED (id ASC)
+	);
+END

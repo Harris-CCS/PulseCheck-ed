@@ -1,0 +1,1 @@
+ALTER TABLE grt ALTER COLUMN ethnicity VARCHAR(24)

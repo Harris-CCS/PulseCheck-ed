@@ -1,0 +1,226 @@
+use strict;
+use feature 'state';
+
+use IBEX::die_handler;
+
+use IBEX::AlgMed;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::RenderObject::Element;
+use IBEX::Utils;
+use IBEX::WS::ERx;
+use IBEX::DrugDB;
+
+use JSON;
+
+use constant PAYER_ALTERNATIVE => 's';
+
+my ($ibex, $ndc);
+for ( IBEX::Utils::get_params() ) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+  if ($name eq 'p')   { $ibex = $value; }
+  elsif ($name eq 'ndc') { $ndc = $value; }
+}
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex0f');
+$MP->set_all_params(
+  'no_pulsecheck_header' => 1,
+  'no_fixed_header' => 1,
+  'javascript' => [{'javascript/erx/eligibility.js'=>'load'}],
+);
+
+my $drugdb = IBEX::DrugDB->new();
+
+print $MP->get_display();
+
+my $patient = $MP->pat($ibex);
+my $insurance = $patient->get_field('insurance');
+
+my @formularies;
+while (my $res = $IDB->select_rows('SELECT DISTINCT formulary_rcopia_id, srcNetwork, publisherID, type, externalID FROM rcopia_formularies WHERE ibex = ? AND insurance_check_id = ?', $ibex, $insurance)) {
+  push @formularies, $res;
+}
+
+my %erx_data = (
+  'ndcs' => [$ndc],
+  'alt' => IBEX::WS::ERx::YES(),
+  'alt_form' => IBEX::WS::ERx::YES(),
+  'formularies' => \@formularies,
+);
+
+my $erx = IBEX::WS::ERx->new($IDB, \%erx_data);
+
+my $response = $erx->send_command('check_drug_formulary');
+
+my $table = IBEX::RenderObject::Element->new('table', {'class' => 'grid'});
+
+my (@payer_alts, @therapeutic_alts);
+
+if ($response->{'Status'} eq 'ok') {
+  my $list = $response->{'ReactionList'}->{'Reaction'}->[0];## we only looked up 1 drug, so there will only be one response
+
+  $table->add_children(
+    ['tr', {
+      'children' => [
+        ['th', {
+          'colSpan' => 2,
+          'text' => $list->{'IndexDrug'}->{'FullDescription'},
+          'children' => [
+            ['span', {
+              'class' => 'right',
+              'name' => 'cov' . $list->{'IndexDrug'}->{'NDCID'},
+              'children' => [
+                ['img', {
+                  'class' => 'icon icon-small',
+                  'src'=> '/rmi/images/rx.png',
+                }],
+              ],
+            }],
+          ],
+        }],
+      ],
+    }],
+  );
+  
+  my $drug_data = {
+    'NDCID' => $list->{'IndexDrug'}->{'NDCID'},
+    'WarningList' => $list->{'WarningList'}
+  };
+  
+  if (my $alt_list = $list->{'AlternativeList'}) {
+    my %alternatives;
+    foreach my $alt (@{$alt_list->{'Alternative'}})  {
+      $alternatives{$alt->{'NDCID'}} = $alt;
+    }
+    
+    my %checklist;
+    for my $sel ( @{ $drugdb->get_drug_info_for_alternatives( \%alternatives ) } ) {
+      $alternatives{$sel->{'ndc'}}->{'pc_description'} = $sel->{'long_name'};
+      $alternatives{$sel->{'ndc'}}->{'pc_drug'} = $sel->{'drug'};
+      $checklist{$sel->{'drug'}} = 1
+    }
+
+    my $display = IBEX::AlgMed->new({
+      'db'            => $IDB,
+      'ibex'          => $ibex,
+      'org'           => $MP->org(),
+      'drs'           => $MP->drs(),
+      'pat'           => $patient->get_all_fields(),
+      'site'          => $MP->site(),
+      'rx_hold_check' => 1,
+      'target'        => 'P',
+      'medrec'        => $patient->get_field('medrec'),
+      'checklist'     => \%checklist,
+    });
+
+    foreach my $drug (sort { $alternatives{$a}->{'Number'} <=> $alternatives{$b}->{'Number'} } keys %alternatives) {
+      my $drug_info = $alternatives{$drug};
+      my $cell_class = 'nowrap';
+      state $row_count = 0;
+
+      if (exists $display->{'algreact'}->{$drug_info->{'pc_drug'}}) {
+        $cell_class .= ' allergy_interaction';
+      }
+      elsif (exists $display->{'rtrigger'}->{$drug_info->{'pc_drug'}}) {
+        $cell_class .= ' drug_interaction';
+      }
+
+      my $description = $drug_info->{'pc_description'} || $drug_info->{'FullDescription'};
+      my $description_display = {'text' => ucfirst($description), 'class' => 'left'};
+      my $description_display_type = 'label';
+
+      if ($description eq $drug_info->{'pc_description'}) {
+        $description_display->{'class'} .= ' link';
+        $description_display->{'ndc'} = $drug;
+        $description_display_type = 'a';
+      }
+
+      my $row = ['tr', {
+        'class' => 'data_row' . ($row_count++ % 2),
+        'children' => [
+          ['td', {
+            'children' => [
+              [$description_display_type, $description_display],
+            ],
+            'class' => $cell_class . ' grid',
+          }],
+          ['td', {
+            'class' => 'centered grid',
+            'children' => [
+              ['span', {
+                'name' => 'cov' . $drug_info->{'NDCID'},
+                'children' => [
+                  ['img', {
+                    'class' => 'icon icon-small',
+                    'src' => '/rmi/images/rx.png',
+                  }],
+                ],
+              }],
+            ],
+          }],
+        ],
+      }];
+
+      if ($drug_info->{'AlternativeSource'} eq PAYER_ALTERNATIVE) {
+        push @payer_alts, $row;
+      }
+      else {
+        push @therapeutic_alts, $row;
+      }
+    }
+
+    ## add the drug we're searching for so its icon can get set
+    push @{$alt_list->{'Alternative'}}, $drug_data;
+  }
+  else {
+    $table->append_child('tr', {
+      'children' => [
+        ['td', {
+          'colSpan' => 2,
+          'class' => 'nowrap',
+          'text' => 'With the selected insurance there are no on formulary alternatives available at this time',
+        }],
+      ],
+    });
+    $list->{'AlternativeList'} = {'Alternative' => [$drug_data]};
+  }
+  print q[<script type="text/javascript">queueOnload('displayCoverage(] . IBEX::Escape::js_escape(JSON::encode_json($list)) . q[, "Alternative")')</script>];
+}
+else {
+  $table->append_child('tr', {
+    'children' => [
+      ['td', {
+        'class' => 'nowrap',
+        'text' => $response->{'Status'} eq 'error' ? $response->{'Error'}->{'Text'} : 'No response from server',
+      }],
+    ],
+  });
+}
+
+if (@payer_alts) {
+  $table->add_children(
+    ['tr', {
+      'children' => [
+        ['th', {'text' => 'Alternatives', 'colSpan' => 2}],
+      ],
+    }],
+    @payer_alts,
+  );
+}
+
+if (@therapeutic_alts) {
+  $table->add_children(
+    ['tr', {
+      'children' => [
+        ['th', {'text' => 'Therapeutic Alternatives', 'colSpan' => 2}],
+      ],
+    }],
+    @therapeutic_alts,
+  );
+}
+
+my $div = IBEX::RenderObject::Element->new('div', {'id' => 'alt_holder', 'class' => 'centered', 'style' => 'vertical-align:middle'});
+$div->append_child($table);
+
+print $div->get_html(), $MP->get_bottom();

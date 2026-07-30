@@ -1,0 +1,140 @@
+#################################################################
+#                                                               #
+#                select_rows_premature_exit.t                   #
+#                                                               #
+#   This program uses the Test::More module to determine if     #
+#   any of the core .mpex, .ibx, or .pm scripts are exiting     #
+#   out of a select_rows() loop before fetching all of the      #
+#   data from the query.                                        #
+#                       																				#
+#   Note that any file names that start with "site" are skipped.#
+#                                                               #
+#   There are certain files that are no longer part of          #
+#   Pulsecheck, but are still stored in the $ROOT\root folder.  #
+#   These files do not need to be checked, and are stored in    #
+#   the @ignore_files list.                                     #
+#                                                               #
+#   Program Flow:                                               #
+#      Open database                                            #
+#      Retrieve root dir from org table                         #
+#      Retrieve all *.pm, *.mpex, and *.ibx files in $ROOT\root #
+#      and $ROOT\root\IBEX                                      #
+#      Start looping through list of files                      #
+#         If filename does not start with "site" and is not in  #
+#            the list of file names to ignore...                #
+#            1. Retrieve all lines in the file                  #
+#            2. Find select_rows() calls and create a stack     #
+#               to keep track of what's inside of it.           #
+#            3. Once stacks of statements are built for each    #
+#               select_rows() call in the file, examine each    #
+#               one of them and look for last or return         #
+#               statements that are on the same "level" as the  #
+#               loop.                                           #
+#                                                               #
+#      When the loop is finished, check to ensure that the list #
+#         of offending stacks does not contain any entries. If  #
+#         it does, print out dialogs that show the filename.    #
+#                                                               #
+#   R. Rarey  04/29/2008                                        #
+#                                                               #
+#################################################################
+
+use Test::More tests => 5;
+use lib '..';
+use strict;
+
+my $ignore_files = join('|', qw(ibex01 ctr01 ctr02 apache_deny_attack site));
+
+#################################################################
+# Test code starts below.  Nothing else needs to be changed.    #
+#################################################################
+
+# Get the 'ROOT' information from the database
+use_ok('Win32::ODBC');
+my $DB = new Win32::ODBC('ibex');
+ok($DB,"got database");
+$DB->Sql("SELECT root from org WHERE site=1");
+$DB->FetchRow();
+our $ROOT = $DB->Data('root');
+ok($ROOT,'$ROOT has value');
+ok(-e $ROOT, '$ROOT exists');
+
+my $ignore_files_regex = qr/(?:$ignore_files)/;
+
+my (@list, @files);
+
+if (@ARGV) {
+	@files = grep { /\.(?:ibx|pm|mpex)$/ }@ARGV;
+} else {
+	foreach my $subdir ("root", "root\\IBEX") {
+		opendir(DIR, "$ROOT\\$subdir") || die "Could not open dir $!";
+		my $regex = $subdir =~ /IBEX/ ? '\.pm' : '\.(?:ibx|pm|mpex)';
+		push(@files, map { $_ = "$ROOT\\$subdir\\" . $_ } grep { /$regex$/ } readdir(DIR));
+		closedir(DIR);
+	}
+}
+
+# Examine each file in the directory
+my @bad;
+foreach my $file (@files) {
+
+  # Ignore files that are in the ignore list
+  if ($file !~ $ignore_files_regex) {
+    chomp;
+
+    open(F, $file);
+    my @lines = <F>;
+    close(F);    
+    my @newlines;
+    foreach (@lines) {
+      next if (/^\s*#/);        
+    	my @sublines = split(/;/, $_);
+    	foreach my $s (@sublines) {
+      	next if ($s =~ /^\s*#/);    	
+      	push(@newlines, $s);
+    	}
+    }
+    @lines = grep { /\S/ }@newlines;
+    next unless grep { /select_rows/ } @lines;
+
+		my ($stack, $initial_level, $in_rows, @sql, @temp_sql);
+    foreach (@lines) {
+	  	if (/select_rows/ && !/sub\s+select_rows/) {
+	  		if (/\{\s*$/) {
+	  			$stack += ($_ =~ tr/{//);
+	  			$stack -= ($_ =~ tr/}//);
+					$initial_level = $stack;	  			
+	  		} else {
+	  			$initial_level = 0;
+	  		}
+				$in_rows = 1;
+			} elsif ($in_rows) {
+  			$stack += ($_ =~ tr/{//);
+	  		$stack -= ($_ =~ tr/}//);
+	  		if ($stack < $initial_level) {
+	  			push(@sql, join(";",@temp_sql));
+	  			@temp_sql = ();
+	  			$in_rows = 0;
+	  		} else {
+					push(@temp_sql, $_);
+	  		}
+	  	}
+    }
+    
+    foreach(@sql) {
+	  	if (!/['"](?:last|return)['"]/) {
+	  		if (/last\W|return/) {
+	  			unless (/while|for|foreach|finish.*(?:last\W|return)/) {
+	  				push(@bad, $file);
+	  				last;
+	  			}
+	  		}
+	  	}
+    }
+  }
+}
+
+if (!(ok((@bad==0),"No select_rows() loops appear to be exiting prematurely"))) {
+  diag("  Files with select_rows() loops that appear to be exiting prematurely:");
+	diag("    $_") foreach (@bad);
+}

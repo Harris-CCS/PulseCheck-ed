@@ -1,0 +1,388 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::ClinicalId;
+use IBEX::CodeSystem;
+use IBEX::MasterPage;
+use IBEX::MasterPage::Constants;
+use IBEX::Utils;
+use IBEX::Permission;
+
+use JSON;
+
+use constant {
+  FILE_BASE   => 'clinid',
+  FILE_EXT    => '.xls',
+  FILE_HEADER => "Clinical ID\tDescription\tSNOMED Codes",
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex7j');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if !$DRS->permissions()->is_at_least_read(IBEX::Permission::CODES());
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+my $AJAX;
+my $SEARCH;
+my $DATA = {};
+my $FILE = $ROOT.'temp'.$IBEX::DIR.FILE_BASE().'_'.$USER.FILE_EXT();
+my ($params, $upload_filename) = IBEX::Utils::multi_part_params($FILE);
+$params = IBEX::Utils::get_params() if !$params;
+
+foreach my $param (IBEX::Utils::parse_params($params)) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'search') {
+    $SEARCH = $value;
+  }
+  elsif ($name eq 'ajax') {
+    $AJAX = $value;
+  }
+  elsif ($name eq 'data') {
+    $DATA = from_json $value;
+  }
+  else {
+    $DATA->{$name} = $value;
+  }
+}
+
+if ($AJAX) {
+  my $type = IBEX::MasterPage::HTTP_CONTENT_JSON();
+  my $content;
+
+  if ($AJAX eq 'search') {
+    my $clinical_id = IBEX::ClinicalId->new();
+    my $results = $clinical_id->search($SEARCH,$SITE);
+    foreach my $result (@{$results}) {
+      $result->{'value'} = $result->{'clinical_id'};
+      $result->{'key'} = $result->{'id'};
+      $result->{'meta'} = $result->{'description'};
+      if (!$DATA->{'ignore_codes'} && $result->{'codes'}) {
+        $result->{'className'} = 'search-result-checked';
+      }
+    }
+    $content = to_json($results);
+  }
+  elsif ($AJAX eq 'data') {
+    my $clinical_id = IBEX::ClinicalId->new($DATA->{'id'});
+    $content = to_json($clinical_id->get());
+  }
+  elsif ($AJAX eq 'Save') {
+    $DATA->{'site'} = $SITE;
+    foreach my $code (@{$DATA->{'codes'}}) {
+      $code->{'code_system'} = IBEX::CodeSystem::SNOMED() if !$code->{'code_system'};
+    }
+    my $clinical_id = IBEX::ClinicalId->new($DATA);
+    my $result = $clinical_id->save();
+    my $data = $clinical_id->get();
+    $content = to_json({
+      'ajax'   => $AJAX,
+      'result' => $result,
+      'data'   => $data,
+    });
+  }
+  elsif ($AJAX eq 'Delete') {
+    my $clinical_id = IBEX::ClinicalId->new($DATA);
+    my $result = $clinical_id->remove();
+    $content = to_json({
+      'ajax'   => $AJAX,
+      'result' => $result,
+      'data'   => $DATA,
+    });
+  }
+  elsif ($AJAX eq 'extract') {
+    $type = IBEX::MasterPage::HTTP_CONTENT_DOWNLOAD().FILE_BASE().FILE_EXT();
+    my $clinical_id = IBEX::ClinicalId->new();
+    my $all = $clinical_id->extract_all($SITE);
+    $content = FILE_HEADER()."\n";
+    foreach my $id (@{$all}) {
+      $content .= join("\t", $id->{'clinical_id'}, $id->{'description'}, map {$_->{'code'}} @{$id->{'codes'}})."\n";
+    }
+  }
+  elsif ($AJAX eq 'Upload') {
+    if ($upload_filename && -e $FILE) {
+      open UPLOAD, $FILE;
+      chomp(my @upload = <UPLOAD>);
+      close UPLOAD;
+      my $header = shift @upload;
+      $header =~ s/\t+$//;
+      if (!$header || lc $header ne lc FILE_HEADER()) {
+        $MP->editchecks('File is not in the proper format.','Upload file needs to be a tab delimited file with header:',FILE_HEADER());
+        print $MP->get_display();
+        exit 1;
+      }
+
+      my $search = IBEX::ClinicalId->new();
+      $search->remove_all($SITE) if $DATA->{'clear'};
+
+      foreach my $row (@upload) {
+        my @data = split "\t", $row;
+        foreach my $data (@data) {
+          if ($data =~ /^"(.*)"$/) {
+            $data = $1;
+          }
+          $data =~ s/""/"/g;
+        }
+        next if $data[0] !~ /\S/;
+
+        my $data = {
+          'clinical_id' => shift @data,
+          'description' => shift @data,
+          'site'        => $SITE,
+        };
+        $data->{'codes'} = $search->lookup_codes($data);
+        foreach my $code (@data) {
+          if ($code =~ /\S/ && !grep {$code eq $_->{'code'}} @{$data->{'codes'}}) {
+            push @{$data->{'codes'}}, {
+              'code'        => $code,
+              'code_system' => IBEX::CodeSystem::SNOMED(),
+            };
+          }
+        }
+
+        my $clinical_id = IBEX::ClinicalId->new($data);
+        $clinical_id->save();
+      }
+    }
+    IBEX::Utils::loc('ibex7j.ibx');
+  }
+
+  print join "\n", $type, IBEX::MasterPage::HTTP_NO_CACHE(), '', $content;
+  exit();
+}
+
+$MP->body_content(get_html());
+$MP->execute_js(get_js());
+$MP->onload('addEvents()');
+print $MP->get_display();
+
+# Generate the HTML
+sub get_html {
+  require 'lib26.ibx';
+  require IBEX::HTML::TEMPLATE;
+  my $searcher = IBEX::HTML::TEMPLATE::create('lib26_load_search.tmpl');
+  $searcher->param(
+    IBEX::AJAX::load_auto_search_template(
+      'search_box'               => 'clinical_id',
+      'search_box_width'         => '400px',
+      'search_indicator_span'    => 'search_indicator',
+      'search_indicator_content' => 'rmi/images/hourglass_ani.gif',
+      'query_url'                => 'ibex7j.ibx?ajax=search&search=',
+      'maxlength'                => 255,
+      'show_meta'                => 'search-result-tabbed',
+      'function'                 => 'populateData',
+    )
+  );
+  my $search = $searcher->output();
+  my $html = <<HTML;
+  <div id="search_table" style="padding-bottom:20px;">
+  <table class="grid">
+    <tbody>
+      <tr class="grid_header"><th colspan="2">Clinical Identifier</th></tr>
+      <tr class="template_row">
+        <td class="rowlabel">Clinical ID</td>
+        <td class="template" nowrap>
+          <input type="hidden" id="clinical_key">
+          $search
+        </td>
+      </tr>
+      <tr class="template_row">
+        <td class="rowlabel">Description</td>
+        <td class="template"><input id="description" maxlength="750" size="50"></td>
+      </tr>
+      <tr class="template_row">
+        <td class="rowlabel">SNOMED Codes</td>
+        <td class="template"><div id="codes"></div></td>
+      </tr> <tr class="template_row">
+        <td class="rowlabel">Record Changed</td>
+        <td class="template"><span id="changed"></span></td>
+      </tr>
+    </tbody>
+    <tfoot>
+      <tr class="template_footer">
+        <td class="template_footer" colspan="2"><input type="button" value="Save" disabled><input type="button" value="Delete" disabled></td>
+      </tr>
+    </tfoot>
+  </table>
+  </div>
+  <div id="upload_table" style="text-align:center;">
+  <form action="ibex7j.ibx" name="upload" method="post" enctype="multipart/form-data">
+  <table class="grid">
+    <tbody>
+      <tr class="grid_header"><th>Mass Update</th></tr>
+      <tr class="template_row">
+        <td class="template"><input type="file" id="filename" name="filename"></td>
+      </tr>
+      <tr class="template_row">
+        <td class="template"><input type="checkbox" id="clear_existing" name="clear" value="clear" disabled> Delete current Clinical Identifiers</td>
+      </tr>
+    </tbody>
+    <tfoot>
+      <tr class="template_footer">
+        <td class="template_footer"><input type="submit" name="ajax" value="Upload" disabled><input type="button" value="Extract"></td>
+      </tr>
+    </tfoot>
+  </table>
+  </form>
+  </div>
+HTML
+  return $html;
+}
+
+# Generate the JS
+sub get_js {
+  my $js = <<JS;
+function addEvents() {
+  jQuery('input[type="button"][value!="Extract"]').click(saveData);
+  jQuery('input#filename').change(function() {
+    var noFile = !jQuery(this).val();
+    jQuery('input#clear_existing').prop('disabled', noFile);
+    jQuery('input[value="Upload"]').prop('disabled', noFile);
+    jQuery('input[value="Extract"]').prop('disabled', !noFile);
+  });
+  jQuery('input[value="Upload"]').click(function() {
+    return (!jQuery('input#clear_existing').prop('checked') || confirm('Are you sure you want to delete all current Clinical Identifiers?'));
+  });
+  jQuery('input[value="Extract"]').click(function() {
+    document.location.href = 'ibex7j.ibx?ajax=extract';
+  });
+  jQuery('input#description').keyup(function() {
+    jQuery('input[type="button"][value="Save"]').prop('disabled', false);
+  });
+};
+
+var selected = {
+  id: '',
+  clinical_id: ''
+};
+
+function populateData(clinicalId, description, clinicalKey, input) {
+  if (selected.clinical_id == clinicalId) {
+    return;
+  }
+  selected.clinical_id = clinicalId;
+  selected.id = clinicalKey;
+  jQuery('#description').val(description);
+  jQuery('div.code-input-row').remove();
+  var \$changed = jQuery('#changed').html('');
+  var \$buttons = jQuery('input[type="button"][value!="Extract"]').prop('disabled', true);
+  if (clinicalKey) {
+    jQuery.ajax({
+      url: 'ibex7j.ibx?ajax=data',
+      data: {id:clinicalKey},
+      dataType: 'json',
+      success: function(data) {
+        if (data.id == clinicalKey) {
+          \$buttons.filter('[value="Delete"]').prop('disabled', false);
+          \$changed.html(data.date_string + ' by ' + data.user_name);
+          if (data.codes) {
+            jQuery.each(data.codes, function(i, code) {
+              addCode(code);
+            });
+          }
+          addCode();
+        }
+      }
+    });
+  }
+  else {
+    \$buttons.filter('[value="Save"]').prop('disabled', false);
+    addCode();
+  }
+  return;
+}
+
+function getData() {
+  var data = {
+    id: selected.id,
+    clinical_id: selected.clinical_id,
+    description: jQuery('#description').val(),
+    codes: []
+  };
+  jQuery('input.code-input').each(function(i) {
+    var code = jQuery(this).data('code');
+    if (code && code.code.match(/\\S/)) {
+      data.codes.push(code);
+    }
+  });
+  return data;
+}
+
+function addCode(code) {
+  var \$saveButton = jQuery('input[type="button"][value="Save"]');
+  var \$input = jQuery('<input name="code" class="code-input" maxlength="20" size="20">')
+  .data('code', code)
+  .val((code && code.code.match(/\\S/)) ? code.code : '')
+  .on('keyup change', function(e) {
+    var \$this = jQuery(this);
+    \$this.data('code', {code:\$this.val()});
+    if (jQuery('input.code-input').last().val()) {
+      addCode();
+    }
+    \$saveButton.prop('disabled', false);
+  });
+  var \$inactivate = jQuery('<img src="rmi/images/inactivate.gif" title="Remove">')
+  .click(function(e) {
+    jQuery(this).parent().animate({height:'1px'},function(e) {
+      jQuery(this).remove();
+      \$saveButton.prop('disabled', false);
+      var \$inputs = jQuery('input.code-input');
+      if (!\$inputs.length || \$inputs.last().val().match(/\\S/)) {
+        addCode();
+      }
+    });
+  });
+
+  jQuery('<div class="code-input-row"></div>')
+  .hide()
+  .append(\$input)
+  .append(\$inactivate)
+  .appendTo('#codes')
+  .slideDown();
+}
+
+function saveData() {
+  var \$button = jQuery(this);
+  if (\$button.val() == 'Delete') {
+    if (!confirm('Are you sure you want to delete '+selected.clinical_id+'?')) {
+      return;
+    }
+  }
+  jQuery.ajax({
+    url: 'ibex7j.ibx',
+    type: 'POST',
+    data: {
+      ajax: \$button.val(),
+      data: JSON.stringify(getData())
+    },
+    dataType: 'json',
+    success: function(response) {
+      if (response.result) {
+        _cache = {};
+        var changed = '';
+        if (response.ajax == 'Save') {
+          selected.id = response.data.id;
+          changed = response.data.date_string+' by '+response.data.user_name;
+        }
+        else if (response.ajax == 'Delete') {
+          jQuery('#clinical_id').val('');
+          populateData('','','');
+        }
+        jQuery('input[type="button"][value="'+response.ajax+'"]').prop('disabled', true);
+        jQuery('input[type="button"][value!="'+response.ajax+'"]').prop('disabled', false);
+        jQuery('#changed').html(changed);
+      }
+      else {
+        alert('Could not '+response.ajax+': '+response.data.clinical_id);
+      }
+    }
+  });
+}
+JS
+  return $js;
+}

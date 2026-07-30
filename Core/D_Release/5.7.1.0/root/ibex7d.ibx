@@ -1,0 +1,266 @@
+##################################
+##                              ##
+##         ibex7d.ibx           ##
+##                              ##
+##   Calls the DDS web service  ##
+##                              ##
+##################################
+
+use strict;
+use IBEX::AUTH;
+use IBEX::DB;
+use IBEX::DrugDB;
+use IBEX::MasterPage;
+use IBEX::OrgOptions;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::WS::DDS;
+use IBEX::WS::DDS::Interfaces::DosingDecisionSupportService::BasicHttpBinding_IDosingDecisionSupportService;
+
+use JSON;
+use XML::Simple;
+
+use constant {
+
+  # Number fields in repsonse XML that should be reformatted
+  REFORMAT_NUMBER_FIELDS => [
+    'MaxNTESingleDoseStrength',
+    'MaxNTESingleDoseQuantity',
+    'MaxSingleDoseAmount',
+    'MDSAbsoluteVariance',
+    'MSDPercentageVariance',
+    'SourceMaxDoseQuantity',
+    'SourceMaxDoseStrength',
+  ],
+
+  # Error IDs that may be returned
+  INVALID_WS_METHOD    => 1,
+  XML_PARSING_ERROR    => 2,
+  WS_EXCEPTION_ERROR   => 3,
+  UNKNOWN_FORMAT_ERROR => 4,
+};
+
+# Unusual authentication here...  Setting XML return flag to get XML back,
+# and setting GLPAGE to index to avoid redirect to the anonymous tracking
+# board in the case of user cookie auth errors that would fail over to using
+# the site cookie.  Not calling IBEX::AUTH::ibexinit because that clears the
+# XML return flag and prevents us from capturing any wlr() errors encountered
+# in the authenticate routine.
+$IBEX::SDK::ret_xml = 1;
+$IBEX::AUTH::GLPAGE = 'index';
+my $IDB = IBEX::DB->create();
+my ($USER, $USER_SITE) = IBEX::AUTH::authenticate($IDB);
+
+my %inp;
+foreach (IBEX::Utils::get_params()) {
+  $inp{$_->{'name'}} = $_->{'val'};
+}
+
+# Available web service methods and their input hashes
+my %methods = (
+  'GetDoseMonograph' => {
+    'i_termtypeid' => {'Value' => $inp{'TermTypeID'}},
+    'i_termid'     => $inp{'TermID'},
+  },
+
+  'DoSingleDoseMaxCheck' => {
+    'i_singledosecheckrequest' => {
+      'AgeInDays'           => $inp{'AgeInDays'},
+      'BSA'                 => $inp{'BSA'},
+      'CustomizationSiteID' => $inp{'CustomizationSiteID'},
+      'DoseAmount'          => $inp{'DoseAmount'},
+      'DoseUnit'            => $inp{'DoseUnit'},
+      'RouteID'             => $inp{'RouteID'},
+      'TermID'              => $inp{'TermID'},
+      'TermTypeID'          => {'Value' => $inp{'TermTypeID'}},
+      'UseCustomization'    => ($inp{'UseCustomization'} || 0),
+      'WeightInKG'          => $inp{'WeightInKG'},
+    },
+  },
+
+  'GetDoseStatusInformation' => {
+    'i_termtypeid' => {'Value' => $inp{'TermTypeID'}},
+    'i_termid'     => $inp{'TermID'},
+    'i_ageindays'  => $inp{'AgeInDays'},
+    'i_routeid'    => $inp{'RouteID'},
+  },
+);
+
+# get org.opts for debugging feature
+my $org = $IDB->select_row('SELECT ddsaddr, root, opts FROM org WHERE site = ?', $USER_SITE);
+my $org_opts  = IBEX::OrgOptions->new( $org->{'opts'} );
+my $dds_debug = $org_opts->get_option(IBEX::OrgOptions::DDS_DEBUG()) eq IBEX::OrgOptions::YES();
+
+my $drugdb  = IBEX::DrugDB->new($org, $IDB);
+
+# Default response - error
+my $response = {'ErrorMessage' => "$inp{'method'} not implemented", 'ErrorID' => INVALID_WS_METHOD};
+if ( $inp{'method'} =~ /\S/ && exists $methods{ $inp{'method'} } ) {
+  my $method = $inp{'method'};
+  my $calc   = IBEX::WS::DDS::Interfaces::DosingDecisionSupportService::BasicHttpBinding_IDosingDecisionSupportService->new();
+  $calc->set_proxy( $org->{'ddsaddr'} );
+
+  my $body = $methods{ $inp{'method'} };
+  my $result;
+  if ($method eq 'DoSingleDoseMaxCheck') {
+    my @routes = ($inp{'RouteID'});
+
+    # Routes received are made lowercase by dds.js, so keep the keys lowercase here
+    my %check_routes = (
+      IBEX::WS::DDS::MULTUM_TERMTYPE() => {
+        'injectable' => ['intravenous', 'intramuscular', 'subcutaneous'],
+      },
+      IBEX::WS::DDS::FDB_TERMTYPE() => {
+        'implantation'    => ['subcutaneous', 'intracavity'],
+        'injection'       => ['intravenous', 'intramuscular', 'subcutaneous'],
+        'intraarticular'  => ['intra-articular'],
+        'intracavernosal' => ['intra-cavernosal'],
+        'nasal'           => ['intranasal', 'topical'],
+        'urethral'        => ['intra-urethral', 'intravesical'],
+      },
+    );
+    if (exists $check_routes{$inp{'TermTypeID'}}->{$inp{'RouteID'}}) {
+      $drugdb->get_routes();## load the route data to avoid multiple lookups
+      foreach my $route_description (@{$check_routes{$inp{'TermTypeID'}}->{$inp{'RouteID'}}}) {
+        push @routes, lc $drugdb->get_route_id_by_description($route_description);
+      }
+    }
+
+    foreach(@routes) {
+      $body->{'i_singledosecheckrequest'}->{'RouteID'} = $_;
+      $result = $calc->$method($body);
+      $response = process($result);
+      last unless $response->{'DoseCheckStatus'} eq 'UnableToCheck';
+    }
+  } else {
+    $result = $calc->$method($body);
+    $response = process($result);
+  }
+
+  if ( $inp{'method'} ne 'GetDoseMonograph' ) {
+    foreach my $field ( @{ REFORMAT_NUMBER_FIELDS() } ) {
+      next unless exists $response->{$field};
+      $response->{$field.'Display'} = sprintf('%.3f', $response->{$field});
+    }
+    # Certain values received in input should be returned in output
+    my @cache_fields = ( 'eid', 'evalue', 'DoseAmount', 'DoseUnit', 'RouteID', 'TermID');
+    @{$response}{@cache_fields} = @inp{@cache_fields};
+
+    $response->{'usedRoute'} = $body->{'i_singledosecheckrequest'}->{'RouteID'};
+  }
+}
+
+# Cache control: If we receive an error message, do not cache the response.
+# If we do not receive an error message, cache the response for 12 hours.
+my $cache_control = $response->{'ErrorMessage'} =~ /\S/ ?
+    "Cache-Control: no-cache\nPragma: no-cache\nExpires: Thu, 25 May 2000 16:00:00 GMT" :
+    "Cache-Control: max-age=43200, must-revalidate";
+
+if ($inp{'method'} ne 'GetDoseMonograph') {
+  my $JSON = new JSON;
+  print "Content-type:text/plain\n$cache_control\n\n",
+        $JSON->encode($response);
+}
+else {
+  if (exists $response->{'Content'}) {
+    print "Content-type:text/xml\n$cache_control\n\n",
+          '<?xml version="1.0" encoding="ISO-8859-1"?>', "\n",
+          '<?xml-stylesheet type="text/xsl" href="DoseSummary_', ($inp{'TermTypeID'} == 8 ? 'Multum' : 'FDB'), '.xslt"?>', "\n",
+          $response->{'Content'};
+  }
+  else {
+    my @parts;
+    foreach my $drug_info (@{$drugdb->get_drug_info_by_formulation_id($inp{'TermID'})}) {
+      $drug_info->{'brand'} =~ s/ /&nbsp;/g;
+      push @parts, $drug_info->{'brand'};
+    }
+
+    my $MP = IBEX::MasterPage->new('idb' => $IDB);
+    $MP->user($USER);
+    $MP->site($USER_SITE);
+    $MP->no_fixed_header(1);
+    print $MP->get_display(),
+          '<br>',
+          '<table class="grid" style="width:100%">',
+          '<tr>',
+          '<th align="center">',
+          $inp{'TermID'}, ' ', join(' - ', @parts),
+          '</th>',
+          '</tr>',
+          '<tr>',
+          '<td align="center">',
+          'Dosing information unavailable for this medication',
+          '</td>',
+          '</tr>',
+          '<tr class="entry_row">',
+          '<td class="grid">',
+          qq(<input class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)" type="button" value="Close" onclick="parent.window.open('','_self');parent.window.close();">),
+          '</td>',
+          '</tr>',
+          '</table>';
+  }
+}
+
+## If debug is on create debug file in $ROOT\temp, named $ibex_$timestamp_DRC_Request_Response.txt in XML format.
+if ( $dds_debug ) {
+  require Data::Dumper;
+  my $ibex = $IDB->select_row( 'SELECT ibex FROM drs WHERE num=?', $USER )->{'ibex'};
+  my $timestamp = IBEX::Time::timestamp();
+  open my $DDS_debug, '>', "$org->{'root'}/temp/${ibex}_${timestamp}_DRC_Request_Response.txt";
+  print $DDS_debug Data::Dumper->Dump([$methods{ $inp{'method'} }], [qw(*request)]), "\n";
+  print $DDS_debug Data::Dumper->Dump([$response], [qw(*response)]), "\n";
+  close $DDS_debug;
+}
+
+# Process response XML
+sub process {
+  my $result = shift;
+
+  my $XML = $result;
+  eval { $XML = XMLin('<?xml version = "1.0" encoding="ISO-8859-1"?>' . $XML, 'KeepRoot' => 1, 'NoAttr' => 1, 'suppressempty' => undef); };
+  if ($@) {
+    return {'ErrorMessage' => "Problem parsing XML - $@", 'ErrorID' => XML_PARSING_ERROR};
+  }
+
+  # Fault handling
+  if ($XML->{'Fault'}) {
+    my $node = $XML->{'Fault'}->{'detail'};
+    if ($node->{'DosingDecisionSupportServiceFault'}) {
+      $node = $node->{'DosingDecisionSupportServiceFault'};
+      $XML->{'ErrorID'} = $node->{'ErrorID'}->{'content'};
+      $XML->{'ErrorMessage'} = $node->{'ErrorMessage'}->{'content'};
+    }
+    elsif ($node->{'ExceptionDetail'}) {
+      $XML->{'ErrorID'} = WS_EXCEPTION_ERROR;
+      $node = $node->{'ExceptionDetail'}->{'InnerException'};
+      $XML->{'ErrorMessage'} = $node->{'Message'} . $node->{'StackTrace'};
+    }
+  }
+  # Standard response
+  else {
+    $XML = $XML->{$inp{'method'}.'Response'}->{$inp{'method'}.'Result'};
+  }
+
+  # Clean up return structure
+  my %res;
+  foreach(keys(%{$XML})) {
+    # Don't care about namespaces
+    next if /^xmlns:/;
+
+    # Strip namespaces from nodes
+    my $new_key = $_;
+    $new_key =~ s/^\w://;
+
+    # Flatten certain single-key hashes
+    if (ref $XML->{$_} eq ref {}) {
+      my @k = keys(%{$XML->{$_}});
+      if(@k == 1 && $k[0] =~ /^\w:nil$/) {
+        $XML->{$_} = ($XML->{$k[0]} eq 'true' ? 'null' : $XML->{$k[0]});
+      }
+    }
+
+    $res{$new_key} = $XML->{$_};
+  }
+
+  return \%res;
+}

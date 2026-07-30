@@ -1,0 +1,381 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CustomIndicators;
+use IBEX::Department;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Patient;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex03');
+
+my $DRS = $MP->drs();
+$SITE = $DRS->get_field('site');
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if $DRS->permissions->is_exclude(IBEX::Permission::ADT_MATCH());
+$SHOW = $DRS->get_field('shw');
+my $GRID = $DRS->get_field('grid');
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 's' ) {
+    $SORT    = substr( $VAL, 0, 1 );
+    $SORTDIR = substr( $VAL, 1, 1 );
+  }
+  elsif ( $NAM eq 'd' ) {
+    $DEPT = $VAL;
+  }
+  elsif ( $NAM eq 'u' ) {
+    $SHOWU = '&u=1';
+  }
+  elsif ( $NAM eq 'nu' ) {
+    $SHOWNU = '&nu=1';
+  }
+}
+
+my $ORG = $MP->org()->get_all_fields();
+my $GRD = IBEX::Permission->new($GRID);
+our $can_access_chart = ($GRD->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART()) || $GRD->is_at_least_read(IBEX::Permission::NURSE_CHART()) || $GRD->is_at_least_read(IBEX::Permission::CARE_COORD_CHART()));
+
+# Get Custom Indicator active codes
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $display = $ci_obj->get_ind_display();
+
+my $sql = 'SELECT id,misc FROM idx WHERE site=? AND type=? AND status<>?';
+while ($res = $IDB->select_rows($sql, $ORG->{'urgcs'}, 'Z', 'I')) {
+  $URGCLR{$res->{'id'}} = $res->{'misc'};
+}
+
+my %departments = %{IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()})};
+$DEPT = '' unless exists($departments{$DEPT});
+
+$MP->set_all_params(
+  'screen_name' => 'Registration',
+  'javascript'  => ['client07.js'],
+  'refresh'     => {'query' => $params, 'page' => 'ibex03', 'timeout' => $ORG->{'timeout'}},
+  'doctype'     => IBEX::MasterPage::Constants::DOCTYPE_HTML_5(),
+);
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex03.tmpl' );
+my ( @dept_data, $class );
+
+my %reg_hash = (
+  'all_label' => 'All',
+  'condu'     => ( $SHOWU ),
+  'condnu'    => ( $SHOWNU ),
+  'condnd' => ( !( $SHOWU || $SHOWNU ) && ( $DEPT eq '' ) ),
+  'dept'   => $DEPT,
+  'mine_label'         => 'Mine',
+  'not_assigned_label' => 'Not Assigned',
+  'adt_label'          => 'ADT',
+  'pulsecheck_label'   => 'PulseCheck',
+);
+
+$FILTER = ''      if ( ( !$SHOWU ) && ( !$SHOWNU ) );
+$FILTER = 'nu=1&' if $SHOWNU;
+$FILTER = 'u=1&'  if $SHOWU;
+
+{
+  use locale;
+  foreach my $currdept ( sort keys %departments ) {
+    my $h = {
+      'dept_name' => $departments{$currdept}->{'name'},
+      'dept_filt' => $FILTER . 'd=' . $currdept
+    };
+    $h->{ 'class' } =
+      ( !( $SHOWU || $SHOWNU ) && ( $DEPT eq $currdept ) )
+      ? 'tabbed_link_select'
+      : 'tabbed_link';
+    push @dept_data, $h;
+  }
+}
+
+$reg_hash{ dept_data } = \@dept_data;
+
+my @adt_data;
+
+$sql =
+  "SELECT msgid,first AS fname,last AS lname,init AS mname,suffix,age,ageunits,  gender,diag,dob FROM adt WHERE site=$SITE ORDER BY lname,fname,mname";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  fmt( $res );
+  push @adt_data,
+    {
+      age     => $AGE,
+      name    => $NAME,
+      readmit => ( $res->{ 'readmit' } eq 'Y' ),
+      dob     => IBEX::Time::date2str( $res->{ 'dob' } ),
+      msgid   => $res->{ 'msgid' },
+      diag    => $res->{ 'diag' }
+    };
+}
+$reg_hash{ adt_data } = \@adt_data;
+$PREV = '';
+
+my @nums;
+$sql = "SELECT DISTINCT regperson FROM pat WHERE regperson > 0";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  push( @nums, $res->{ 'regperson' } );
+}
+my $nums = join ',', @nums;
+$sql = "SELECT init,num FROM drs WHERE num IN ($nums)";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  $STAFF{ $res->{ 'num' } } = $res->{ 'init' };
+}
+
+$SORTS = 'ibex,lname,fname,mname,suffix';
+$DEPT2 = 'd=' . $DEPT;
+foreach ( $SHOWU, $SHOWNU, $DEPT2 ) {
+  $tmp = $_;
+  $tmp =~ s/\&/<amp>/g;
+  $FQ .= $tmp;
+}
+
+$SORT = substr( $SHOW, 6, 1 )
+  if ( ( $SORT eq '' ) || ( $SORT =~ /[DRN]/ ) );
+
+# Age (dob) starts oldest to youngest, LOS starts longest to shortest,
+# 'broselow' starts in reverse order on first sort
+$SORTDIR = 'a' if $SORTDIR eq '';
+
+# LOS ($SORTSEL1) will be descending order for any sort other than forced
+# ascending LOS link character ($SORTDIR) shows the order of the sort to
+# be done when clicked
+if ( $SORTDIR eq 'a' ) {
+  $SORTSEL  = '';
+  $SORTSEL1 = ( ( $SORT eq 'L' ) ? ' DESC' : '' );
+  $SORTDIR  = 'd';
+}
+else {
+  $SORTSEL  = ' DESC';
+  $SORTSEL1 = ( ( $SORT eq 'L' ) ? '' : ' DESC' );
+  $SORTDIR  = 'a';
+}
+
+if ( $SORT eq 'L' )
+{    # Uses deptdate, which is also used by every other sort.
+  $SORTS2 = "";
+}
+elsif ( $SORT eq 'A' ) {
+  $SORTS2 = "lname$SORTSEL,fname$SORTSEL,mname$SORTSEL,suffix$SORTSEL,";
+  $SORTS  = "ibex";
+}
+elsif ( $SORT eq 'G' ) {
+  $SORTS2 = "dob$SORTSEL,";
+}
+elsif ( $SORT eq 'E' ) {
+  $SORTS2 = "eun$SORTSEL,";
+}
+elsif ( $SORT eq 'M' ) {
+  $SORTS2 = "medrec$SORTSEL,";
+}
+elsif ( $SORT eq 'U' ) {
+  $SORTS2 = "regperson$SORTSEL,";
+}
+elsif ( $SORT eq 'B' ) {
+  $SORTS2 = "ward$SORTSEL,bed$SORTSEL,";
+}
+$SORTS2 .= "deptdate$SORTSEL1,";
+
+my %ids;
+$sql = "SELECT patient_id_type_id, type_desc_short FROM patient_id_type WHERE status='A' ORDER BY type_desc_short";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $ids{$res->{patient_id_type_id}} = $res->{type_desc_short};
+}
+my $ids_desc_str = '/' . join '/', values %ids;
+
+my @pulse_data;
+my $adt_match_write = $DRS->permissions->is_write(IBEX::Permission::ADT_MATCH());
+$sql =
+  "SELECT ibex,age,ageunits,gender,lname,fname,mname,suffix,bed,complaint,ward,readmit,dept,eun,deptdate,tstatus,regperson,ord43,medrec,acctnum,dob FROM pat WHERE site=$SITE ORDER BY dept,$SORTS2$SORTS";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  my $pat = IBEX::Patient->new($res->{ibex});
+  my $pat_ids = $pat->load_ids($res->{ibex});
+  if (keys $pat_ids) {
+    foreach my $id (sort {$ids{$a} cmp $ids{$b}} keys %ids) {
+      $res->{'ids'} .= '<BR>' . $pat_ids->{$id};
+    }
+  }
+  push @res, $res;
+}
+foreach my $res ( @res ) {
+  my @pulse_head;
+
+  next
+    if (    ( $res->{ 'acctnum' } =~ /\S/ && $res->{ 'ord43' } eq 'D' )
+         || ( $DEPT && $DEPT ne $res->{ 'dept' } )
+         || ( $SHOWU  && $res->{ 'regperson' } != $USER )
+         || ( $SHOWNU && $res->{ 'regperson' } )
+         || $res->{ 'dept' } !~ /\S/ );
+
+  my $cust_inds = IBEX::PatientIndicators::get_customindicators('ibex'=>$res->{'ibex'},'site'=>$SITE,'db'=>$IDB);
+  
+  
+
+  if ( $res->{ 'dept' } ne $PREV ) {
+    my $d = $res->{ 'dept' };
+    next unless $departments{$d}->{'name'} =~ /\S/;
+    push @pulse_head,
+      scl( $departments{$d}->{'name'}, 'A', $DEPT, $SHOWU, $SHOWNU );
+    push @pulse_head, scl( 'User', 'U', $DEPT, $SHOWU, $SHOWNU );
+    push @pulse_head,
+      scl( 'MedRec/Acct' . $ids_desc_str, 'M', $DEPT, $SHOWU, $SHOWNU );
+    push @pulse_head, scl( 'Age', 'G', $DEPT, $SHOWU, $SHOWNU );
+    push @pulse_head, scl( 'Complaint' );
+    push @pulse_head, scl( 'Indicators' );
+    my $BDIR =
+        ( ( $SORT eq 'B' ) ? $SORTDIR : '' )
+      . "&d=$DEPT"
+      . $SHOWNU
+      . $SHOWU;
+    my $EDIR =
+        ( ( $SORT eq 'E' ) ? $SORTDIR : '' )
+      . "&d=$DEPT"
+      . $SHOWNU
+      . $SHOWU;
+    push @pulse_head,
+      {
+        bdir        => "B$BDIR",
+        edir        => "E$EDIR",
+        urgency_txt => $ORG->{ 'urglabel' },
+        bed_txt     => 'Bed'
+      };
+    push @pulse_head, scl( 'LOS', 'L', $DEPT, $SHOWU, $SHOWNU );
+    $PREV = $res->{ 'dept' };
+  }
+  fmt( $res );
+  my $ts = $res->{ 'tstatus' };
+  my ( $c, $state, $step2 );
+  if ( $ts eq '10' || $ts eq '20' ) {
+    $c     = 'tfgn';
+    $state = 'Not';
+    $step2 = 1 if ( $ts eq '10' );
+  }
+  elsif ( $ts eq '12' || $ts eq '22' ) {
+    $c = 'tfgy';
+    $step2 = 1 if ( $ts eq '12' );
+  }
+
+  my $eun   = $res->{ 'eun' };
+  my $class = "URGENCY $URGCLR{$eun}";
+  if ( $eun eq '0' ) {
+    $class = 'grid';
+  }
+  elsif ( $eun eq '' ) {
+    $class = 'urgencyN';
+  }
+  my $wardbed = $res->{ 'ward' } . ' ' . $res->{ 'bed' };
+  $wardbed =~ s/\s+$//;
+
+  my $deptdate = $res->{ 'deptdate' };
+  my ( $LOShrs, $LOSmins, $LOSsecs ) =
+    IBEX::Time::length_of_stay( $deptdate );
+  my $TCOLOR    = 'num';
+  my $totalmins = ( $LOShrs * 60 ) + $LOSmins;
+
+  if ( $totalmins >= $ORG->{ staylong } ) {
+    $TCOLOR = 'staylong';
+  }
+  elsif ( $totalmins >= $ORG->{ staymed } ) {
+    $TCOLOR = 'staymed';
+  }
+
+  $LOS = ':' . $LOSmins;
+  $LOS = $LOShrs . $LOS if ( $LOShrs > 0 );
+
+  push @pulse_data,
+    {
+      pulse_head => \@pulse_head,
+      age        => $AGE,
+      name       => $NAME,
+	  pat_perm   => $can_access_chart,
+      readmit    => ( $res->{ 'readmit' } eq 'Y' ),
+      acct_cond  => ( $res->{ 'acctnum' } !~ /\S/ ),
+      ibex       => $res->{ 'ibex' },
+      step2_tit  => $step2 ? 'Needs step 2' : '',
+      step2_img  => 'icon_half_triage',
+      img        => $c,
+      img_tit    => $state . ' Ready for Registration',
+      reg_img    => ( $res->{ 'ord43' } eq 'Y' ),
+      reg_txt    => 'Patient is being registered',
+      usr_cond   => (
+                         $res->{ 'regperson' } == $USER
+                      && $adt_match_write
+                      && $res->{ 'ord43' } ne 'D'
+                    ),
+      reg_cond   => ( $res->{ 'regperson' } ),
+      noreg_cond => $adt_match_write,
+      filter     => $FQ,
+      usr        => $STAFF{ $res->{ 'regperson' } },
+      medrec     => $res->{ 'medrec' },
+      acctnum    => $res->{ 'acctnum' },
+	  ids        => $res->{ 'ids' },
+      dob        => IBEX::Time::date2str( $res->{ 'dob' } ),
+      comp       => $res->{ 'complaint' },
+      cust_ind   => get_custom_indicator_data($res->{'ibex'},$display),
+      urg        => $class,
+      bed        => $wardbed,
+      los_col    => $TCOLOR,
+      los        => $LOS
+    };
+}
+$reg_hash{ pulse_data } = \@pulse_data;
+if ( $adt_match_write && @adt_data && @pulse_data ) {
+  $reg_hash{ enter_label } = 'Enter';
+}
+
+$tmpl->param( %reg_hash );
+print $MP->get_display(), $tmpl->output(), $MP->bottom();
+
+sub scl {
+  my $DIR = ( $_[1] eq $SORT ) ? $SORTDIR : '';
+  return {
+    name      => $_[0],
+    cond_name => ( !$USER || !$_[1] ),
+    dir       => $_[1] . $DIR,
+    arg       => $_[2] . $_[3] . $_[4],
+  };
+}
+
+sub fmt {
+  my $vals = shift;
+
+  my $pat = IBEX::Patient->new({'ibex' => $vals});
+  $AGE = $pat->get_gender_age();
+  $NAME = $pat->get_name();
+
+  if ($vals->{'readmit'} eq 'Y') {
+    $NAME = '<SPAN CLASS="patient_readmit">' . $NAME . '</SPAN>';
+  }
+  $NAME = '&nbsp;' if $NAME !~ /\S/;
+
+  return;
+}
+
+sub get_custom_indicator_data {
+  my ($ibex, $display) = @_;
+
+  my @ind;  
+
+  my $res = IBEX::PatientIndicators::get_sorted_customindicators('ibex'=>$ibex,'site'=>$SITE,'db'=>$IDB);
+  foreach my $ind (@{$res}) {
+    next unless $display->{$ind->{'type'}};
+    my $data = $ci_obj->get_code_data($ind->{'type'},$ind->{'code'},$ind->{'cs_site'});
+    next unless $data->{'image'};
+    my %h = ('code'  => $ind->{'code'},
+             'type'  => $ind->{'type'},
+             'image' => $data->{'image'},
+             'site'  => $SITE,
+             'id'    => $data->{'id'},
+            );
+    push @ind, \%h;
+  }
+
+  return \@ind;
+}

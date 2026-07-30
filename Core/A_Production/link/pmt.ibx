@@ -1,0 +1,205 @@
+#
+# Picis Ed PulseCheck Process Monitor Tool
+#
+use strict;
+use DBI;
+use IO::Handle;
+use File::Basename qw/dirname/;
+
+use constant  ERR_FILE         =>  'pmt_%s.err';   # Process monitor tool error log file name
+use constant  LOG_FILE         =>  'pmt_%s.log';   # Process monitor tool daily log file name
+use constant  PC_ROOT_DIR      =>  'root';         # PulseCheck root directory
+
+# Keep error log and log file in the same directory of pmt script, ususally ibex/link
+# Because this is a scheduled task, it starts and stops frequently, to avoid to generate too many
+# error/log files, we want to maintain one logfile per day. 
+my $pmt_dir  = dirname($0);
+my ($d, $m, $yr) = (localtime)[3 .. 5];
+my $file_timestamp = sprintf '%4d%02d%02d', $yr + 1900, $m + 1, $d;
+
+my $now = localtime;
+
+my $err_file = $pmt_dir . '\\' . sprintf ERR_FILE, $file_timestamp;
+open STDERR, '>>', $err_file or die "Cannot open error file: $!";
+STDERR->autoflush( 1 );
+
+# Try DB connection three times with 30 seconds interval in case that a connection failure happens.
+my $dbh;
+for ( 1 .. 3 ) {
+  last if $dbh = DBI->connect( "dbi:ODBC:ibex" );
+  print STDERR "$now: try ($_) DB connection :\n  Cannot get database handle: $DBI::errstr, $!\n\n";
+  sleep 10;
+}
+exit if !$dbh;
+$dbh->{'ChopBlanks'}  = 1;
+
+# Get site-related information for all sites from org table. Right now, the process such as 
+# digital signature is not site specific, but there might be site specific process to be
+# monitored.
+my $sql = 'select site, root, opts, mailroot, smtpserver, smtpport from org';
+my $sth = $dbh->prepare( $sql );
+unless ($sth->execute) {
+  print STDERR "$now: Cannot get site information: ", $sth->errstr(), ", $!";
+  exit 1;
+}
+my %site_info;
+while (my $href = $sth->fetchrow_hashref) {
+  $site_info{ $href->{'site'} }  = $href;
+}
+$sth->finish;
+
+my $log_file = $site_info{'1'}->{'root'} . '\\link\\' . sprintf LOG_FILE, $file_timestamp;
+unless ($log_file) {
+  print STDERR "$now: Cannot open primary log file '$log_file': $!";
+  exit 1;
+}
+open my $log, ">>", $log_file or die "$now:\tCannot open log file $log_file: $!";
+
+print $log "$now: Starting Process Monitor Tool\n";
+
+# Get all processes
+my @pmt_process;
+$sql = 'SELECT * FROM pmt';
+$sth = $dbh->prepare( $sql );
+unless ($sth->execute) {
+  print $log "$now: SQL statement execution failed: " . $sth->errstr . ", $!";
+  exit 1;
+}
+my %process_info;
+while (my $href = $sth->fetchrow_hashref) {
+  if ( $href->{'status'} eq 'A' ) {
+    $href->{'retry'} = 0;
+  } else {
+    $href->{'retry'}++;    
+    print $log "$now:\tprocess: $href->{'process_name'} is not running.\n";
+    push @pmt_process, $href->{'process_name'};
+  }
+  $process_info{$href->{'process_name'}} = $href;
+}
+$sth->finish;
+# Update the handshake status of all processes to inactive
+# and 'retry' to the count of iterations where the service is not running.
+$sql = 'UPDATE pmt SET status=?,retry=? WHERE process_name=?';
+$sth = $dbh->prepare( $sql );
+foreach my $process_name ( keys %process_info ) {
+  unless ( $sth->execute('I', $process_info{$process_name}->{'retry'}, $process_name) ) {
+    print $log "$now:\tSQL statement $sql execution failed: " . $sth->errstr . ", $!";
+    exit 1;
+  }
+}
+$sth->finish;
+
+# Update pmt_message in ORG table.
+my $pmt_message = @pmt_process
+  ? ( join ( ', ', map { "'$_'" } @pmt_process ) . ( @pmt_process == 1 ? ' is' : ' are' ) . ' not running' )
+  : '';
+$sql = 'update ORG set pmt_message = ?';
+$sth = $dbh->prepare($sql);
+unless ( $sth->execute($pmt_message) ) {
+  print $log "$now:\tSQL statement $sql execution failed: " . $sth->errstr . ", $!";
+  exit 1;
+}
+$sth->finish;
+
+notify_user_of_inactive_process(\%site_info, $dbh, $pmt_message, $log);
+
+close $log;
+close STDERR;
+
+#############################################################################################
+#  Subroutine notify_user_of_inactive_process 
+#
+#  - Send internal and external mail to defined users when process is not running.
+#
+#  Inputs:
+#
+#  $site_info_href - hash reference containing site information
+#  $dbh            - $database handle created in pmt.ibx main routine, which can be recycled 
+#                    to create IBEX::DB object, so that IBEX::Mail::Internal and 
+#                    IBEX::Mail::External can be used.
+#  $pmt_message    - The message body to be sent to users
+#  $log	           - log file handle
+#
+#  Outputs:
+#
+#  None
+##############################################################################################
+sub notify_user_of_inactive_process {
+  my $site_info_href = shift;
+  my $dbh = shift;
+  my $pmt_message = shift;
+  my $log = shift;
+  
+  # Code root use site 1
+  my $root = $site_info_href->{'1'}->{'root'};
+
+  # Get necessary libraries in PulseCheck directory
+  my $pc_root = $root . '/' . PC_ROOT_DIR . '/';
+
+  # XXX Note that this will need to change to a push if ActiveState Q2 2009 Enterprise Build is used
+  # XXX It processes @INC in reverse
+  unshift @INC, $pc_root, $pc_root . 'IBEX'; # Make sure PulseCheck directories are in @INC
+  require $pc_root . 'IBEX/Mail/Internal.pm';
+  require $pc_root . 'IBEX/Mail/External.pm';
+  require $pc_root . 'IBEX/DB.pm';
+
+  # Create IBEX::DB object with input db handle
+  my $idb = IBEX::DB->allocate( $dbh );
+
+  # Find out the sites to be notified
+  $sql = 'select site, pulsecheck_mail_receiver, email_receiver from pmt_notice_cfg';
+  $sth = $dbh->prepare( $sql );
+  $sth->execute or die "Cannot queue pmt_notice_cfg: " . $sth->errstr . ", $!";
+
+  my %pmt_site_info;
+  while (my $href = $sth->fetchrow_hashref) {
+    $pmt_site_info{ $href->{'site'} }  = $href if $href->{'site'};
+  }
+  $sth->finish;
+
+  foreach my $pmt_site (keys %pmt_site_info) {
+	  my $internal_mail =
+      IBEX::Mail::Internal->new({'db'   => $idb,
+                                 'site' => $pmt_site,
+                                 'mailroot' => $site_info_href->{$pmt_site}->{'mailroot'}
+						      });
+    if ($internal_mail) {
+      my %send_info = ( 
+                       from => 0,
+                       subject => 'Process not running',
+                       message => $pmt_message,
+             	      );
+      foreach my $to (split /\|/, $pmt_site_info{$pmt_site}->{'pulsecheck_mail_receiver'}) {
+        $internal_mail->clear_errors();
+        $send_info{'to'} = $to;
+        unless ( $internal_mail->send_message(\%send_info) ){
+          print $log "Error sending PulseMail to user # $send_info{'to'}\n";
+          print $log $internal_mail->geterrors(), "\n";
+        }
+      }
+    }
+    
+    my $external_mail = 
+    IBEX::Mail::External->new({'db' => $idb, 
+                               'site'       => $pmt_site,
+                               'smtpserver' => $site_info_href->{$pmt_site}->{'smtpserver'},
+                               'smtpport'   => $site_info_href->{$pmt_site}->{'smtpport'}
+				             });
+    if ( $external_mail ) {
+      foreach my $email ( split /;\s*/, $pmt_site_info{$pmt_site}->{'email_receiver'}) {
+        $external_mail->clear_errors();
+        unless ( $external_mail->send_message({
+                      'to'      => $email,
+                      'from'    => $email,
+                      'subject' => 'ED PulseCheck: Process not running',
+                      'message' => $pmt_message }) ) {
+  			  print $log "Error sending email to $email\n";
+  			  print $log $external_mail->geterrors(), "\n";
+        }
+      }
+    }
+  }
+}
+
+
+      	  

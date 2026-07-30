@@ -1,0 +1,286 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::CareCoordinator;
+use IBEX::CodeShare;
+use IBEX::DataItems;
+use IBEX::Department;
+use IBEX::Drs;
+use IBEX::FinalDiagnosis;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Utils;
+
+use constant CARE_COORD_IDX_TYPE => 'CC';
+use constant CARE_COORD_TIMER_SERVICES => [
+  IBEX::Timers::CARE_COORDINATOR()->{'service'},
+  IBEX::Timers::CARE_COORD_REQ()->{'service'},
+  IBEX::Timers::CARE_COORD_DONE()->{'service'},
+];
+
+my ($DOGRID);
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  $DOGRID = $VAL if $NAM eq 'dogrid';
+}
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex7n' );
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr( 'U' ) if $DRS->is_invalid_user();
+my $SITE = $MP->site();
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr( 'G' ) if $PERM->is_exclude( IBEX::Permission::CARE_COORD_REQUEST() );
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $ROOT = $ORG->get_field( 'root' );
+my $CS_SITE = IBEX::CodeShare->new( $IDB, $SITE )->get_cs_site( IBEX::CodeShare::COORDINATION_BOARD() );
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::CARE_COORDINATOR_REQUEST()});
+my $fin_diag = $di_obj->get(IBEX::DataItems::DIAGNOSIS()) ne 'A';
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $depts = IBEX::Department::get_dept( { 'site' => $SITE, 'status' => IBEX::Department::ACTIVE() } );
+my $num_act_dept = keys %{$depts};
+
+# Header fields list
+my @FLDNAMES = ( 'Patient' );
+my @column_types = ( IBEX::Report::CHAR() );
+if ($num_act_dept > 1) {
+  push @FLDNAMES, 'Dept';
+  push @column_types, IBEX::Report::CHAR();
+}
+push @FLDNAMES, 'ED Bed', $GENDER_SYSTEM_LABEL, 'Age';
+push @column_types, IBEX::Report::CHAR(), IBEX::Report::CHAR(), IBEX::Report::AGE();
+if ($fin_diag) {
+  push @FLDNAMES, 'Final Diagnosis';
+  push @column_types, IBEX::Report::CHAR();
+}
+push @FLDNAMES, 'Care Coordinator', 'Care Coordinator Status';
+push @column_types, IBEX::Report::CHAR(), IBEX::Report::CHAR();
+
+my $cbcols = get_coord_board_cols();
+push @FLDNAMES, $_ foreach @{$cbcols};
+push @column_types, IBEX::Report::AND_OR_SELECT() foreach @{$cbcols};
+push @FLDNAMES, 'Time Since Request', 'Request to Assigned', 'Assigned to Documentation Completed';
+push @column_types, IBEX::Report::HHMM(), IBEX::Report::HHMM(), IBEX::Report::HHMM();
+
+## pull info out of PAT table
+my @PATS;
+my $pat_sql =
+  "SELECT ibex, lname, fname, mname, suffix, dept, bed, ward, age, ageunits, gender, gender_system, care_coordinator,
+          care_coordinator_status
+   FROM pat
+   WHERE care_coordinator_status IS NOT NULL AND care_coordinator_status NOT IN (?,?) AND site = ?";
+while ( my $res = $IDB->select_rows( $pat_sql, '', IBEX::CareCoordinator::CANCELED(), $SITE ) ) {
+  # If patient removed from ED, no record will be in PAT table, skip this patient
+  next unless (defined $res->{ 'lname' }  || defined $res->{ 'fname' });
+  push @PATS, $res;
+}
+
+IBEX::Patient::map_gender_display(\@PATS, $IDB, $SITE);
+
+# Go through each patient and set up their row data
+my %PAT_DATA;
+foreach my $pat ( @PATS ) {
+  my $patient    = IBEX::Patient->new({ 'ibex' => $pat });
+  my $pat_name   = $patient->get_name();
+  my $pat_bed    = $pat->{ 'ward' } . ' ' . $pat->{ 'bed' };
+  my $cc_name    = $pat->{ 'care_coordinator' } ? IBEX::Drs->new( $pat->{ 'care_coordinator' } )->get_name() : '';
+  my $fd_str;
+  if ($fin_diag) {
+    my $fd_obj   = IBEX::FinalDiagnosis->new( 'pat' => $patient, 'org' => $ORG, 'drs' => $DRS );
+    my $fd_diags = $fd_obj->get_diagnoses( { 'code'=>1 } );
+    foreach my $diag ( @{$fd_diags} ) {
+      next if $diag->{ 'type' } ne IBEX::FinalDiagnosis::PRIMARY_DIAGNOSIS();
+      $fd_str = $diag->{ 'code' }->{ 'code' } . ' ' . $diag->{ 'description' };
+      last;
+    }
+  }
+
+  ## calculate the times for request, assigned and ready statuses for that patient
+  my ($time_request, $time_req_assign, $time_assign_ready);
+  my $timer_data = get_timers( $pat );
+  my $timer_req_db = $timer_data->{ IBEX::Timers::CARE_COORD_REQ()->{ 'service' } };
+  my $timer_asn_db = $timer_data->{ IBEX::Timers::CARE_COORDINATOR()->{ 'service' } };
+  my $timer_don_db = $timer_data->{ IBEX::Timers::CARE_COORD_DONE()->{ 'service' } };
+  $time_request = IBEX::Time::diff_minutes( $timer_req_db );
+  $time_req_assign = $timer_asn_db =~ /^\d+$/ ? IBEX::Time::diff_minutes( $timer_asn_db, $timer_req_db ) : '';
+  $time_assign_ready = ( $timer_don_db =~ /^\d+$/ && $timer_asn_db =~ /^\d+$/ ) ? IBEX::Time::diff_minutes( $timer_don_db, $timer_asn_db ) : '';
+
+  $time_request      = 1 if $time_request      eq '0';
+  $time_req_assign   = 1 if $time_req_assign   eq '0';
+  $time_assign_ready = 1 if $time_assign_ready eq '0';
+
+  $time_request = IBEX::Time::minutes_to_los( $time_request );
+  $time_req_assign = $time_req_assign ne '' ? IBEX::Time::minutes_to_los( $time_req_assign ) : '';
+  $time_assign_ready = $time_assign_ready ne '' ? IBEX::Time::minutes_to_los( $time_assign_ready ) : '';
+
+  $PAT_DATA{ $pat->{ 'ibex' } } = {
+    'ibex'              => $pat->{ 'ibex' },
+    'patient_name'      => $pat_name,
+    'department'        => $pat->{ 'dept' },
+    'ed_bed'            => $pat_bed,
+    'age'               => $pat->{ 'age' } ? $pat->{ 'age' } . $pat->{ 'ageunits' } : '',
+    'gender'            => $pat->{'gender_display'},
+    'final_diagnosis'   => $fd_str,
+    'care_coordinator'  => $cc_name,
+    'care_coordinator_status' => $pat->{ 'care_coordinator_status' } =~ /\S/ ? substr(IBEX::CareCoordinator::STATUS_ICON()->{$pat->{ 'care_coordinator_status' }}->{ 'title' },17) : '',
+    'time_req'          => $time_request,
+    'time_req_assign'   => $time_req_assign,
+    'time_assign_ready' => $time_assign_ready,
+  };
+}
+
+$MP->set_all_params(
+  'refresh'     => { 'query' => '', 'page' => 'ibex7n' },
+  'javascript'  => [ '/javascript/trackingboard.js', ],
+);
+print $MP->get_display();
+
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'ibex7n.grid';
+my $REPORT   = IBEX::Report::Dynamic->new( $GRIDFILE );
+my $BASEURL  = 'ibex7n.ibx?dogrid=ibex7n';
+
+if ( $DOGRID ) {
+  $REPORT->extract( $params );
+}
+else {
+  $REPORT->set_header( \@FLDNAMES, \@column_types );
+  my $cb_data = get_coord_board_data();
+  my $clin_id_data = get_clinical_id_data();
+
+  foreach my $ibex (
+    sort {
+      $PAT_DATA{ $a }->{ 'patient_name' }
+        cmp $PAT_DATA{ $b }->{ 'patient_name' }
+    } keys %PAT_DATA
+    )
+  {
+    my @flds = ( $PAT_DATA{ $ibex }->{ 'patient_name' } );
+    push @flds,  $PAT_DATA{ $ibex }->{ 'department' } if $num_act_dept > 1;
+    push @flds,  $PAT_DATA{ $ibex }->{ 'ed_bed' },
+                 $PAT_DATA{ $ibex }->{ 'gender' },
+                 $PAT_DATA{ $ibex }->{ 'age' };
+    push @flds,  $PAT_DATA{ $ibex }->{ 'final_diagnosis' } if $fin_diag;
+    push @flds,  $PAT_DATA{ $ibex }->{ 'care_coordinator' };
+    push @flds,  $PAT_DATA{ $ibex }->{ 'care_coordinator_status' };
+    process_coord_board_data( $cb_data, $clin_id_data, $PAT_DATA{ $ibex } );
+    push @flds,  $PAT_DATA{ $ibex }->{ $_ } foreach @{$cbcols};
+    push @flds,  $PAT_DATA{ $ibex }->{ 'time_req' },
+                 $PAT_DATA{ $ibex }->{ 'time_req_assign' },
+                 $PAT_DATA{ $ibex }->{ 'time_assign_ready' };
+
+    my $new_row = $REPORT->add_row( @flds );
+    $new_row->get_cell( 0 )->set_html_prefix(
+      qq(<span id="patName_$ibex" style="display:none">$PAT_DATA{ $ibex }->{ 'patient_name' }</span><input type="radio" id="r_$ibex" name="ibex" value="$ibex">)
+    );
+    $new_row->get_cell( 0 )->set_html_href(
+     "ibex7l.ibx?p=$ibex\" onclick=\"event.cancelBubble=true;"
+    );
+  }
+
+  my @footer = ( 'Total Patients:', $REPORT->row_count, '', '', '' );
+  push @footer, '' if $num_act_dept > 1;
+  push @footer, '' if $fin_diag;
+  push @footer, '' foreach @{$cbcols};
+  push @footer, 'Avg. Times:', '', '', '';
+
+  my $new_foot = $REPORT->add_footer( @footer );
+  $new_foot->get_cell( @footer - 3 )->set_calculation( IBEX::Report::AVERAGE() );
+  $new_foot->get_cell( @footer - 2 )->set_calculation( IBEX::Report::AVERAGE() );
+  $new_foot->get_cell( @footer - 1 )->set_calculation( IBEX::Report::AVERAGE() );
+}
+
+print '<style type="text/css">',             "\n";
+print 'td.grid a:link, td.grid a:visited {', "\n";
+print 'color:blue;',                         "\n";
+print 'text-decoration:none;',               "\n";
+print '}',                                   "\n";
+print '</style>',                            "\n";
+print '<!--Output Start-->',                 "\n";
+print '<center>',                            "\n";
+print '<table id="mainTable" class="grid" style="width:0">',       "\n";
+print '<form name="forma" action="ibex37.mpex" method="post"><p>', "\n";
+
+$REPORT->html_render( $BASEURL );
+
+print '</p></form></table>', "\n";
+
+if ( $REPORT->row_count() && $PERM->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() ) )
+{
+  IBEX::Report::extract_form( 'ibex7n.ibx', undef, $OPTS->get_option( IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'ibex7n' );
+}
+
+print '</center>';
+print $MP->bottom();
+
+sub get_clinical_id_data {
+  my $data = {};
+
+  my $sql = 'SELECT * FROM clinical_id WHERE site=? AND ibex IN (' . join(',', (('?') x @PATS)) . ')';
+  while (my $res = $IDB->select_rows( $sql, $SITE, map {$_->{'ibex'}} @PATS )) {
+    $data->{ $res->{ 'ibex' } }->{ $res->{ 'id' } } = $res;
+  }
+
+  return $data;
+}
+
+sub get_coord_board_cols {
+  my (@vals, @data);
+  my $sql = 'SELECT name FROM idx WHERE type=? AND site=? AND status<>? ORDER BY misc2';
+  push @vals, CARE_COORD_IDX_TYPE, $CS_SITE, 'I';
+  while (my $res = $IDB->select_rows( $sql, @vals )) {
+    push @data, $res->{ 'name' };
+  }
+
+  return \@data;
+}
+
+sub get_coord_board_data {
+  my (@vals, $data);
+  my $sql = 'SELECT * FROM coordination_board WHERE site=? AND name IN (' . join(',', (('?') x @{ $cbcols })) . ') ORDER BY name';
+  push @vals, $CS_SITE, @{ $cbcols };
+  while (my $res = $IDB->select_rows( $sql, @vals )) {
+    push @{ $data->{ $res->{ 'clinical_id' } } }, $res;
+  }
+
+  return $data;
+}
+
+sub get_timers {
+  my $pat_data = shift;
+
+  my (@vals, %data);
+  my $sql = 'SELECT thrudate, service FROM trx WHERE site=? AND ibex=? AND type=? AND service IN (' . join(',', (('?') x @{ CARE_COORD_TIMER_SERVICES() })) . ')';
+  push @vals, $SITE, $pat_data->{ 'ibex' }, IBEX::Timers::AUTO_TIMER_TYPE(), @{CARE_COORD_TIMER_SERVICES()};
+  while (my $res = $IDB->select_rows( $sql, @vals )) {
+    $data{ $res->{'service'} } = $res->{'thrudate'};
+  }
+
+  return \%data;
+}
+
+sub process_coord_board_data {
+  my $cb_data  = shift;
+  my $clin_ids = shift;
+  my $pat_data = shift;
+
+  foreach my $clin_id ( keys %{$clin_ids->{$pat_data->{'ibex'}}} ) {
+    next unless $cb_data->{ $clin_id };
+    foreach my $cb_entry ( @{$cb_data->{ $clin_id } } ) {
+      push @{ $pat_data->{ $cb_entry->{ 'name' } } }, $cb_entry->{ 'description' };
+    }
+  }
+
+  return;
+}

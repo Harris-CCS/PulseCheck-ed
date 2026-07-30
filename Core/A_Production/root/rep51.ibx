@@ -1,0 +1,659 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+use XML::Simple;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep51');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+require 'lib14.ibx';
+
+my $ESC   = chr( 27 );
+my $COPYS = 1;
+my $SB    = chr( 11 );
+my $CR    = chr( 13 );
+
+my ($PRNTR, $REP, $FROMDATE, $THRUDATE, $PRT, $DOGRID);
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'c' ) {
+    $COPYS = $VAL;
+  }
+  elsif ( $NAM eq 't' ) {
+    $PRNTR = $VAL;
+  }
+  elsif ( $NAM eq 'rp' ) {
+    $REP = $VAL;
+  }
+  elsif ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'prt' ) {
+    $PRT = 'Y';
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+  }
+}
+my %REPDESC = ( 'bil' => 'Profee ', 'chg' => 'Facility ', 'lynx' => '' );
+
+my ($TITLE, $TTL);
+if ( $REP eq 'bil' ) {
+  $TITLE = 'Profee Code Log Report';
+  $TTL   = 'ED PulseCheck Profee Code Log Report';
+}
+elsif ( $REP eq 'chg' ) {
+  $TITLE = 'Facility Charge Log Report';
+  $TTL   = 'ED PulseCheck Facility Charge Log Report';
+}
+elsif ( $REP eq 'lynx' ) {
+  $TITLE = 'Facility Charge Log Report';
+  $TTL   = 'ED PulseCheck Facility Charge Log Report';
+}
+$MP->screen_name($TITLE);
+my $DRS = $MP->drs();
+
+my $SITE = $MP->site;
+my $perms = $DRS->permissions;
+IBEX::Utils::wlr('G') unless $perms->is_at_least_read(IBEX::Permission::CHARGE_RPTS());
+
+print $MP->get_display();
+
+my $AUTOSCROLL = ( $DRS->get_field('autoscroll') eq 'Y' ) ? q[onclick="reportLocationEnd()"] : '';
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $config = get_config( 'rep51', $REP );
+my @LOGS;
+my @MSGS;
+my @PIES;
+
+## get logs ###
+my $LINKDIR = $ROOT . 'link';
+if ( opendir( LD, $LINKDIR ) ) {
+  foreach $TIL ( readdir( LD ) ) {
+    next if substr( $TIL, 0, 1 ) eq '.';
+    my $num;
+    if ( $TIL =~ /^(\d{8})$REP(\d*)cpy(\d*)\.txt$/ ) {
+      my $logdate = $1;
+      next if $logdate le $FROMDATE || $logdate ge $THRUDATE;
+      $num = $3 || $2;
+      push @LOGS, $LINKDIR . $IBEX::DIR . $TIL . '|' . $num;
+    }
+  }
+  closedir(LD);
+}
+else {
+  push( @ED_MESSAGES, 'Log directory not accessible' );
+}
+########################################
+if (length($FROMDATE) != 14 || !IBEX::Time::is_sane_date($FROMDATE)) {
+  push(@ED_MESSAGES, 'Not a valid from date: ' . (IBEX::Time::date2str($FROMDATE) || $FROMDATE));
+}
+if (length($THRUDATE) != 14 || !IBEX::Time::is_sane_date($THRUDATE)) {
+  push(@ED_MESSAGES, 'Not a valid through date: ' . (IBEX::Time::date2str($THRUDATE) || $THRUDATE));
+}
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE gt $THRUDATE);
+
+err(@ED_MESSAGES) if @ED_MESSAGES;
+
+## parse logs ###
+foreach $FIL1 ( @LOGS ) {
+  my ( $FIL, $num ) = split( /\|/, $FIL1 );
+  open( FL, $FIL );
+  foreach my $ln (<FL>) {
+    next if $ln !~ /$SB/ || $ln =~ /MSA/;
+    chomp $ln;
+    $ln =~ s/^.*\x0B//;
+    $ln =~ s/\x1C\x0D?//;
+    push( @MSGS, $ln . '|INTERFACENUMBER|' . $num );
+  }
+  close( FL );
+}
+#### get messages from PIE table ####
+my $piesql = 'SELECT raw_message,path FROM touchpoint..pie_hl7_log WHERE site=? AND path LIKE ? AND received_datetime > ? AND received_datetime < ?';
+while (my $res = $IDB->select_rows($piesql, $SITE, "$REP%", $FROMDATE, $THRUDATE)) {
+  my $ln  = CGI::unescape( $res->{'raw_message'} );
+  my $num = $res->{'path'};
+  $num =~ s/^$REP//g;
+  $ln  =~ s/\n/$CR/g;
+  $ln  =~ s/^.*\x0B//;
+  $ln  =~ s/\x1C\x0D?//;
+  push( @MSGS, $ln . '|INTERFACENUMBER|' . $num );
+}
+
+my %DRSNAM;
+my $sql = 'SELECT hospid,init FROM drs WHERE site=?';
+while (my $res = $IDB->select_rows($sql, $SITE)) {
+  $DRSNAM{ $res->{'hospid'} } = $res->{'init'};
+}
+
+my ($PTYPE, $print_file);
+if ($PRNTR) {
+  my $res = $IDB->select_row('SELECT ptype FROM dvc WHERE site=? AND num=?', $SITE, $PRNTR);
+  $PTYPE = $res->{'ptype'};
+
+  $print_file = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep51.txt';
+  open TXT, '>', $TF;
+  select( TXT );
+  $= = 44;
+  select( STDOUT );
+  $PGCNT = 1;
+  print TXT $ESC, '&l1O' if ( $PTYPE ne 'P' );
+}
+
+$MP->screen_name($TITLE);
+print $MP->get_display();
+
+print '<CENTER>';
+
+$DATELINE = IBEX::Time::date2str( $FROMDATE );
+if ( $FROMDATE ne $THRUDATE ) {
+  $DATELINE = $DATELINE . ' - ' . IBEX::Time::date2str( $THRUDATE );
+}
+$DATELINE = ' ' if ( $PRT eq 'Y' );
+print $DATELINE;
+print "\n";
+
+print '<!--Output Start-->', "\n",
+  '<TABLE CLASS="grid highlightable">',                                "\n",
+  '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST><P>', "\n";
+
+$PSSTART = 100;
+if ( $PTYPE eq 'P' ) {
+  &ps_header;
+  require IBEX::PostScript::Grid;
+  $PST = IBEX::PostScript::Grid->new(
+    vertical   => $PSSTART,
+    horizontal => 50,
+    landscape  => 'true',
+    fontsize   => 7.5,
+  );
+  $PST->add_row(
+                 [
+                   'PATIENT', 'TRIAGE', 'SENT',   'ACCOUNT',
+                   'MEDREC',  'MD',     'CHARGE', 'ITEM',
+                   'CPT',     'ICD',    'TYPE', 'QTY'
+                 ],
+                 1
+               );
+  $PST->add_row( [ '', '', '', '', '', '', '', '', '', '', '', '' ], 0 );
+}
+
+$D1e = quotemeta('|');
+$D2e = quotemeta('^');
+$D3e = quotemeta('&');
+foreach $MSGnum ( @MSGS ) {
+  my ( $MSG, $num ) = split( /\|INTERFACENUMBER\|/, $MSGnum );
+
+  ### get default settings ###
+  my $rules = $config->{'instance'}{'rep51'}{'paths'}{ $REP }{'rule'};
+  my $opts = $config->{'instance'}{'rep51'}{'paths'}{ $REP }{'module'}{'options'};
+  ### check if there are any custom settings for this particular interface ###
+
+  if ( $num =~ /\S/ ) {
+    if (exists $config->{'instance'}{'rep51'}{'paths'}{ $REP . $num }{'rule'}) {
+      $rules = $config->{'instance'}{'rep51'}{'paths'}{ $REP . $num }{'rule'};
+    }
+    if (exists $config->{'instance'}{'rep51'}{'paths'}{ $REP . $num }{'module'}{'options'}) {
+      $opts = $config->{'instance'}{'rep51'}{'paths'}{ $REP . $num }{'module'}{'options'};
+    }
+  }
+  my @segments = split( /$CR/, $MSG );
+  my ( $fields, $skip, $repeatsegs ) = parse( \@segments, $rules, $opts );
+  next if $skip;
+
+  $IBX     = $fields->{ 'message.ibex' };
+  $MEDREC  = ' ';
+  $ACCTNUM = ' ';
+  $NAME    = ' ';
+  $TRIAGE  = ' ';
+  $SDT     = $fields->{ 'message.datetime' };
+  $LNAME   = $fields->{ 'patient.lname' };
+  $FNAME   = $fields->{ 'patient.fname' };
+  $MNAME   = $fields->{ 'patient.mname' };
+  $SUFFIX  = $fields->{ 'patient.suffix' };
+  my $name_fields = {
+                      'lname'  => $fields->{ 'patient.lname' },
+                      'fname'  => $fields->{ 'patient.fname' },
+                      'mname'  => $fields->{ 'patient.mname' },
+                      'suffix' => $fields->{ 'patient.suffix' }
+                    };
+  $NAME = IBEX::HEADER::patname( $name_fields );
+  $NAME_PRINT = IBEX::HEADER::patname(
+    $name_fields,
+    $ORG->get_field('opts'),
+    { 'truncate' => 1 }
+  );
+  $MEDREC  = $fields->{ 'patient.medrec' };
+  $ACCTNUM = $fields->{ 'patient.acctnum' };
+  $AREA    = $fields->{ 'patient.ward' };
+  $res = $IDB->select_row("SELECT ibex FROM pat WHERE acctnum = '$ACCTNUM' AND site=$SITE" );
+  if ( $res->{'ibex'} eq '' ) {
+    $res = $IDB->select_row(
+        "SELECT ibex FROM hst WHERE acctnum = '$ACCTNUM' AND site=$SITE"
+    );
+    if ( $res->{'ibex'} eq '' ) { next; }
+  }
+  $IBX = $res->{'ibex'};
+  $TRIAGE = sprintf '%02d/%02d/%4d', substr( $IBX, 4, 2 ),
+    int( substr( $IBX, 6, 2 ) ), substr( $IBX, 0, 4 );
+  $SENT = IBEX::Time::short_date_time($SDT);
+  my $key = "${LNAME}_${FNAME}_${MNAME}_${SUFFIX}_$IBX";
+
+  foreach $codetype ( sort keys %{ $repeatsegs } ) {
+    for ($ix = 0; $ix < @{$fields->{$codetype . '.alienkey'}}; $ix++) {
+      $ROWSC += 1;
+      my $is_cpt = 0;
+      if ( $fields->{ $codetype . '.batchid' }->[$ix] eq
+           $opts->{'cptflag'}{'val'} )
+      {
+        $is_cpt = 1;
+      }
+      if ( $codetype eq 'procedure' ) {
+        $is_cpt = 1;
+      }
+      my $is_icd = 0;
+      if ( $fields->{ $codetype . '.batchid' }->[$ix] eq
+           $opts->{'icdflag'}{'val'} )
+      {
+        $is_icd = 1;
+      }
+      if ( $codetype eq 'diagnosis' ) {
+        $is_icd = 1;
+      }
+      $CPT = '';
+      $ICD = '';
+      $CHGCODE = '';
+      $CODESYS = '';
+      $CHGDATE = '';
+      if ($is_icd) {
+        $CODESYS = $fields->{$codetype . '.code_system'}->[$ix];
+        $DESC = $fields->{$codetype . '.description'}->[$ix];
+        $CHGCODE = $fields->{$codetype . '.code'}->[$ix];
+      }
+      else {
+        $CHGDATE = IBEX::Time::short_date($fields->{'transaction.transactiondate'}->[$ix]);
+      }
+
+      if ($CHGCODE !~ /\S/) {
+        $CHGCODE = $fields->{ $codetype . '.alienkey' }->[$ix];
+      }
+
+      if ( $fields->{$codetype . '.batchid'}->[$ix] eq $opts->{'creditflag'}{'val'}) {
+        $CHGCODE .= 'CR';
+      }
+
+      $CPT = $fields->{ $codetype . '.procedurecode' }->[$ix];
+      my $mods = $fields->{ $codetype . '.modifier' }->[$ix];
+      $CPT .= '-' . $mods if ( $CPT =~ /\S/ && $mods =~ /\S/ );
+      $CPT = $CHGCODE if ( $is_cpt == 1 && $CPT !~ /\S/ );
+
+      if ($DESC !~ /\S/) {
+        $DESC = $fields->{ $codetype . '.name' }->[$ix];
+      }
+      $DESC = IBEX::Escape::html_escape( $DESC );
+
+      if ($ICD !~ /\S/) {
+        if ($fields->{ $codetype . '.diagcode' }->[$ix] =~ /\S/) {
+          $ICD = $fields->{ $codetype . '.diagcode' }->[$ix];
+        }
+        elsif ($is_icd) {
+          $ICD = $CHGCODE;
+        }
+      }
+
+      if ( $codetype eq 'diagnosis' ) {
+        my %pri = ( '1' => 'Primary', '2' => 'Additional', 'A' => 'Admitting' );
+        $ICD .= ' ' . $pri{ $fields->{ $codetype . '.priority' }->[$ix] };
+      }
+      $ICD = $fields->{ $codetype . '.diagnosislist' }->[$ix]
+        if $codetype eq 'transaction';
+      $ICD =~ s/$D2e/\,/g;
+
+      $QTY = $fields->{ $codetype . '.qty' }->[$ix];
+      $QTY = 1 if ( $QTY < 1 );
+
+      $PRICE  = $fields->{ $codetype . '.amt' }->[$ix];
+      $TOTAL  = $QTY * $PRICE;
+      $FCODER = '';
+      if ($fields->{ $codetype . '.performedby_code' }->[$ix] =~ /\S/) {
+        $FCODER = $DRSNAM{$fields->{$codetype . '.performedby_code'}->[$ix]};
+      }
+      $DEPT = $fields->{ $codetype . '.dept' }->[$ix];
+      $MD   = '';
+      if ($fields->{ $codetype . '.orderedby_code' }->[$ix] =~ /\S/) {
+        $MD = $DRSNAM{$fields->{$codetype . '.orderedby_code'}->[$ix]};
+      }
+
+      $result{ $key } .= join '|', $NAME, $IBX, $SENT, $CHGDATE, $ACCTNUM,
+        $MEDREC, $MD, $FCODER, $DESC, $CHGCODE, $CPT, $ICD, $CODESYS, $QTY,
+        $PRICE, $TOTAL, $STATUS, $AREA, $IBX;
+      $result{ $key } .= "\t";
+    }
+  }
+}
+
+{
+  @arr = sort { lc $a cmp lc $b } keys %result;
+}
+require 'lib19.ibx';
+$GRIDFILE =
+  $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep51' . $REP . '.grid';
+$BASEURL =
+  "rep51.ibx?dogrid=rep51&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&rp=$REP";
+
+if ( $DOGRID ) {
+  &lib19qs_extract( $GRIDFILE, $params );
+}
+else {
+  $IBEXGRID = IBEX::GRID->new();
+  @FLDNAMES = (
+                'Patient',                  'Triage',
+                'Sent',                     'Date',
+                'Account',
+                'Medical Record',           'Entry',
+                $REPDESC{ $REP } . 'Coder', 'Description',
+                'Item',                     'CPT',
+                'Diagnosis',                'Diagnosis Code Type',
+                'Qty',                      'Price',
+                'Total',                    'Department',
+                'Area',                     'ibex'
+              );
+  my $header = $IBEXGRID->set_header( \@FLDNAMES );
+  $IBEXGRID->set_column_type( 'Item', $IBEX::GRID::CHAR );
+  $IBEXGRID->set_sqlquery( $SQL_QRY );
+  $TX = 1;
+  foreach $res ( @arr ) {
+    my ( $pdate, $curname );
+    foreach $rec ( split /\t/, $result{ $res } ) {
+      $AX++;
+      next unless $rec;
+      my @fields = split /\|/, $rec;
+      my $new_row = $IBEXGRID->add_row( @fields );
+      $val = ( $res =~ /.+_(\d+)$/ ) ? $1 : $res;
+      $new_row->get_cell( 0 )
+        ->set_html_prefix(   '<INPUT TYPE=RADIO NAME="ibex" VALUE="'
+                           . $val . '" '
+                           . $AUTOSCROLL
+                           . '>' );
+      my $cpt_cell = $new_row->get_cell_by_name( 'CPT' );
+      if ( $cpt_cell ) {
+        my $cptval = $cpt_cell->get_eval_value();
+        $style = ( $cptval eq 'C' ) ? 'credit' : 'grid';
+        $cpt_cell->set_html_style( $style );
+      }
+      if ( $fields[0] =~ /\S/ and $fields[0] ne $curname or $ARGV[0] ) {
+        $curname = $fields[0];
+        $TX = ( $TX == 1 ) ? 0 : 1;
+        $PX++;
+      }
+      $new_row->set_html_style( 'data_row' . $TX );
+
+      if ($PRNTR) {
+        $NAME    = $fields[0];
+        $TRIAGE  = $fields[1];
+        $SENT    = $fields[2];
+        $ACCTNUM = $fields[4];
+        $MEDREC  = $fields[5];
+        $MD      = $fields[6];
+        $DESC    = $fields[8];
+        $CHGCODE = $fields[9];
+        $CODESYS = $fields[10];
+        $CPT     = $fields[11];
+        $ICD     = $fields[12];
+        $QTY     = $fields[13];
+        if ( $PTYPE eq 'P' ) {
+          $PST->add_row(
+                         [
+                           $NAME,   $TRIAGE,
+                           $SENT,   $ACCTNUM,
+                           $MEDREC, $MD,
+                           substr( $DESC, 0, 26 ), $CHGCODE, $CODESYS,
+                           $CPT, $ICD,
+                           $QTY
+                         ],
+                         0
+                       );
+        }
+        else {
+          write TXT;
+        }
+      }
+    }
+  }
+  my @FOOTR;
+  $FOOTR[0]  = 'Total';
+  $FOOTR[17] = "";
+  my $new_foot = $IBEXGRID->add_footer( @FOOTR );
+  $new_foot->get_cell(15)->set_calculation( $IBEX::GRID::SUM );
+}    # ! $DOGRID
+$IBEXGRID->set_column_type( 'Price', 'CT' );
+$IBEXGRID->set_column_type( 'Total', 'CT' );
+&lib19html_render( $GRIDFILE, $BASEURL );
+
+if ($PRNTR) {
+  require IBEX::Print;
+  if ( $PTYPE eq 'P' ) {
+    while ( $PST->render_next() ) {
+      print TXT $PST->get_row();
+      if ( $PST->get_vertical() > 550 ) {
+        &new_page_ps;
+        $PST->set_vertical( $PSSTART );
+      }
+    }
+    print TXT "showpage\n";
+  }
+  else {
+    print TXT "\n", $ESC, 'E';
+  }
+  close( TXT );
+  IBEX::Print::make_print( $PRNTR, $TF, $COPYS );
+}
+
+format TXT_TOP =
+ @|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+ $ORG->get_field('name')
+ @|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+ $TTL
+ @<<< @<<<<                @||||||||||||||||||||||||||||||||||||||||||||||||||||||
+ 'Page',$%,                 $DATELINE
+
+ PATIENT             TRIAGE      SENT        ACCOUNT     MEDREC      MD   CHARGE                ITEM      TYPE   QTY
+
+.
+format TXT =
+ @<<<<<<<<<<<<<<<<<< @<<<<<<<<<< @<<<<<<<<<< @>>>>>>>>>> @>>>>>>>>>> @<<< @<<<<<<<<<<<<<<<<<<<< @<<<<<<<< @<<<<<< @>>
+ $NAME_PRINT,              $TRIAGE,    $SENT,      $ACCTNUM,   $MEDREC,    $MD, substr($DESC,0,20),   $CHGCODE, $CODESYS, $QTY
+.
+
+print '<!--Output Stop-->' . "\n";
+if ( $IBEXGRID->row_count() > 0 ) {
+  print '<TR CLASS="entry_row"><TD CLASS="grid" COLSPAN=18>', "\n";
+  print &lib19_dropdown( $perms->get_string, $ORG->get_all_fields() );
+  print '</TD></FORM></TR></TABLE>', "\n";
+}
+else {
+  print '</FORM></TABLE>', "\n";
+}
+
+my $casecount;
+if ( !$DOGRID ) {
+  if ( $PX > 1 ) {
+    $casecount = "$PX cases";
+  }
+  elsif ( $PX < 1 ) {
+    $casecount = 'No cases';
+  }
+  else {
+    $casecount = '1 case';
+  }
+  $casecount .= ' . . . ';
+}
+
+if ( $IBEXGRID->row_count() > 1 ) {
+  $casecount .= $IBEXGRID->row_count() . ' charges';
+}
+elsif ( $IBEXGRID->row_count() < 1 ) {
+  $casecount .= 'No charges';
+}
+else {
+  $casecount .= '1 charge';
+}
+
+print "$casecount\n";
+if ( $ROWSC > 0 && $perms->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  &lib19_form( 'rep51.ibx', undef, $ORG->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep51' . $REP );
+}
+print $MP->bottom();
+
+sub new_page_ps {
+  print TXT "showpage\n";
+  $PGCNT++;
+  ps_header();
+}
+
+sub ps_header {
+  require IBEX::PostScript;
+  my $ps_obj = IBEX::PostScript->new();
+  my $font   = $ps_obj->ps_font( 10 );
+  my $line =
+      '50 335.25 moveto' . "\n"
+    . $font
+    . ' 90 rotate' . "\n" . '('
+    . $ORG->get_field('name')
+    . ') show -90 rotate' . "\n";
+  $line .=
+      '61 335.25 moveto' . "\n"
+    . $font
+    . ' 90 rotate' . "\n" . '('
+    . $TTL
+    . ') show -90 rotate' . "\n";
+  $line .=
+      '72 335.25 moveto' . "\n"
+    . $font
+    . ' 90 rotate' . "\n" . '('
+    . $DATELINE
+    . ') show -90 rotate' . "\n";
+  my $pagetemp =
+      '72 50 moveto' . "\n"
+    . $font
+    . ' 90 rotate' . "\n"
+    . '(PAGE:'
+    . $PGCNT
+    . ') show -90 rotate' . "\n";
+  $line .= $pagetemp;
+  print TXT $ps_obj->ps_start();
+  print TXT $line, "\n";
+  return;
+}
+
+sub err {
+  my @errors = @_;
+  $MP->editchecks(\@errors);
+  print $MP->get_display();
+  exit 0;
+}
+
+sub parse {
+  my $segments = shift;
+  my $rules    = shift;
+  my $opts     = shift;
+  my %fields;
+  my $skip = 0;
+  my %repeatsegs;
+  foreach my $row ( @{ $segments } ) {
+    if (substr( $row, 0, 3 ) eq 'MSH') {
+      $D1e = quotemeta(substr $row, 3, 1);
+      $D2e = quotemeta(substr $row, 4, 1);
+      $D3e = quotemeta(substr $row, 5, 1);
+    }
+    my @FLDS = split( /$D1e/, $row );
+    my $TYP = $FLDS[0];
+
+    foreach $rule (@{$rules}) {
+      next if $rule->{'type'} ne 'map';
+
+      if ($rule->{'from'}->{'segment'} eq $TYP && @FLDS > $rule->{'to'}->{'field'} ) {
+        my $val;
+        if ( $rule->{'from'}->{'component'} > 0 ) {
+          my $ctr = $rule->{'from'}->{'component'} - 1;
+          my @SUBFLDS =
+            split( /$D2e/, $FLDS[ $rule->{'from'}->{'field'} ] );
+          unless ( @SUBFLDS > $ctr ) { next; }
+          if ( $rule->{'from'}->{'subcomponent'} gt '' ) {
+            my $ctr1 = $rule->{'from'}->{'subcomponent'} - 1;
+            my @SUBSUBFLDS = split( /$D3e/, $SUBFLDS[$ctr] );
+            unless ( @SUBSUBFLDS > $ctr1 ) { next; }
+            $val = $SUBSUBFLDS[$ctr1];
+          }
+          else {
+            $val = $SUBFLDS[$ctr];
+          }
+        }
+        else {
+          $val = $FLDS[ $rule->{'from'}->{'field'} ];
+        }
+        if ( substr( $rule->{'to'}->{'field'}, 0, 1 ) eq '@' ) {
+          my $fieldname = substr( $rule->{'to'}->{'field'}, 1 );
+          push( @{ $fields{ $fieldname } }, $val );
+          my $codetype = ( split( /\./, $fieldname ) )[0];
+          $repeatsegs{ $codetype } = 1;
+        }
+        else {
+          $fields{ $rule->{'to'}->{'field'} } = $val;
+        }
+      }
+    }
+  }
+
+  # filter messages
+  if ($opts->{'s' . $SITE}->{'val'} ne $fields{'message.facility'} ||
+      $opts->{'message_type'}->{'val'} ne $fields{'message.type'}
+  ) {
+    $skip = 1;
+  }
+
+  return ( \%fields, $skip, \%repeatsegs );
+}
+
+sub get_config {
+  my $xml_parser = new XML::Simple(
+                                    'KeepRoot'      => 1,
+                                    'ForceArray'    => [],
+                                    'SuppressEmpty' => 1
+                                  );
+  my $REPORT = shift;
+  my $PATH   = shift;
+  my $configfile =
+      $ROOT . 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR
+    . 'hl7reportconfig.xml';
+  unless ( -e $configfile ) {
+    $configfile =
+        $ROOT . 'inc'
+      . $IBEX::DIR . '1'
+      . $IBEX::DIR
+      . 'hl7reportconfig.xml';
+  }
+  my $config = $xml_parser->XMLin( $configfile );
+  return ( $config );
+}

@@ -1,0 +1,460 @@
+# Automated tests for IBEX::Vital_signs
+#
+# R. Rarey 03/30/09
+
+use strict;
+use Test::More 'no_plan';
+use_ok('IBEX::AUTH');
+use_ok('IBEX::DB');
+use_ok('IBEX::Vital_signs');
+use_ok('Test::WWW::Mechanize');
+
+my $db = IBEX::DB->allocate();
+my $protocol = 'http';
+my $server = 'localhost';
+my $site = 255;
+my $username = 'RR';
+my $password = '1';
+
+use constant SLEEP_TIME => 1;
+
+chdir('..');
+$IBEX::AUTH::USER_SITE = $site;
+
+# Make sure site 255 has proper 2d setting, save it if different from what we
+# need, and restore it later.
+my $ORG = $db->select_row("SELECT status,opts,root,data_items,admcopy FROM org WHERE site=$site");
+my $opts = $ORG->{'opts'};
+substr($opts, 62, 1, 'N');
+$db->execute("UPDATE org SET status='A',ldapserver='',ldapport='',opts='$opts',vscs=$site where site=$site");
+my $data_items = my $orig_data_items = $ORG->{'data_items'};
+$db->execute("UPDATE drs SET ctr=1,timeout='A',status='A',forcepw='N',password='AAQ5I4XK201bY' WHERE site=$site AND loginid='$username'");
+my $ROOT = $ORG->{'root'};
+
+my $url_prefix = "$protocol://$server";
+
+my $mech;
+eval {
+	$mech = Test::WWW::Mechanize->new(autocheck => 1);
+	$mech->get("$url_prefix/ibex23.mpex?n=$site");
+	$mech->field('i',$username);
+	$mech->field('gilmore',$password);
+	$mech->field('n', $site);
+	$mech->submit();
+};
+
+if ($@ || $mech->uri() !~ /index|ibex57/) {
+  diag("Could not log in to site $site.  Cannot continue");
+  exit;
+}
+
+# URL of screen
+my $url = "$url_prefix/ibex1f.ibx";
+
+# Data item mapping (IDX type to data item position)
+my %data_items = (
+  'VB' => 81,
+  'VP' => 82,
+  'VR' => 83,
+  'VT' => 84,
+  'VS' => 85,
+  'VO' => 86,
+);
+
+my %names = (
+  81 => IBEX::Vital_signs::BP(),
+  82 => IBEX::Vital_signs::PULSE(),
+  83 => IBEX::Vital_signs::RESP(),
+  84 => IBEX::Vital_signs::TEMP(),
+  85 => IBEX::Vital_signs::PAIN(),
+  86 => IBEX::Vital_signs::O2_SAT(),
+);
+
+my %name_to_previous_mapping = (
+  IBEX::Vital_signs::BP()     => ['vssys', 'vsdia'],
+  IBEX::Vital_signs::PULSE()  => ['vspulse'],
+  IBEX::Vital_signs::RESP()   => ['vsresp'],
+  IBEX::Vital_signs::TEMP()   => ['vstemp'],
+  IBEX::Vital_signs::PAIN()   => ['vspain'],
+  IBEX::Vital_signs::O2_SAT() => ['vso2', 'wwo2'],
+);
+
+my %expected = (
+  IBEX::Vital_signs::BP()     => [['^CBP:^VVEBPS','^C/^VVEBPD'], ['VVEBPS','VVEBPD']],
+  IBEX::Vital_signs::PULSE()  => [['^CPulse:^VVEPulse'],           ['VVEPulse']],
+  IBEX::Vital_signs::RESP()   => [['^CResp:^VVEResp'],             ['VVEResp']],
+  IBEX::Vital_signs::TEMP()   => [['^CTemp:^VVETemp'],             ['VVETemp']],
+  IBEX::Vital_signs::PAIN()   => [['^CPain:^VVEPain'],             ['VVEPain']],
+  IBEX::Vital_signs::O2_SAT() => [['^CO2 sat:^VVEO21'],            ['VVEO21']],
+);
+
+my $previous_vitals = {
+  'vssys'   => 1,
+  'vsdia'   => 2,
+  'vspulse' => 3,
+  'vsresp'  => 4,
+  'vstemp'  => 5,
+  'vspain'  => 6,
+  'vso2'    => 7,
+  'wwo2'    => 8,
+};
+
+# Names of settings
+my %settings = ('A' => 'absent', 'P' => 'present', 'R' => 'required');
+
+foreach (values(%data_items)) {
+  substr($data_items, $_, 1, 'A');
+}
+my $type_string = join(',', map {"'$_'"} keys(%data_items));
+
+$db->execute("UPDATE org SET data_items='$data_items' WHERE site=$site");
+
+$mech->get_ok($url);
+foreach my $type (sort {$data_items{$a} <=> $data_items{$b}} keys(%data_items)) {
+
+  # Initially we should not see any of these options on the data items screen,
+  # since all code sets have been deleted
+  my $g = "g$data_items{$type}";
+  $mech->content_lacks($g);
+
+  # Create a new entry for this type and make sure it shows up in the page
+
+  $mech->get_ok($url);
+  $mech->content_contains($g);
+
+  sleep(SLEEP_TIME);
+
+  # Now go through each data item option and make sure it's highlighted/
+  # selected properly.
+  foreach (sort {$a cmp $b} (keys(%settings))) {
+    substr($data_items, $data_items{$type}, 1, $_);
+    $db->execute("UPDATE org SET data_items='$data_items' WHERE site=$site");
+    $mech->get_ok($url);
+    is($mech->value($g), $_, "Data item value is correct");
+
+    my $VS = IBEX::Vital_signs->new($site);
+    my $expected_value = ($_ ne 'A' ? $_ : 0);
+    is($VS->{$names{$data_items{$type}}}->{'show_req'}, $expected_value, "show_req attribute ($expected_value) set correctly for $type");
+
+
+  }
+}
+
+# Try inserting values through the Admin screen and make sure they work
+my $bp_admin_url = "$url_prefix/ibex64.ibx?t=VB";
+$mech->get_ok($bp_admin_url);
+
+$mech->content_lacks('<TR CLASS="data_row0">');
+sleep(SLEEP_TIME);
+
+check_vital_add('TEST', 'TEST');
+check_vital_add('ABCDEFGHIJ', 'ABCDEFGHIJKLMNOPQRSV');
+
+# We've already checked some functionality with WWW::Mechanize, now test the
+# class itself.
+
+# Standard object
+$IBEX::AUTH::USER_SITE = undef;
+my $VS = IBEX::Vital_signs->new();
+is($VS->{'vscs'}, 1, "VSCS site failed over to 1 when not provided");
+is($VS->{'site'}, 1, "Site is site 1 when not set in IBEX::AUTH");
+$VS = IBEX::Vital_signs->new(0);
+is($VS->{'vscs'}, 1, "VSCS site failed over to 1 when not provided properly");
+$IBEX::AUTH::USER_SITE = $site;
+$VS = IBEX::Vital_signs->new("  ");
+is($VS->{'vscs'}, 1, "VSCS site failed over to 1 when not containing non-whitespace");
+is($VS->{'site'}, $site, "Site is user's current site");
+$VS = IBEX::Vital_signs->new($site);
+is($VS->{'vscs'}, $site, "VSCS site was set correctly when provided");
+is($VS->{'site'}, $site, "Site is user's current site");
+is($VS->{IBEX::Vital_signs::STRUCT_TIME()}->{'show_req'}, 'P', "Structured time flag set correctly when not using a template");
+my @order = $VS->vitals_order();
+my @expected_order = (
+  IBEX::Vital_signs::BP(),         IBEX::Vital_signs::PULSE(),
+  IBEX::Vital_signs::RESP(),       IBEX::Vital_signs::TEMP(),
+  IBEX::Vital_signs::PAIN(),       IBEX::Vital_signs::O2_SAT(),
+  IBEX::Vital_signs::STRUCT_TIME()
+);
+is_deeply(\@order, \@expected_order, "Received correct ordering");
+
+my @order = $VS->vitals_order('reverse');
+my @rev_order = reverse(@expected_order);
+# TODO: THIS DOES NOT WORK, THERE IS A BUG IN IBEX::Vital_signs
+#is_deeply(\@order, \@rev_order, "Received correct reverse ordering");
+
+my @order = $VS->vitals_order('custom', IBEX::Vital_signs::RESP(), IBEX::Vital_signs::STRUCT_TIME());
+is_deeply(\@order, [IBEX::Vital_signs::RESP(), IBEX::Vital_signs::STRUCT_TIME()], "Custom order is correct - struct_time was included");
+$VS->{IBEX::Vital_signs::STRUCT_TIME()}->{'show_req'} = 0;
+my @order = $VS->vitals_order('custom', IBEX::Vital_signs::RESP(), IBEX::Vital_signs::STRUCT_TIME());
+is_deeply(\@order, [IBEX::Vital_signs::RESP()], "Custom order is correct - struct_time was left out");
+
+$VS->render_vs_fields();
+foreach(values(%names)) {
+  my $attrib = $VS->{$_};
+
+  my @text_field_names = @{$attrib->{'text_field_name'}};
+  foreach my $expected (@{$expected{$_}->[1]}) {
+    ok((grep { $_ eq $expected } @text_field_names), "Found expected text field name $expected in non-template object");
+  }
+  perform_default_checks($VS, $_);
+}
+
+
+# Object used in templates/part files
+my $VS_template = IBEX::Vital_signs->new($site, 1);
+is($VS_template->{'template'}, 1, "Template flag was set when provided");
+is($VS_template->{IBEX::Vital_signs::STRUCT_TIME()}->{'show_req'}, 0, "Structured time flag set correctly when using a template");
+my @order = $VS_template->vitals_order();
+my @expected_order = (
+  IBEX::Vital_signs::BP(),   IBEX::Vital_signs::PULSE(),
+  IBEX::Vital_signs::RESP(), IBEX::Vital_signs::TEMP(),
+  IBEX::Vital_signs::PAIN(), IBEX::Vital_signs::O2_SAT()
+);
+is_deeply(\@order, \@expected_order, "Received correct ordering");
+
+my @order = $VS_template->vitals_order('reverse');
+my @rev_order = reverse(@expected_order);
+is_deeply(\@order, \@rev_order, "Received correct reverse ordering");
+
+$VS_template->{IBEX::Vital_signs::STRUCT_TIME()}->{'show_req'} = 0;
+my @order = $VS_template->vitals_order('custom', IBEX::Vital_signs::RESP(),IBEX::Vital_signs::STRUCT_TIME());
+is_deeply(\@order, [IBEX::Vital_signs::RESP()], "Custom order is correct - struct_time was left out");
+$VS_template->{IBEX::Vital_signs::STRUCT_TIME()}->{'show_req'} = 1;
+my @order = $VS_template->vitals_order('custom',IBEX::Vital_signs::RESP(),IBEX::Vital_signs::STRUCT_TIME());
+is_deeply(\@order, [IBEX::Vital_signs::RESP(), IBEX::Vital_signs::STRUCT_TIME()], "Custom order is correct - struct_time was included");
+my @order = $VS_template->vitals_order('custom',IBEX::Vital_signs::RESP(),IBEX::Vital_signs::STRUCT_TIME());
+is_deeply(\@order, [IBEX::Vital_signs::RESP(), IBEX::Vital_signs::STRUCT_TIME()], "Custom order is correct - 'custom' param was ignored");
+
+$VS_template->render_vs_fields();
+foreach(values(%names)) {
+  my $attrib = $VS_template->{$_};
+
+  my @text_field_names = @{$attrib->{'text_field_name'}};
+  foreach my $expected (@{$expected{$_}->[0]}) {
+    ok((grep { $_ eq $expected } @text_field_names), "Found expected text field name $expected in template object");
+  }
+  perform_default_checks($VS_template, $_);
+}
+
+# Object containing previous vitals
+my $VS_previous = IBEX::Vital_signs->new($site, 1, $previous_vitals);
+is(ref $VS_previous->{'previous'}, ref {}, "Previous vitals structure is correct");
+is($VS_previous->{'previous'}, $previous_vitals, "Previous vitals hash reference set correctly");
+$VS_previous->render_vs_fields();
+foreach(values(%names)) {
+  perform_default_checks($VS_previous, $_, $name_to_previous_mapping{$_});
+}
+
+# Check required attribute validation
+my @required_attribs = grep { $VS_previous->{ $_->{ 'vital' } }->{ 'show_req' } eq 'R' } @{ $VS_previous->{ 'validation_javascript' } };
+my $validation_js = $VS_previous->add_validation_javascript();
+foreach(@required_attribs) {
+  like($validation_js, qr/'\s+$_->{'field_label'}'/, "Found field label");
+  like($validation_js, qr/var\s+curField\s*=\s*document\.getElementsByName\('\Q$_->{'field_name'}\E'\)\.item\(0\)/, "Found field name");
+}
+
+# Check requireAttribute JS return
+my $js = $VS_previous->require_attribute_js();
+like($js, qr/function\s+requireAttribute/, "requireAttribute function exists in return");
+like($js, qr/setRequired/, "setRequired flag exists in return");
+like($js, qr/required_border.+required_border_hidden/, "required_border and required_border_hidden exist in return");
+
+
+# Restore modified settings
+$db->execute("DELETE FROM idx WHERE type IN ($type_string) AND site=$site");
+$db->execute("UPDATE org SET data_items='$orig_data_items' WHERE site=$site");
+
+# Check subroutine generate_vs_data_range_hash
+my $para_ref = {};
+is(IBEX::Vital_signs::generate_vs_data_range_hash($para_ref), undef, "should not generate vs data hash without root and site input");
+$para_ref->{'root'} = $ROOT;
+is(IBEX::Vital_signs::generate_vs_data_range_hash($para_ref), undef, "should not generate vs data hash without site input");
+undef $para_ref->{'root'};
+$para_ref->{'site'} = $site;
+is(IBEX::Vital_signs::generate_vs_data_range_hash($para_ref), undef, "should not generate vs data hash without root input");
+$para_ref->{'root'} = $ROOT;
+is(IBEX::Vital_signs::generate_vs_data_range_hash($para_ref), undef, "should not generate vs data hash without any index input");
+
+use File::Copy;
+my $test_site = '255';
+my $test_dir = $ROOT. '\\\\inc\\'. $test_site;
+my $vs_to_test = $test_dir. '\\vs.txt';
+my $vs_to_keep = $vs_to_test. '.vs_data';
+my $file_restore_flag = 0;
+if ( -e $vs_to_test ) {
+  $file_restore_flag = 1;
+  move($vs_to_test, $vs_to_keep);
+}
+mkdir $test_dir if ! -e $test_dir;
+
+my $vs_without_weight = $vs_to_test. '.without_weight';
+my $vs_with_zero_weight = $vs_to_test. '.with_zero_weight';
+
+open(VS_TO_TEST, '>', $vs_to_test) or diag("Cannot open $vs_to_test for writing: $!");
+open(VS_WO_WEIGHT, '>', $vs_without_weight) or diag("Cannot open $vs_without_weight for writing: $!");
+open(VS_WITH_ZERO_WEIGHT, '>', $vs_with_zero_weight) or diag("Cannot open $vs_with_zero_weight for writing: $!");
+
+while (<DATA>) {
+  print VS_TO_TEST $_ or diag("Printing: $!");
+
+  chomp;
+  my @vs_data_array = split /\|/, $_;
+
+  my $out_without_weight = join('|', @vs_data_array[0..(IBEX::Vital_signs::WEIGHT_NORMAL_LOW() - 1)]) . "\n";
+  print VS_WO_WEIGHT $out_without_weight or diag("Printing: $!");
+
+  my $out_with_zero_weight = join('|', @vs_data_array[0..(IBEX::Vital_signs::WEIGHT_NORMAL_LOW() - 1)], 0, 0) . "\n";
+  print VS_WITH_ZERO_WEIGHT $out_with_zero_weight or diag("Printing: $!");
+}
+close VS_TO_TEST or diag("Closing: $!");
+close VS_WO_WEIGHT or diag("Closing: $!");
+close VS_WITH_ZERO_WEIGHT or diag("Closing: $!");
+
+# Expected data hash for BP Systolic based on __DATA__ contained in this file
+my %vs_data_range = ( '90'     => {normalLow=>65, normalHigh=>85,  panicLow=>47, panicHigh=>105},
+                      '180'    => {normalLow=>69, normalHigh=>90,  panicLow=>50, panicHigh=>115},
+                      '360'    => {normalLow=>80, normalHigh=>99,  panicLow=>60, panicHigh=>125},
+                      '1095'   => {normalLow=>90, normalHigh=>105, panicLow=>65, panicHigh=>134},
+                      '2190'   => {normalLow=>95, normalHigh=>110, panicLow=>70, panicHigh=>130},
+                      '4380'   => {normalLow=>80, normalHigh=>130, panicLow=>75, panicHigh=>150},
+                      '364635' => {normalLow=>100,normalHigh=>140, panicLow=>75, panicHigh=>180},
+                      '-1'     => {normalLow=>65, normalHigh=>140, panicLow=>47, panicHigh=>180},
+                    );
+$para_ref = { panic_low_index   => 2,  # Panic Low Index for BP Systolic
+              normal_low_index  => 3,  # Normal Low Index for BP Systolic
+              normal_high_index => 4,  # Normal High Index for BP Systolic
+              panic_high_index  => 5,  # Panic High Index for BP Systolic
+              root => $ROOT,
+              site=> $test_site,
+            };
+my $data_range_ref = IBEX::Vital_signs::generate_vs_data_range_hash($para_ref);
+is_deeply($data_range_ref, \%vs_data_range, "generated BP Systolic data range hash matches expected data");
+
+# Expected data hash for Weight based on __DATA__ contained in this file
+%vs_data_range = ( '90'     => {normalLow => 1.5, normalHigh => 8},
+                   '180'    => {normalLow => 3.5, normalHigh => 11},
+                   '360'    => {normalLow => 5,   normalHigh => 13},
+                   '1095'   => {normalLow => 7,   normalHigh => 19},
+                   '2190'   => {normalLow => 30,  normalHigh => 120},
+                   '4380'   => {normalLow => 40,  normalHigh => 140},
+                   '364635' => {normalLow => 65,  normalHigh => 215},
+                   '-1'     => {normalLow => 1.5, normalHigh => 215},
+                 );
+
+$para_ref = { normal_low_index  => IBEX::Vital_signs::WEIGHT_NORMAL_LOW(),
+              normal_high_index => IBEX::Vital_signs::WEIGHT_NORMAL_HIGH(),
+              root => $ROOT,
+              site => $test_site,
+            };
+$data_range_ref = IBEX::Vital_signs::generate_vs_data_range_hash($para_ref);
+is_deeply($data_range_ref, \%vs_data_range, "generated weight data range hash matches expected data");
+
+# Subroutine can be used to generate data hash for all vital signs, but only weight is not used.
+# Making some damage to vs.txt file for testing, subroutine should return undef with damaged vs.txt
+# Case 1: Remove weight data from vs.txt
+# Case 2: Remove one line of weight data from vs.txt
+# case 3: There are none digit in vs.txt data line
+move($vs_without_weight, $vs_to_test);
+$data_range_ref = IBEX::Vital_signs::generate_vs_data_range_hash($para_ref);
+is($data_range_ref, undef, "weight data hash is undef w/o weight range data in vs.txt file");
+
+# Expected weight data hash when all weight data are set to 0 in vs.txt
+%vs_data_range = ( '90'     => {'normalLow' => 0, 'normalHigh' => 0},
+                   '180'    => {'normalLow' => 0, 'normalHigh' => 0},
+                   '360'    => {'normalLow' => 0, 'normalHigh' => 0},
+                   '1095'   => {'normalLow' => 0, 'normalHigh' => 0},
+                   '2190'   => {'normalLow' => 0, 'normalHigh' => 0},
+                   '4380'   => {'normalLow' => 0, 'normalHigh' => 0},
+                   '364635' => {'normalLow' => 0, 'normalHigh' => 0},
+                   '-1'     => {'normalLow' => 0, 'normalHigh' => 0},
+                 );
+
+$data_range_ref = IBEX::Vital_signs::generate_vs_data_range_hash({'root' => $ROOT, 'site' => 1000});
+is($data_range_ref, undef, 'hash ref is undef when file does not exist');
+
+move($vs_with_zero_weight, $vs_to_test);
+$data_range_ref = IBEX::Vital_signs::generate_vs_data_range_hash($para_ref);
+is_deeply($data_range_ref, \%vs_data_range, "generated vs data hash matches when vs.txt contains 0");
+
+# Some clean up work
+if ($file_restore_flag) {
+  move($vs_to_keep, $vs_to_test) if -e $vs_to_keep;
+}
+
+# End of testing for generate_vs_data_hash subroutine.
+
+sub check_vital_add {
+  my ($test_code, $test_description) = @_;
+  $mech->get('ibex29.ibx?t=VB&a=a');
+
+  $mech->field('n', $test_code);
+  $mech->field('d', $test_description);
+  $mech->click_button(name => 'add');
+
+  my $res = $db->select_row("SELECT id,name FROM idx WHERE type='VB' AND site=$site AND id='$test_code'");
+  is($res->{'name'}, $test_description, "Proper description was inserted into the database");
+
+  sleep(SLEEP_TIME);
+
+  $mech->get_ok($bp_admin_url);
+  $mech->content_contains('<TR CLASS="data_row0">');
+  $mech->content_contains($test_description);
+
+  sleep(SLEEP_TIME);
+}
+
+sub perform_default_checks {
+  my ($obj, $name, $previous_value) = @_;
+
+  my $attrib = $obj->{$name};
+
+  if ($attrib->{'show_req'} eq 'R') {
+    like($attrib->{'html'}, qr/requireAttribute/, "requireAttribute set correctly");
+    if ($attrib->{'att_html'}) {
+      like($attrib->{'att_html'}, qr/required_border_hidden/, "Class set correctly");
+    }
+  } else {
+    unlike($attrib->{'html'}, qr/requireAttribute/, "requireAttribute not set correctly");
+    if ($attrib->{'att_html'}) {
+      unlike($attrib->{'att_html'}, qr/required_border_hidden/, "Class not set correctly");
+    }
+  }
+
+  is($obj->get_html($name), $attrib->{'html'}, 'get_html() works correctly');
+  is($obj->get_att_html($name), $attrib->{'att_html'}, 'get_att_html() works correctly');
+  is($obj->get_label($name), $attrib->{'label'}, 'get_label() works correctly');
+
+  if ($attrib->{'label'} eq 'BP') {
+    ok(@{$attrib->{'attributes'}} == 2, "Attributes are present on expected vital");
+    is($attrib->{'attributes'}->[1]->{'name'}, 'TEST', "Attribute name is correct");
+    is($attrib->{'attributes'}->[0]->{'name'}, 'ABCDEFGHIJKLMNOPQRSV', "Attribute name is correct");
+    if ($attrib->{'att_html'}) {
+      like($attrib->{'att_html'}, qr/<OPTION\s+VALUE\s*=\s*"">\s*<\/OPTION>/i, "Blank option found when expected");
+      like($attrib->{'att_html'}, qr/<OPTION\s+VALUE\s*=\s*"\(\s*TEST\s*\)">\s*TEST\s*<\/OPTION>/i, "First option found with expected value");
+      like($attrib->{'att_html'}, qr/<OPTION\s+VALUE\s*=\s*"\(\s*ABCDEFGHIJKLMNOPQRSV\s*\)">\s*ABCDEFGHIJKLMNOPQRSV\s*<\/OPTION>/i, "Second option found with expected value");
+    }
+  } else {
+    ok(@{$attrib->{'attributes'}} == 0, "Attributes are not present");
+    ok(!exists $attrib->{'att_html'}, "Attribute HTML does not exist");
+    foreach my $name (@{$attrib->{'text_field_name'}}) {
+      like($attrib->{'html'}, qr/<INPUT.+\s*NAME\s*=\s*"\Q$name\E"/i, "Text input found");
+    }
+  }
+
+  if($previous_value) {
+    foreach my $prev (@{$previous_value}) {
+      my $val = $previous_vitals->{$prev};
+      like($attrib->{'html'}, qr/VALUE\s*=\s*"\Q$val\E"/i, "Expected previous value found in HTML");
+    }
+  }
+}
+# Below is the data to be used to produce vs.txt file for testing sub generate_vs_data_rang_hash()
+__DATA__
+90|90|47|65|85|105|22|30|62|78|0|120|170|210|22|30|60|75|93|96.8|100.3|104|0|0|6|9|90|0|0|0|1.5|8
+180|180|50|69|90|115|30|40|70|90|0|90|140|175|22|30|45|60|93|96.8|100.3|104|0|0|6|9|90|0|0|0|3.5|11
+360|360|60|80|99|125|36|50|75|95|0|80|130|160|18|25|40|50|93|96.8|100.3|104|0|0|6|9|90|0|0|0|5|13
+1095|1095|65|90|105|134|40|55|80|100|0|70|110|140|15|20|30|38|92|96.8|100.3|102|0|0|6|9|90|0|0|0|7|19
+2190|2190|70|95|110|130|41|55|80|100|0|65|110|140|10|15|25|32|93|96.8|100.3|104|0|0|6|9|90|0|0|0|30|120
+4380|4380|75|80|130|150|45|61|85|110|0|60|100|125|10|14|22|28|93|96.8|100.3|103|0|0|6|9|90|0|0|0|40|140
+364635|364635|75|100|140|180|45|60|89|130|0|55|95|120|8|12|18|24|93|96.8|100.3|103|0|0|6|9|90|0|0|0|65|215
+##age|bpsys         |bpdia        |pulse      |resp     |temp       |pain     |O2 Saturation |Weight(kg)

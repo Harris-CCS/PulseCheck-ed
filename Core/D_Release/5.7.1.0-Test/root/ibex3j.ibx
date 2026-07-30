@@ -1,0 +1,480 @@
+# Dashboard configuration screen
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Dashboards;
+use IBEX::die_handler;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use XML::Simple;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex3j');
+
+use constant {
+  # Default dashboard type
+  DEFAULT_TYPE => 'area',
+
+  # Button names
+  COPY_BUTTON   => 'copybtn',
+  DELETE_BUTTON => 'delbtn',
+  SAVE_BUTTON   => 'savebtn',
+};
+
+use constant {
+  # Input button names and the information associated with them
+  INPUT_BUTTONS => {
+    COPY_BUTTON()   => {'msg' => 'Dashboard Copied',  'save_config' => 1},
+    DELETE_BUTTON() => {'msg' => 'Dashboard Deleted', 'save_config' => 0},
+    SAVE_BUTTON()   => {'msg' => 'Changes Saved',     'save_config' => 1},
+  },
+};
+
+use constant {
+  # These are inputs that are used by the configuration screen, but are not
+  # stored in the XML.
+  NON_XML_SCREEN_INPUTS => {
+    (map { $_ => 1 } keys %{INPUT_BUTTONS()}),
+    'dashboard' => 1,
+  },
+};
+
+our (%inputs, %tab_counts, $clicked_button) = ();
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  $inputs{$_->{'name'}} = $_->{'val'};
+  if (exists INPUT_BUTTONS->{$_->{'name'}}) {
+    $clicked_button = $_->{'name'};
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('G') unless $DRS->permissions()->is_write(IBEX::Permission::DASHBOARDS());
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $SITE = $ORG->get_field('site');
+
+$MP->set_all_params(
+  'screen_name'     => 'Dashboard Configuration',
+  'no_fixed_header' => 1,
+  'javascript'      => ['/javascript/dashboards.js', '/javascript/jquery-1.9.1.min.js'],
+);
+
+my $dashboards = IBEX::Dashboards->new($ORG->get_all_fields());
+if ($dashboards->get_errors()) {
+  $MP->editchecks($dashboards->get_errors()) ;
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+my $dashboard_path = $dashboards->get_dashboards_path();
+my $current_dashboard_xml = $dashboard_path . $inputs{'dashboard'} . '.xml';
+my ($usefile, $current_settings) = get_dashboard_info($current_dashboard_xml);
+
+$inputs{'charttype'} = lc($inputs{'charttype'} || $current_settings->{'charttype'} || DEFAULT_TYPE);
+
+# Determine active dashboard count and copy numbers for individual dashboards
+my @active_dashboards = @{$dashboards->get_dashboard_files()};
+my $dashboard_copies = $dashboards->get_dashboard_copies();
+
+# Configuration changes are being saved - either a save or a copy
+if ($clicked_button && INPUT_BUTTONS->{$clicked_button}->{'save_config'}) {
+  # If the user asked to switch a dashboard from active to inactive or
+  # vice-versa, we need to rename the output file.
+  my $newfile = $usefile;
+  if ($inputs{'status'} eq 'I' && $usefile !~ /\.inactive$/) {
+    $newfile .= '.inactive';
+  }
+
+  # User is copying a dashboard
+  if ($inputs{COPY_BUTTON()}) {
+    my $check = $inputs{'dashboard'};
+    $check =~ s/~\d+//;
+
+    # Figure out which number to use for this copy. Attempt to reuse numbers
+    # freed up by deleting dashboards.
+    my $new_num = 1;
+    if ($dashboard_copies->{$check}) {
+      my @nums = (sort { $a <=> $b } keys %{$dashboard_copies->{$check}});
+      my $prev_num;
+      foreach(@nums) {
+        if ($_ > $prev_num + 1) {
+          $new_num = $prev_num;
+          last;
+        }
+        $prev_num = $_;
+      }
+      $new_num = $prev_num;
+    }
+    $new_num = sprintf('%03d', ($new_num + 1));
+    $newfile =~ s/(?:~\d+)?\.xml(\.inactive)?$/~$new_num.xml$1/;
+    $usefile = $newfile;
+  }
+
+  # Check dashboard count - if the current dashboard is going to be active and
+  # it is either being copied or is currently inactive, make sure that it does
+  # not cause us to exceed the maximum number of dashboards.
+  if ($inputs{'status'} eq 'A' && ($inputs{COPY_BUTTON()} || $usefile =~ /\.inactive$/)) {
+    push(@active_dashboards, $dashboard_path . $newfile);
+    if (@active_dashboards > $dashboards->get_tab_config('max_dashboards')) {
+      $inputs{'status'} = 'I';
+      $MP->editchecks("You have exceeded the maximum number of dashboards allowed.<br>To view this dashboard, inactivate or delete dashboards not being used.");
+    } else {
+      $newfile =~ s/\.inactive$//;
+    }
+  }
+
+  # Process screen inputs
+  foreach my $input (sort keys %inputs) {
+    next if NON_XML_SCREEN_INPUTS->{$input};
+
+    my $location = $current_settings;
+    my @tree_keys = split(/_/, $input);
+    my $position;
+
+    # If the last key is a number, this is an option that gets stored in a
+    # specific position in an array
+    if ($tree_keys[-1] =~ /^(\d+)$/) {
+      $position = $1;
+      pop(@tree_keys);
+    }
+
+    # Scalar values are stored as single elements within an array reference
+    # because of the way XML::Simple writes out the resulting XML.
+
+    # This input is underscore-delimited, which means it uses a nested
+    # structure defined by the result of splitting the name on underscores
+    if (@tree_keys > 1) {
+      foreach my $tree_key (@tree_keys) {
+
+        # Last key - store the scalar value.
+        if ($tree_key eq $tree_keys[-1]) {
+          if ($position =~ /\S/) {
+            unless(exists $location->[$position]) {
+              $location->[$position] = {};
+            }
+            $location = $location->[$position];
+          }
+          $location->{$tree_key} = [$inputs{$input}];
+
+        # Not the last key - create the subtree reference
+        } else {
+          $location->{$tree_key} = {} unless exists $location->{$tree_key};
+
+          # Have to make an array reference for items stored in array positions
+          # if the reference does not already exist as an array reference
+          if ($position =~ /\S/ && $tree_key eq $tree_keys[-2]) {
+            unless(ref $location->{$tree_key} eq ref []) {
+              $location->{$tree_key} = [$location->{$tree_key}];
+            }
+          }
+          $location = $location->{$tree_key};
+        }
+      }
+    } else {
+      $location->{$input} = [$inputs{$input}];
+    }
+  }
+
+  # Remove empty elements from the output XML. Doing it this way because
+  # 'SuppressEmpty' in XML::Simple does not remove complex data structures.
+  foreach my $setting (keys %{$current_settings}) {
+    if (ref $current_settings->{$setting} eq ref {}) {
+      foreach my $k (keys %{$current_settings->{$setting}}) {
+        if (ref $current_settings->{$setting}->{$k} eq ref []) {
+          $current_settings->{$setting}->{$k} = [grep { has_value($_) } @{$current_settings->{$setting}->{$k}}];
+        }
+      }
+      unless (has_value($current_settings->{$setting})) {
+        delete $current_settings->{$setting};
+      }
+
+    # And remove settings that are not part of the chosen dashboard type and
+    # are not non-config elements for the XML
+    } elsif (!IBEX::Dashboards::NON_CONFIG_ELEMENTS()->{$setting} && ($setting ne 'columns')) {
+      my $found_setting;
+      my $global_options = $dashboards->get_config_option('global', 'chart', 'option');
+      my $type_options = $dashboards->get_config_option('dashboards', $inputs{'charttype'}, 'chart', 'option');
+      foreach my $options ($global_options, $type_options) {
+        if (grep { $_->{'name'} eq $setting } @{$options}) {
+          $found_setting = 1;
+          last;
+        }
+      }
+      delete $current_settings->{$setting} unless $found_setting;
+    }
+  }
+
+  my $xml = XMLout($current_settings,
+    KeepRoot      => 1,
+    RootName      => 'dashboard',
+    SuppressEmpty => 1,
+    KeyAttr       => {'dashboard' => 'sql'},
+    GroupTags     => {'columns' => 'column'},
+  );
+
+  require 'lib34.ibx';
+  open my $xml_file, '>', $usefile;
+  IBEX::CHART::file_lock(\*$xml_file, 1);
+  print $xml_file $xml;
+  close $xml_file;
+
+  rename($usefile, $newfile) if ($newfile ne $usefile);
+
+# Dashboard is being deleted
+} elsif ($inputs{DELETE_BUTTON()}) {
+  unless(unlink($usefile)) {
+    $MP->editchecks("The requested dashboard could not be deleted. Please contact ED PulseCheck support for help.");
+  }
+
+# Standard page request - determine which tabs are still available
+} else {
+  foreach my $db (@active_dashboards) {
+    my $db_config = $dashboards->get_dashboard_config($db, 1);
+    $tab_counts{$db_config->{'tab'}}++;
+  }
+}
+
+if ($MP->editchecks()) {
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+
+$MP->onload(["loadOptions('$inputs{'charttype'}', true)", 'allConditionalRows()']);
+if ($clicked_button) {
+  # Load new config for display unless the user just deleted the dashboard.
+  unless ($inputs{DELETE_BUTTON()}) {
+    ($usefile, $current_settings) = get_dashboard_info($current_dashboard_xml);
+  }
+  $MP->onload([
+    "postConfigSave('configtable')",
+    "setTimeout('parent.configIframe.close()', 1500)",
+  ]);
+}
+
+my $title =
+  ($current_settings->{'caption'} =~ /\S/ && !ref $current_settings->{'caption'}) ?
+   $current_settings->{'caption'} : IBEX::Escape::url_unescape($inputs{'dashboard'});
+print
+  $MP->get_display(),
+  '<center>',
+  ($clicked_button ? '<div onclick="parent.configIframe.close()" style="cursor:pointer;font-weight:bold;position:absolute;top:10%;left:32%;color:blue;font-size:16px">' . INPUT_BUTTONS->{$clicked_button}->{'msg'} . '</div>' : ''),
+  '<form method="post" action="ibex3j.ibx"',
+  ($clicked_button ? ' onclick="parent.configIframe.close()"' : ''),'>',"\n",
+  '<input type="hidden" name="dashboard" id="dashboard" value="', IBEX::Escape::html_escape($inputs{'dashboard'}) ,'">',"\n",
+  '<table class="grid" id="configtable" style="font-size:', $MP->fontsize, 'px">',"\n",
+  '<tr class="grid"><th colspan="2">', IBEX::Escape::html_escape($title), ' Configuration</th>',"\n",
+  table_html(),
+  '<tr class="entry_row" style="text-align:left"><td class="grid" style="padding-left:2px;border-right:0px">',
+  '<input type="submit" name="', DELETE_BUTTON, '" onclick="return confirmDelete(\'', IBEX::Escape::js_html_escape($title) ,'\')" value="Delete" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)"', (!$clicked_button ? ' title="Delete Dashboard"' : ''), '>',
+  '</td><td class="grid" style="padding-left:2px;border-left:0px" align="right">',
+  '<input type="submit" name="', COPY_BUTTON, '"',
+
+  # Only allow copying of dashboards if we are under the dashboard limit and
+  # the dashboard has a tab assigned (it was fully configured at some point).
+  ($current_settings->{'tab'} =~ /\S/ && !ref $current_settings->{'tab'} &&
+   @active_dashboards < $dashboards->get_tab_config('max_dashboards') ? '' : ' style="visibility:hidden"'),
+
+  ' value="Save as Copy" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)"', (!$clicked_button ? ' title="Copy Dashboard Configuration to New Dashboard"' : ''), '>',
+  '<input type="submit" name="', SAVE_BUTTON, '" value="Save" style="margin-left:2px" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)"', (!$clicked_button ? ' title="Save Dashboard Configuration"' : ''), '>',
+  '</td></tr></table>',
+  '</form></center></body></html>'; # Not doing $MP->bottom() here because it adds unnecessary whitespace
+
+
+# Method:     get_dashboard_info
+#
+# Purpose:    Determine where a dashboard resides, and get its configuration
+#
+# Parameters: 0: Full path to dashboard XML file
+#
+# Returns:    An array containing two elements:
+#               0: Full path to dashboard XML file after existence and inactive
+#                  check (undef if not found)
+#               1: The configuration XML information for the dashboard
+sub get_dashboard_info {
+  my $current_dashboard_xml = shift;
+
+  my $usefile = (-e $current_dashboard_xml) ?
+    $current_dashboard_xml :
+    (-e $current_dashboard_xml . '.inactive') ? $current_dashboard_xml . '.inactive' :
+    undef;
+
+  if ($usefile) {
+    $current_settings = $dashboards->get_dashboard_config($usefile, 1);
+  } else {
+    IBEX::Utils::wlr('K');
+  }
+
+  return ($usefile, $current_settings);
+}
+
+# Method:     has_value
+#
+# Purpose:    Determine if a provided element has a value containing non-
+#             whitespace anywhere within its structure. This traverses through
+#             an entire provided data structure.
+#
+# Parameters: 0: Element to check. Can be a scalar, hash reference, or array
+#                reference
+#
+# Returns:    Count of elements found having values containing non-whitespace
+sub has_value {
+  my $element = shift;
+
+  my $result;
+  if (ref $element eq ref {}) {
+    foreach (keys %{$element}) {
+      $result += has_value($element->{$_});
+    }
+  } elsif (ref $element eq ref []) {
+    foreach (@{$element}) {
+      $result += has_value($_);
+    }
+  } else {
+    $result = ($element =~ /\S/ ? 1 : 0);
+  }
+
+  return $result;
+}
+
+# Method:     table_html
+#
+# Purpose:    Generate the HTML necessary to represent all configuration
+#             option rows
+#
+# Parameters: None
+#
+# Returns:    HTML for the configuration table rows
+sub table_html {
+  my @rows;
+
+  # Global options first
+  foreach my $opt (@{$dashboards->get_config_option('global', 'chart', 'option')}) {
+    push(@rows, '<tr class="data_row0"><td class="rowlabel" style="white-space:nowrap" align="right">', IBEX::Escape::html_escape($opt->{'display'}), ":&nbsp;</td>\n<td>");
+    my $row_content = _option_html($opt, $current_settings);
+    push(@rows, $row_content);
+    push(@rows, "</td></tr>\n");
+  }
+
+  # Then individual, type-specific options
+  foreach my $d (keys %{$dashboards->get_config_option('dashboards')}) {
+    foreach my $opt (@{$dashboards->get_config_option('dashboards', $d, 'chart', 'option')}) {
+      next if ($opt->{'name'} eq 'dispofilter' && $current_settings->{'dispo_type_filter'}->[0] ne '1');
+      push(@rows, '<tr class="data_row0" type="', $d, '"><td class="rowlabel" style="white-space:nowrap" align="right">', IBEX::Escape::html_escape($opt->{'display'}), ":&nbsp;</td>\n<td>");
+      my $row_content = _option_html($opt, $current_settings);
+      push(@rows, $row_content);
+      push(@rows, "</td></tr>\n");
+    }
+  }
+
+  return join('', @rows);
+}
+
+# Method:     _option_html
+#
+# Purpose:    Generate the HTML necessary to represent a particular option on
+#             the configuration screen. Also handles repopulating previously-
+#             selected values
+#
+# Parameters: 0: Reference to a hash of option information from XML
+#             1: Reference to a hash of current setting information from XML
+#
+# Returns:    HTML for the option
+sub _option_html {
+  my ($opt, $current_settings) = @_;
+
+  my (@option_text, $current_value);
+
+  # Option names with parts separated by underscores reference an option that
+  # is nested somewhere else in the structure. Use the name to get to it.
+  if ($opt->{'name'} =~ /_/) {
+    my @tree_keys = split(/_/, $opt->{'name'});
+    my $check = $current_settings;
+    foreach my $k (@tree_keys) {
+      last if $k eq $tree_keys[-1] && $k =~ /^\d+$/;
+      if (ref $check->{$k} eq ref {}) {
+        $check = $check->{$k};
+      } elsif (ref $check->{$k} eq ref[]) {
+        $check = $check->{$k};
+        if ($tree_keys[-1] =~ /^(\d+)$/ && ref $check eq ref []) {
+          $check = $check->[$1];
+        }
+      }
+      if (ref $check eq ref {} && exists $check->{$k} && !ref $check->{$k}) {
+        $check = $check->{$k};
+      }
+    }
+
+    $current_value = $check;
+  } else {
+    $current_value = $current_settings->{$opt->{'name'}};
+  }
+
+  $current_value = '' if ref $current_value;
+  if ($current_value !~ /\S/ && $opt->{'default'} =~ /\S/) {
+    $current_value = $opt->{'default'};
+  }
+
+  # Options with references render drop downs
+  if ($opt->{'ref'} =~ /\S/) {
+    my $options = [];
+    if ($opt->{'ref'} eq 'grid_columns') {
+      if (exists $current_settings->{'columns'} && ref $current_settings->{'columns'} eq ref []) {
+        $options = $current_settings->{'columns'};
+      }
+    } elsif ($opt->{'ref'} eq 'tabs') {
+      my $dashboards_per_tab = $dashboards->get_tab_config('dashboards_per_tab');
+      my @new_options;
+      my @tab_names = @{$dashboards->get_tab_names()};
+      my $tab_num = 1;
+      foreach my $tab_name (@tab_names) {
+        # Disable a tab's dropdown option if that tab has hit the dashboard limit,
+        # unless this dashboard is present on that tab.
+        my $disabled = ($tab_counts{$tab_num} >= $dashboards_per_tab && $tab_num != $current_settings->{'tab'}) ? ' disabled' : '';
+        push(@new_options, {
+          'value'    => $tab_num,
+          'display'  => $tab_name,
+          'disabled' => $disabled,
+        });
+        $tab_num++;
+      }
+      $options = \@new_options;
+    } else {
+      $options = $dashboards->get_config_option('settings', $opt->{'ref'}, 'option');
+    }
+
+    # Make a copy so that we can manipulate the list without affecting future
+    # uses by other dashboard types
+    my @options = @{$options};
+
+    # Add a blank option to the start of a group of options if specified
+    unshift(@options, {'value' => '', 'display' => ''}) if $opt->{'includeblank'};
+
+    push(@option_text, '<select name="', $opt->{'name'}, '"');
+    if ($opt->{'onchange'} =~ /\S/) {
+      push(@option_text, ' onchange="', $opt->{'onchange'}, '"');
+    }
+    push(@option_text,  ' style="font-size:', $MP->fontsize, 'px">', "\n");
+    foreach my $option (@options) {
+      my $display = IBEX::Escape::html_escape($option->{'display'});
+      my $title = $display;
+      if ($option->{'display'} =~ /\*$/ && $opt->{'ref'} eq 'chart_type') {
+        $title .= " (Requires Adobe Flash Player)";
+      }
+      push(@option_text,
+        '<option value="', IBEX::Escape::html_escape($option->{'value'}), '"',
+        ($current_value eq $option->{'value'} ? ' selected' : ''),
+        ' title="', $title, '"', $option->{'disabled'}, '>', $display, '</option>', "\n",
+      );
+    }
+    push(@option_text, '</select>');
+
+  # Options without references are standard text inputs
+  } else {
+    push(@option_text, '<input style="padding-left:3px;font-size:', $MP->fontsize, 'px" type="text" size="25" name="', $opt->{'name'}, '" value="', IBEX::Escape::html_escape($current_value), '">');
+  }
+
+  return "\n" . join('', @option_text) . "\n";
+}

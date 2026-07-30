@@ -1,0 +1,206 @@
+# The IBEX::RULESET object contains one or more IBEX::RULE objects and essentially constitues an entire xml file
+
+use Win32::TieRegistry( TiedHash => '%reg' );
+my $rules_path;
+{
+  use DBI;
+  my $DB = DBI->connect('dbi:ODBC:ibex');
+	my $sth = $DB->prepare( 'SELECT rules_path FROM org WHERE site=1' );
+	if ( $sth->execute() ) {
+		$sth->bind_columns( \$rules_path );
+		$sth->fetch();
+		$sth->finish();
+	}
+}
+require "$rules_path/RULE/RULESET.pm";
+require "$rules_path/RULE/RULE.pm";
+
+
+package IBEX::RULESET;
+	@ISA = qw(RULE::RULESET);
+
+
+#the IBEX::RULE object contains the data elements for a rule and essnetially constiututes the <risk_rule> tag in the xml
+package IBEX::RULE;
+	@ISA = qw(RULE::RULE);
+
+
+# Client class to communicate with rule engine
+package RULE::CLIENT;
+	use strict ('vars','subs');
+	use vars qw( $ERROR $WARNING );
+	use IO::Socket;
+
+	# $client = new RULE::CLIENT( [config_set => 'config set', [server => 'server name or IP'], [portno => port#]] );
+	sub new {
+		my $class = shift;
+		my $self = bless {}, ref($class) || $class;
+		my %args = ( ref($_[0]) eq 'HASH' ) ? %{$_[0]} : @_;
+		$self->{$_} = $args{$_} for keys %args;
+
+		$self->{'portno'} ||= 20100;
+		$self->{'server'} ||= '127.0.0.1';
+		$self->{'connected'} = 0;
+
+		# Get admin port info
+
+		# Query rules engine
+		my $cmd = $self->{'config_set'} ?  "SET CONFIG '$self->{'config_set'}'" : "QUERY ALL";
+		
+		my $msg = $self->query_engine ( 'portno', 'admin', $cmd );
+
+		return undef unless $msg;
+		unless ( $msg->succeed() ) {
+			chomp $cmd;
+			$cmd = quotemeta ( $cmd );
+			$ERROR = "Unable to $cmd" . $msg->{'error'};
+			return undef;
+		}
+		$self->{'testport'} = $msg->get_value ( 'testport' );
+		$self->{'dataport'} = $msg->get_value ( 'dataport' );
+
+		$self;
+	}
+
+	# Shutdown constants
+	use constant READ       =>      0;
+	use constant WRITE      =>      1;
+	use constant ALL_IO     =>      2;
+
+	sub close	{
+		my $self = shift;
+		$self->{'connected'} = 0;
+
+		# Close all sockets
+		$self->{'sock'}->shutdown( ALL_IO )   if exists $self->{'sock'};
+		$self->{'rsock'}->shutdown( ALL_IO )  if exists $self->{'rsock'};
+		$self->{'tsock'}->shutdown( ALL_IO )  if exists $self->{'tsock'};
+		$self->{'trsock'}->shutdown( ALL_IO ) if exists $self->{'trsock'};
+		$self->{'dsock'}->shutdown( ALL_IO )  if exists $self->{'dsock'};
+		$self->{'drsock'}->shutdown( ALL_IO ) if exists $self->{'drsock'};
+	}
+
+	sub query_engine {
+		my ( $self, $port, $id, $cmd ) = @_;
+		$ERROR = undef;
+		if ( ! $self->{$port} ) {
+			$ERROR = "No $id port";
+			return undef;
+		}
+		unless ( $cmd ) {
+			$ERROR = 'No command provided.';
+			return undef;
+		}
+		my $socket;
+		unless ( $socket = IO::Socket::INET->new (
+			PeerPort => $self->{$port},
+			PeerAddr => $self->{'server'},
+			Proto    => 'tcp' )
+		) {
+			$ERROR = $@;
+			return undef;
+		}
+		$socket->timeout ( 3 );
+		my $msg;
+		$socket->recv( $msg, 10000000 ) if $socket->send ( $cmd );
+		$socket->close();
+		return LDIF->new ( $msg ) if $msg;
+		$ERROR = "Cannot connect to rules server";
+		undef;
+	}
+
+	sub syntax_ok {
+		my $self = shift;
+		my $rule = shift;
+		my $xml = shift;
+		$ERROR = undef;
+		$WARNING = undef;
+		unless ($rule) {
+			$ERROR = 'No rule provided.';
+			return 0;
+		}
+		my $res = $self->test_message( $rule, $xml );
+		if ( $res ) {
+		  $WARNING = $res->get_value( 'warning' );
+			return 1 if $res->succeed();
+			$ERROR = $res->get_value( 'error' );
+			return 0;
+		} else {
+			$ERROR = '<NO RESPONSE>';
+			return 0;
+		}
+		$ERROR = "Bad response from server: $ERROR";
+		return 0;
+	}
+
+	sub admin_message {
+		my ( $self, $msg ) = @_;
+		$ERROR = undef;
+		$self->query_engine ( 'portno', 'admin', $msg );
+	}
+
+	sub test_message {
+		my ( $self, $msg ) = @_;
+		$self->query_engine ( 'testport', 'test', $msg );
+	}
+
+	#
+	# Returns empty LDIF object on a successful send of a data message
+	# since we do not wait for a response
+	#
+	sub data_message {
+		my ( $self, $msg ) = @_;
+		$self->query_engine ( 'dataport', 'data', $msg );
+	}
+
+package LDIF;
+
+	# This class parses the return message from the rules engine
+	#
+	# If there is a key/value pair, save the value based on the named key.
+	# If there is no pair, the first item is the value to be saved based on the last received key.
+	# when the key is one of the result types, save the k
+	#
+	sub new {
+		my ( $class, $msg ) = @_;
+		my $self = bless {}, $class;
+
+		my $key;
+		push @{$self->{'original_msg'}}, $msg;
+		for ( split /\n/, $msg ) {
+			next if $_ !~ /\S/;
+			my ( $k, $v ) = split /:\s*/, $_, 2;
+			if ( $k eq 'WARNING' ) {
+			  $key = 'warning';
+				push @{$self->{'result'}}, 'OK';
+			} elsif ( $k eq 'FAIL' ) {
+			  $key = 'error';
+				push @{$self->{'result'}}, $k;
+			} elsif ( $k eq 'OK' ) {
+			  $key = undef;
+				push @{$self->{'result'}}, $k;
+			} elsif ( index ( $_, ':' ) > 1 ) {
+			  # info in the value or a ':' in the message with no value identifies a new key
+			  $key = $k;
+			} else {
+			  # an empty value field with no ':' in the received message means the
+			  # key is the value to be saved based on the last key that was input
+			  $v = $k;
+			}
+			next unless $key;
+			push @{$self->{$key}}, $v;
+		}
+		$self;
+	}
+
+	sub succeed {
+		my $self = shift;
+		$self->get_value('result') eq 'OK' ? 1 : 0
+	}
+
+	sub get_value {
+		my ( $self, $key ) = @_;
+		wantarray ? @{$self->{$key}} : join ( "\n", @{$self->{$key}} );
+	}
+
+1;

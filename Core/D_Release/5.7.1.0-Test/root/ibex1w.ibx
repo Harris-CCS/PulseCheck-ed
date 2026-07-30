@@ -1,0 +1,573 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use Digest::SHA1 qw(sha1_hex);
+use Socket;
+
+use constant {
+  CAMERA_TYPE       => 'C',
+  NETWORK_SCAN_TYPE => 'O',
+  SCAN_TYPE         => 'S',
+};
+
+require 'lib31.ibx';
+require 'lib34.ibx';
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex1w');
+
+my $DRS = $MP->drs();
+my $GRID = $DRS->get_field('grid');
+IBEX::Utils::wlr('U') if ($GRID !~ /\S/);
+my $user_grid = IBEX::Permission->new($GRID);
+IBEX::Utils::wlr('G') unless $user_grid->is_write(IBEX::Permission::IMAGING());
+my $SITE = $DRS->get_field('site');
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $SCANROOT = $ORG->get_field('scanroot');
+$SCANROOT .= $IBEX::DIR unless $SCANROOT =~ /$IBEX::DIR$/;
+
+my (
+     $CURIBEX, $DODEL, $DOUDEL, $DOC_IBEX, $DOC_LOS, $DOCT,
+     $TRXNAME, $SCAN,  $LOS,    $PREVIEW, @documents,
+ );
+
+# Shared by subroutines
+my ($DATA, $NP, @ED_MESSAGES, $SCANFILE, $GOODLOSECS, %PHEADER, $SER, $VISIT_TYPE, $COLOR);
+
+our ($IBEX) = ();
+
+my $UPLOADTEMP = $ROOT . 'temp' . $IBEX::DIR . 'upload' . $USER;
+my ($params, $UPLOADFILENAME) = IBEX::Utils::multi_part_params($UPLOADTEMP);
+
+# Determine extension of uploaded file and rename temp file to match
+my $UPLOADEXT = IBEX::IMAGES::file_extension($UPLOADFILENAME);
+rename($UPLOADTEMP, $UPLOADTEMP . '.' . $UPLOADEXT);
+$UPLOADTEMP .= '.' . $UPLOADEXT;
+
+$params = IBEX::Utils::get_params() if ($params !~ /\S/);
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if (substr($NAM, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr($NAM, 4));
+  }
+  if ($NAM eq 'p')  { 
+    $VAL =~ tr/0-9//dc;
+    $IBEX = $VAL;
+  } elsif ($NAM eq 'p2') {
+    $VAL =~ tr/0-9//dc;
+    $CURIBEX = $VAL;
+  } elsif ($NAM eq 'dela') {
+    $DODEL = 1;
+  } elsif ($NAM eq 'undela') {
+    $DOUDEL = 1;
+  } elsif ($NAM eq 'doct') {
+    $VAL =~ tr/0-9//dc;
+    $DOC_IBEX = substr($VAL, 0, 14);
+    $DOC_LOS = substr($VAL, 14);
+    $DOCT = 1 if ($VAL =~ /\S/);
+  } elsif ($NAM eq 'desc')  {
+    $TRXNAME = $VAL;
+  } elsif ($NAM eq 's') {
+    $SCAN = $VAL;
+  } elsif ($NAM eq 'los') {
+    $LOS = $VAL;
+  } elsif ($NAM eq 'preview') {
+    $PREVIEW = 1;
+  } elsif ($NAM eq 'visit_type') {
+    $VISIT_TYPE = $VAL;
+  } elsif ($NAM eq 'color') {
+    $COLOR = $VAL;
+  }
+}
+
+IBEX::Utils::loc("ibex1v.ibx?p=$IBEX&s=$SCAN") if $PREVIEW;
+
+my $FIRSTNCT = $ORG->get_field('firstnct');
+my $NCT = ($FIRSTNCT =~ /\S/ && $FIRSTNCT le $IBEX) ? 'Y' : 'N';
+
+my $res = $IDB->select_row('SELECT address,type FROM dvc WHERE num=? AND site=?', $SCAN, $SITE);
+my $remote  = $res->{'address'};
+my $DEVTYPE = $res->{'type'};
+
+my $PAT = $MP->pat($IBEX);
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $TRXDATE = substr($SYSDATE, 0, 12);
+my $PRTDATE = IBEX::Time::date2str($TRXDATE);
+if ($SCAN =~ /\S/ && $DRS->get_field('scan') != $SCAN) {
+  $IDB->execute('UPDATE drs SET scan=? WHERE num=?', $SCAN, $USER);
+}
+
+if ($UPLOADFILENAME) {
+  doc_upload();
+} elsif ($DEVTYPE eq SCAN_TYPE) {
+  scan();
+} elsif ($DEVTYPE eq NETWORK_SCAN_TYPE) {
+  network_scan();
+} elsif ($DEVTYPE eq CAMERA_TYPE) {
+  camera();
+} elsif (!($DODEL || $DOUDEL)) {
+  IBEX::Utils::dtfl('', '', $ROOT, $SITE);
+  IBEX::Utils::wlr('F');
+}
+
+if ($NCT) {
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+
+  if ($DODEL || $DOUDEL) {
+    # Read in chart to modify the appropriate entry for active/inactive
+    my $chart_entries = $EMR->get_emr_lines(IBEX::EMR::NCT_IMAGING());
+    my @imaging_entries;
+    foreach my $entry (sort { $a->{'sys_time'} <=> $b->{'sys_time'} } @{$chart_entries}) {
+      push(@imaging_entries, $entry) if ($entry->{'losecs'} eq $LOS);
+    }
+
+    # There can be multiple entries to activate/inactivate for a single losecs
+    # value, because of the possibility of multi-page images.
+    my (@new_entries, @inactive, %seen_entries);
+
+    # Read chart lines in reverse to find the most recent entries first.
+    foreach (reverse @imaging_entries) {
+      # Skip over inactive entries if inactivating an image, and active
+      # entries if activating an image (prevents duplicating previous entries)
+      next if ($_->{'status'} eq IBEX::EMR::INACTIVE() && $DODEL ||
+               $_->{'status'} ne IBEX::EMR::INACTIVE() && $DOUDEL);
+
+      # Skip over entries we've already seen. Need to go through all entries
+      # though to find every entry for multi-page documents.
+      my $key = join(':', @{$_}{'sys_time', 'user', 'losecs', 'data'});
+      next if $seen_entries{$key}++;
+
+      if ($DODEL) {
+        push(@inactive, $_->{'line_number'});
+      } else {
+        $_->{'status'} = '';
+        push(@new_entries, $_);
+      }
+    }
+
+    if (@inactive || @new_entries) {
+      # Remember, chart lines are read in reverse, so we need to reverse them
+      # back to their proper order when we write them out again.
+      $EMR->write_lines(reverse(@inactive), reverse(@new_entries));
+
+      # Only flip image status if we found the approriate chart entries
+      scanstatus(($DODEL ? 'I' : 'A'));
+    }
+  } else {
+    unless(@documents) {
+      @documents = ({
+        'doct'       => $DOCT,
+        'losecs'     => $GOODLOSECS,
+        'np'         => $NP,
+        'uploadfile' => $UPLOADFILENAME,
+        'trxname'    => $TRXNAME,
+      });
+    }
+    my @new_entries;
+    my $doc_count = 1;
+    foreach my $doc (@documents) {
+      my $NP = int($doc->{'np'});            
+      my $value;
+      if ($doc_count > 1) {
+        $value = "Page $NP.";
+      } else {
+        $value = "Page $NP added. " if $doc->{'doct'};
+        if ($doc->{'uploadfile'}) {
+          $value .= "Image uploaded";
+        } elsif ($DEVTYPE eq SCAN_TYPE || $DEVTYPE eq NETWORK_SCAN_TYPE) {
+          $value .= "Image captured from scanner";
+        } elsif ($DEVTYPE eq CAMERA_TYPE) {
+          $value .= "Image captured from camera";
+        }
+      }
+      
+      my $data = IBEX::EMR::Line::DataSegment->new({
+        'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+        'value' => $value,
+      });
+      my $entry = IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'losecs'   => $doc->{'losecs'},
+        'nct'      => IBEX::EMR::NCT_IMAGING(),
+        'section'  => 'IMAGING',
+        'part'     => uc($doc->{'trxname'}),
+        'data'     => $data,
+      });
+      push(@new_entries, $entry);
+      
+      $doc_count++;
+    }
+    
+    $EMR->write_lines(@new_entries);
+  }
+  
+  # Using user number 0 here to create queue files but not store a sigaud
+  # entry, since Imaging is not a signable event in the chart.
+  IBEX::CHART::on_chart_write($IDB, $IBEX, 0, $SITE, $ORG->get_all_fields());
+  
+# TODO: Can we get rid of this?
+} else {
+  my $ESC  = chr(27);
+  my $BOLD = $ESC . '(s1B';
+  my $NORM = $ESC . '(s0B';
+  my $PATH = substr($IBEX, 0, 4) . $IBEX::DIR . substr($IBEX, 4, 2) . $IBEX::DIR . $IBEX . '.txt';
+  foreach ('nurse', 'house') {
+    my $FL = $ROOT . $_ . $IBEX::DIR . $PATH;
+    open my $TX, '>>', $FL;
+    print $TX "\n  ", $BOLD, 'IMAGING', $NORM,
+      " ($PRTDATE by ", $DRS->get_field('first'), ' ', $DRS->get_field('last'), "\n";
+    print $TX "  Document ", uc($TRXNAME), " - ";
+    if ($DODEL || $DOUDEL) {
+      print $TX ($DODEL) ? "Ina" : "A", "ctivated.\n";
+    } elsif ($DOCT) {
+      print $TX "Page $NP added.\n";
+    } elsif ($UPLOADFILENAME) {
+      print $TX "Image uploaded\n";
+    } elsif ($DEVTYPE eq SCAN_TYPE || $DEVTYPE eq NETWORK_SCAN_TYPE) {
+      print $TX "Image captured from scanner\n";
+    } elsif ($DEVTYPE eq CAMERA_TYPE) {
+      print $TX "Image captured from camera\n";
+    }
+    close $TX;
+  }
+}
+
+IBEX::Utils::loc('ibex1v.ibx?p=' . ($CURIBEX =~ /\S/ ? $CURIBEX : $IBEX) . '&visit_type=' . $VISIT_TYPE);
+
+sub camera {
+  sck();
+  my $url = 'GET /jpg/image.jpg HTTP/1.0' . "\n\n";
+  print SOCK $url;
+  http_ret();
+  if ($PHEADER{ result } ne '200' || length($DATA) < 6 || $SER) {
+    $SER .= "Camera Error. Could not retrieve image.<BR>\n";
+    err($remote, $SER);
+  }
+  trx();
+}
+
+sub dir {
+  my $directory = $SCANROOT . IBEX::IMAGES::get_date_path($IBEX);
+  IBEX::Utils::create_directory($directory);
+
+  return $directory;
+}
+
+sub doc_upload {
+  my $size = int((stat($UPLOADTEMP))[7] / 1024);
+  
+  my $valid_image = IBEX::IMAGES::is_valid_file($UPLOADTEMP);
+  if (!$valid_image) {
+    my $message = 'The file you attempted to upload is not a valid picture file (';
+    my ($type_string, $last_type);
+    my $word = 'is';
+    my @supported = sort { lc $a cmp lc $b } map { $_->{'display'} } @{IBEX::IMAGES::SUPPORTED_EXTENSIONS()};
+    if (@supported > 1) {
+      $last_type = pop(@supported);
+      $word = 'are';
+    }
+    my $joiner = (@supported > 1) ? ', and ' : ' and ';
+    $type_string = join(', ', @supported) . ($last_type ? $joiner . $last_type : '');
+    push @ED_MESSAGES, $message . $type_string . ' ' . $word . ' supported)';      
+  } else {
+    if ($size > 2048) {
+      push @ED_MESSAGES,
+        'The file you attempted to upload is too large. The size of the file must be less than 2048KB';
+    }
+    if ($size == 0) {
+      push @ED_MESSAGES, 'The file you attempted to upload is corrupt';
+    }
+  }
+  
+  my $images = IBEX::IMAGES::convert_format($UPLOADTEMP);
+  if (!@{$images}) {
+    push @ED_MESSAGES, 'The file you attempted to upload could not be converted'; 
+  }
+  
+  if (@ED_MESSAGES > 0) {
+    unlink $UPLOADTEMP;
+    top(\@ED_MESSAGES);
+  }
+  foreach my $file (@{$images}) {
+    read_and_record($file);
+  }
+
+  unlink $UPLOADTEMP;
+
+  return;
+}
+
+sub err {
+  my ($remote, $SER) = @_;
+  
+  push(@ED_MESSAGES,
+    'Device ' . $remote . ' not available<BR>' . $SER,
+    "You could be receiving this message for a number of reasons.<BR>\n"
+      . "Please verify the following:<BR><BR>\n"
+      . "1. The scanner/camera is connected and supported.<br>\n"
+      . "2. The scanner/camera is not busy.<br>\n"
+      . "3. The IP address or network name of the scanner/camera is correct.<br><br>\n"
+      . "If everything appears to be OK with the scanner/camera, contact ED PulseCheck Support for help.<BR>",
+  );
+  
+  top(\@ED_MESSAGES);
+}
+
+sub http_ret {
+  undef $DATA;
+  undef %PHEADER;
+  my $retcount;
+  my $getheaders = 1;
+  my $sockline;
+  my ($rin, $rout);
+
+  vec($rin, fileno(SOCK), 1) = 1;
+
+  while ($sockline = <SOCK>) {
+    if ($retcount == 0) {
+      my @result = split / /, $sockline;
+      $PHEADER{ result } = $result[1];
+    }
+
+    if ($sockline !~ /\S/ && $getheaders == 1) {
+      $getheaders = 0;
+      next;
+    }
+
+    if ($getheaders) {
+      my ($key, $val) = split /:/, $sockline;
+      chomp($val);
+      $key =~ s/\s+$//g;
+      $val =~ s/^\s+//g;
+      $key = lc($key);
+      $PHEADER{ $key } = $val;
+    } else {
+      $DATA .= $sockline;
+    }
+
+    $retcount++;
+    last if !select($rout = $rin, undef, undef, undef);
+  }
+  close(SOCK);
+}
+
+sub network_scan {
+  my $res = $IDB->select_row('SELECT * FROM dvc WHERE num=? AND site=? AND type=? AND status=?', $SCAN, $SITE, NETWORK_SCAN_TYPE, 'Y');
+
+  top("Selected network scanner not found") unless $res->{'num'};
+  
+  require IBEX::Scanner;
+  my $scanner = IBEX::Scanner->new({
+    'root'    => $ROOT,
+    'scanner' => $res->{'address'},
+    'site'    => $SITE,    
+  });
+  
+  err($res->{'descrip'}) unless $scanner;
+  
+  my $files = $scanner->acquire({
+    'multi'      => ($res->{'ptype'} eq 'M' ? 1 : 0),
+    'resolution' => $res->{'dpi'},        
+  });
+  
+  top("Scan failed") unless @{$files};
+  
+  foreach my $file (@{$files}) {
+    if ($COLOR ne 'RGB') {
+      my $remove_file = $file;
+      $file = IBEX::IMAGES::convert_colorspace($file, $COLOR); 
+      unlink $remove_file;
+    }
+    read_and_record($file);
+  }
+}
+    
+sub read_and_record {
+  my $file = shift;
+  
+  open IMG, $file;
+  binmode IMG;
+  my $buf;
+  $DATA = '';
+  while (read(IMG, $buf, 1024)) {
+    $DATA .= $buf;
+  }
+  close IMG;
+  unlink $file;
+
+  trx();
+  
+  return;
+}
+
+sub restart_server {
+  require LWP::UserAgent;
+  my $ua = LWP::UserAgent->new;
+  my $req =
+    HTTP::Request->new(   POST => 'http://'
+                        . $remote
+                        . '/admin/network_settings/parameters.html');
+  $req->content_type('text/html');
+  my $CODE =
+    'wizCommand=exitToPage&wizPage=/admin/this_server/this_server.shtml&wizSave=true&Server_Restart=yes';
+  $req->content($CODE);
+  $req->authorization_basic('user', 'pass');
+  my $res = $ua->request($req);
+}
+
+sub scan {
+  my $URL         = 'page=scan&profileName=IBEX&scanNow=';
+  my $post_header = sprintf "%s\n%s %d\n\n",
+    'POST /user/scan/scan.shtml Status:\nContent-type: application/x-www-form-urlencoded',
+    'Content-length:',
+    length($URL);
+  $post_header = $post_header . $URL;
+  my $retcount = 0;
+  sck();
+  print SOCK $post_header;
+  http_ret();
+  if ($PHEADER{ result } ne '302' || $SER) {
+    err($remote, $SER); 
+  }
+  sck();
+  print SOCK 'GET ', $PHEADER{ location }, "\n\n";
+  http_ret();
+
+  if (length($DATA) < 6) {
+    $SER .= "Scanner Hardware Error<BR>\n";
+    restart_server();
+    err($remote, $SER);
+  }
+  if ($PHEADER{ result } ne '200' || $SER) {
+    $SER .= "Scanner Busy<BR>";
+    err($remote, $SER);
+  }
+  trx();
+}
+
+sub scanstatus {
+  my $status = shift;
+
+  $IDB->execute(
+    'UPDATE trx SET status=?, usrchg=?, datechg=? WHERE ibex=? AND site=? AND losecs=?',
+    $status, $USER, $TRXDATE, $IBEX, $SITE, $LOS,
+  );
+}
+
+sub sck {
+  undef $SER;
+  my ($iaddr, $paddr, $proto, $sres, $cres);
+  $iaddr = inet_aton($remote);
+  unless ($iaddr) {
+    $SER .= "Bad IP<br>\n";
+    return;
+  }
+  $paddr = sockaddr_in(80, $iaddr);
+  $proto = getprotobyname('tcp');
+  $sres  = socket(SOCK, PF_INET, SOCK_STREAM, $proto) or die "socket: $!";
+  unless ($sres) {
+    $SER .= "Socket Error $!<BR>\n";
+    return;
+  }
+  $cres = connect(SOCK, $paddr);
+  unless ($cres) {
+    $SER .= "Can't Connect<BR>\n";
+    return;
+  }
+  binmode SOCK;
+  select(SOCK);
+  $| = 1;
+  select(STDOUT);
+}
+
+sub store_jpg {
+  my $losecs = shift;
+
+  $NP = sprintf("%03d", $NP);
+  $SCANFILE = dir() . $IBEX . $losecs . '.' . $NP . '.jpg';
+  open my $IMG, '>', $SCANFILE;
+  binmode $IMG;
+  print $IMG $DATA;
+  close $IMG;
+  if (length($DATA) != (-s $SCANFILE)) {
+    top('Image write failed. Possible cause may be inadequate drive space.');
+  }
+}
+
+sub top {
+  my $messages = shift;
+  
+  $MP->editchecks($messages);
+  print $MP->get_display(), $MP->bottom();
+  exit 0;
+}
+
+sub trx {
+  $NP = 1;
+  if ($DOCT == 1 || @documents) {
+    my $res = $IDB->select_row(
+      'SELECT name AS trxn,alienkey FROM trx WHERE ibex=? AND losecs=? AND site=?',
+      $DOC_IBEX, $DOC_LOS, $SITE
+    );
+    $TRXNAME = $res->{'trxn'};
+    $NP      = $res->{'alienkey'} =~ /\S/ ? $res->{'alienkey'} : 1;
+    $NP++;
+    store_jpg($DOC_LOS);
+    my $SQL = 'UPDATE trx SET alienkey=? WHERE ibex=? AND losecs=? AND site=?';
+    $IDB->execute($SQL, $NP, $DOC_IBEX, $DOC_LOS, $SITE);
+    my $ERR = $IDB->error();
+
+    if ($ERR->num() > 0) {
+      unlink $SCANFILE;
+      IBEX::Utils::dtfl($SQL, $ERR->text(), $ROOT, $SITE);
+      IBEX::Utils::wlr('F');
+    }
+    $GOODLOSECS = $DOC_LOS;
+  } else {
+    my %trxhash = (
+      'service'  => '0',
+      'type'     => 'K',
+      'name'     => $TRXNAME,
+      'alienkey' => 1,
+    );
+
+    $GOODLOSECS = IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, \%trxhash);
+    store_jpg($GOODLOSECS);
+    
+    # Set these here so repeated calls will update the initial trx entry (done
+    # when uploading or scanning a document that gets broken into multiple pages)
+    $DOC_IBEX = $IBEX;
+    $DOC_LOS = $GOODLOSECS;
+  }
+  
+  push(@documents, {
+    'doct'       => $DOCT,
+    'losecs'     => $GOODLOSECS,
+    'np'         => $NP,
+    'trxname'    => $TRXNAME, 
+    'uploadfile' => $UPLOADFILENAME,    
+  });
+
+  my $digest = sha1_hex($DATA);
+  $IDB->execute(
+    'INSERT INTO sgn (ibex,losecs,site,type,page,data) VALUES (?,?,?,?,?,?)',
+    $IBEX, $GOODLOSECS, $SITE, 'S', $NP, $digest,
+  );
+}

@@ -1,0 +1,268 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::MasterPage;
+use IBEX::Patient;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant EMPTY_IBEX => ' ' x 14;
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex1h');
+
+my ($ERRCODE, $MEDREC, $ACCTNUM, $PID, $SSN, $SIBEX, $AXFIND);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'e' ) {
+    $ERRCODE = $VAL;
+  }
+  elsif ($NAM eq 'medrec') {
+    $MEDREC = $VAL;
+  }
+  elsif ($NAM eq 'acctnum') {
+    $ACCTNUM = $VAL;
+  }
+  elsif ($NAM eq 'pid') {
+    $PID = $VAL;
+  }
+  elsif ($NAM eq 'ssn') {
+    $SSN = $VAL;
+  }
+  elsif ($NAM eq 'sibex') {
+    $SIBEX = $VAL;
+  }
+  elsif ($NAM eq 'axfind') {
+    $AXFIND = $VAL;
+  }
+}
+
+$AXFIND = 'Context' if $ERRCODE =~ /\S/;
+
+IBEX::Utils::wlr('U') if $MP->drs()->is_invalid_user();
+
+my $SITE = $MP->site;
+my $ORG = $MP->org();
+
+my $CCOW_PAT_PAGE = (split /\|/, $ORG->get_field('ccowpage'))[0];
+
+my %DOCINIT;
+if ($ERRCODE) {  
+  my $sql = 'SELECT num,init from drs where site=?';
+  while (my $res = $IDB->select_rows($sql, $SITE) ) {
+    $DOCINIT{$res->{'num'}} = $res->{'init'};
+  }
+  
+  if ($ERRCODE eq 'nf') {
+    $MP->screen_name("No $AXFIND Found");
+    print $MP->get_display(),
+      '<center><p>'
+      . (
+          ( $AXFIND eq 'Context' )
+          ? 'CCOW No context found<BR>'
+          : 'This is the current patient list'
+        ) . '<p>';
+    print '<TABLE CLASS="grid">',
+      '<tr class="grid_header">',
+      '<th>Patient</th><th>Gender</th><th>Age</th><th>Acuity</th><th>Complaint</th><th>Medical Record</th>',
+      '<th>Phone</th><th>MD</th><th>RS</th><th>RN</th><th>Triage</th>',
+      '</tr>';
+  
+    my $sql = 'SELECT ibex,lname,fname,mname,suffix,age,acuity,admitday,ageunits,gender,acuity,complaint,medrec,phone,resident,doctor,primarynurse from pat WHERE site=?';
+    my $color_count = 0;
+    while (my $data = $IDB->select_rows($sql, $SITE)) {
+      parse_data(IBEX::Patient->new($data), 'data_row' . (($color_count++ % 2 == 0) ? '0' : '1'));
+      print '<td class="grid_num">', IBEX::Time::date2str($data->{ 'ibex' }), '</td></tr>';
+    }
+    print '</table>', $MP->bottom();
+    exit;
+  }
+  elsif ($ERRCODE eq 'mf') {
+    my @patients = find_ibex();
+    $MP->screen_name("Multiple $AXFIND Found");
+    print $MP->get_display(),
+      '<center><p><table class="grid">',
+      '<tr class="grid_header">',
+      '<th>Patient</th><th>Gender</th><th>Age</th><th>Acuity</th><th>Complaint</th><th>Medical Record</th>',
+      '<th>Phone</th><th>MD</th><th>RS</th><th>RN</th><th>Triage</th><th>LOS</th></tr>';
+    
+    my $color_count = 0;
+    foreach my $patient (@patients) {
+      my $pat = IBEX::Patient->new($patient);
+  
+      parse_data($pat, 'data_row' . (($color_count++ % 2 == 0) ? '0' : '1'));
+      print '<td class="grid_num">', IBEX::Time::date2str($pat->ibex), '</td>';
+  
+      if ($pat->archived()) {
+        my $MINS = $pat->get_field('losmins');
+        my $td_class = 'grid';
+        if ($MINS >= $ORG->get_field('staylong')) {
+          $td_class = 'grid_staylong';
+        }
+        elsif ( $MINS >= $ORG->get_field('staymed')) {
+          $td_class = 'grid_staymed';
+        }
+        
+        print qq[<td class="$td_class">], $pat->get_length_of_stay(), q[</td></tr>];
+      } 
+      else {
+        print '<td class="grid">', $pat->get_length_of_stay(),'</td></tr>';
+      }
+    }
+    print $MP->bottom();
+    exit;
+  }
+}
+
+##Gets here on first pass
+my $ibex_and_error = find_ibex();
+
+## If there was an error: $AXFIND ? loc was called
+##                                : send the ibex and error page via DATA:: back to the CCOW control
+
+if ($AXFIND) {
+  IBEX::Utils::loc("$CCOW_PAT_PAGE?c=$ibex_and_error");
+}
+else {
+  print IBEX::MasterPage::HTTP_CONTENT_HTML(),"\n",IBEX::MasterPage::HTTP_NO_CACHE(),"\n\n",
+        '<html><head><title>CCOW data page</title></head>',
+        'DATA::' . $ibex_and_error;
+}
+
+sub find_ibex {
+  my $sql = 'SELECT ibex,acctnum,person,medrec,ssn from pat where site=?';
+  my @current_patients;
+  while (my $res = $IDB->select_rows($sql, $SITE)) {
+    push @current_patients, $res;
+  }
+  my @found_patients;
+  
+  ## order of this array is important, because we want to start with the 
+  ## most-specific for this visit, then work our way to more general id numbers
+  my @mapping = (
+    {'attr' => 'ibex',    'val' => $SIBEX}, 
+    {'attr' => 'acctnum', 'val' => $ACCTNUM},
+    {'attr' => 'medrec',  'val' => $MEDREC},
+    {'attr' => 'person',  'val' => $PID},
+    {'attr' => 'ssn',     'val' => $SSN},
+  );
+    
+  my @mapping_copy = @mapping;
+  while (!@found_patients) {
+    my $id_checks = shift @mapping_copy;
+    last unless $id_checks;
+    push @found_patients, pat_lookup(\@current_patients, $id_checks->{'attr'}, $id_checks->{'val'});
+  }
+  
+  @mapping_copy = @mapping;
+  while (!@found_patients) {
+    my $id_checks = shift @mapping_copy;
+    last unless $id_checks;
+    if ($id_checks->{'val'} =~ /\S/) {
+      push @found_patients, lookup($id_checks->{'attr'}, $id_checks->{'val'});
+    }
+  }
+  
+  if (wantarray) {
+    return @found_patients; 
+  }
+  else {
+    my $patient_and_error = $found_patients[0];
+  
+    if (!@found_patients) {
+      $patient_and_error = EMPTY_IBEX;
+      $patient_and_error .= error_page('nf');
+    }
+    elsif (@found_patients > 1) {
+      $patient_and_error .= error_page('mf');
+    }
+    
+    return $patient_and_error; 
+  }
+}
+
+sub error_page {
+  my $error = shift;
+  
+  my $errpage = 'ibex1h.ibx?e=' . $error
+              . '&axfind=' . $AXFIND
+              . '&acctnum=' . $ACCTNUM
+              . '&medrec=' . $MEDREC 
+              . '&pid=' . $PID 
+              . '&ssn=' . $SSN;
+  
+  if ($AXFIND) {
+    IBEX::Utils::loc($errpage);
+  }
+  return $errpage;
+}
+
+sub lookup {
+  my $id_col = shift;
+  my $id_val = shift;
+  
+  my @ibexes;
+  my $sql = "SELECT ibex from hst where site=? AND $id_col=? and $id_col <> ?";
+  while (my $res = $IDB->select_rows($sql, $SITE, $id_val, '')) {
+    push @ibexes, $res->{'ibex'};
+  }
+  return @ibexes;
+}
+
+sub pat_lookup {
+  my $patients = shift;
+  my $id_attr = shift;
+  my $id_val  = shift;
+  
+  return map { $_->{'ibex'} } grep { $_->{$id_attr} eq $id_val && $_->{$id_attr} =~ /\S/ } @{$patients};
+}
+
+sub parse_data {
+  my $pat = shift;
+  my $row_class = shift;
+
+  print qq[<tr class="$row_class"><td class="grid"><a href="$CCOW_PAT_PAGE?c=] . $pat->ibex . q[">]
+        . $pat->get_name()
+        . '</a></td>';
+  print_cell($pat->get_gender(1));
+  print_cell($pat->get_age());
+  print_cell($pat->get_field('acuity'), $pat->get_field('acuity') == 0 ? 0 : 1);
+  print_cell($pat->get_field('complaint'));
+  print_cell($pat->get_field('medrec'));
+  print_cell($pat->get_field('phone'));
+
+  print '<td class="grid">'
+    . (
+        ( $pat->get_field('doctor') == 0 )
+        ? '&nbsp;'
+        : $DOCINIT{ $pat->get_field('doctor') }
+      ) . '</td>';
+  print '<td class="grid">'
+    . (
+        ( $pat->get_field('resident') == 0 )
+        ? '&nbsp;'
+        : $DOCINIT{ $pat->get_field('resident') }
+      ) . '</td>';
+  print '<td class="grid">'
+    . (
+        ( $pat->get_field('primarynurse') == 0 )
+        ? '&nbsp;'
+        : $DOCINIT{ $pat->get_field('primarynurse') }
+      ) . '</td>';
+  return;
+}
+
+sub print_cell {
+  my $value = shift;
+  my $num_class = shift || 0;
+
+  print '<td class="grid'
+    . ($num_class ? '_num' : '') . '">'
+    . $value . '</td>';
+  return;
+}

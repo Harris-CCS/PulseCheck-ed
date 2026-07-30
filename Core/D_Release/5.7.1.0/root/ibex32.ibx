@@ -1,0 +1,700 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::DrugDB;
+use IBEX::Grid_field;
+use IBEX::OrgOptions;
+use IBEX::OrgOptions::Admin;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Toolbar::Constants qw(:all);
+use IBEX::Settings::Site;
+use IBEX::SitePreferences;
+
+use constant {
+  DIG_SIG_SERVICE_NAME => 'Picis Digital Signature',
+  SERVICE_RUNNING      => 4,
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex32');
+
+our (%POPTS, %dashboard_tabs, %OPTS_MULTI, %INP, %preference_inputs) = ();
+my $SITE_PREFS = {
+  IBEX::SitePreferences::MED_SVC_AUTH_STATIC() => [],
+  IBEX::SitePreferences::MED_SVC_AUTH_CUSTOM() => [],
+};
+my $USERINPUT;
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  $VAL = edt($NAM, $VAL);
+  if (substr($NAM, 0, 4) eq 'opt_') {
+    my $opt_name = substr($NAM, 4);
+    if ( exists IBEX::OrgOptions::Admin::VALID_MULTI_OPTS()->{$opt_name} ) {
+      $OPTS_MULTI{$VAL} = 1;
+    } else {
+      $POPTS{ $opt_name } = substr($VAL, 0, 1);
+    }
+  }
+  elsif ($NAM =~ /^dashboard_tab_(\d+)$/) {
+    $dashboard_tabs{$1} = $_->{'val'}; # Dashboard tabs get no editing
+  }
+  elsif ($NAM eq 'orderssection') {
+    $INP{'orderssection'} .= substr($VAL, 0, 1);
+    next;
+  }
+  elsif ($NAM =~ /col$/ && $NAM ne 'apatcol' && $NAM ne 'abedcol') {
+    $VAL = 0 if ($VAL =~ /\D/);
+  }
+  elsif (substr($NAM, 0, 5) eq 'pref_') {
+    my $pref = substr($NAM, 5);
+    my $type = IBEX::SitePreferences::SITE_PREF_TABLE()->{$pref};
+    if ($type == IBEX::SitePreferences::SINGLE()) {
+      $SITE_PREFS->{$pref} = $VAL;
+    }
+    else {
+      if (!exists $SITE_PREFS->{$pref}) {
+        $SITE_PREFS->{$pref} = $type == IBEX::SitePreferences::PAIR() ? {} : [];
+      }
+      if ($type == IBEX::SitePreferences::MULTIPLE()) {
+        push @{$SITE_PREFS->{$pref}}, $VAL;
+      }
+      # Todo: Handle complex values
+      #elsif ($type == IBEX::SitePreferences::PAIR()) {}
+      #elsif ($type == IBEX::SitePreferences::SORTED_PAIR()) {}
+    }
+    next;
+  }
+  if (substr($NAM, 0, 2) eq 'P-') {
+    $NAM = substr($NAM, 2); # provide the meaningful part for $USERINPUT
+    $preference_inputs{$NAM} = $VAL;
+  }
+
+  if ($NAM ne 'site') {
+    $USERINPUT .= "$NAM=$VAL|";
+  }
+  $INP{$NAM} = $VAL;
+}
+
+
+
+$USERINPUT .= "orderssection=$INP{'orderssection'}";
+my $ST = $INP{'site'};
+$INP{'barcode'} =
+  $INP{'bc1m'} . ':' . $INP{'bc1a'} . '|' . $INP{'bc2m'} . ':' . $INP{'bc2a'} . '|' . $INP{'bc3m'} . ':' .
+  $INP{'bc3a'} . '|' . $INP{'bc4m'} . ':' . $INP{'bc4a'};
+$INP{'admdoc'}     = 'Admitting'                               if ($INP{'admdoc'} !~ /\S/);
+$INP{'attdoc'}     = 'Attending'                               if ($INP{'attdoc'} !~ /\S/);
+$INP{'refdoc'}     = 'Referring'                               if ($INP{'refdoc'} !~ /\S/);
+$INP{'dateformat'} = '[MM][datesep][dd][datesep][yyyy] [HHmm]' if ($INP{'dateformat'} !~ /\S/);
+$INP{'status'}     = 'I'                                       if ($INP{'status'} ne 'A');
+$INP{'opt_' . IBEX::OrgOptions::LDAP_AUTHENTICATION()} = 'N'   if !$INP{'ldapserver'} =~ /\S/ || !$INP{'ldapport'} =~ /\S/;
+$INP{'name'}    = 'New Site' if ($INP{'name'} !~ /\S/);
+$INP{'staylong'}  = ($INP{'longmins'} + ($INP{'longhrs'} * 60)) || 0;
+$INP{'staymed'}   = ($INP{'medmins'} + ($INP{'medhrs'} * 60)) || 0;
+$INP{'adtkeep'}   = ($INP{'adtmins'} + ($INP{'adthrs'} * 60)) || 0;
+$INP{'greetkeep'} = ($INP{'greetmins'} + ($INP{'greethrs'} * 60)) || 0;
+$INP{'flowpt'} =~ tr/0-9//dc;
+$INP{'timeout'}   = $INP{'timeout'} * 60;
+$INP{'formsdef'}  = '0' if ($INP{'formsdef'} == 0);
+$INP{'refresh'}   = 30 if ($INP{'refresh'} < 30);
+$INP{'johndoeid'} = 0 if ($INP{'johndoeid'} !~ /\S/);
+$INP{'digsig_retries'} = 3 if $INP{'digsig_retries'} > 3;
+$INP{'digsig_retries'} = 0 if $INP{'digsig_retries'} < 0;
+$INP{'chart_lk_period'} = $INP{'chart_lock'};
+$INP{'keeplab'} ||= 5;
+
+default_checkboxes();
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if !$DRS->permissions->is_write(IBEX::Permission::SITES());
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $DT = substr($SYSDATE, 0, 12);
+
+my ($restart_digsig, $ORG, $MSGS, $OPTS, $values_changed, $UPDATING, $SQL, @errors);
+if ($ST == 0) {
+  my %sites;
+  while ( my $sel = $IDB->select_rows("SELECT site FROM org") ) {
+    $sites{$sel->{'site'}} = 1;
+  }
+  my $sel = 1;
+  while ( ! $ST ) {
+    $ST = $sel unless $sites{$sel};
+    $sel++;
+  }
+
+  $ORG  = $IDB->select_row("SELECT * FROM org WHERE site=?", 1);
+  $OPTS = set_options($ORG->{'opts'});
+
+  # By default, new sites do not get UAT
+  $OPTS->set_index(IBEX::OrgOptions::UAT_MODULE(), IBEX::OrgOptions::NO());
+  # Set the multi-dropdowns according to their setting
+  foreach my $names ( keys %{IBEX::OrgOptions::Admin::VALID_MULTI_OPTS()} ) {
+    foreach my $opts ( @{IBEX::OrgOptions::Admin::VALID_MULTI_OPTS()->{$names}} ) {
+      $OPTS->set_index($opts->{'value'}, $OPTS_MULTI{$opts->{'value'}} ? IBEX::OrgOptions::YES() : IBEX::OrgOptions::NO());
+    }
+  }
+  
+  # ORG Column names and their values in some kind of a hash!
+  my %params = (
+    'aagecol'                => $INP{'aagecol'},
+    'abedcol'                => $INP{'abedcol'},
+    'abroselowcol'           => $INP{'abroselowcol'},
+    'acallbackcol'           => $INP{'acallbackcol'},
+    'acomcol'                => $INP{'acomcol'},
+    'acompcol'               => $INP{'acompcol'},
+    'acuity'                 => $INP{'acuity'},
+    'adispocol'              => $INP{'adispocol'},
+    'adispotimercol'         => $INP{'adispotimercol'},
+    'admcopy'                => $INP{'admcopy'},
+    'admdoc'                 => $INP{'admdoc'},
+    'admgrid'                => $ORG->{'admgrid'},
+    'admpass'                => $ORG->{'admpass'},
+    'adonecol'               => $INP{'adonecol'},
+    'adthost'                => " ",
+    'adtkeep'                => $INP{'adtkeep'},
+    'adtport'                => 0,
+    'aempty'                 => $INP{'aempty'},
+    'aindcol'                => $INP{'aindcol'},
+    'alert'                  => " ",
+    'aloscol'                => $INP{'aloscol'},
+    'altrepdb'               => "",
+    'amdcol'                 => $INP{'amdcol'},
+    'amedreccol'             => $INP{'amedreccol'},
+    'aordcol'                => $INP{'aordcol'},
+    'apatcol'                => $INP{'apatcol'},
+    'apmdadmcol'             => $INP{'apmdadmcol'},
+    'apmdattcol'             => $INP{'apmdattcol'},
+    'apmdrefcol'             => $INP{'apmdrefcol'},
+    'arncol'                 => $INP{'arncol'},
+    'aroomcol'               => $INP{'aroomcol'},
+    'artimecol'              => $INP{'artimecol'},
+    'ascgrid'                => $ORG->{'ascgrid'},
+    'attdoc'                 => $INP{'attdoc'},
+    'auxprint'               => $ORG->{'auxprint'},
+    'barcode'                => $INP{'barcode'},
+    'ccowclsid'              => $ORG->{'ccowclsid'},
+    'ccowpage'               => $ORG->{'ccowpage'},
+    'ccowsuffix'             => $ORG->{'ccowsuffix'},
+    'chart_lk_period'        => $INP{'chart_lk_period'},
+    'chgip'                  => "",
+    'chgpass'                => $INP{'chgpass'},
+    'city'                   => $INP{'city'},
+    'custom_insurance_id_label' => $INP{'custom_insurance_id_label'},
+    'custom_insurance_short_label' => $INP{'custom_insurance_short_label'},
+    'data_items'             => "",
+    'dateadd'                => $DT,
+    'datechg'                => " ",
+    'dateclean'              => substr($DT, 0, 8),
+    'dateformat'             => $INP{'dateformat'},
+    'digsig_page_admin'      => $INP{'digsig_page_admin'},
+    'digsig_pmail_admin'     => $INP{'digsig_pmail_admin'},
+    'digsig_pmail_user_flag' => $INP{'digsig_pmail_user_flag'},
+    'digsig_retries'         => $INP{'digsig_retries'},
+    'docgrid'                => $ORG->{'docgrid'},
+    'drcopy'                 => $INP{'drcopy'},
+    'drextender'             => $INP{'drextender'},
+    'drextname'              => $INP{'drextname'},
+    'exitcopy'               => $INP{'exitcopy'},
+    'expdays'                => $INP{'expdays'},
+    'extender'               => $INP{'extender'},
+    'extranet'               => " ",
+    'faxroot'                => $ORG->{'faxroot'},
+    'faxserverip'            => "",
+    'faxsite'                => $ST,
+    'firstnct'               => $SYSDATE,
+    'flowpt'                 => $INP{'flowpt'},
+    'generic'                => $INP{'generic'},
+    'gotadt'                 => "N",
+    'gotbil'                 => "N",
+    'gotbio'                 => "N",
+    'gotchg'                 => "N",
+    'gotdemo'                => "N",
+    'gotdsign'               => "N",
+    'gotextel'               => "N",
+    'gotextra'               => "N",
+    'gotfax'                 => "N",
+    'gotins'                 => "N",
+    'gotmail'                => $INP{'gotmail'},
+    'gotmeds'                => "N",
+    'gotmon'                 => "N",
+    'gotord'                 => "N",
+    'gotpulseview'           => $ORG->{'gotpulseview'},
+    'gotrad'                 => "N",
+    'gotrx'                  => "N",
+    'gotsched'               => "N",
+    'gotsnomed'              => "N",
+    'gotsurvey'              => "N",
+    'gottriadt'              => "N",
+    'gottxt'                 => "N",
+    'greetkeep'              => $INP{'greetkeep'},
+    'hospstate'              => $ORG->{'hospstate'},
+    'housekeep'              => $INP{'housekeep'},
+    'hpid'                   => $ORG->{'hpid'},
+    'ibexcorp'               => $ORG->{'ibexcorp'},
+    'ifmargins'              => '0000000000000000',
+    'imsasroot'              => $ORG->{'imsasroot'},
+    'johndoe'                => 1,
+    'johndoeid'              => 0,
+    'labdef'                 => $INP{'labdef'},
+    'ldapport'               => $INP{'ldapport'},
+    'ldapserver'             => $INP{'ldapserver'},
+    'licalert'               => 0,
+    'loginto'                => $INP{'loginto'},
+    'lynxaddr'               => $ORG->{'lynxaddr'},
+    'lynxtimeout'            => $ORG->{'lynxtimeout'},
+    'lynxtries'              => $ORG->{'lynxtries'},
+    'mailroot'               => $ORG->{'mailroot'},
+    'maxdepts'               => 1,
+    'mdmancopy'              => 1,
+    'mdtplsite'              => $ST,
+    'mdvisitsvc'             => 0,
+    'medexactmatch'          => $INP{'medexactmatch'},
+    'medinpat'               => $INP{'medinpat'},
+    'medoutpat'              => $INP{'medoutpat'},
+    'medpyxis'               => $INP{'medpyxis'},
+    'monip'                  => "",
+    'monport'                => 0,
+    'mversion'               => $ORG->{'mversion'},
+    'name'                   => $INP{'name'},
+    'nct'                    => $ORG->{'nct'},
+    'nurgrid'                => $ORG->{'nurgrid'},
+    'oldpatient'             => $INP{'oldpatient'},
+    'opts'                   => $OPTS->get_string(),
+    'orderentry'             => $ORG->{'orderentry'},
+    'orderprtcopy'           => 0,
+    'orderssection'          => "_ELXPSCRNQDH",
+    'ordport'                => 0,
+    'pasinterv'              => 3,
+    'pedage'                 => $INP{'pedage'},
+    'penroot'                => $ORG->{'penroot'},
+    'pgproot'                => $ORG->{'pgproot'},
+    'prtinterval'            => 20,
+    'prtset'                 => $ORG->{'prtset'},
+    'ptrackip'               => "",
+    'ptrackport'             => 0,
+    'pw_minlength'           => $INP{'pw_minlength'},    
+    'recall_days'            => 90,
+    'refdoc'                 => $INP{'refdoc'},
+    'refresh'                => $INP{'refresh'},
+    'removal_text'           => $INP{'removal_text'},
+    'repdaylimit'            => 10,
+    'reportproxy'            => "",
+    'residents'              => $INP{'residents'},
+    'resultsprtcopy'         => 0,
+    'retry'                  => $INP{'retry'},
+    'rncopy'                 => $INP{'rncopy'},
+    'rnmancopy'              => 1,
+    'rntimer'                => $INP{'rntimer'},
+    'rntplsite'              => $ST,
+    'root'                   => $ORG->{'root'},
+    'rule_message'           => "",
+    'rxalert'                => 0,
+    'rxcustomid'             => $INP{'rxcustomid'},
+    'rxexactmatch'           => $INP{'rxexactmatch'},
+    'rxinpat'                => $INP{'rxinpat'},
+    'rxoutpat'               => $INP{'rxoutpat'},
+    'rxpyxis'                => $INP{'rxpyxis'},
+    'rx_inpat_icon'          => $INP{'rx_inpat_icon'},
+    'rx_outpat_icon'         => $INP{'rx_outpat_icon'},
+    'rx_pyxis_icon'          => $INP{'rx_pyxis_icon'},
+    'scanroot'               => $ORG->{'scanroot'},
+    'scroll'                 => $INP{'scroll'},
+    'site'                   => $ST,
+    'sitelic'                => "",
+    'siteshare'              => "N",
+    'smtpport'               => $INP{'smtpport'},
+    'smtpserver'             => $INP{'smtpserver'},
+    'sqllimit'               => "TOP 1000",
+    'ssnlabel'               => "SSN",
+    'state'                  => $INP{'state'},
+    'status'                 => "A",
+    'staylong'               => $INP{'staylong'},
+    'staymed'                => $INP{'staymed'},
+    'street_1'               => $INP{'street_1'},
+    'street_2'               => $INP{'street_2'},
+    't1copy'                 => $INP{'t1copy'},
+    'timeout'                => $INP{'timeout'},
+    'trcopy'                 => $INP{'trcopy'},
+    'triagealert'            => 0,
+    'txtip'                  => "",
+    'uatmsg'                 => "",
+    'urglabel'               => "Urgency",
+    'useradd'                => $USER,
+    'userchg'                => 0,
+    'version'                => $ORG->{'version'},
+    'visitsvc'               => 0,
+    'weblogroot'             => $ORG->{'weblogroot'},
+    'webroot'                => $ORG->{'webroot'},
+    'windowsdomains'         => "",
+    'zip'                    => $INP{'zip'},
+    'ziplabel'               => "Zip Code",
+    
+    # Settings used for multiple timezone support by PulseCheck services
+    'site_timezone'          => 0,
+    'site_use_dst'           => 'N',
+    'services_timezone'      => $ORG->{'services_timezone'},
+    'services_use_dst'       => $ORG->{'services_use_dst'},
+    'services_ip'            => $ORG->{'services_ip'},
+    
+    # Site defined text for 'seen by physician' documentation
+    'doctor_seen_text'       => $INP{'doctor_seen_text'} || '',
+    'resident_seen_text'     => $INP{'resident_seen_text'} || '',
+    'drextender_seen_text'   => $INP{'drextender_seen_text'} || '',
+  );
+
+  default_values(\%params);
+
+  # Add in code sharing options - all set to new site number by default
+  my @codeshares = (grep { /cs\d?$/ } keys %{$ORG});
+  @params{@codeshares} = (($ST) x @codeshares);
+
+  $SQL = 'INSERT INTO org (' . join(',', keys(%params)) . ') VALUES (' . join(',', (('?') x values %params)) . ')';
+  if ($IDB->execute($SQL, values %params)) {
+    $IDB->execute("INSERT INTO idx (type,site,id,status,name,misc,misc2,misc3) SELECT type,$ST AS site,id,'A' AS status,name,misc,misc2,misc3 FROM idx WHERE site=? AND misc=? AND type=?", 1, 'M', 'BC');
+    $IDB->execute("INSERT INTO ibex..vital_signs SELECT name, $ST AS site, enabled, position, data_item FROM ibex..vital_signs WHERE site=0");
+    $IDB->execute("INSERT INTO ibex..vital_ranges SELECT typeId, rangeTypeId, ageStart, ageEnd, value ,$ST AS site FROM ibex..vital_ranges WHERE site=0");
+    $IDB->execute("INSERT INTO ibex..data_items SELECT $ST AS site, type, name, value, $USER AS modified_user FROM ibex..data_items WHERE site=1");
+  }
+  
+}
+else {
+  $ORG  = $IDB->select_row("SELECT * FROM org WHERE site=?", $ST);
+  foreach my $row ($IDB->select_rows("SELECT type, text FROM msgs WHERE site=?", $ST)) {
+    $MSGS->{$row->{'type'}} = $row->{'text'};
+  }
+  $OPTS = set_options($ORG->{'opts'});
+
+  # Update the hidden svc for timed out Lynx calculations
+  if ($INP{'visitsvc'} ne $ORG->{'visitsvc'}) {
+    $SQL = 'UPDATE svc SET svctype=? WHERE site=? AND status=? AND svctype=?';
+    $IDB->execute($SQL, $INP{'visitsvc'}, $ST, 'H', $ORG->{'visitsvc'});
+  }
+
+  $INP{'ccowsuffix'} =
+    ($OPTS->get_option(IBEX::OrgOptions::CCOW_AVAIL_DEBUG()) =~ /[DY]/) ?
+    join('|', $INP{'ccowsitesuffix'}, $INP{'ccowusersuffix'}, $INP{'ccowmastersuffix'}, $ORG->{'sitelic'}) :
+    $ORG->{'ccowsuffix'};
+
+  # Cycle through all digital signature configuration settings
+  # If any changed, must restart digital signature process
+  foreach (qw/ digsig_retries digsig_pmail_admin digsig_page_admin digsig_pmail_user_flag /) {
+    if ($ORG->{$_} ne $INP{$_}) {
+      $restart_digsig = 1;
+      last;
+    }
+  }
+
+  # First determine which input values have been provided and are different
+  # from their current org table values
+  my %params;
+  # Set the multi-dropdowns according to their setting
+  foreach my $names ( keys %{IBEX::OrgOptions::Admin::VALID_MULTI_OPTS()} ) {
+    foreach my $opts ( @{IBEX::OrgOptions::Admin::VALID_MULTI_OPTS()->{$names}} ) {
+      $OPTS->set_index($opts->{'value'}, $OPTS_MULTI{$opts->{'value'}} ? IBEX::OrgOptions::YES() : IBEX::OrgOptions::NO());
+    }
+  }
+  $INP{'opts'} = $OPTS->get_string();
+  foreach(keys %{$ORG}) {
+    $params{$_} = $INP{$_} if (exists $INP{$_} && $INP{$_} ne $ORG->{$_});
+  }
+
+  # If values changed...
+  if (%params) {
+
+    default_values(\%params);
+    foreach my $col (keys %params) {
+      # If the new value matches the current value after the failover, delete
+      # it from the parameters hash
+      delete $params{$col} if ($params{$col} eq $ORG->{$col});
+    }
+
+    # At this point if we still have values in the parameters hash, perform an
+    # update of the org table for only the changed columns.
+    if (%params) {
+      $values_changed = 1;
+      $params{'datechg'} = $DT;
+      $params{'userchg'} = $USER;
+      $SQL = 'UPDATE org SET ' . join(',', map { "$_=?" } keys %params) . ' WHERE site=?';
+      $IDB->execute($SQL, values %params, $ST);
+    }
+  }
+  
+  # MSGS table changes
+  my %msgs = (
+    'rx_banner' => $INP{'rx_banner'},
+  );
+  # Update MSGS table
+  foreach my $msg_col (keys %msgs) {
+    if (!exists $MSGS->{$msg_col} && $INP{$msg_col} ne '') {
+      $SQL = 'INSERT INTO msgs (type, site, text) VALUES (?, ?, ?)';
+      if (!$IDB->execute($SQL, $msg_col, $ST, $INP{$msg_col})) {
+        IBEX::Utils::wlr('P');
+      }
+    }
+    if ($MSGS->{$msg_col} ne $INP{$msg_col}) {
+      $SQL = 'UPDATE msgs SET text=? WHERE site=? and type=?';
+      if (!$IDB->execute($SQL, $INP{$msg_col}, $ST, $msg_col)) {
+        IBEX::Utils::wlr('P');
+      }
+    }
+  }
+  
+  $UPDATING = 1;
+}
+
+use IBEX::SitePreferences;
+my $org_preferences = IBEX::SitePreferences->new($IDB, $ST);
+my $previous = IBEX::SitePreferences->new($IDB, $ST)->get(IBEX::SitePreferences::ORG_PREFERENCES());
+for my $key ( keys %preference_inputs ) {
+  $previous->{$key} = $preference_inputs{$key};
+}
+$org_preferences->set(IBEX::SitePreferences::ORG_PREFERENCES(), $previous);
+$org_preferences->save();
+
+my $ERR = $IDB->error();
+if ($ERR->num() > 0) {
+  IBEX::Utils::dtfl($SQL, $ERR->text(), $ORG->{'root'}, $SITE);
+  IBEX::Utils::wlr('F');
+}
+
+update_site_prefs();
+
+IBEX::Audit::audit($IDB, $ST, $SYSDATE, $USER, $ENV{'REMOTE_ADDR'}, 'ibex32', $ST, $USERINPUT);
+
+$IDB->execute("UPDATE org SET keeplab=?", $INP{keeplab}) if $INP{'keeplab'} != $ORG->{'keeplab'};
+
+if (!$UPDATING) {
+  my $site_dir = $ORG->{'root'} . 'inc' . $IBEX::DIR . $ST;
+  mkdir($site_dir, 0777);
+  my $nct_dir = $site_dir . $IBEX::DIR . 'nct';
+  mkdir($nct_dir, 0777);
+  my $nct_drs_dir = $nct_dir . $IBEX::DIR . 'drs';
+  mkdir($nct_drs_dir, 0777);
+  my $rep_dir = $site_dir . $IBEX::DIR . 'rep';
+  mkdir($rep_dir, 0777);
+  mkdir( sprintf(TOOLBAR_DIR(), $ORG->{'root'}, $ST ) );
+  mkdir( sprintf(GOMENU_DIR(), $ORG->{'root'}, $ST ) );
+  
+  require IBEX::Department;
+  require IBEX::Ward;
+  my $info = {
+    'dept'     => 'ED',
+    'site'     => $ST,
+    'name'     => 'Emergency',
+    'user'     => $USER,
+    'gotextel' => 'N',
+  };
+  IBEX::Department::add_dept($info);
+  
+  $info->{'id'} = $info->{'ward'} = 'HOLDING';
+  $info->{'name'} = 'Holding';
+  $info->{'type'} = IBEX::Ward::HOLDING_AREA();
+  IBEX::Ward::add_ward($info);
+  
+  $IDB->execute(
+    "INSERT INTO dvc(site,status,type,address,dname,descrip,tray,rx,ptype,form,dis,ord,pfunction,charthem,formhem,debug,vdevice,location)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", $ST, 'Y', 'I', '127.0.0.1', 'dummy prn', 'Printer', 'D', '', 'C', '', '', '', 'X', '06020000', '06020000', 'N', '', '');
+
+  my $drsnew = $IDB->select_row("SELECT * FROM drs WHERE site=? AND (first=? OR first=?) AND last=?", 1, 'Ibex', 'Picis', 'Support');
+  if (exists($drsnew->{'site'})) {
+    delete $drsnew->{'num'};
+    $drsnew->{'site'} = $ST;
+    $drsnew->{'deptview'} = 'ED';
+
+    my $sql = 'INSERT INTO drs(' . join(',', keys %{$drsnew}) . ') VALUES (' . join(',', (('?') x keys %{$drsnew})) . ')';
+    $IDB->execute($sql, values %{$drsnew});
+  }
+}
+
+if ($INP{'cleanup'}) {
+  use Config;
+  my $PERL = $Config{'perlpath'};
+  my $CLEANUPFILE = $ORG->{'root'} . "utils" . $IBEX::DIR . "cleanup.ibx";
+  system "$PERL -I" . $ORG->{'root'} . "/root $CLEANUPFILE";
+}
+
+if ($ORG->{'nct'} eq 'Y' && $values_changed) {
+  require 'lib23.ibx';
+
+  foreach (@{IBEX::PREBUILD::get_logged_in_users($IDB, $ST)}) {
+    IBEX::PREBUILD::delete_user_tb_files($ORG->{'root'}, $ST, $_->{'num'});
+  }
+  IBEX::PREBUILD::links_all($IDB, $ST);
+}
+
+# Restart digital signature process if necessary
+if ($restart_digsig) {
+  open my $fp, '>', $ORG->{'root'} . $IBEX::DIR . 'link' . $IBEX::DIR . 'digsig' . $IBEX::DIR . 'settings.dat';
+}
+
+# Update dashboard tab names if necessary
+if (%dashboard_tabs) {
+  my @tab_names;
+  foreach(keys %dashboard_tabs) {
+    push(@tab_names, {'site' => $ST, 'name' => $dashboard_tabs{$_}, 'num' => $_});
+  }
+  require IBEX::Dashboards;
+  my $dashboards = IBEX::Dashboards->new($ORG);
+  if ($dashboards->set_tab_names(\@tab_names)) {
+    my $success = $dashboards->save_base_config();
+    if (!$success) {
+      IBEX::Utils::dtfl(IBEX::Dashboards::CONFIG_FILE_NAME(), "Error storing dashboard configuration XML: " . join("\n", $dashboards->get_errors()), $ORG->{'root'}, $ST);
+      IBEX::Utils::wlr('F');
+    }
+  }
+}
+
+# Update site_settings table
+update_site_settings();
+
+# Attempt to load the Vendor supplied Drug Category info when there is a selected drug database
+if ($INP{'vendor_drug_db'}) {
+  # Make sure that no user/patient use of the previous selection has been performed
+  if ($ST && $INP{'vendor_drug_db'} ne $OPTS->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+    my @used_areas = IBEX::DrugDB::drug_areas_used($ST);
+    if (@used_areas) {
+      push @errors, "Unable to change Drug Database selection<BR>PulseCheck areas with coded drug entries:<BR>&nbsp;&nbsp;&nbsp;&nbsp;" .
+                join ( "<BR>&nbsp;&nbsp;&nbsp;&nbsp;", @used_areas );
+    }
+  }
+  unless (@errors) {
+    # Update the org setting to the new selection first for the new drugdb object creation 
+    $OPTS->set_index(IBEX::OrgOptions::DRUG_DB_VENDOR(), $INP{'vendor_drug_db'});
+    $IDB->execute('UPDATE org SET opts=? WHERE site=?', $OPTS->get_string(), $ST);
+    # load the Drug Category info for the selected database
+    my $drugdb = IBEX::DrugDB->new($ST);
+    $drugdb->upload_ibex_drug_category();
+  }
+}
+
+my $error_msg = '?e=' . join ( '&e=', @errors ) if @errors;
+IBEX::Utils::loc('ibex31.ibx?t=m' . $error_msg);
+
+
+
+sub update_site_settings {
+  my $site_settings = IBEX::Settings::Site->new({
+      'db' => $IDB,
+      'site' => $ST,
+    });
+
+  my $settings = {
+                  'custom_diagnosis'               => $INP{'custom_diagnosis'} eq 'on' ? 1 : 0,
+                  'include_flowsheet_in_dci_print' => $INP{'include_flowsheet_in_dci_print'} eq 'Y' ? 'Y' : 'N',
+                  'results_printed_by'             => ($INP{'results_printed_by'} eq 'F' || $INP{'results_printed_by'} eq 'I' ?
+                                                       $INP{'results_printed_by'} : 'N'),
+                 };
+
+  # Default to using custom diagnosis if None was sent so at least 1 code system is loaded
+  if ($POPTS{'26'} eq IBEX::OrgOptions::ICD_NONE()) {
+    $settings->{'custom_diagnosis'} = 1;
+  }
+
+
+  while (my ($key, $value) = each %{$settings}) {
+    $site_settings->set($key, $value);
+  }
+
+  return $site_settings->save();
+}
+
+sub update_site_prefs {
+  my $site_prefs = IBEX::SitePreferences->new($IDB, $ST);
+  foreach my $pref (keys %{$SITE_PREFS}) {
+    $site_prefs->set($pref, $SITE_PREFS->{$pref});
+    my $type = IBEX::SitePreferences::SITE_PREF_TABLE()->{$pref};
+    if ($type == IBEX::SitePreferences::SINGLE()) {
+      $USERINPUT .= '|pref_'.$pref.'='.$SITE_PREFS->{$pref};
+    }
+    elsif ($type == IBEX::SitePreferences::MULTIPLE()) {
+      $USERINPUT .= '|pref_'.$pref.'='.join(',', @{$SITE_PREFS->{$pref}});
+    }
+    elsif ($type == IBEX::SitePreferences::PAIR()) {
+      foreach my $key (keys %{$SITE_PREFS->{$pref}}) {
+        $USERINPUT .= '|pref_'.$pref.'_'.$key.'='.$SITE_PREFS->{$pref}->{$key};
+      }
+    }
+    elsif ($type == IBEX::SitePreferences::SORTED_PAIR()) {
+      foreach my $pair (@{$SITE_PREFS->{$pref}}) {
+        my ($key, $value) = each %{$pair};
+        $USERINPUT .= '|pref_'.$pref.'_'.$key.'='.$value;
+      }
+    }
+  }
+
+  if (!$site_prefs->save()) {
+    my $error = $IDB->error();
+    IBEX::Utils::dtfl('site_preferences', $error->text(), $ORG->{'root'}, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+  return;
+}
+
+sub default_checkboxes {
+  foreach('opt_' . IBEX::OrgOptions::LDAP_AUTHENTICATION(), 'opt_' . IBEX::OrgOptions::FORCE_CCOW_ON(),     
+          'abedcol',  'aempty',   
+          'rxinpat',  'rxoutpat',  'rxpyxis',  'rxexactmatch', 
+          'medinpat', 'medoutpat', 'medpyxis', 'medexactmatch',
+          'rx_inpat_icon', 'rx_outpat_icon', 'rx_pyxis_icon',
+  ) {    
+    $INP{$_} ||= 'N';
+    
+    ## make sure to default org.opts values
+    if (substr($_, 0, 4) eq 'opt_') {
+      $POPTS{substr($_, 4)} = $INP{$_}; 
+    }
+    
+    $USERINPUT .= "|$_=$INP{$_}";
+  }
+
+  $USERINPUT = "site=$ST|$USERINPUT";
+}
+
+# Fail over empty parameters to either a 0 or an empty string based on
+# their defined column types in the org table.
+sub default_values {
+  my $params = shift;
+
+  my @empty_params = grep { $params->{$_} !~ /\S/ } keys %{$params};
+  my $sql = 'SELECT column_name,data_type FROM information_schema.columns WHERE table_name=? AND column_name IN(' . join(',', (('?') x @empty_params)) . ')';
+  while(my $res = $IDB->select_rows($sql, 'org', @empty_params)) {
+    my ($col, $type) = @{$res}{'column_name','data_type'};
+    $params->{$col} = ($type =~ /int$/i) ? 0 : '';
+  }
+
+  return;
+}
+
+sub edt {
+  my ($nam, $val) = @_;
+
+  return $val if $nam =~ /^pref_/;
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+  
+  unless ($nam eq 'custom_insurance_id_label' || $nam eq 'removal_text') {
+    $val =~ tr/"^|//d;
+    $val =~ tr/'&//d unless ($nam eq 'name' || $nam eq 'url');
+  }
+  return $val;
+}
+
+sub set_options {
+  my $opts = IBEX::OrgOptions->new(shift);
+
+  foreach (keys %POPTS) {
+    $opts->set_index($_, (length($POPTS{$_}) != 1) ? IBEX::Grid_field::DEFAULT_VALUE() : $POPTS{$_});
+  }
+
+  return $opts;
+}

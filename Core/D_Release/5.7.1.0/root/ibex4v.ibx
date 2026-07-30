@@ -1,0 +1,516 @@
+use strict;
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::Drug::Search;
+use IBEX::DrugDB;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex4v');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+# Default values for unspecified parameters
+my $ADMIN = 'entry';
+
+use constant {
+  SEARCH            => 'S',
+};
+
+my ($SEARCH_OPT, $BARCODE, $BRAND, $DCAT, $MED, $COMBO_ID, $BCDEL, $SAVE, $COMBOS, $BC_DATA, $TITLE, $MESSAGE, $STYLE);
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  
+  if ( $NAM eq 'search_opt' ) {
+    $SEARCH_OPT = $VAL;
+  }
+  if ( $NAM eq 'bc' ) {
+    $BARCODE = substr( $VAL, 0, 40 );
+  }
+  elsif ( $NAM eq 'brand' ) {
+    ( $BRAND, $DCAT ) = split( /\|/, $VAL );
+  }
+  elsif ($NAM eq 'combo_id') {
+    $COMBO_ID = $VAL;
+  }
+  elsif ( $NAM eq 'med' ) {
+    $MED = $VAL;
+  }
+  elsif ( $NAM eq 'bcdel' ) {
+    $BCDEL = $VAL;
+  }
+  elsif ( $NAM eq 'a' ) {
+    $ADMIN = $VAL;    
+  }
+  elsif ( $NAM eq 'save' ) {
+    $SAVE = 1;
+  }
+  elsif ( $NAM eq 'combos' ) {
+    $COMBOS = 1;
+  }
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex4v.tmpl' );
+
+my $SITE = $MP->site();
+my $barcode_perm = $MP->drs->permissions->get_perm(IBEX::Permission::MED_BARCODE_MAPPING());
+if ($barcode_perm eq IBEX::Permission::READ_PERM()) {
+  $ADMIN = 'lookup';
+}
+elsif ($barcode_perm eq IBEX::Permission::EXCLUDE_PERM()) {
+  IBEX::Utils::wlr('G');
+}
+
+my $drugdb = IBEX::DrugDB->new($MP->org, $IDB);
+
+
+if ( $SAVE == 1 ) {
+  my %DRS;
+  while (my $res = $IDB->select_rows('SELECT num,last,first FROM drs WHERE site=?', $SITE)) {
+    $DRS{ $res->{'num'} } = $res->{'last'} . ', ' . $res->{'first'};
+  }
+  print "Content-type: application/vnd.ms-excel\n\n";
+  my @columns = qw(site barcode ndc combo code drug brand usr add_date);
+  my @column_names = ( 'Site', 'Bar Code', ($drugdb->main_drug_code_mnemonic())[0].' Code', 'Combo Drug ID', 'Formulation ID', 'Drug ID', 'Brand Name', 'User', 'Date Added' );
+  my $sql = 'SELECT ' . ( join ',', @columns ) . " FROM bcm WHERE site=$SITE";
+  print join "\t", @column_names, "\n";
+  my $results;
+  while ( my $barcodes = $IDB->select_rows( $sql ) ) {
+    $results++;
+    $barcodes->{'add_date'} = IBEX::Time::date2str( $barcodes->{'add_date'} );
+    $barcodes->{'usr'}     = $DRS{ $barcodes->{'usr'} };
+    print join( "\t", map { $barcodes->{ $_ } } @columns ), "\n";
+  }
+  unless ( $results ) {
+    print "No Entries\n";
+  }
+  exit( 0 );
+}
+if ( $COMBOS == 1 ) {
+  my %DRS;
+  print "Content-type: application/vnd.ms-excel\n\n";
+  my @columns = qw(site barcode ndc combo name);
+  my @column_names = ( 'Site', 'Bar Code', ($drugdb->main_drug_code_mnemonic())[0].' Code', 'Combo Drug ID', 'Name' );
+  print join "\t", @column_names, "\n";
+  my $results;
+  while ( my $res = $IDB->select_rows( qq[
+		SELECT distinct
+		  c1.site,
+		  bcm.barcode,
+		  '' AS ndc,
+		  c2.num AS combo,
+		  c2.name
+		FROM cde c1
+		  left join cde c2 on c2.grptype = c1.num
+		  left join grp g1 on g1.num = c2.num AND g1.type = 'M'
+		  left join bcm on bcm.combo = c2.num
+		WHERE
+		  c1.site=? AND c1.type='T' AND ( c1.altcode='I' or c1.altcode='X' )
+		ORDER BY name
+    ], $SITE
+  ) ) {
+    $results++;
+    print join( "\t", map { $res->{ $_ } } @columns ), "\n";
+  }
+  unless ( $results ) {
+    print "No Entries\n";
+  }
+  exit( 0 );
+}
+elsif ( $ADMIN eq 'entry' ) {
+  if ( $BARCODE ) {
+    # when both a Medication and Barcode have values and the user has full access,
+    # check for barcode already being entered, and that the code entry exists to enter the info
+    $BC_DATA = $IDB->select_row("SELECT brand,barcode FROM bcm WHERE site=? AND barcode=?", $SITE, $BARCODE);
+    if ( $BC_DATA->{'barcode'} ) {
+      $STYLE   = 'strong_info';
+      $MESSAGE = "Barcode already exists for barcode '$BARCODE' as '$BC_DATA->{'brand'}'";
+    }
+    else {
+      my ( $drug, $meddesc, $fulldesc, $ndc );
+      if ( $MED ) {
+        my $res = $drugdb->get_barcode_info_by_brand_code($BRAND, $MED)->[0];
+        $ndc = $res->{'ndc'};
+        $drug = $res->{'drug'};
+        $fulldesc = $meddesc = make_med_display($res);
+      }
+      elsif ( $COMBO_ID ) {
+        $meddesc = make_combo_display($COMBO_ID, 0);
+        $fulldesc = make_combo_display($COMBO_ID, 1);
+      }
+      $IDB->execute(
+        'INSERT INTO bcm (site,barcode,code,drug,combo,usr,add_date,brand,ndc) VALUES (?,?,?,?,?,?,?,?,?)',
+        $SITE, $BARCODE, $MED || '', $drug || '', $COMBO_ID || '', $USER, IBEX::Time::timestamp(), $meddesc, $ndc || ''
+      );
+      
+      $STYLE   = 'select_info';
+      $TITLE   = 'Barcode information entered for;';
+      $MESSAGE = $fulldesc;
+      
+      if ( ( $MED || $COMBO_ID ) && $BARCODE ) {
+        # A medication was added..... revert to the primary page
+        $BRAND = $MED  = $COMBO_ID = '';
+      }
+    }
+  }
+  else {
+    if ( $COMBO_ID ) {
+      $TITLE   = 'Selected Combo Medication';
+      $MESSAGE = make_combo_display($COMBO_ID, 1);
+    }
+  }
+}
+elsif ( $ADMIN eq 'lookup' ) {
+  if ( $BARCODE ) {
+    $BC_DATA = $IDB->select_row('SELECT barcode,combo,usr,ndc,code,drug,add_date,brand FROM bcm WHERE site=? AND barcode=?', $SITE, $BARCODE);
+    unless ($BC_DATA->{'barcode'}) {
+      $STYLE   = 'strong_info';
+      $MESSAGE = "No information entered for this Barcode - '$BARCODE'\n";
+    }
+  }
+  elsif ( $BRAND ) {
+    $BC_DATA = $IDB->select_row('SELECT barcode,combo,usr,ndc,code,drug,add_date,brand FROM bcm WHERE site=? AND brand=?', $SITE, $BRAND);
+    unless ($BC_DATA->{'barcode'}) {
+      $STYLE   = 'strong_info';
+      $MESSAGE = "No information entered for this Brand Name - '$BARCODE'\n";
+    }
+  }
+  if ( $BC_DATA->{'combo'} ) {
+    $TITLE   = 'Selected Combo Medication';
+    $MESSAGE = make_combo_display($BC_DATA->{'combo'}, 1);
+  }
+  $BC_DATA->{'username'} = $IDB->select_row("SELECT last + ', ' + first as usrname FROM drs WHERE site=? AND num=?", $SITE, $BC_DATA->{'usr'})->{'usrname'};
+}
+elsif ( $BCDEL =~ /\S/ ) {
+  $IDB->execute('DELETE FROM bcm WHERE site=? AND barcode=?', $SITE, $BCDEL);
+  $MESSAGE = "Barcode '$BCDEL' was deleted";
+}
+
+my $BC_COUNT = $IDB->select_row('SELECT count(bcm_id) AS cnt FROM bcm WHERE site=?', $SITE)->{'cnt'};
+
+$MP->set_all_params({
+  'screen_name' => 'Medication Barcode Mapping',
+  'javascript'  => {
+    'javascript/adminBC.js'      => 'load',
+    '/client06.js'               => 'queue',
+    'javascript/dropdown.js'     => 'queue',
+  },
+  'stylesheets'          => [ 'stylesheet/MedSvc.css' ],
+});
+print $MP->get_display();
+
+my $search_tmpl  = IBEX::HTML::TEMPLATE::create('lib51_step1_bar.tmpl');
+if ( $ADMIN eq 'entry' ) {
+  my $search_opts = '<input type="radio" name="search_opt" value="combo" >Combo Med'
+                  . '<input type="radio" name="search_opt" value="' . $drugdb->database_name() . '_drug" checked>Drug'; 
+  my %searcher_settings = (
+    'name'          => 'drug_search',
+    'api_path'      => 'getSearchPath',
+    'width'         => '300',
+    'select_action' => 'selectSearchDrug',
+    'delay'         => '300',
+    'min_length'    => '1',
+    'remote_params' => {
+      'site'        => $SITE,
+      'name'        => 'getSearchRequest',
+      'resultLimit' => 100
+    },
+    'presentation_type' => 'autocomplete.default-template',
+    'presentation_keys' => [{'template' => 'text', 'item' => 'value'}],
+  );
+  my $searcher = IBEX::Autocomplete->new(%searcher_settings);
+  $search_tmpl->param(
+    'mode'                  => SEARCH(),
+    'searcher'              => '<div>' . $search_opts .'</div>' . $searcher->render(),
+    'search_label'          => 'Entry Search',
+    'search_goto'           => '4w',
+    'show_search'           => 1,
+  );
+}
+elsif ( $ADMIN eq 'lookup' ) {
+  my $search_opts = '<input type="radio" name="search_opt" value="bc_name" >Drug'
+                  . '<input type="radio" name="search_opt" value="bc_id" checked>Barcode'; 
+  my %searcher_settings = (
+    'name'          => 'drug_search',
+    'api_path'      => 'getSearchPath',
+    'width'         => '300',
+    'select_action' => 'selectSearchDrug',
+    'delay'         => '300',
+    'min_length'    => '1',
+    'remote_params' => {
+      'site'        => $SITE,
+      'name'        => 'getSearchRequest',
+      'resultLimit' => 100
+    },
+    'presentation_type' => 'autocomplete.default-template',
+    'presentation_keys' => [{'template' => 'text', 'item' => 'value'}],
+  );
+  my $searcher = IBEX::Autocomplete->new(%searcher_settings);
+  $search_tmpl->param(
+    'mode'                  => SEARCH(),
+    'searcher'              => '<div>' . $search_opts .'</div>' . $searcher->render(),
+    'search_label'          => 'Lookup Search',
+    'search_goto'           => '4w',
+    'show_search'           => 1,
+  );
+}
+
+
+my $entry_select  = $ADMIN eq 'entry' ? '_SELECT' : '';
+my $lookup_select = $ADMIN eq 'lookup' ? '_SELECT' : '';
+my $upload_select = $ADMIN eq 'upload' ? '_SELECT' : '';
+
+my $write_perm;
+$write_perm  = 1 if $barcode_perm eq IBEX::Permission::WRITE_PERM();
+
+my $medlist;
+if ( $BRAND ) {
+  my @medlist;
+  foreach my $sel (@{$drugdb->get_barcode_info_by_brand($BRAND)}) {
+    push @medlist, {
+      'value'    => $sel->{'code'},
+      'selected' => $sel->{'code'} eq $MED,
+      'label'    => make_med_display($sel),
+    };
+  }
+  print 
+  require Sort::Naturally;
+  $medlist = [sort { Sort::Naturally::ncmp($a->{'label'}, $b->{'label'}) } @medlist];
+}
+
+print qq[
+  <center>
+  <br>
+];
+my $bc_count_spec = $BC_COUNT == 1 ? 'is' : 'are';
+if ( $BC_COUNT > 0 ) { print qq[
+  There $bc_count_spec $BC_COUNT barcoded medications entered.
+  <br><br>
+] }
+if ($write_perm eq 1) { print qq[
+  <a href="ibex4v.ibx?a=entry" class="tabbed_link$entry_select">Entry</a>&nbsp;&nbsp;
+  <a href="ibex4v.ibx?a=lookup" class="tabbed_link$lookup_select">Lookup</a>&nbsp;&nbsp;
+  <a href="ibex4v.ibx?a=upload" class="tabbed_link$upload_select">Upload</a>&nbsp;&nbsp;
+  <a href="ibex4v.ibx?save=Y&a=$ADMIN" class="tabbed_link">Extract Barcodes</a>&nbsp;&nbsp;&nbsp;
+  <a href="ibex4v.ibx?combos=Y&a=$ADMIN" class="tabbed_link">Extract Combos</a>
+  <br>
+] }
+if ( $upload_select ) { print qq[
+	  <form action=ibex4j.ibx method=post enctype="multipart/form-data">
+  		<!-- Upload page -->
+      <script type="text/javascript">
+        function subcheck() {
+          if ( document.forma.clear_pl ) {
+            if ( document.forma.clear_pl.checked != true && document.forma.filename.value == "") {
+              alert("Select to clear the Pick List and/or specify a file to upload");
+              return false;
+            }
+          } else if (document.forma.filename.value == "") {
+            alert("Specify a file to upload");
+            return false;
+          }
+          return true;
+        }
+        function clearConfirmation(cbx) {
+          if (cbx.checked) {
+            cbx.checked = confirm("Total entries in Barcode info = $BC_COUNT.\\nThis will erase all Barcode info entries.");
+          }
+        }
+      </script>
+      <table>
+      	<tr class="info_row">
+      		<td>
+      			<input type=file name="filename">&nbsp;&nbsp;&nbsp;
+      			<input type=submit name="upload" VALUE="Upload Barcodes">
+      		</td>
+      	</tr>
+        <tr>
+          <td>
+            <input type="checkbox" name="clear" onclick="clearConfirmation(this)">Clear Barcodes before upload
+          </td>
+        </tr>
+  		</table>
+    </form>
+] }
+else { print qq [
+  <tmpl_else>
+    <form method="post" name="bc_med" action="ibex4v.ibx">
+  		<table>
+    		<tr>
+      		<td height="170" valign="top">
+        		<center>
+          		<table>
+            		<tr>
+              		<td height="120" valign="top">
+                		<center>
+                    	<input type="hidden" name="a" id="a" value="$ADMIN">
+                    	<input type="hidden" name="brand" value="$BRAND">
+                    	<input type="hidden" name="med" value="$MED">
+                    	<input type="hidden" name="combo_id" value="$COMBO_ID">
+                    	<table class="grid">
+                    		<tmpl_include name="lib51_step1_bar.tmpl">
+] }
+print $search_tmpl->output();
+if ( $ADMIN eq 'entry' ) {
+  if ( $BRAND ) { print qq[
+                        <tr>
+                          <th>Medication</th>
+                        </tr>
+  ] }
+  my $bc_display_or_submit = $entry_select ? 'display_bc_entry' : 'this.form.submit'; 
+  if ( $medlist ) { print qq[
+                        <tr class="grid">
+                          <td class="grid">
+                            <select name="med" onchange="${bc_display_or_submit}();">
+                              <option value=" "> </option>
+  ] }
+  for my $medinfo ( @{$medlist} ) {
+    my $selected = $medinfo->{'selected'} ? ' selected' : '';
+    print qq[
+                              <option value="$medinfo->{'value'}"$selected>$medinfo->{label}</option>
+    ];
+  }
+  print qq[
+                            </select>
+                          </td>
+                        </tr>
+  ];
+}
+print qq[
+                  		</table>
+                		</center>
+              		</td>
+            		</tr>
+          		</table>
+        		</center>
+];
+if ( $ADMIN eq 'entry' && $SEARCH_OPT) { print qq[
+         		<div id="bc_entry">
+         			Type or scan the barcode of the Medication
+         			<br>
+         			<input type="text" size="20" maxlength="40" name="bc">
+         			<input type="submit" value="Enter">
+         		</div>
+] }
+print qq [
+      		</td>
+      	</tr>
+    	</table>
+  	</form>
+];
+if ( $ADMIN eq 'entry' && $SEARCH_OPT eq 'drug') { print qq[
+  <script type="text/javascript">
+    document.all.bc_entry.style.display = "none";
+    function display_bc_entry() {
+      document.all.bc_entry.style.display = "inline";
+      document.bc_med.bc.focus();
+    }
+  </script>
+] }
+
+ if ($MESSAGE) { print qq[
+  <p><table>
+    <tr><td><b>$TITLE</b></td></tr>
+    <tr><td><span class="$STYLE">$MESSAGE</span></span></td></tr>
+  </table>
+ ] }
+
+ my $main_drug_code = $drugdb->main_drug_code_mnemonic();
+if ($ADMIN eq 'lookup' && $BC_DATA->{'barcode'}) {
+  print qq[
+  <table class="grid">
+    <tr class="grid_header">
+      <th>Barcode</th>
+      <th>$main_drug_code Code</th>
+      <th>Combo Drug ID</th>
+      <th>Formulation ID</th>
+      <th>Drug ID</th>
+      <th>Medication</th>
+      <th>Entry Date</th>
+      <th>Entered By</th>
+  ];
+  if ($write_perm) { print qq[
+          <th>&nbsp;</th>
+  ] }
+  print qq[
+    </tr>
+    <tr class="grid_data0">
+      <td class="grid">$BC_DATA->{'barcode'}</td>
+      <td class="grid">$BC_DATA->{'ndc'}</td>
+      <td class="grid">$BC_DATA->{'combo'}</td>
+      <td class="grid">$BC_DATA->{'code'}</td>
+      <td class="grid">$BC_DATA->{'drug'}</td>
+      <td class="grid">$BC_DATA->{'brand'}</td>
+      <td class="grid">$BC_DATA->{'add_date'}</td>
+      <td class="grid">$BC_DATA->{'username'}</td>
+  ];
+  if ($write_perm) { print qq[
+        <td class="grid"><a href="ibex4v.ibx?bcdel=$BC_DATA->{'barcode'}&a=delete">Delete</a></td>
+  ] }
+  print qq[
+    </table>
+  ];
+}
+
+unless ($upload_select) { print qq[
+  	<script type="text/javascript">
+  	if(document.all.bc_entry.style.display != "none") {
+    	document.bc_med.bc.focus();
+  	}
+  	</script>
+] }
+print qq[
+	<a name="end"></a>
+	</body>
+	</html>
+];
+
+print $MP->bottom();
+
+my %combo_cache;
+sub make_combo_display {
+  my $combo_id = shift;
+  my $all_info = shift;
+  my $info;
+  my $res;
+  if ( $combo_cache{$combo_id} ) {
+    $res = $combo_cache{$combo_id};
+  }
+  else {
+    while ( my $res = $IDB->select_rows('
+      SELECT DISTINCT
+        g1.name,
+        g2.name AS drug_name,
+        g2.dose,
+        idx.name as unit
+      FROM grp g1
+      LEFT JOIN grp g2 ON cast(g2.num as char) = g1.code
+      LEFT JOIN ORG ON org.site=?
+      LEFT JOIN idx ON idx.site=org.medunitcs AND idx.type=? AND idx.id=g2.unit
+      WHERE g1.site=? AND g1.code = ?',
+      $SITE, 'BE', $SITE, $combo_id 
+    ) ) {
+      push @{$combo_cache{$combo_id}}, $res;
+    }
+    for my $sel ( @{$combo_cache{$combo_id}} ) {
+      $info = "$sel->{'name'}" unless $info;
+      return $info unless $all_info;
+      $info .= "<br>&nbsp;&nbsp;&nbsp;&nbsp;$sel->{drug_name} $sel->{'dose'} $sel->{'unit'}";
+    }
+  }
+  $combo_cache{$combo_id} = $info;
+  return $info;
+}
+
+sub make_med_display {
+  my $med_info = shift;
+  return  $med_info->{'brand'} . ' : ' . $med_info->{'dose_form'} . ' : ' . $med_info->{'strength'} . ' : ' . $med_info->{'route'};
+}

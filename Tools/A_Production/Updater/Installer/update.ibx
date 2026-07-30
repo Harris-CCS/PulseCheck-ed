@@ -1,0 +1,2600 @@
+##################################################################
+### copyright 1998 IBEX SYSTEMS GROUP LTD, all rights reserved ###
+### tech@ibex-systems.com  847-993-2200                        ###
+##################################################################
+
+use strict;
+
+use Cwd;
+use 5.8.7;
+use Win32;
+use Config;
+use File::Copy;
+use File::Find;
+use File::Path;
+use DBI;
+use XML::Simple;
+use Digest::MD5;
+use LWP::UserAgent;
+use Win32::Process;
+use Archive::Zip qw(:ERROR_CODES :CONSTANTS);
+use Win32::File qw(GetAttributes SetAttributes);
+use Win32::Service qw(StartService StopService GetStatus GetServices);
+use Win32::TieRegistry(Delimiter=>"/", ArrayValues=>0);
+#use Data::Dumper; $Data::Dumper::Sortkeys = 1;
+
+my $TK_OK;
+eval {use Tk;};
+if ( ! $@ ) {
+  $TK_OK = 1;
+  use Tk::ErrorDialog;
+}
+
+#
+# Logging subroutines - write the info to the log file.
+#   log_update - store info for the screen from this run
+#
+# Script control subroutines
+#   script_async_check
+#   script_async_execute
+#   script_syntax_check
+#
+# Services control subroutines
+#   services_start
+#   services_get_list
+#   services_get_status
+#   services_stop
+#
+# Sql processes
+#   Sql_do
+#   Sql_exec
+#   Sql_hash
+#   Sql_list
+#
+# Perl::TK subroutines - These routines process output to the Main/pop-up windows
+# or provide command line equivelants when Tk is not available
+#   Tk_create_main_window
+#   Tk_pop_up
+#   Tk_set_labels
+#   Tk_update_percents
+#   Tk_update_progress_label
+#   Tk_update_title
+#   Tk::Error - A stub required by the Tk Package
+#
+# Update subroutines that control the flow of operations for the various levels of operations
+#   update_main
+#   update_cv
+#   update_cvperlmods
+#   update_cv_database
+#   update_cv_server_check
+#   update_cv_setup
+#   update_run_cv
+#   update_set_cv
+#   update_script_target_check
+#   update_shutdown
+#
+# Generic utility subroutines
+#   util_cleanup_files
+#   util_cleanup_get_files
+#   util_copy_files
+#   util_copy_folder
+#   util_execute_sql
+#   util_get_response
+#   util_format_path
+#   util_remove_attributes
+#   util_reset_attributes
+#   util_syntax
+#
+
+# To identify which steps were already completed, file
+# markers will be created after the completion of the
+# specific steps with the suffix '.ibexupgrade'.
+#
+# With the exception of scripts to be run asyncronously,
+# each step will receive a file marker upon successful
+# completion or if there was no operation to be performed.
+#
+# Async scripts will be handled by a separate monitor and
+# and the marker will not be created during the normal
+# cv update process. When each Async script completes, the
+# monitor will log any info into a separate logfile and
+# create the marker. Once all Async scripts are complete
+# the moniter will exit if the parent updater is not
+# complete allowing the parent to combine the logs and
+# update. If the parent updater is complete, the moniter
+# will combine the logs and if the update is complete it
+# will also remove all step markers and flag the full
+# update marker as a 'SUCCESS'. If all async scripts are
+# completed before the completion of the parent updater,
+# the parent updater will do the clean-up.
+#
+# An administrator can then check the logs to verify the
+# full completion state of the update.
+
+use constant {
+  INITIALIZATION => 'INITIALIZATION',
+  SETUP          => 'SETUP',
+  EXTRAS         => 'EXTRAS',
+  COMPLETION     => 'COMPLETION',
+  CRITICAL       => 'CRITICAL',
+  CLEANUP        => 'CLEANUP',
+  NOTIFY         => 'NOTIFY',
+  PERL_COMPILE   => 'PERL SCRIPT COMPILE',
+  PERL_EXECUTE   => 'PERL SCRIPT EXCUTION',
+  SCRIPT_LOG     => 'SCRIPT LOG',
+  SQL_USE        => 'SQL-use',
+  SQL_BEGIN      => 'SQL-begin',
+  SQL_COMMIT     => 'SQL-commit',
+  SQL_ROLLBACK   => 'SQL-rollback',
+  SQL            => 'SQL',
+  DELETEFILES    => 'DELETEFILES',
+  MOVEFILES      => 'MOVEFILES',
+  MOVEFOLDER     => 'MOVEFOLDER',
+  SCRIPT         => 'SCRIPT',
+  ASYNC          => 'ASYNC',
+  ASYNC_WAIT     => 'ASYNC_WAIT',
+  PERLMODS       => 'PERLMODS',
+  FOLDER         => 'FOLDER',
+  FILE           => 'FILE',
+  CONTENT        => 'content',
+  STATEMENT      => 'STATEMENT',
+  DATABASE       => 'DATABASE',
+  STANDALONE     => 'STANDALONE',
+  INTERFACE      => 'INTERFACE',
+  WEB            => 'WEB',
+  DB_SQL         => 'sql',
+  DB_FILE_DEL    => 'file_del',
+  DB_FILE_COPY   => 'file_copy',
+  DB_DIR_COPY    => 'dir_copy',
+  DB_SCRIPT      => 'script',
+  DB_PERLMODS    => 'perlmods',
+  DB_EXTRAS_DIRS => 'extras_dirs',
+  DB_EXTRAS_SQL  => 'extras_sql',
+};
+
+# translations of the database column names to the XML tag names
+my %db_id = (
+  DB_SQL()         => SQL,
+  DB_FILE_DEL()    => DELETEFILES,
+  DB_FILE_COPY()   => MOVEFILES,
+  DB_DIR_COPY()    => MOVEFOLDER,
+  DB_SCRIPT()      => SCRIPT,
+  DB_PERLMODS()    => PERLMODS,
+  DB_EXTRAS_SQL()  => SQL,
+  DB_EXTRAS_DIRS() => MOVEFOLDER,
+);
+
+#
+# The log file pointer will be opened for append to store the activity of any attempt to run
+# the update.
+#
+my $SERVER_TYPE = STANDALONE;
+my ( $SERVER_IP, $SERVER_NAME, $SERVER_TABLE_NAME, %server_info );
+my ( $LOG_UPDATE_FP, @LOG_INIT, );
+my ( @VERS, @SERVICES, %ASYNC_SCRIPT, %LASTVERSIONS, $LV, %FINALPROCESS, $FP );
+my (
+  $IBEXROOT, $VER_MAJOR, $VER_MINOR, $PATCHVER, $ORGVER, $HASHTYPE, $TOTVERS, $VERSIONS, $EXTRAS, $PERLROOT,
+  $PERCENTDONE, $WIDTH, $PROMPT, $CMDMODE, $DOCROOT, $APACHE, $USERAGENT, $INSTANCE_NAME
+);
+
+my $skipall;
+my $skipcv;
+my $skipextras;
+my $skipstate;
+my $servicestop = 0;
+
+## all Tk main window objects ##
+my (
+  $mw, $mwprogress, $mwprogresstext, $mwtext,
+  $mwupdatebutton, $mwexitbutton, $mwdisplaybutton,
+  $mwlogoimage, $mwstopimage, $mwredyimage,
+  $mwstatuslabel, $mwprogresslabel,
+);
+
+my $CONTINUE_VER = 0;
+my $MAXVER       = 0;
+my $MINVER       = 0;
+my $PREV_VER     = 0;
+
+# Base value for progress bar width
+$WIDTH = 30;
+
+# Prepare the drive selectors to be able to work with UNC execution.
+my $CD = util_format_path ( getcwd() );
+my $rootsource = "$CD\\files\\";
+my $perlsource = "$CD\\files\\perl\\";
+
+my %cv_update_info;
+my %cv_update_state = (
+  ''  => 'No action',
+  'C' => 'Complete',
+  'X' => 'Not Run',
+  'a' => 'Asynchronous (Not Started)',
+  'A' => 'Asynchronous (Started)',
+  'P' => 'Passed',
+  'F' => 'Failed',
+  'Z' => 'Forced Abort'
+);
+
+# 3 user options GUI (TK), command line or Autorun
+# GUI (TK)     - no switch user mode no interaction
+# command line - "-c command line mode also if "use TK" fails
+# command line - "-cp command line mode with interaction
+# interactive  - "-p interactive mode prompting with TK
+# (-h|-H|-?|/?|\?) -- help
+# (--standalone --db --idb --web --int) -- server type
+
+my $USE_DRIVE;
+my $SQL_TRACE;
+my ($standalone, $webserver, $dbserver, $intserver, @ROLES);
+
+for my $arg ( @ARGV ) {
+  if ( $arg =~ /^\-d([c-z])$/i ) {
+    die "$0: drive can only be specified once" if $USE_DRIVE;
+    $USE_DRIVE = uc $1;
+    $arg = $ARGV[1];
+  }
+  if ( $arg =~ /^\-tk$/i ) {
+    # no error returned and no processing perfomed on this special arguement
+    exit $TK_OK;
+  } elsif ( $arg =~ /^\-c$/i ) {
+    print "Running in command-line mode with no prompting.\n" unless $CMDMODE;
+    $CMDMODE = 1;
+  } elsif ( $arg =~ /^\-cp$/i ) {
+    print "Running in command-line mode with prompting.\n" unless $PROMPT;
+    $CMDMODE = 1;
+    $PROMPT = 1;
+  } elsif ( $arg =~ /^\-p/i ) {
+    print "Interactive mode with prompting.\n";
+    $PROMPT = 1;
+  } elsif ( $arg =~ /^\-s/i ) {
+    print "Sql trace ON.\n";
+    $SQL_TRACE = 1;
+  } elsif ( $arg =~ /^\-[H|?]/i ) {
+    util_syntax();
+  } elsif ( $arg =~ /^\-\-web/i ) {
+    push @ROLES, 'WEB';
+  } elsif ( $arg =~ /^\-\-int/i ) {
+    push @ROLES, 'INT';
+  } elsif ( $arg =~ /^\-\-db/i ) {
+    push @ROLES, 'DB';
+  } elsif ( $arg =~ /^\-\-idb/i ) {
+    push @ROLES, 'DB', 'INSTANCED';
+  } elsif ( $arg =~ /^\-\-stand/i ) {
+    push @ROLES, 'WEB', 'INT', 'DB', 'ALL';
+  }
+}
+util_syntax() unless @ROLES;
+unless ( $CMDMODE || $PROMPT ) {
+  print "Interactive mode with no prompting.\n";
+}
+
+if ( ! $CMDMODE ) {
+  if ( $TK_OK ) {
+    Tk_create_main_window();
+  } else {
+    print "Tk Package is not available.\n";
+    $CMDMODE = 1;
+  }
+}
+#log_update('Roles: ' . join(', ', @ROLES));
+
+my ($SS,$MN,$HH,$DD,$MM,$YY,,,) = localtime(time);
+log_update ( "PulseCheck Update Started: " . sprintf ( "%02d/%02d/%4d - %02d:%02d:%02d", $MM+1, $DD, $YY+1900, $HH, $MN, $SS ) );
+
+#
+# Gather base information about the PulseCheck system and its environment
+#
+# Load Balanced and Cluster servers use UNC pathnames in $IBEXROOT
+# The $DOCROOT provides the proper local file system
+#
+my $error;
+my $DB = DBI->connect('dbi:ODBC:ibex');
+my $DB_ERROR;
+unless ( $DB ) {
+  Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'INITIALIZATION FAILED', 'Failed to retrieve database handle' );
+  $error = 1;
+} else {
+  my $org = Sql_hash ( 'SELECT root,mversion,version FROM org WHERE site=1' );
+  if ( $DB_ERROR ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SQL ERROR", $DB_ERROR );
+    $error = 1;
+  } else {
+    $VER_MAJOR = substr ( $org->{'mversion'}, 0, 2 );
+    $VER_MINOR = substr ( $org->{'mversion'}, 2, 2 );
+    $PATCHVER  = $ORGVER = $org->{'version'};
+    $ORGVER    =~ s/\D+\C*$//;
+    $IBEXROOT = util_format_path ( $org->{'root'} ); # location of ibex files
+    if ( $ENV{'IBEX_SAN'} ) {
+      # For PulseCheck located on a networked SAN file server
+      $DOCROOT = $IBEXROOT;
+    } else {
+      # location of files for the PulseCheck/web server on the local server
+      $DOCROOT  = util_format_path ( _find_docroot() );
+    }
+  }
+  log_update(sprintf("Version: %d.%d-%s", $VER_MAJOR, $VER_MINOR, $PATCHVER));
+}
+
+# Verify that the PulseCheck file system is visible and that the user has permissions to write to it
+my ( $logdir, $logfile, $filesystem_permission_error );
+unless ( $error ) {
+  my @errors;
+  if ( 'INSTANCED' ~~ @ROLES && !-d $IBEXROOT) {
+    $IBEXROOT = _find_ibex_root();
+    log_update("INSTANCED and/or REMOTE DB server specified,\n using alternate IBEX Root '$IBEXROOT'");
+  }
+  if ( -d $IBEXROOT ) {
+    $logdir  = $IBEXROOT.'\\logs\\ibex_update_cv';
+    mkdir $IBEXROOT.'\\logs' if ! -d $IBEXROOT.'\\logs';
+    mkdir $logdir if ! -d $logdir;
+    push @errors, "Failed to create log folder '$logdir'" if ! -d $logdir;
+  } else {
+    push @errors, "IBEX ROOT not found\n$IBEXROOT";
+  }
+  push @errors, 'Web Server DOCROOT not found' if ! -d $DOCROOT;
+  push @errors, "Missing FILES directory $CD\\files" if ! -d "$CD\\files";
+  if ( @errors ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "DIRECTORY CONFIGURATION ERROR", join ( "\n", @errors ) );
+    $error = 1;
+  } else {
+    my $temp_file = $IBEXROOT.'\\temp\\cv_update.tmp';
+    util_remove_attributes ( $temp_file ) if -e $temp_file;
+    unlink $temp_file;
+    $error = 1 if -e $temp_file;
+    $error = 1 unless open my $fp, '>', $temp_file;
+    close $fp;
+    if ( $error ) {
+      Tk_pop_up( INITIALIZATION, CRITICAL, undef, "FILESYSTEM PERMISSION ERROR",
+        "It appears that user permissions do not allow needed filesystem control\nUpdates cannot be run without this permission." );
+      $filesystem_permission_error = 1;
+    }
+  }
+}
+
+#
+# Determine which server type is being updated
+#
+# Load Balanced, Cluster and Stand Alone servers receive a full update
+#
+# Web only servers do not update Sql and does not run scripts if they
+# are identified as performing database modifications
+#
+unless ( $error ) {
+  $SERVER_NAME = lc ( (gethostbyname('localhost'))[0] );
+  if ( $ENV{'IBEX_DB_SERVER'} ) { # For non-standard cluster servers
+    $SERVER_TYPE = DATABASE;
+    $SERVER_NAME = $ENV{'IBEX_DB_SERVER'};
+  } elsif ( $IBEXROOT =~ /^[\\\/]+([^\\\/]*)/ ) { # something like '\\servername\share' in this case
+    # whenever 'root' is a UNC path the server is not a Stand Alone server
+    my $info = Sql_hash( 'SELECT @@servername as servername' );
+    my $db_servername = lc $info->{'servername'};
+    $db_servername =~ s/[\/\\].*//; # strip secondary name if one exists.
+    if ( lc $SERVER_NAME eq lc $db_servername ) {
+      # should handle all non-cluster db servers
+      $SERVER_TYPE = DATABASE;
+    } else {
+      my $by_root_name = lc ( (gethostbyname($1))[0] );
+      print "Root host name '$by_root_name' ($1)\n";
+      my $err_msg;
+      if ( lc $by_root_name eq lc $SERVER_NAME ) {
+        $SERVER_TYPE = DATABASE;
+      } else {
+        eval { system 'cluster res > cluster.dat'; };
+        if ( ! $@ ) {
+          my $by_cluster;
+          my $by_sql_network_name;
+          open my $fp, 'cluster.dat';
+          while ( <$fp> ) {
+            if ( $_ =~ /Cluster Name\s+Cluster Group\s+([^\s]+)/ ) {
+              $by_cluster = lc $1;
+            }
+            if ( $_ =~ /SQL Network Name\s+[(]([^)]+)/ ) {
+              $by_sql_network_name = lc $1;
+            }
+          }
+          close $fp;
+          if ( $by_root_name =~ /^[^.]+(.+)/ ) {
+            $by_cluster .= $1 if $by_cluster;
+            $by_sql_network_name .= $1 if $by_sql_network_name;
+          }
+          if ( lc $by_cluster eq lc $by_root_name || lc $by_sql_network_name eq lc $by_root_name ) {
+            $SERVER_NAME = $by_root_name;
+            $SERVER_TYPE = DATABASE;
+          } else {
+            $SERVER_TYPE = $ENV{'IBEX_INTERFACE'} ? DATABASE : DATABASE;
+          }
+        } else {
+          Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SERVER RESTRICTION", "Cannot do 'update' from a workstation" );
+          $error = 1;
+        }
+        unlink 'cluster.dat';
+      }
+#      if ( $SERVER_TYPE eq DATABASE() ) {
+#        unless ( $SERVER_NAME =~ /^$db_servername/i ) {
+#          Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SERVER NAME ERROR", "Host Name: '$SERVER_NAME'\nSql Server Name : '$db_servername'"  );
+#          $error = 1;
+#        }
+#        unless ( $IBEXROOT =~ /^[\/\\]+$db_servername/i ) {
+#          Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SERVER NAME ERROR", "PulseCheck Root: '$IBEXROOT'\nSql Server Name : '$db_servername'"  );
+#          $error = 1;
+#        }
+#      }
+      # Provide an environment variable for scripts to know that
+      # the current server being updated is a Database Server.
+      $ENV{'IBEX_DB_SERVER'} = gethostbyname($SERVER_NAME) if $SERVER_TYPE eq DATABASE() && ! $ENV{'IBEX_DB_SERVER'} ;
+    }
+  }
+  # Grab only the host part of the server name, in case of remote instanced database servers
+  if ($SERVER_NAME =~ /\x5c/) { # \x5c is backslash character
+    $INSTANCE_NAME = $SERVER_NAME;
+    $SERVER_NAME = (split('\x5c', $SERVER_NAME))[0];
+  }
+  
+  log_update ( "DB Instance: '$INSTANCE_NAME'" ) if $INSTANCE_NAME;
+  log_update ( "Host name: '$SERVER_NAME'" );
+  log_update ( "Host type: '$SERVER_TYPE'" );
+  use Socket;
+  my $packed_ip = gethostbyname($SERVER_NAME);
+  if (defined $packed_ip) {
+    $SERVER_IP = inet_ntoa($packed_ip);
+    log_update ( "  Host IP: '$SERVER_IP'" );
+  } else {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SERVER IP ERROR", "Server Name : '$SERVER_NAME' - Cannot associate to an IP address"  );
+    $error = 1;
+  }
+}
+
+# Verify that the user has permissions to create a database for DATABASE/STANDALONE servers.
+if ( 'DB' ~~ @ROLES ) {
+  my $table = 'temporary_test_db';
+  Sql_exec ( "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('$table') and OBJECTPROPERTY(id, 'IsUserTable') = 1) DROP TABLE $table" );
+  sleep 1;
+  Sql_exec ( 'CREATE DATABASE temporary_test_db' );
+  if ( $DB_ERROR ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SQL PERMISSIONS ERROR", 
+      "It appears that user permissions do not allow for database creation\nUpdates cannot be run without this permission." );
+    $error = 1;
+  } else {
+    sleep 1;
+    Sql_exec ( 'DROP DATABASE temporary_test_db' );
+    if ( $DB_ERROR ) {
+      Tk_pop_up( INITIALIZATION, CRITICAL, undef, "SQL PERMISSIONS ERROR", 
+        "It appears that user permissions do not allow for database creation\nUpdates cannot be run without this permission." );
+      $error = 1;
+    }
+  }
+}
+
+log_update ( "IBEX ROOT: $IBEXROOT" );
+log_update ( " DOC ROOT: $DOCROOT" );
+log_update ( "WORKING DIRECTORY: $CD" );
+
+# verify that perl is available
+unless ( $error ) {
+  if ( $Config{'perlpath'} =~ /^([a-z]\:.*)\\+bin/i ) {
+    $PERLROOT = util_format_path (  util_format_path("$1\\") );
+    if ( -d "$PERLROOT" ) {
+      log_update ( "PERL ROOT: $PERLROOT" );
+    } else {
+      Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'PERL ROOT', "directory path $PERLROOT not found" );
+      $error = 1;
+    }
+  } else {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'PERL ROOT', "PERL directory path not configured" );
+    $error = 1;
+  }
+}
+log_update ( sprintf ( 'PERL VERSION: %vd', $^V ) );
+
+# verify that the load of XML information works
+unless ( $error ) {
+  if ( -e "$CD\\update.xml" ) {
+    my $XML_IN = XMLin ( "$CD\\update.xml",
+      'ForceArray'   => [ 'UPDATE', FILE(), FOLDER(), STATEMENT()  ],
+      'ForceContent' => [ 'DESCRIPTION', 'SAFETOFAIL', 'LASTSTEP', 'FINALPROC', SQL() ]
+    );
+    $EXTRAS = $XML_IN->{'EXTRAS'};
+    foreach my $sel ( @{$XML_IN->{'UPDATE'}} ) {
+      $VERSIONS->{$sel->{'VERSION'}} = $sel;
+    }
+    log_update ( "XML CONFIGURATION: $CD\\update.xml" );
+  } else {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "XML CONFIGURATION", '- XML Configuration file missing' );
+    $error = 1;
+  }
+}
+
+# verify the content of the XML
+unless ( $error ) {
+  for my $key ( sort keys %{$VERSIONS} ) {
+    $MINVER = $key if $MINVER == 0 || $key < $MINVER;
+    $MAXVER = $key if $key > $MAXVER;
+  }
+  #
+  # VALIDATE VERSION RANGE AND STARTING POINT
+  #
+  for my $ver ( $MINVER .. $MAXVER ) {
+    next if exists $VERSIONS->{$ver};
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "XML CONFIGURATION", "- Missing Version <$ver>, re-build the Update package" );
+    $error = 1;
+  }
+}
+$PREV_VER = $MINVER - 1;
+
+my $cv_to_run = 0;
+unless ( $error ) {
+  if ( $error = update_cv_setup() ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'UPDATE STATUS TRACKING SETUP', $error );
+  }
+}
+Sql_exec  ( 'USE ibex' );
+unless ( $error ) {
+  if ( $error = update_cv_database() ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'UPDATE VERIFICATION', $error );
+  }
+}
+Sql_exec  ( 'USE ibex' );
+
+unless ( $error ) {
+  #
+  # Determine the starting and ending version numbers for the update
+  #
+  # Separate the cv entries into the 3 'STEP' groupings
+  #
+  for my $ver ( sort keys %{$VERSIONS} ) {
+  
+    ## Async scripts start before the start of any core update operations
+    ## but errors are checked after the core update items are processed
+    ## If the script already passed, don't run it again.
+    if ( $VERSIONS->{$ver}->{SCRIPT()} && $VERSIONS->{$ver}->{SCRIPT()}->{ASYNC()} eq 'Y' && $cv_update_info{$ver}->{DB_SCRIPT()} ne 'P' ) {
+      $ASYNC_SCRIPT{$ver} = $VERSIONS->{$ver}->{SCRIPT()}->{CONTENT()}.'.txt' if update_script_target_check($ver);
+    }
+    
+    ## LASTSTEP and FINALPROC tags in a version identify cv entries that are run separately.
+    ## An entry that is marked FINALPROC overrides the LASTSTEP if that is also selected
+    ##
+    if ( $VERSIONS->{$ver}->{'FINALPROC'} && $VERSIONS->{$ver}->{'FINALPROC'}->{CONTENT()} eq 'Y' ) {
+      log_update ( "cv $ver -- FINALPROC" );
+      $FINALPROCESS{$ver} = $VERSIONS->{$ver};
+      delete $VERSIONS->{$ver};
+      $FP++;
+    } elsif ( $VERSIONS->{$ver}->{'LASTSTEP'} && $VERSIONS->{$ver}->{'LASTSTEP'}->{CONTENT()} eq 'Y' ) {
+      log_update ( "cv $ver -- LASTSTEP" );
+      $LASTVERSIONS{$ver} = $VERSIONS->{$ver};
+      delete $VERSIONS->{$ver};
+      $LV++;
+    } else {
+      $TOTVERS++;
+    }
+  }
+  if ( keys %ASYNC_SCRIPT ) {
+    log_update ( "-- ASYNC SCRIPTS --" );
+    foreach ( keys %ASYNC_SCRIPT ) {
+      log_update ( "cv $_ -- ASYNC SCRIPT -- $ASYNC_SCRIPT{$_}" );
+    }
+  }
+}
+
+my $zip;
+my $cvpmdir = "$CD\\tmp\\cvperlmods";
+my $zipname = "$CD\\files\\cvperlmods.zip";
+if ( $EXTRAS->{PERLMODS()} eq 'Y' && ! $error ) {
+  if ( -e "$CD\\files\\cvperlmods.zip") {
+    mkpath( $cvpmdir ) if ( ! -d $cvpmdir );
+    $zip = Archive::Zip->new();
+    if ( $zip->read( $zipname ) != AZ_OK) {
+      Tk_pop_up( INITIALIZATION, CRITICAL, undef, "PERLMODS", "- Unable to read $zipname" );
+      $error = 1;
+    }
+  } else {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "PERLMODS", "- CVPERLMODS is missing - Re-build Update Package" );
+    $error = 1;
+  }
+}
+
+unless ( $filesystem_permission_error ) {
+  #
+  # Use the version numbers to open the log file for append in case
+  # this is a re-execution to correct errors.
+  #
+  my $sname = $SERVER_NAME;
+  $sname =~ s/\//-/g;
+  $logfile = "$logdir/$MINVER-$MAXVER $sname.log";
+  if ( ! open $LOG_UPDATE_FP, ">>$logfile" ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "LOG FILE ERROR", " - Failed to create 'log' file: $logfile" );
+    $error = 1;
+  } elsif ( ! flock ( $LOG_UPDATE_FP, 2 ) ) {
+    Tk_pop_up( INITIALIZATION, CRITICAL, undef, "LOG FILE ERROR", " - Another Update appears to be executing"  );
+    $error = 1;
+  } else {
+    if ( -s "$logfile" ) {
+      # This should not be placed in the Tk window log
+      print $LOG_UPDATE_FP "\n\n\n", ('*' x 81), "\n\n\n" if $LOG_UPDATE_FP;
+    }
+    $LOG_UPDATE_FP->autoflush(1);
+    print $LOG_UPDATE_FP @LOG_INIT, "\n\n";
+    @LOG_INIT = ();
+  }
+}
+
+#
+# Initialization complete; at this point start prompting using dos box or gui
+#
+log_update ( "\nUPDATE FROM VERSION $MINVER TO $MAXVER" );
+if ( $cv_to_run == 0 ) {
+  my $table_name = $SERVER_NAME;
+  $table_name =~ s/\W+/_/g;
+  Sql_exec ( "UPDATE ibex_update..update_cv_$table_name SET state='P' WHERE cv=$MAXVER" );
+  log_update ( '**** UPDATE COMPLETE ****' );
+} elsif ( ! $error ) {
+  log_update ( '**** READY TO LOAD ****' );
+}
+
+if ( $CMDMODE ) {
+  if ( $cv_to_run == 0 ) {
+    my $servers_complete = ( update_cv_server_check() ? '' : "\nAll Known Servers Updated" );
+    log_update ( $servers_complete );
+  } elsif ( $error ) {
+    util_get_response ( 'Exit Update (Y): ', 'y' );
+  } else {
+    my $response = util_get_response ( 'Start Loading (Y|N): ', 'y', 'n' );
+    if ( $response  =~ /^y$/i ) {
+      update_main();
+      my $servers_complete = ( update_cv_server_check() ? '' : "\nAll Known Servers Updated" );
+      log_update ( $servers_complete );
+      util_get_response ( 'Exit Update (Y): ', 'y' );
+      exit 0;
+    }
+  }
+  log_update ( 'EXITING UPDATES...' );
+  exit 1;
+} else {
+  if ( $cv_to_run == 0 ) {
+    $mwexitbutton->configure( -text => "Exit" );
+    my $servers_complete = ( update_cv_server_check() ? '' : "\nAll Known Servers Updated" );
+    log_update ( $servers_complete );
+    Tk_set_labels ( 1, 'UPDATE COMPLETE' . $servers_complete );
+    $mwupdatebutton->configure ( -state => 'disabled' );
+  } elsif ( $error ) {
+    Tk_set_labels ( 1, 'STARTUP ERRORS' );
+    $mwupdatebutton->configure ( -state => 'disabled' );
+  } else {
+    Tk_set_labels( 1, ( $CONTINUE_VER ? 'Continue Load' : 'Start Load' ) . "\n$SERVER_TYPE Server" );
+    $mwupdatebutton->configure ( -state => 'active' );
+  }
+  $mw->focusForce();
+  MainLoop;
+}
+
+
+sub _find_docroot {
+  my $docroot;
+  my $regkey;
+  my $regkeyfound;
+  my $websitepro;
+
+  $USERAGENT = LWP::UserAgent->new();
+  $USERAGENT->timeout(3);
+  my $response = $USERAGENT->get("http://localhost/");
+  if ($response->status_line() =~ /^200/) {
+    if ($response->as_string() =~ /apache/i) {
+      $APACHE = 1;
+      log_update ( "WEB SERVICE IS APACHE" );
+      $regkey = $Registry->{"LMachine/System/CurrentControlSet/Services"};
+    } elsif ($response->as_string() =~ /websitepro/i) {
+      $websitepro = 1;
+      $regkey = $Registry->{"LMachine/Software/Denny/WebServer/CurrentVersion/DocMap"};
+      log_update ( "WEB SERVICE IS WEBSITE PROFESSIONAL" );
+    }
+
+    if (! ref($regkey)) {
+      log_update ( "WARNING: Can not find webserver in registry" );
+    } else {
+      $regkeyfound = 1;
+    }
+  } else {
+    log_update ( "WARNING: No HTTP response from webserver" );
+  }
+
+  if ($APACHE && $regkeyfound) {
+    for my $key (keys %$regkey) {
+      if ($key =~ /^apache/i) {
+        for my $key2 (keys %{$regkey->{$key}}) {
+          if ($key2 =~ /imagepath/i) {
+            $key =~ s/(\\+|\/+)//g;
+            $docroot = util_format_path( (split(/\\bin\\/,$regkey->{$key}->{$key2},2))[0] );
+            $docroot =~ s/\"//g;
+            last;
+          }
+        }
+      }
+    }
+
+    if (-e "$docroot/conf/httpd.conf") {
+      open(FI,"$docroot/conf/httpd.conf");
+      while(<FI>) {
+        chomp;
+        if ($_ =~ /documentroot/i) {
+          $_ =~ s/\//\\/g;
+          $_ =~ s/(\"|\;)//g;
+          if ($_ =~ /([a-zA-Z]\:\/+ibex\/+)/i) {
+            $docroot = util_format_path($1);
+            last;
+          }
+        }
+      }
+      close FI;
+    } else {
+      log_update ( "CAN NOT FIND APACHE HTTPD.CONF" );
+    }
+
+  } elsif ($websitepro && $regkeyfound) {
+    my $regkey = $Registry->{"LMachine/Software/Denny/WebServer/CurrentVersion/DocMap"};
+    for my $key (keys %$regkey) {
+      $regkey->{$key} =~ s/\//\\/g;
+      $regkey->{$key} =~ s/(\"|\;)//g;
+      $docroot = util_format_path($1) if ($regkey->{$key} =~ /([a-zA-Z]\:\\+ibex\\+)/i);
+      last;
+    }
+  }
+
+  my $td = $docroot || '';
+  $td =~ s/\\+$//;
+  $td =~ s/^(\s+|\t+)//;
+
+  if ( -d "$td" && $td =~ /^[a-z]\:\\+ibex$/i ) {
+    return $docroot;
+  } else {
+    $docroot = '';
+    if ( $USE_DRIVE ) { 
+      my $path = $USE_DRIVE.":\\\\ibex\\\\";
+      $docroot = $path if -d $path;
+    } else {
+      for my $drive ( 67 .. 90 ) {
+        my $path = chr($drive).":\\\\ibex\\\\";
+        if ( -d $path ) {
+          $docroot = $path;
+          if ( $drive < 90 ) {
+            for my $test_drive ( ($drive+1) .. 90 ) {
+              if ( -d chr($test_drive).":\\\\ibex\\\\" ) {
+                Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'INITIALIZATION FAILED', '\ibex folder on multiple drives ('.chr($drive).': & '.chr($test_drive).':)' );
+              }
+            }
+          }
+          last;
+        }
+      }
+    }
+    unless ( $docroot ) {
+      Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'INITIALIZATION FAILED', 'No <drive>:\\ibex folder found' );
+    }
+
+    return $docroot;
+  }
+}
+
+
+sub log_update {
+  my $msg = join ( "\n -- ", @_ ) . "\n";
+  if ( $CMDMODE ) {
+    print $msg;
+  } else {
+    $mwtext->insert( 'end', $msg );
+  }
+  if ( $LOG_UPDATE_FP ) {
+    print $LOG_UPDATE_FP $msg;
+  } else {
+    push @LOG_INIT, $msg;
+  }
+}
+
+
+
+sub script_async_check {
+  my $HASHTYPE = shift;
+  my $cv = shift;
+  my $do_log = shift;
+  my $exitcode;
+  
+  Sql_exec ( 'USE ibex' );
+  my $script_status = Sql_hash ( "SELECT script FROM ibex_update..update_cv_$SERVER_TABLE_NAME where cv=$cv" )->{'script'};
+  if ( uc $script_status eq 'A' ) {
+    log_update ( "CV$cv script '$ASYNC_SCRIPT{$cv}' still running" ) if $do_log;
+    return ( 'A' );
+  }
+  sleep 1;
+  my $logfile = "$logdir\\$ASYNC_SCRIPT{$cv}";
+  $logfile =~ s/\.txt$/_$SERVER_NAME.log/;
+  my @loginfo;
+  if ( open ( my $fp, $logfile ) ) {
+    @loginfo = <$fp>;
+    chomp @loginfo;
+    log_update ( "CV$cv script '$ASYNC_SCRIPT{$cv}' - log output", @loginfo );
+    close $fp;
+    unlink $logfile;
+  } else {
+    Tk_pop_up( $HASHTYPE, SCRIPT_LOG(), $cv, "SCRIPT Logfile save failed", $logfile );
+  }
+  log_update ( "CV$cv finished" );
+  delete $ASYNC_SCRIPT{$cv};
+  # Return the pass/fail status and the logged output
+  return ( $script_status, join ( "\n", @loginfo ) );
+}
+
+sub script_async_execute {
+  my $type = shift;
+  my $cv = shift;
+  my $script = shift;
+  my $po;
+  my ( @code, @data );
+  
+  # separate the __DATA__ from the source that will be wrapped in the eval for processing
+  open my $fp, "$CD\\files\\$script";
+  while ( <$fp> ) {
+    last if ( $_ =~ /^\s*__END__\s*$/i );
+    if ( @data || $_ =~ /^\s*__DATA__\s*$/i ) {
+      push @data, $_;
+    } else {
+      push @code, $_;
+    }
+  }
+  push @code, "\n"; # this newline will allow the final code statement to be a comment
+  close $fp;
+  
+  my $line = 0;
+  my $strip_done;
+  my ( $redirect_log, $block_stderr, $block_stdout, $redirect_stderr, $redirect_stdout, );
+  
+  foreach ( @code ) {
+    $line++;
+    # skip full line comments
+    if ( /^\s*\#/ ) {
+      $_ = '';
+      $strip_done = 1;
+      next;
+    }
+    
+    if ( /;\s*\#/ ) { # looks like the line may contain a trailing comment
+      # report any scripts that use some form of ';#' that might be cause a comment to be mishandled
+      if ( /^(q|qq)\#/ || /\W(s|t|m|q|qq)\#/ ) {
+        return "Line # $line contains '$1\#' in the statement. The script cannot be executed";
+      }
+      # remove the comment we can handle
+      $strip_done = 1;
+      s/;\s*\#.*/;/;
+    }
+    # report any scripts with an 'exit' that needs to be handled differently
+    if ( /^exit\W/ || /\Wexit\W/ ) {
+      return "Line # $line contains an 'exit' statement. The script cannot be executed";
+    }
+    
+    # Block the open of STDOUT or STDERR and remove the handleds from the print operations.
+    $block_stdout = 1 if s/open\s*\(\s*STDOUT\W*,/open\(my \$stdout,/ || s/open\s+STDOUT\W*,/open my \$stdout,/;
+    $block_stderr = 1 if s/open\s*\(\s*STDERR\W*,/open\(my \$stderr,/ || s/open\s+STDERR\W*,/open my \$stderr,/;
+    $redirect_stdout = 1 if s/print\s+STDOUT/print /g;
+    $redirect_stderr = 1 if s/print\s+STDERR/print 'STDERR - ',/g;
+    
+    # Change 'print LOG <text>' to 'print <text>' so cv script log output is saved in the main log
+    # There is no need to block the open.
+    $redirect_log = 1 if s/print\s+log\s/print /ig || s/print\s+\$log\s/print /ig;
+  }
+  log_update ( "Attempting to block CV Script redirect of STDOUT" ) if $redirect_stdout;
+  log_update ( "Attempting to block CV Script redirect of STDERR" ) if $redirect_stderr;
+  log_update ( "Attempting to redirect CV Script STDOUT to CV Updater log" ) if $redirect_stdout;
+  log_update ( "Attempting to redirect CV Script STDERR to CV Updater log" ) if $redirect_stderr;
+  log_update ( "Attempting to redirect CV Script log output to CV Updater log" ) if $redirect_log;
+  
+  # verify that we have not created any syntax error (i.e. a ';#' comment context was part of a string.
+  if ( $strip_done ) {
+    open $fp, ">$CD\\files\\launch_$script";
+    print $fp @code;
+    close $fp;
+    if ( my $scripterrs = script_syntax_check ( "$CD\\files\\launch_$script" ) ) {
+      return "Script comment check failed\n -- " . join ( "\n -- ", @{$scripterrs} );
+    }
+  }
+  
+  # report any scripts that have an Sql 'use' that would fail.
+  my %use_db;
+  foreach ( @code ) {
+    $use_db{$1} = 1 if ( $_ =~ /['"]\s*use\s+(\w+)\s*["']/ );
+  }
+  foreach ( keys %use_db ) {
+    Sql_exec ( "use $_" );
+    if ( $DB_ERROR ) {
+      return "atttempt to 'use $_' failed. Script execution aborted";
+    }
+  }
+  
+  # create a script wrapper for the script to capture the log output and any 'die' output
+  open $fp, ">$CD\\files\\launch_$script";
+  my $scriptlog = "$logdir\\$script";
+  $scriptlog =~ s/\\/\\\\/g;
+  $scriptlog =~ s/\.txt$/_$SERVER_NAME.log/;
+  # create a code wrapper around the users cv script that will trap the log data and error code
+  # when a 'die' is used to terminate the script.
+  print $fp
+    'open *STDOUT, ">', $scriptlog, '";', "\n",
+    'print "Launch script ', $script, '\\n";', "\n",
+    'eval {', "\n", '  use lib ', "'$DOCROOT\\root';\n  ", join ( '  ', @code ), "};\n",
+    'my $state = "P";', "\n",
+    'my $err = $@; if ( $err && $err !~ /^Died at / ) { $state = "F"; print "\\nDIE ERROR: $err\\n"; }', "\n",
+    'print "Script status = \'$state\'\\n";', "\n",
+    'use DBI;', "\n",
+    'my $sql = "UPDATE ibex_update..update_cv_', $SERVER_TABLE_NAME, ' SET script=\'$state\' WHERE cv=', $cv, '";', "\n",
+    'if ( my $DB = DBI->connect("dbi:ODBC:ibex") ) {', "\n",
+    '  if ( my $sth = $DB->prepare ( $sql ) ) {', "\n",
+    '    if ( $sth->execute() ) {', "\n",
+    '      $sth->finish();', "\n",
+    '    } else {', "\n",
+    '      $err .= "\\nSql execute failute for command\\n - $sql";', "\n",
+    '    }', "\n",
+    '  } else {', "\n",
+    '    $err .= "\\nSql prepare failute for command\\n - $sql";', "\n",
+    '  }', "\n",
+    '  $DB->disconnect();', "\n",
+    '} else { $err .= "\\nCannot access database server"; }', "\n",
+    'sleep 1; exit ( $err ? 1 : 0 );', "\n",
+    "\n",
+    @data;
+  close $fp;
+
+  if ( my $scripterrs = script_syntax_check ( "$CD\\files\\launch_$script" ) ) {
+    Tk_pop_up( $HASHTYPE, PERL_COMPILE(), $cv, "SCRIPT 'launch_$script' syntax check failed", join ( '', @{$scripterrs} ) );
+    return 0;
+  }
+ 
+  # execute the control script
+  my $path = "$CD\\files\\launch_$script";
+  Win32::SetLastError(0); # Clear error
+  #
+  #if (Win32::Process::Create( $po, "$PERLROOT\\bin\\perl.exe", $path, 0, DETACHED_PROCESS, "$CD\\files")) {
+  #  my $pid = $po->GetProcessID();
+  #  my $state =  $type eq ASYNC() ? 'A' : 'a';
+  #  Sql_exec ( 'USE ibex' );
+  #  Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET script='$state' WHERE cv=$cv" );
+  #  log_update ( "CV$cv - SCRIPT EXECUTED: pid $pid - '$script'" );
+  #  if (my $err = Win32::GetLastError()) {
+  #    log_update("TEST 3: Win32 Error $err: " . Win32::FormatMessage($err));
+  #    Win32::SetLastError(0);
+  #  }
+  #  return 0;
+  #}
+  #my @stuff = `$PERLROOT\\bin\\perl.exe $path 2>&1`;
+  #use Data::Dumper; log_update('script output: ' . Dumper \@stuff);
+  #exit;
+  my $retval = system("$PERLROOT\\bin\\perl.exe", $path);
+  if ($? == -1) {
+    print "failed to execute: $!\n";
+  } elsif ($? & 127) {
+    printf "child died with signal %d, %s coredump\n", ($? & 127),  ($? & 128) ? 'with' : 'without';
+  } else {
+    #printf "child exited with value %d\n", $? >> 8;
+    return $? >> 8; # will be 0 if successful
+  }
+  return "'$script' not started\n - " . Win32::FormatMessage( Win32::GetLastError() );
+}
+
+
+sub script_syntax_check {
+  my $file = shift;
+  my @retval;
+  open FI, qq[perl -I$IBEXROOT -I${IBEXROOT}/root -c "$file" 2>&1 |];
+  while (<FI>) {
+    if ($_ =~ /syntax\s+OK$/) {
+      close FI;
+      #log_update("$file syntax check passed.");
+      return 0;
+    }
+    push @retval, $_;
+  }
+  close FI;
+  return \@retval;
+}
+
+sub services_get_list {
+  my %list;
+  my @retlist;
+  $list{'ibexBiometrics'} = ""; ## special ##
+  my $hostname = $ENV{'COMPUTERNAME'} || '';
+  GetServices( $hostname, \%list );
+  for my $key (keys %list) {
+    if ($key =~ /^(ibex|picis|InSight ED)/i) {
+      my $keyval = services_get_status($key) || 0;
+      push @retlist, $key if $keyval == 4;
+    }
+  }
+  return @retlist;
+}
+
+sub services_get_status {
+  my $servicename = shift;
+  my %STATUS;
+  GetStatus("",$servicename, \%STATUS);
+  return $STATUS{'CurrentState'};
+}
+
+sub services_start {
+  unless ( $servicestop ) {
+    log_update ( ( '-' x 80 ) . "\nSTARTING SERVICES" );
+    for my $servicename ( @SERVICES ) {
+      for ( 0 .. 2 ) {
+        StartService ( "", $servicename );
+        last if services_get_status($servicename) == 4;
+        sleep(2);
+      }
+      if ( services_get_status($servicename) != 4 ) {
+        log_update ( "Failed To Start Service: $servicename" );
+      } else {
+        log_update ( "Started Service: $servicename" );
+      }
+    }
+    $servicestop = 0; # only restart services once
+  }
+}
+
+sub services_stop {
+  if ( ! $servicestop ) {
+    for my $servicename ( @SERVICES ) {
+      for ( 0 .. 2 ) {
+        StopService ( "", $servicename );
+        last if services_get_status($servicename) == 1;
+        sleep(2);
+      }
+      if ( services_get_status($servicename) != 1 ) {
+        log_update ( "FAILED TO STOP SERVICE: $servicename" );
+      } else {
+        log_update ( "STOPPING SERVICE: $servicename" );
+      }
+    }
+    $servicestop = 1;
+  }
+}
+
+
+
+sub Sql_do {
+  my ( $cmd ) = @_;
+  $DB_ERROR = '';
+  print "* $cmd\n" if $SQL_TRACE;
+  unless ( $DB->do( $cmd ) ) {
+    $DB_ERROR  = "* $cmd\n\n";
+    $DB_ERROR .= '- ' . $DB->errstr();
+  }
+}
+
+sub Sql_exec {
+  my ( $cmd, @parms ) = @_;
+  
+  $DB_ERROR = '';
+  my $err;
+  if ( $SQL_TRACE ) {
+    print "* $cmd\n";
+    print '- ', join ( ', ', map { "'$_'" } @parms ), "\n" if @parms;
+    print "\n";
+  }
+  
+  return if $cmd =~ /^\s*go\s*$/i;
+  my $sth;
+  if ( $sth = $DB->prepare( $cmd ) ) {
+    if ( $sth->execute( @parms ) ) {
+      $sth->finish();
+      return;
+    }
+    $err = $sth->errstr();
+  } else {
+    $err = $DB->errstr();
+  }
+  $DB_ERROR  = "* $cmd\n";
+  $DB_ERROR .= ( '  ' . join ( ', ', map { "'$_'" } @parms ) ) . "\n" if @parms;
+  $DB_ERROR .= '- ' . $err;
+}
+
+sub Sql_hash {
+  my ( $cmd, @parms ) = @_;
+  $DB_ERROR = '';
+  if ( $SQL_TRACE ) {
+    print "* $cmd\n";
+    print '- ', join ( ', ', map { "'$_'" } @parms ), "\n" if @parms;
+    print "\n";
+  }
+  my $err;
+  my $res;
+  if ( my $sth = $DB->prepare( $cmd ) ) {
+    $sth->{ChopBlanks} = 1;
+    if ( $sth->execute( @parms ) ) {
+      $res = $sth->fetchrow_hashref();
+      $sth->finish();
+      return $res || {};
+    }
+    $err = $sth->errstr();
+  } else {
+    $err = $DB->errstr();
+  }
+  $DB_ERROR  = "* $cmd\n";
+  $DB_ERROR .= ( '  ' . join ( ', ', map { "'$_'" } @parms ) ) . "\n" if @parms;
+  $DB_ERROR .= '- ' . $err;
+  {};
+}
+
+sub Sql_list {
+  my ( $cmd, @parms ) = @_;
+  $DB_ERROR = '';
+  if ( $SQL_TRACE ) {
+    print "* $cmd\n";
+    print '- ', join ( ', ', map { "'$_'" } @parms ), "\n" if @parms;
+    print "\n";
+  }
+  my $err;
+  my @list;
+  if ( my $sth = $DB->prepare( $cmd ) ) {
+    $sth->{ChopBlanks} = 1;
+    if ( $sth->execute( @parms ) ) {
+      while ( my $res = $sth->fetchrow_hashref() ) {
+        push @list, $res;
+      }
+      $sth->finish();
+      return \@list;
+    }
+    $err = $sth->errstr();
+  } else {
+    $err = $DB->errstr();
+  }
+  $DB_ERROR  = "* $cmd\n";
+  $DB_ERROR .= ( '  ' . join ( ', ', map { "'$_'" } @parms ) ) . "\n" if @parms;
+  $DB_ERROR .= '- ' . $err;
+  [];
+}
+
+
+
+sub Tk_create_main_window {
+  $mw = MainWindow->new;
+  Tk_update_title( 'PulseCheck Updater' );
+  $mw->configure(-height=>200, -width=>380);
+  $mw->geometry("+20+100");
+  $mw->resizable(0,0);
+  $mw->protocol('WM_DELETE_WINDOW' => sub {});
+  $mwupdatebutton = $mw->Button(
+    -text => "Load",
+    -font => 'Helvetic -12 bold',
+    -command => sub { update_main(); }
+  );
+  $mwupdatebutton->configure ( -state => 'disabled' );
+  $mwupdatebutton->place( -x => 56, -y => 160, -width => 81, -height => 25 );
+  $mwexitbutton = $mw->Button(
+    -text => "Cancel",
+    -font => 'Helvetic -12 bold',
+    -command => sub { update_shutdown(); }
+  );
+  $mwexitbutton->place( -x => 152, -y => 160, -width => 81, -height => 25 );
+  $mwlogoimage = $mw->Photo( -file => 'pulsecheck.gif' );
+  $mwstopimage = $mw->Photo( -file => 'stop.gif' );
+  $mwredyimage = $mw->Photo( -file => 'ready.gif' );
+  $mw->Label(-image=>$mwlogoimage)->place( -x => 104, -y => 0, -width => 187, -height => 64 );
+  $mwstatuslabel = $mw->Label();
+  $mwstatuslabel->place( -x => 352, -y => 0, -width => 22, -height => 29 );
+  $mwprogresslabel = $mw->Label( -font => 'Helvetic -16 bold' );
+  $mwprogresslabel->place( -x => 40, -y => 105, -width => ( $WIDTH * 10 ), -height => 35 );
+  $mwdisplaybutton = $mw->Button(
+    -text    => "Display >>",
+    -font    =>'Helvetic -12 bold',
+    -command => sub {
+      if ( $mw->cget(-height) == 455 ){
+        $mw->configure( -height => 200 );
+        $mwdisplaybutton->configure( -text => "Display >>" );
+      } else {
+        $mw->configure(-height=>455);
+        $mwdisplaybutton->configure( -text => "Display <<" );
+      }
+    }
+  );
+  $mwdisplaybutton->place( -x => 248, -y => 160, -width => 81, -height => 25 );
+  my $mwsbary = $mw->Scrollbar();
+  my $mwsbarx = $mw->Scrollbar( -orient => 'horizontal' );
+  $mwtext = $mw->Text(
+    qw/-width 361 -height 134/,
+    -xscrollcommand => [ 'set' => $mwsbarx ],
+    -yscrollcommand => [ 'set' => $mwsbary ],
+    -wrap => 'none' );
+  $mwtext->place ( -x => 8, -y => 200, -width => 341, -height => 134 );
+  $mwsbarx->configure( -command => [ 'xview' => $mwtext ] );
+  $mwsbarx->place( -x => 8, -y => 334, -width => 341, -height => 20 );
+  $mwsbary->configure( -command => [ 'yview' => $mwtext ] );
+  $mwsbary->place( -x => 343, -y => 200, -width => 20, -height => 134 );
+  eval{use Tk::ProgressBar;};
+  if ( $@ ) {
+    $mwprogresstext = $mw->Label( -text => '', -font => 'Helvetic -16 bold' );
+    $mwprogresstext->place(-x=>40, -y=>72, -width=>300, -height=>20);
+  } else {
+    $mwprogress = $mw->ProgressBar( -width => $WIDTH, -from => 0, -to => 100, -blocks => 50,
+        -colors => [0, 'blue'], -gap => 0, -variable => \$PERCENTDONE );
+    $mwprogress->place( -x=>40, -y=>72, -width=>300 , -height=>20 );
+  }
+  Tk_set_labels( 1, "Initializing" );
+}
+
+sub Tk_pop_up {
+  my ( $step, $type, $ver, $errmsg, $errinfo ) = @_;
+
+  if ( defined $step && $step ne INITIALIZATION && $step ne ASYNC_WAIT && $step ne COMPLETION ) {
+    log_update ( "*** Step='$step' Type='$type' Ver='$ver' Msg='$errmsg' ***" );
+    log_update ( $errinfo ) if $errinfo && $type ne PERL_EXECUTE();
+  }
+  
+  $errmsg = "*** $errmsg ***";
+
+  if ( $type ne CRITICAL && $type ne NOTIFY && $type ne CLEANUP && ! $PROMPT ) {
+    $skipall = 1;
+    $skipcv = $ver;
+    return;
+  }
+
+  my $resp;
+  
+  my $title_info =
+    $type eq CRITICAL ? "Update Error --- $step / $type --- ** UPDATE HALTED **" :
+    $type eq NOTIFY   ? "Update Notification --- $step" :
+                        "Update Error --- Current update version: $ver --- ** UPDATE HALTED **";
+
+  if ( ! $CMDMODE ) {
+    my @errlines = split "\n", $errinfo;
+    if ( @errlines > 80 ) {
+      $errinfo = "Message is too large to display.\nSee the log file for the information.\n";
+      @errlines = ( 'Error Message is too large to display.', 'See the error log for the information' );
+    }
+    my $height = 20 * scalar @errlines;
+
+    eval { use Tk ':eventtypes'; };
+    if ( $@ ) {
+      print $@, "\n";
+      $type = CRITICAL;
+    }
+    ## TYPE: sql,movefolder,movefiles ##
+    my $nw = MainWindow->new;
+    $nw->configure ( -height => 375, -width => 620 );
+    $nw->geometry ( "+425+100" );
+    $nw->resizable ( 0, 0 );
+    $nw->protocol ( 'WM_DELETE_WINDOW' => sub {} );
+    $nw->focusForce();
+    
+    my $errtitle = "* ERROR DETECTED *\n";
+    my $stf;
+    if ( $type eq SQL() && (
+          $VERSIONS->{$ver}->{'SAFETOFAIL'}->{CONTENT()} =~ /^y/i ||
+          $LASTVERSIONS{$ver}->{'SAFETOFAIL'}->{CONTENT()} =~ /^y/i ||
+          $FINALPROCESS{$ver}->{'SAFETOFAIL'}->{CONTENT()} =~ /^y/i
+    ) ) {
+      $stf = '  * SAFE TO FAIL *';
+    }
+    $errtitle .= 'TYPE: [ '.$type." ]$stf\n"; ## SQL,MOVEFOLDER,DELETE ##
+
+    $nw->title ( $title_info );
+      
+    if ( $type eq CRITICAL || $type eq NOTIFY ) {
+      $nw->configure ( -height => ( $height + 100 ), -width => 600 );
+      $nw->Label(
+        -justify => 'left',
+        -text    => "$errmsg",
+        -font    => 'Helvetic -16 bold'
+      ) ->place ( -x => 0, -y => 10, -height => 15, -width => 595 );
+      $nw->Label (
+        -justify => 'center',
+        -text    => "$errinfo",
+        -font    => 'Helvetic -16 bold'
+      ) ->place ( -x => 0, -y => 30, -height => $height, -width => 595 );
+      $nw->Button (
+        -text    => $type eq CRITICAL ? 'Quit' : 'Continue',
+        -font    => 'Helvetic -12 bold',
+        -command => sub { $nw->destroy; }
+      ) ->place ( -x => 260, -y => ( $height + 70 ), -height => 25, -width => 80 );
+      return unless $type eq CRITICAL;
+      Tk_set_labels( 1, "Update Halted" );
+      $mwexitbutton->configure( -text => "Exit" );
+
+    } else {
+      $nw->Label(
+        -justify => 'left',
+        -text    => "$errtitle",
+        -font    => 'Helvetic -14 bold'
+      ) ->place( -x => 0, -y => 0, -height => 110, -width => 600 );
+      $nw->Label (
+        -wraplength => 550,
+        -justify    => 'left',
+        -text       => "$errmsg",
+        -font       => 'Helvetic -12 bold'
+      ) ->place(-x=>0, -y=>85, -height=>50, -width=>600);
+      my $scrolly = $nw->Scrollbar();
+      my $scrollx = $nw->Scrollbar(-orient => "horizontal");
+      my $nwtext = $nw->Text(
+        -wrap           => 'none', qw/-width 595 -height 150/,
+        -font           => 'Helvetic -12',
+        -xscrollcommand => [ 'set' => $scrollx ],
+        -yscrollcommand => [ 'set' => $scrolly ]
+      ) ->place( -x => 5, -y => 150, -height => 150, -width => 595 );
+      $nwtext->configure(-wrap=>'word');
+      $nwtext->Insert ( $errinfo );
+      $scrollx->configure(-command => ['xview' => $nwtext]);
+      $scrolly->configure(-command => ['yview' => $nwtext]);
+      $scrollx->place(-x=>5, -y=>290, -width=>595, -height=>25);
+      $scrolly->place(-x=>596, -y=>150, -width=>20, -height=>150);
+      unless ( $type eq SQL_USE || $type eq SQL_ROLLBACK || $type eq SQL_COMMIT ) {
+        my $text = $type eq CLEANUP ? 'Continue' : 'Skip';
+        $nw->Button(
+          -text    => $text,
+          -font    => 'Helvetic -12 bold',
+          -command => sub { $resp = $text; }
+        ) ->place ( -x => 180, -y => 330, -height => 25, -width => 75 );
+      }
+      $nw->Button(
+        -text    => 'Quit',
+        -font    => 'Helvetic -12 bold',
+        -command => sub { $resp = 'Quit'; }
+      ) ->place(-x => 330, -y => 330, -height => 25, -width => 75 );
+      $skipcv = $ver;
+    }
+    
+    MainLoop;
+
+    $nw->waitVariable ( \$resp );
+    $nw->destroy if ref $nw;
+
+  } elsif ( $CMDMODE ) {
+    print "\n$title_info\n$errmsg\n$errinfo\n" if $errinfo;
+    my $answer;
+    if ( $type eq CRITICAL ) {
+      $answer = util_get_response( '(Q)uit?: ', 'q');
+    } elsif ( $type eq CLEANUP || $type eq NOTIFY ) {
+      $answer = util_get_response( '(S)kip or (Q)uit?: ', 's', 'q');
+    } else {
+      $answer = util_get_response( '(S)kip or (Q)uit?: ', 'q', 's');
+      log_update ( "SKIPPED $ver - $type ERROR" ) if $resp && $resp eq 'Skip';
+    }
+    $resp = ( $answer =~ /^s/i ) ? 'Skip' : 'Quit';
+  }
+  if ( $resp eq 'Quit' || $type eq CRITICAL ) {
+    update_shutdown($resp);
+  }
+  return;
+}
+
+sub Tk_reset_percents {
+  $PERCENTDONE = 0;
+  Tk_update_percents ( 0, 0 );
+  return;
+}
+
+sub Tk_set_labels {
+  my ( $redystop, $title ) = @_;
+  if (! $CMDMODE) {
+    my $titlebar = $title;
+    $titlebar =~ s/(\n+|\t+)/ /g;
+    $mwstatuslabel->configure  ( -image => ( $redystop ? $mwredyimage : $mwstopimage ) );
+    $mwprogresslabel->configure( -font => ( length $title  < 30 ? 'Helvetic 10 bold' : 'Helvetic 12 bold' ) );
+    $mwprogresslabel->configure( -text => $title );
+    Tk_update_title( $titlebar );
+    $mwstatuslabel->update();
+    $mwprogresslabel->update();
+  } else {
+    print "\n", $title, "\n";
+  }
+  return;
+}
+
+sub Tk_update_percents {
+  return if $CMDMODE;
+  my ( $diff, $ctr ) = @_;
+  $PERCENTDONE    = ( ( $ctr * $diff * 100 ) / $WIDTH );
+  if ( ! $CMDMODE ) {
+    $mwprogresstext->configure( -text => sprintf( '%.0f%% Complete', $PERCENTDONE ) ) if ref $mwprogresstext;
+    $mwprogress->update;
+  }
+  return;
+}
+
+sub Tk_update_progress_label {
+  return if $CMDMODE;
+  my $title = shift;
+  $mwprogresslabel->configure( -font => 'Helvetic -12 bold' );
+  $mwprogresslabel->configure( -text => $title );
+  $mwprogresslabel->update();
+}
+
+sub Tk_update_title {
+  my $title = shift;
+  if ( ! $CMDMODE ) {
+    $mw->title($title);
+  } else {
+    print "\n",$title,"\n";
+  }
+  return;
+}
+
+{
+  no warnings 'redefine';
+  sub Tk::Error { return; }
+}
+
+
+sub update_cv {
+  my ( $HASHTYPE, $TITLE, $HASHREF ) = @_;
+  return if ! keys %{$HASHREF};
+
+  log_update ( ( '-' x 80 ) . "\n$TITLE" );
+  my $verctr   = 0;
+  my $diff = $WIDTH / ( scalar keys %{$HASHREF} );
+
+  for my $ver ( $MINVER .. $MAXVER ) {
+    last if $skipall;
+    next if ! exists $HASHREF->{$ver};
+    my $cv_sel = $HASHREF->{$ver};
+
+    Tk_set_labels ( 1, "Updating Version: $ver" );
+    log_update ( ( '-' x 80 ) . "\nVERSION: $ver -- $HASHTYPE" );
+
+    if (  update_run_cv ( $ver, DB_SQL() ) ) {
+      my $safetofail = $cv_sel->{'SAFETOFAIL'}->{CONTENT()} =~ /^y/i ;
+      util_execute_sql ( $HASHTYPE, $ver, $cv_sel->{SQL()}->{STATEMENT()}, $safetofail );
+      update_set_cv ( $ver, DB_SQL() );
+    }
+
+    if ( update_run_cv ( $ver, DB_FILE_DEL() ) ) {
+      my @err_files;
+      for my $sel ( @{$cv_sel->{DELETEFILES()}->{FILE()} } ) {
+        my $file =  util_format_path ( $sel->{CONTENT()} );
+        if ( $file =~ /^\$perl/i ) {
+          $file =~ s/^\$perl/$PERLROOT/i;
+        } elsif ($file =~ /^\$root/i) {
+          $file =~ s/^\$root/$DOCROOT/i;
+        }
+        if ( -e $file ) {
+          if ( unlink($file) ) {
+            log_update ( "DELETE FILE - $file" );
+          } else {
+            push @err_files, $file;
+          }
+        } else {
+            log_update ( "DELETE FILE - $file - File does not exist" );         
+        }
+      }
+      if ( @err_files ) {
+        Tk_pop_up ( $HASHTYPE, DELETEFILES(), $ver, 'DELETE FILE Failure(s)', ' - '.join ( "\n - ", @err_files ) );
+      }
+      update_set_cv ( $ver, DB_FILE_DEL() );
+    }
+
+    if ( update_run_cv ( $ver, DB_FILE_COPY() ) ) {
+      util_copy_files  ( $HASHTYPE, MOVEFILES(), $ver, $cv_sel->{MOVEFILES()}->{FILE()} );
+      update_set_cv ( $ver, DB_FILE_COPY() );
+    }
+
+    ## MOVEFOLDER ##
+    if ( update_run_cv ( $ver, DB_DIR_COPY() ) ) {
+      util_copy_folder ( $HASHTYPE, MOVEFOLDER(), $ver, $cv_sel->{MOVEFOLDER()}->{FILE()} );
+      update_set_cv ( $ver, DB_DIR_COPY() );
+    }
+
+    # PERL SCRIPT ## need perl path .exe for this
+    # If the script is run asyncronously, we don't run the script here.
+    # The async script monitor will mark those scripts as complete
+
+    if ( update_run_cv ( $ver, DB_SCRIPT() ) ) {
+      my $script = $cv_sel->{SCRIPT()}->{CONTENT()}.'.txt';
+      Tk_update_title( "Executing Script: ${script}" );
+      my ( $status, $scripterrs );
+      if ( -e "$CD\\files\\$script" ) {
+        if ( $scripterrs = script_syntax_check ( "$CD\\files\\$script" ) ) {
+
+          Tk_pop_up( $HASHTYPE, PERL_COMPILE(), $ver, "SCRIPT '$script' syntax check failed", join ( '', @{$scripterrs} ) );
+        } elsif ( my $status = script_async_execute ( DB_SCRIPT(), $ver, $script ) ) {
+          Tk_pop_up( $HASHTYPE, PERL_EXECUTE(), $ver, "SCRIPT: '$script' execution error", $status );
+        } else {
+          my $loginfo;
+          my $starttime = time();
+          $ASYNC_SCRIPT{$ver} = $script;
+          do {
+            ( $status, $loginfo ) = script_async_check ( $HASHTYPE, $ver );
+            if ( $status eq 'A' ) {
+              my $tottime = ( time() - $starttime );
+              my $runtime;
+              if ( $tottime > 3600 ) {
+                my ( $hrs, $mins ) = split( /\./, sprintf( "%.2f", ( $tottime / 3600 ) ), 2 );
+                $mins = sprintf( "%.0f", ( ( ( $mins * 3600 ) / 100) / 60 ) );
+                $runtime = $hrs.' HR '.$mins.' MINS';
+              } elsif ( $tottime < 3600 && $tottime > 59 ) {
+                my ( $mins, $secs ) = split( /\./, sprintf ( "%.2f", ( $tottime / 60 ) ), 2 );
+                $secs = sprintf( "%.0f", ( ( $secs * 60 ) /100 ) );
+                $runtime = $mins.' MIN '.$secs.' SECS';
+              } else {
+                $runtime = $tottime.' SECS'; #secs
+              }
+              Tk_update_progress_label( "Script: ${ver} - Run Time: $runtime" );
+              sleep 1;
+            }
+          } while ( $status eq 'A' );
+          unless ( $status eq 'P' ) {
+            Tk_pop_up( $HASHTYPE, PERL_EXECUTE(), $ver, "SCRIPT '$script' execution errors", $loginfo );
+          }
+        }
+      } else {
+        Tk_pop_up( $HASHTYPE, PERL_COMPILE(), $ver, "SCRIPT '$script' not found", $scripterrs );
+      }
+      update_set_cv ( $ver, DB_SCRIPT() );
+    } else {
+      log_update ( "SCRIPT: $ver is Async" ) if $cv_update_info{$ver}->{ASYNC()};
+    }
+
+    Tk_update_percents ( $diff, $skipall ? scalar(keys %{$HASHREF}) : $verctr++ );
+  }
+  Tk_set_labels ( 0, '' );
+  sleep 1;
+  return;
+} # END of update_cv
+
+
+
+sub update_cvperlmods {
+  my ( $dirpath, $tmppath ) = @_;
+
+  Tk_set_labels(1,"Extracting CV PerlMods..");
+  log_update ( "Unzipping cvperlmods.zip" );
+  chdir( $cvpmdir );
+  $zip->extractTree();
+  chdir( $CD );
+  unless ( -e "$cvpmdir\\install.ibx" ) {
+    return "Unable to unzip $zipname";
+  }
+  log_update ( "Unzipping cvperlmods.zip -- Done" );
+  my $instfile = "$dirpath/install.ibx";
+  return ( "Install.ibx is missing from $dirpath" ) if ! -e $instfile;
+
+  Tk_set_labels( 1, "Installing CV PerlMods.." );
+  if ( my $syntax_errors = script_syntax_check($instfile) ) {
+    return "Install.ibx failed syntax check\n -- " . join ( "\n -- ", @{$syntax_errors} );
+  }
+
+  services_stop();
+  chdir ( $dirpath );
+  my @a;
+  my $cvpmctr = 0;
+  my $cvpmerrs;
+  open ( FI, qq[perl "$instfile" 2>&1 |] );
+  foreach ( <FI> ) {
+    chomp;
+    push @a, $_;
+    $cvpmctr = $cvpmctr == 99 ? 1 : ( $cvpmctr + 1 );
+    Tk_update_percents ( 100, $cvpmctr );
+  }
+  close FI;
+  chdir ( "$CD" );
+  for my $item (@a) {
+    chomp($item);
+    $item =~ s/^(\t+|\s+)//;
+    $cvpmerrs .= " - $item\n" if $item =~ /^fail/i;
+  }
+  if ( ! $cvpmerrs ) {
+    if ( ! copy ( "$dirpath/install.log", "$logdir/cvperlmodsInstall.log" ) ) {
+       $cvpmerrs .= " - FAILED TO COPY cvperlmods install log to $CD\n - $@";
+    }
+    rmtree(["$tmppath"],0,0);
+    $cvpmerrs .= " - FAILED TO REMOVE $tmppath\n" if (-d $tmppath);
+  }
+  return $cvpmerrs;
+}
+
+
+sub update_cv_database {
+  # make sure the update starts at the proper cv entry based on the current version in the 'org' table
+  if ( 'DB' ~~ @ROLES && $ORGVER ne ( $PREV_VER ) ) {
+    my $entries = $MINVER eq $MAXVER ? "entry $MINVER" : "entries $MINVER-$MAXVER";
+    return "System version is $ORGVER, cannot apply cv $entries";
+  }
+
+  # If the main update_cv_server table doesn't exist, create it.
+  my $sql_list = Sql_list ( "SELECT * FROM ibex_update..update_cv_server" );
+  if ( $DB_ERROR ) {
+    Sql_exec ( 'CREATE TABLE ibex_update..update_cv_server ( ip varchar(20), server VARCHAR(200), type VARCHAR(20), patch_level VARCHAR(2) )' );
+    if ( $DB_ERROR ) {
+      return "CV Server Database does not exist and cannot be created\n" . $DB_ERROR;
+    }
+  } elsif ( ! exists $sql_list->[0]->{'patch_level'} ) {
+    # create the 'patch_level' field if it doesn't exist
+    Sql_exec ( 'ALTER TABLE ibex_update..update_cv_server ADD patch_level VARCHAR(2)' );
+    if ( $DB_ERROR ) {
+      return "CV Server Database 'patch_level' field cannot be created\n" . $DB_ERROR;
+    }
+  }
+  #log_update("sql list: " . Dumper $sql_list);
+  # if the current sever is new add it to the main update_cv_server table
+  # if the current server is listed in the table, adjust for changes in the server type or IP
+  # clear the patch level for the server being updated
+  #
+  # changes are not critical errors and the user must decide whether to continue or not.
+  $SERVER_TABLE_NAME = $SERVER_NAME;
+  $SERVER_TABLE_NAME =~ s/\W+/_/g;
+  foreach my $info ( @{$sql_list} ) {
+    my $table_name = $info->{'server'};
+    $table_name =~ s/\W+/_/g;
+    $info->{'table_name'} = $table_name;
+    $server_info{$info->{'server'}} = $info;
+  }
+  if ( $server_info{$SERVER_NAME} ) {
+    my $type = $server_info{$SERVER_NAME}->{'type'};
+    my $ip   = $server_info{$SERVER_NAME}->{'ip'};
+    if ( $SERVER_TYPE ne $type ) {
+      Tk_pop_up( INITIALIZATION, NOTIFY, undef, "Server '$SERVER_NAME'", "'type' changed from '$type' to '$SERVER_TYPE'" );
+      Sql_exec ( 'UPDATE ibex_update..update_cv_server SET type=? WHERE server=?', $SERVER_TYPE, $SERVER_NAME );
+      $server_info{$SERVER_NAME}->{'type'} = $SERVER_TYPE;
+    }
+    if ( $SERVER_IP ne $ip ) {
+      Tk_pop_up( INITIALIZATION, NOTIFY, undef, "Server '$SERVER_NAME'", "'ip' changed from '$ip' to '$SERVER_IP'" );
+      Sql_exec ( 'UPDATE ibex_update..update_cv_server SET ip=? WHERE server=?', $SERVER_IP, $SERVER_NAME );
+      $server_info{$SERVER_NAME}->{'ip'} = $SERVER_IP;
+    }
+    Sql_exec ( 'UPDATE ibex_update..update_cv_server SET patch_level=? WHERE server=?', '', $SERVER_NAME );
+  } else {
+    Sql_exec ( 'INSERT INTO ibex_update..update_cv_server (ip,server,type,patch_level) VALUES (?,?,?,?)',
+               $SERVER_IP, $SERVER_NAME, $SERVER_TYPE, '' );
+    $server_info{$SERVER_NAME}->{'ip'} = $SERVER_IP;
+    $server_info{$SERVER_NAME}->{'type'} = $SERVER_TYPE;
+  }
+  # Check for duplicate DB servers
+  my @db_server;
+  for ( keys %server_info ) {
+    if ('INSTANCED' ~~ @ROLES) {
+      push @db_server, $server_info{$_} if $server_info{$_}->{'type'} eq DATABASE;
+    } else {
+      push @db_server, $server_info{$_} if $server_info{$_}->{'type'} eq STANDALONE || $server_info{$_}->{'type'} eq DATABASE;
+    }
+  }
+  #log_update('db servers: ' . Dumper \@db_server);
+  if ( @db_server == 0 ) {
+    return "Server type: $SERVER_TYPE\nUpdater must be run on the Database Server\nbefore any Interface or Web Server";
+  } elsif ( @db_server > 1 ) {
+    return "Multiple Database Servers found (only 1 allowed)\n" . join ( "\n", map { "Server '$_->{'server'}' - type '$_->{'type'}'" } @db_server );
+  }
+
+  # if the table for this server does not exist, create it.
+  my $previous_updates = Sql_hash ( "SELECT count(cv_end) as cnt FROM ibex_update..update_cv_$SERVER_TABLE_NAME WHERE cv=cv_end" )->{'cnt'};
+  if ( $DB_ERROR ) {
+    Sql_exec ( "CREATE TABLE ibex_update..update_cv_$SERVER_TABLE_NAME ( cv INT, cv_end INT, state CHAR(1), sql CHAR(1), file_del CHAR(1), file_copy CHAR(1), dir_copy CHAR(1), script CHAR(1), perlmods CHAR(1), extras_dirs CHAR(1), extras_sql CHAR(1) )" );
+    if ( $DB_ERROR ) {
+      return "CV Database does not exist and cannot be created\n" . $DB_ERROR;
+    }
+    $previous_updates = 0
+  }
+
+  # gather info to be able to make sure any previous updates for all known servers completed
+  for ( keys %server_info ) {
+    my $table_name = $server_info{$_}->{'table_name'};
+    my $sql_hash = Sql_hash ( "SELECT TOP 1 * from ibex_update..update_cv_$table_name  WHERE cv<$MINVER ORDER BY cv DESC" );
+    if ( my $vsn = $sql_hash->{'cv'} ) {
+      $server_info{$_}->{'update_done'} = 1;
+      $server_info{$_}->{'update_ver'} = $vsn;
+      $server_info{$_}->{'update_passed'} = 1 if $sql_hash->{'state'} eq 'P' && $vsn == $PREV_VER;
+    }
+  }
+
+  # Required updates were run. Identify servers with update failures that need correcting.
+  my @update_failed;
+  my @needs_update;
+  for ( keys %server_info ) {
+    next if $server_info{$_}->{'update_passed'};
+    unless ( $server_info{$_}->{'update_ver'} ) {
+      log_update ( "Server $_ - No updates previously executed" );
+      next;
+    }
+    unless ( $server_info{$_}->{'update_ver'} == $PREV_VER ) {
+      push @needs_update, "$server_info{$_}->{'ip'} - $_ @ version $server_info{$_}->{'update_ver'}";
+    } else {
+      # The last update on the server was to the proper version.
+      # Even though it is not marked as passed - an async program may be the reason
+      # If everything in the previous update passed, mark the update state as passed
+      my $table_name = $server_info{$_}->{'table_name'};
+      my $sql_list = Sql_list ( "SELECT * from ibex_update..update_cv_$table_name WHERE cv_end=" . ($PREV_VER) );
+      foreach my $cv ( @{$sql_list} ) {
+        if (    ( $cv->{DB_SQL()}         && $cv->{DB_SQL()}         ne 'P' )
+             || ( $cv->{DB_FILE_DEL()}    && $cv->{DB_FILE_DEL()}    ne 'P' )
+             || ( $cv->{DB_FILE_COPY()}   && $cv->{DB_FILE_COPY()}   ne 'P' )
+             || ( $cv->{DB_DIR_COPY()}    && $cv->{DB_DIR_COPY()}    ne 'P' )
+             || ( $cv->{DB_SCRIPT()}      && $cv->{DB_SCRIPT()}      ne 'P' )
+             || ( $cv->{DB_PERLMODS()}    && $cv->{DB_PERLMODS()}    ne 'P' )
+             || ( $cv->{DB_EXTRAS_DIRS()} && $cv->{DB_EXTRAS_DIRS()} ne 'P' )
+             || ( $cv->{DB_EXTRAS_SQL()}  && $cv->{DB_EXTRAS_SQL()}  ne 'P' ) ) {
+          $server_info{$_}->{'update_failed'} = 1;
+          last;
+        }
+      }
+      if ( $server_info{$_}->{'update_failed'} ) {
+        push @needs_update, "$server_info{$_}->{'ip'} - $_ / update contained failures";
+      } else {
+        Sql_exec ( "UPDATE ibex_update..update_cv_$table_name SET state='P' WHERE cv_end=" . ($PREV_VER) );
+        log_update ( "Server $_ Update 'state' marked as 'Passed'" );
+      }
+    }
+  }
+  if ( @needs_update > 0 ) {
+    return "Server update(s) to version $MINVER not complete\n" . join ( "\n", @needs_update );
+  }
+
+  # identify servers that had not received updates
+  for ( keys %server_info ) {
+    next if $_ eq $SERVER_NAME;
+    next unless $server_info{$_}->{'update_ver'};
+    if ( $server_info{$_}->{'update_ver'} == $PREV_VER ) {
+      push @needs_update, "$_ - update contained failures" unless $server_info{$_}->{'update_passed'};
+    } else {
+      push @needs_update, "$_ @ version $server_info{$_}->{'update_ver'}";
+    }
+  }
+  if ( @needs_update > 0 ) {
+    return "Not all servers updated to required start version ($PREV_VER)\n" . join ( "\n", @needs_update );
+  }
+
+  # for non-database servers, make sure the current update has been completed on the database server first
+  if ( !('DB' ~~ @ROLES)) {
+    my $db_server_name = $db_server[0]->{'server'};
+    $db_server_name =~ s/\W+/_/g; # There can only be 1 database server to reach this point
+    my $db_cv_maxver = Sql_hash ( "SELECT state from ibex_update..update_cv_$db_server_name WHERE cv=$MAXVER" );
+    unless ( $db_cv_maxver->{'state'} eq 'P' ) {
+      return "Database server '$db_server_name' upgrade to $MAXVER must complete\nbefore this server can be updated.";
+    }
+  }
+
+  # Create initial table entries of cv steps to be run for the current server based on the server type.
+  delete $EXTRAS->{MOVEFOLDER()} unless exists $EXTRAS->{MOVEFOLDER()}->{FOLDER()}; # the tag is created even with no folders to copy (avoid lockup)
+  delete $EXTRAS->{PERLMODS()} if $EXTRAS->{PERLMODS()} ne 'Y';
+  my $cv_list = Sql_list ( "SELECT cv FROM ibex_update..update_cv_$SERVER_TABLE_NAME WHERE cv_end=$MAXVER ORDER BY cv" );
+  my $do_db = ( 'DB' ~~ @ROLES );
+  if ( ! @{$cv_list} || ! $previous_updates ) {
+    # create the logging states for the update
+    for my $cv ( sort { $a <=> $b } keys %{$VERSIONS} ) {
+      my $info = $VERSIONS->{$cv};
+      my $state        = $cv == $MAXVER           ? 'X' : '';
+      my $do_sql       = $info->{SQL()} && $do_db ? 'X' : '';
+      my $do_file_del  = $info->{DELETEFILES()}   ? 'X' : '';
+      my $do_file_copy = $info->{MOVEFILES()}     ? 'X' : '';
+      my $do_dir_copy  = $info->{MOVEFOLDER()}    ? 'X' : '';
+      my $do_script    = ( $info->{SCRIPT()} && update_script_target_check($cv) ) ? ( $info->{SCRIPT()}->{ASYNC()} eq 'Y' ? 'a' : 'X' ) : '';
+      my $sql =
+        "INSERT INTO ibex_update..update_cv_$SERVER_TABLE_NAME ( cv, cv_end, state, sql, file_del, file_copy, dir_copy, script, perlmods, extras_sql, extras_dirs )" .
+        " VALUES ( $cv, $MAXVER, '$state', '$do_sql', '$do_file_del', '$do_file_copy', '$do_dir_copy', '$do_script', '', '', '' )";
+      Sql_exec ( $sql );
+    }
+    foreach ( DB_PERLMODS(), DB_EXTRAS_DIRS(), DB_EXTRAS_SQL() ) {
+      if ( $EXTRAS->{$db_id{$_}} ) {
+        Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $_='X' WHERE cv=$MAXVER" );
+      }
+    }
+  } else {
+    unless ( @{$cv_list}[0] && @{$cv_list}[0]->{'cv'} == $MINVER ) {
+      return "Currrent start version $MINVER\ndoes not match start version ".@{$cv_list}[0]->{'cv'}." of previous update attempt";
+    }
+    unless ( @{$cv_list}[$MAXVER-$MINVER] && @{$cv_list}[$MAXVER-$MINVER]->{'cv'} == $MAXVER ) {
+      return "cv entries for current update is corrupt";
+    }
+  }
+
+  # gather the database info for the update and report status to the user
+  my $cv_entries = 0;
+  my $cv_actions = 0;
+  my $cv_fails = 0;
+  my $db_info = Sql_list ( "SELECT * FROM ibex_update..update_cv_$SERVER_TABLE_NAME WHERE cv_end='$MAXVER' ORDER BY cv" );
+  foreach my $info ( @{$db_info} ) {
+    $cv_update_info{$info->{'cv'}} = $info;
+  }
+  my @errors;
+  foreach my $cv ( sort { $a <=> $b } keys %cv_update_info ) {
+    $cv_entries++;
+    my $cv_info = $VERSIONS->{$cv};
+    my $update_info = $cv_update_info{$cv};
+    $update_info->{ASYNC()} = 1 if exists $cv_info->{SCRIPT()} && $cv_info->{SCRIPT()}->{ASYNC()} eq 'Y' && $update_info->{DB_SCRIPT()} ne 'P';
+    foreach ( DB_SQL(), DB_FILE_DEL(), DB_FILE_COPY(), DB_DIR_COPY(), DB_SCRIPT() ) {
+      if ( exists $cv_info->{$db_id{$_}} && ! $update_info->{$_} ) {
+        next if $_ eq DB_SQL()  && ! $do_db;
+        my $step_state;
+        if ( $_ eq DB_SCRIPT() && exists $cv_info->{SCRIPT()} ) {
+          if ( update_script_target_check($cv) ) {
+            $step_state = ( $cv_info->{SCRIPT()}->{ASYNC()} eq 'Y' ) ? 'a' : 'X';
+          }
+          next if ! $step_state;
+        } else {
+          $step_state = 'X';
+        }
+        log_update ( "cv$cv: $db_id{$_} action added to update package" );
+        $update_info->{$_} = $step_state;
+        Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $_='$step_state' WHERE cv=$cv" );
+      }
+      if ( ! exists $cv_info->{$db_id{$_}} && $update_info->{$_} ) {
+        log_update ( "cv$cv: $db_id{$_} action removed from update package" );
+        $update_info->{$_} = '';
+        Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $_='' WHERE cv=$update_info->{'cv'}" );
+      }
+      $cv_actions++ if $update_info->{$_};
+      if ( $update_info->{$_} ) {
+        if ( $update_info->{$_} eq 'A' ) {
+          push @errors, "cv$cv: '$_': Asynchronous script started but not marked as complete";
+          $cv_to_run++;
+        }
+        elsif ( $update_info->{$_} eq 'Z' || $update_info->{$_} eq 'F' ) {
+          log_update ( "cv$cv: '$_': $cv_update_state{$update_info->{$_}}" );
+          $cv_fails++;
+          $cv_to_run++;
+        } elsif ( $update_info->{$_} eq 'X' || $update_info->{$_} eq 'a') {
+          $cv_to_run++;
+        }
+      }
+    }
+  }
+  return ( join "\n", @errors ) if @errors;
+
+  $CONTINUE_VER = 1 if $cv_actions != $cv_to_run;
+
+  foreach ( DB_PERLMODS(), DB_EXTRAS_DIRS(), DB_EXTRAS_SQL() ) {
+    if ( $cv_update_info{$MAXVER}->{$_} ) {
+      unless ( $EXTRAS->{$db_id{$_}} ) {
+        Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $_='' WHERE cv=$MAXVER" );
+        $cv_update_info{$MAXVER}->{$_} = '';
+        log_update ( "cv_$_: action removed from the update package" );
+      }
+    } else {
+      if ( $EXTRAS->{$db_id{$_}} ) {
+        Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $_='X' WHERE cv=$MAXVER" );
+        $cv_update_info{$MAXVER}->{$_} = 'X';
+        log_update ( "cv_$_: action added to the update package" );
+      }
+    }
+
+    if ( $cv_update_info{$MAXVER}->{$_} ) {
+      $cv_actions++;
+      if ( $cv_update_info{$MAXVER}->{$_} ne 'P' ) {
+        $cv_to_run++;
+        if ( $cv_update_info{$MAXVER}->{$_} ne 'X' ) {
+          log_update ( "cv_$_: $cv_update_state{$cv_update_info{$MAXVER}->{$_}}" );
+        }
+      }
+    }
+  }
+  log_update ( "Update $MINVER-$MAXVER: $cv_to_run of $cv_actions actions in $cv_entries cv entries to process" );
+  log_update ( "Update $MINVER-$MAXVER: $cv_fails actions failed previously" ) if $cv_fails;
+  log_update ( '-- KNOWN SERVERS --' );
+  my $len = 0;
+  foreach ( keys %server_info ) {
+    $len = length $_ if length $_ > $len;
+  }
+  foreach ( keys %server_info ) {
+    log_update ( sprintf ( "%s - %${len}s - %s", $server_info{$_}->{'ip'}, $_, $server_info{$_}->{'type'} ) );
+  }
+  return;
+}
+
+
+
+sub update_cv_server_check {
+  my @server_state;
+  Sql_exec ( 'USE ibex_update' );
+  for my $table_name ( keys %server_info ) {
+    next if $table_name eq $SERVER_NAME;
+    $table_name =~ s/\W+/_/g;
+    my $cv_state = Sql_hash ( "SELECT state from ibex_update..update_cv_$table_name WHERE cv=$MAXVER" )->{'state'};
+    if ( $cv_state ) {
+      push @server_state, "Server ($table_name): Update not complete due to errors" unless $cv_state eq 'P';
+    } else {
+      push @server_state, "Server ($table_name): Update not yet run";
+    }
+  }
+  Sql_exec  ( 'USE ibex' );
+  Tk_pop_up( COMPLETION, NOTIFY, undef, "Server Update Status", join ( "\n", @server_state ) ) if @server_state;
+  return ( $skipall || $skipstate || $skipextras ? 1 : scalar @server_state );
+}
+
+
+sub update_cv_setup {
+  # Attempt to create the 'ibex_update' database if it does not exist
+  Sql_exec ( "IF NOT EXISTS (SELECT dbid FROM master..sysdatabases WHERE name='ibex_update') BEGIN CREATE DATABASE ibex_update END" );
+  return ( $DB_ERROR ) if $DB_ERROR;
+
+  # if the ibex..update_cv_server table doesn't exist, there is nothing to do.
+  my $table_check = Sql_hash ( "SELECT * FROM sysobjects WHERE id = object_id('ibex..update_cv_server') AND OBJECTPROPERTY(id,N'IsUserTable')=1" );
+  return ( $DB_ERROR ) if $DB_ERROR || ! keys %{$table_check};
+
+  # Copy existing tables from the 'ibex' database to the new database
+  my $server_list = Sql_list ( 'SELECT * FROM ibex..update_cv_server' );
+  Sql_exec ( 'USE ibex_update' ); # This is necessary
+  $table_check = Sql_hash ( "SELECT * FROM sysobjects WHERE id = object_id('ibex_update..update_cv_server') AND OBJECTPROPERTY(id,N'IsUserTable')=1" );
+  unless ( keys %{$table_check} ) {
+    Sql_exec ( 'CREATE TABLE ibex_update..update_cv_server ( ip varchar(20), server VARCHAR(200), type VARCHAR(20), patch_level VARCHAR(2) )' );
+    return ( $DB_ERROR ) if $DB_ERROR;
+  }
+  Sql_exec ( 'DELETE FROM ibex_update..update_cv_server' );
+  return ( $DB_ERROR ) if $DB_ERROR;
+  foreach ( @{$server_list} ) {
+    Sql_exec ( 'INSERT INTO ibex_update..update_cv_server (ip,server,type,patch_level) VALUES (?,?,?,?)', $_->{'ip'}, $_->{'server'}, $_->{'type'}, '' );
+    return ( $DB_ERROR ) if $DB_ERROR;
+  }
+ 
+  foreach my $server ( map { $_->{'server'} }@{$server_list} ) {
+    log_update ( "copy server '$server' info\n" );
+    $server =~ s/\W+/_/g;
+    $table_check = Sql_hash ( "SELECT * FROM sysobjects WHERE id = object_id('ibex_update..update_cv_$server') AND OBJECTPROPERTY(id,N'IsUserTable')=1" );
+    unless ( keys %{$table_check} ) {
+      Sql_exec ( "CREATE TABLE ibex_update..update_cv_$server ( cv INT, cv_end INT, state CHAR(1), sql CHAR(1), file_del CHAR(1), file_copy CHAR(1), dir_copy CHAR(1), script CHAR(1), perlmods CHAR(1), extras_dirs CHAR(1), extras_sql CHAR(1) )" );
+      return ( $DB_ERROR ) if $DB_ERROR;
+    }
+    Sql_exec ( "DELETE FROM ibex_update..update_cv_$server" );
+    return ( $DB_ERROR ) if $DB_ERROR;
+    my $info = Sql_list ( "SELECT * FROM ibex..update_cv_$server ORDER BY cv" );
+    return ( $DB_ERROR ) if $DB_ERROR;
+    for ( @{$info} ) {
+      Sql_exec ( "INSERT INTO ibex_update..update_cv_$server (".join(',',keys %{$_}).') VALUES (?,?,?,?,?,?,?,?,?,?,?)', values %{$_} );
+      return ( $DB_ERROR ) if $DB_ERROR;
+    } 
+  }
+  foreach my $server ( map { $_->{'server'} }@{$server_list} ) {
+    $server =~ s/\W+/_/g;
+    Sql_exec ( "DROP TABLE ibex..update_cv_$server" );
+    return ( $DB_ERROR ) if $DB_ERROR;
+  }
+  Sql_exec ( 'DROP TABLE ibex..update_cv_server' );
+  return ( $DB_ERROR ) if $DB_ERROR;
+
+  Sql_exec ( 'USE ibex' );
+  return  $DB_ERROR;
+}
+
+
+
+#### MAIN UPDATE METHOD
+####  1. LOOPS THROUGH BOTH %VERSIONS AND %LASTSTEP
+####  2. INSTALLS CV PERL MODS
+####  3. INSTALLS EXTRAS IF SET
+####  4. LOOPS THROUGH %FINALPROCESS
+####  5. CHECK KNOWN SERVERS FOR COMPLETION
+
+sub update_main {
+
+  if ( ! $CMDMODE ) {
+    $mwupdatebutton->destroy();
+    $mwexitbutton->configure(-state=>'disabled');
+  }
+
+  @SERVICES = services_get_list();
+  
+  #
+  # Launch all async scripts
+  #
+  if ( keys %ASYNC_SCRIPT ) {
+    log_update ( ( '-' x 80 ) . "\nEXECUTING ASYNC SCRIPTS" );
+    for my $cv ( keys %ASYNC_SCRIPT ) {
+      my ( $scripterrs );
+      my $script = $ASYNC_SCRIPT{$cv};
+      if ( -e "$CD\\files\\$script" ) {
+        if ( $scripterrs = script_syntax_check ( "$CD\\files\\$script" ) ) {
+          Tk_pop_up ( ASYNC(), SCRIPT(),  $MAXVER, "CV$cv - ASYNC '$script' syntax check failed", ' - ' . join ( "\n - ", @{$scripterrs} ) );
+        } elsif ( $scripterrs = script_async_execute ( ASYNC(), $cv, $script ) ) {
+          Tk_pop_up ( ASYNC(), SCRIPT(), $MAXVER, "CV$cv - '$script' execution error", $scripterrs );
+        } else {
+        }
+      } else {
+        Tk_pop_up( ASYNC(), SCRIPT(), $MAXVER, "CV$cv - '$script' script not found", "'$script' not found" );
+      }
+    }
+  }
+
+  #
+  # Run the normal and 'last-step' cv entries that run before the perlmods are installed
+  #
+
+  update_cv ( 'VER', 'Loading CV Entries', $VERSIONS );
+  update_cv ( 'LV',  "Loading Last-Step Entries", \%LASTVERSIONS );
+
+
+  #
+  # Run the perlmods (if required)
+  #
+
+  if ( update_run_cv ( $MAXVER, DB_PERLMODS() ) && ! $skipextras ) {
+    Tk_reset_percents();
+
+    log_update( "-- CV PERLMODS INSTALL --" );
+    if ( my $cvpmerrs = update_cvperlmods ( "$CD\\tmp\\cvperlmods", "$CD\\tmp" ) ) {
+      Tk_pop_up( EXTRAS(), 'CVPERLMODS', $MAXVER, 'CVPERLMODS', "- Install Errors: $cvpmerrs" );
+    } else {
+      log_update("'PERLMODS': Install Successful");
+    }
+    update_set_cv ( $MAXVER, DB_PERLMODS() );
+  }
+
+
+  #
+  # Copy the primary folders selected for copy (not the cv entry folders)
+  #
+
+  if ( update_run_cv ( $MAXVER, DB_EXTRAS_DIRS() ) && ! $skipextras  ) {
+    log_update ( ( '-' x 80 ) . "\nEXTRAS INSTALL" );
+    Tk_set_labels ( 1, "Preparing to Copy Files ..." );
+    Tk_reset_percents();
+    Tk_set_labels( 1, "Copying Files ..." );
+    util_copy_files  ( EXTRAS(), MOVEFILES(),  $MAXVER, $EXTRAS->{MOVEFILES()}->{FILE()} );
+    util_copy_folder ( EXTRAS(), MOVEFOLDER(), $MAXVER, $EXTRAS->{MOVEFOLDER()}->{FOLDER()} );
+    update_set_cv ( $MAXVER, DB_EXTRAS_DIRS() );
+  }
+
+  if ( ! $skipextras ) {
+    update_cv ( 'FP', 'Loading final-process entries', \%FINALPROCESS );
+  }
+
+  if ( ! $skipextras ) {
+    if ( 'DB' ~~ @ROLES ) {
+      log_update ( ( '-' x 80 ) . "\nFILE CLEANUP" );
+      Tk_set_labels( 1, "File Cleanup ..." );
+      util_cleanup_files();
+    }
+  }
+
+  if ( keys %ASYNC_SCRIPT ) {
+    my $timer;
+    log_update ( ( '-' x 80 ) . "\nASYNCHRONOUS SCRIPT STATUS CHECK" );
+    Tk_set_labels ( 1, "Asyncronous Script Status Check ..." );
+    my $async_timer;
+    while ( 1 ) {
+      my @active_asyncs;
+      foreach my $cv ( keys %ASYNC_SCRIPT ) {
+        my ( $status, $loginfo ) = script_async_check ( $HASHTYPE, $cv );
+        if ( $status eq 'F' ) {
+          Tk_pop_up ( ASYNC(), PERL_EXECUTE(), $cv, "ASYNCHRONOUS SCRIPT FAILED" , $loginfo );
+        } elsif ( $status eq 'A' ) {
+          $skipstate = 1;
+          push @active_asyncs, "CV$cv - '$ASYNC_SCRIPT{$cv}";
+        }
+      }
+      if ( @active_asyncs ) {
+        if ( $async_timer ) {
+          if ( $CMDMODE ) {
+            print scalar @active_asyncs . " script(s) -- Run Time: $async_timer\r";
+          } else {
+            Tk_update_progress_label( scalar @active_asyncs . " script(s) -- Run Time: $async_timer" );
+          }
+        } else {
+          Tk_pop_up ( ASYNC_WAIT(), NOTIFY(), undef, "ASYNCHRONOUS SCRIPT(S) ACTIVE" , ' - ' . join ( "\n - ", @active_asyncs ) );
+          print "\n" if $CMDMODE;
+        }
+        sleep 1;
+        $async_timer++;
+      } else {
+        $skipstate = 0;
+        log_update ( "\n--- ALL ASYNCHRONOUS SCRIPT(S) COMPLETE ---" );
+        last;
+      }
+    }
+  }
+
+  #
+  # Update the version if successful
+  #
+  if ( update_run_cv ( $MAXVER, DB_EXTRAS_SQL() ) && ! $skipextras  ) {
+    Sql_exec ( $EXTRAS->{SQL()}->{CONTENT()} );
+    update_set_cv ( $MAXVER, DB_EXTRAS_SQL() );
+    log_update ( "-- SUCCESSFULLY UPDATED TO $MAXVER --" );
+  }
+
+  unless ( $skipextras || $skipstate || $skipall ) {
+    Sql_exec ( "UPDATE org SET version='$MAXVER'" ) if 'DB' ~~ @ROLES;
+    Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET state='P' WHERE cv=$MAXVER" );
+  }
+
+  # Install/Update SQL functions and procedures.
+  log_update ( ( '-' x 80 ) . "\nInstall Sql Stored Procedures" );
+  Tk_set_labels ( 1, "Install Sql Stored Procedures ..." );
+  my $sql_script_path = "$IBEXROOT\\sql";
+  my $cmd = qq[perl -I"$sql_script_path" "$sql_script_path\\install_db_objects.ibx" -s "$sql_script_path"];
+  my $cmd_output = `$cmd`;
+  log_update ( $cmd_output ) if $cmd_output;
+  
+  # Deploy Java pcng.war file.
+  log_update ( ( '-' x 80 ) . "\nDeploy Tomcat pcng.war file" );
+  Tk_set_labels ( 1, "Deploy Tomcat pcng.war file ..." );
+  my $pcng_war_path = "$IBEXROOT\\pcng";
+  $cmd = qq[perl -I"$pcng_war_path" "$pcng_war_path\\deploy_war.pl"];
+  $cmd_output = `$cmd`;
+  log_update ( $cmd_output ) if $cmd_output;
+
+  #
+  # service check/restart
+  #
+  Tk_set_labels(1,'STARTING SERVICES..');
+  if ( $servicestop ) {
+    services_start();
+  } else {
+    services_stop();
+    sleep(2);
+    services_start();
+  }
+
+  if ( ! $CMDMODE ) {
+    Tk_set_labels( 1, $skipextras ? 'ERRORS IN UPDATE' : 'UPDATE FINISHED..');
+    $mwexitbutton->configure(-text => "Done..");
+    $mwexitbutton->configure(-state=>'active');
+  } else {
+    print "Done\n";
+  }
+
+  update_cv_server_check();
+  Tk_update_percents( 100, 100 );
+  Tk_set_labels ( 1, 'FINISHED..' . ( ( $skipall || $skipextras ) ? "\nERRORS OCCURRED." : '' ) );
+
+  return;
+} ## End - Updates
+
+
+sub update_run_cv {
+  my ( $ver, $type ) = @_;
+  my $info = $cv_update_info{$ver};
+  $skipcv |= 0;
+  return 0 if ($skipall || $skipcv) eq $ver;
+  return 0 unless $info->{$type}; # No action to be taken
+  return 0 if $info->{$type} eq 'P'; # Action already passed
+  return 0 if $type eq DB_SCRIPT() && exists $info->{ASYNC()}; # Don't run 'async' scripts
+  return 1;
+}
+
+sub update_set_cv {
+  my ( $ver, $type ) = @_;
+  my $state = $skipcv ne $ver  ? 'P' : 'F'; # following steps for a $ver are skipped
+  $cv_update_info{$ver}{$type} = $state;
+  $skipextras = 1 if $state eq 'F';
+  Sql_exec ( "USE ibex" );
+  Sql_exec ( "UPDATE ibex_update..update_cv_$SERVER_TABLE_NAME SET $type='$state' WHERE cv=$ver" );
+  if ( $DB_ERROR ) {
+    $skipall = $skipextras = 1;
+    log_update ( "CV Server Database update failed", $DB_ERROR );
+  }
+}
+
+sub update_script_target_check {
+  my $ver = shift;
+  # All scripts are run on stand alone servers (typically a test server)
+  return 1 if $SERVER_TYPE eq STANDALONE() || 'ALL' ~~ @ROLES;
+  # Historically, no target defined will run only on the database server
+  return 1 if ($SERVER_TYPE eq DATABASE() || 'DB' ~~ @ROLES) && ! $VERSIONS->{$ver}->{SCRIPT()}->{'SCRIPTTARGET'};
+  # Historically, there could only be one target item, New operations allow multiple server targets
+  foreach my $target ( split ( '\|', $VERSIONS->{$ver}->{SCRIPT()}->{'SCRIPTTARGET'} ) ) { 
+    # historically, 'filesonly' ran on all servers
+    return 1 if $target eq 'filesonly';
+    # New and historical targets that will run when updating a Database Server
+    return 1 if ($SERVER_TYPE eq DATABASE() || 'DB' ~~ @ROLES) && ( $target eq 'database' || $target eq 'databaseonly' || $target eq 'both' );
+    # New target definition that will run on the specified server type.
+    return 1 if ($SERVER_TYPE eq INTERFACE() || 'INT' ~~ @ROLES) && $target eq 'interface';
+    # All server types act as web servers.
+    return 1 if $target eq 'web';
+  }
+  return 0;
+}
+
+
+sub update_shutdown {
+  my $status = shift;
+  services_start();
+  log_update ( "Shutting Down" );
+  close $LOG_UPDATE_FP if $LOG_UPDATE_FP;
+  $mw->destroy if ref($mw);
+  exit ($status eq 'Quit' ? 0 : 1);
+}
+
+
+##
+## Method: util_cleanup_files
+##
+## Purpose:
+##   1) Remove unnecessary patch files from $IBEXROOT$\root, $IBEXROOT/link/pie and $IBEXROOT/link/RulesEngine
+##      The primary files are the *.ibx *.pm, *.mpex, *.tmpl, *.js (the * will be a simple name)
+##      These files will be retained, but any with a .* suffix attached will be removed
+##   2) Remove files of specific names;
+##      hash.txt, *.css
+##   3) Move fatal.log* and dtfl.log* logging files from to $logdir\<computer name>_<date>.z
+##      The file will be appended to the file in the logs folder if the updater restarts
+##   4) move dtfl.log* logging files from $IBEXROOT\inc\<site> to $IBEXROOT\logs\dtfl_logs
+##      The file will be appended to the file in the logs folder if the updater restarts
+##
+## Parameters: NONE
+## Returns:  NONE
+##
+my @patch_files_to_delete;
+my @source_backups_to_delete;
+my @specific_files_to_delete;
+my @log_files_to_archive;
+my @log_files_archived;
+sub util_cleanup_files {
+  my @errors;
+  
+  my $date = sprintf ( '%4d%02d%02d%02d%02d%02d', $YY+1900, $MM+1, $DD, $HH, $MM, $SS );
+  my $zip_file = "$logdir/${SERVER_NAME}_${VER_MAJOR}.${VER_MINOR}_${ORGVER}_$date.zip";
+  # only do cleanup when run from the Database server
+
+  @errors = util_cleanup_get_files ( 'root' );
+  push @errors, util_cleanup_get_files ( 'root/IBEX', 1 );
+  push @errors, util_cleanup_get_files ( 'root/javascript' );
+  push @errors, util_cleanup_get_files ( 'root/stylesheet' );
+  push @errors, util_cleanup_get_files ( 'root/version' );
+  push @errors, util_cleanup_get_files ( 'root/rmi/images' );
+  push @errors, util_cleanup_get_files ( 'link' );
+  push @errors, util_cleanup_get_files ( 'link/pie', 1 );
+  push @errors, util_cleanup_get_files ( 'link/rulesengine', 1 );
+  for my $org ( @{ Sql_list ( 'SELECT site FROM org' ) } ) {
+    push @errors, util_cleanup_get_files ( 'inc/' . $org->{'site'} );
+  }
+  if ( @errors ) {
+    Tk_pop_up ( SETUP, CLEANUP, undef, 'File Cleanup Failures', ' - ' . join ( "\n - ", @errors ) );
+  }
+  @errors = ();
+  
+  if ( @log_files_to_archive ) {
+    log_update ( 'Cleanup - archive files:', @log_files_to_archive );
+    my $zip = Archive::Zip->new();
+    if ( $zip ) {
+      foreach my $afile ( @log_files_to_archive ) {
+        log_update ( "Archiving '$IBEXROOT/$afile'" );
+        my $member = $zip->addFile( $IBEXROOT . '/' . $afile );
+        if ( $member ) {
+          $member->desiredCompressionLevel( COMPRESSION_LEVEL_BEST_COMPRESSION() );
+          push @log_files_archived, $afile;
+        } else {
+          push @errors, $afile;
+       }
+      }
+    } else {
+      push @errors, "Failed to create 'zip' archive";
+    }
+    log_update ( "Archive complete" );
+    if ( @errors ) {
+      log_update ( 'Cleanup - archive file failures:', @errors );
+    }
+    if ( $zip->writeToFileNamed($zip_file) != AZ_OK ) {
+      log_update ( "Cleanup - error writing zip file $zip_file" );
+      @log_files_archived = ();
+    } else {
+      log_update ( "Cleanup - success writing $zip_file" );
+    }
+    @errors = ();
+  }
+
+  if ( @patch_files_to_delete ) {
+    log_update ( 'Cleanup - delete patch files:', @patch_files_to_delete );
+  }
+  if ( @source_backups_to_delete ) {  
+    log_update ( 'Cleanup - delete temporary files:', @source_backups_to_delete );
+  }
+  if ( @specific_files_to_delete ) {  
+    log_update ( 'Cleanup - delete specific files:', @specific_files_to_delete );
+  }
+  
+  for ( @log_files_archived, @patch_files_to_delete, @source_backups_to_delete, @specific_files_to_delete ) {
+    util_remove_attributes ( $IBEXROOT . '/' . $_ );
+    push ( @errors, $_ ) unless unlink $IBEXROOT . '/' . $_;     
+  }
+  if ( @errors ) {
+    log_update ( 'Cleanup - delete failures:\n', @errors );
+  }
+  
+  return 0;
+}
+
+
+##
+## Method: util_cleanup_get_files
+##
+## Purpose:
+##   1) load the arrays of files to be removed/backed up
+##
+## Parameters: 
+##   1) the folder to check for files to be deleted/backed up
+##   2) an indicator specifying whether to recursively select files from sub-folders
+##
+## Returns:
+##   1) an array of all errors found during the operation
+##
+sub util_cleanup_get_files{
+  my $folder = shift;
+  my $recurse = shift;
+  my @errors;
+  my $date = sprintf ( '%4d%02d%02d%02d%02d%02d', $YY+1900, $MM+1, $DD, $HH, $MM, $SS );
+  my $basedir = $DOCROOT . '/' . $folder . '/';
+
+  log_update ( "process folder '$folder'" );
+  if ( opendir my $DH, $basedir ) {
+    while ( my $filename = readdir $DH ) {
+      chomp $filename;
+      next if $filename =~ /^\./;
+      if ( -d $IBEXROOT . '/' . $folder . '/' . $filename ) {
+        @errors = util_cleanup_get_files ( $folder . '/' . $filename, 1 ) if $recurse;
+      } elsif ( $filename =~ /^[^\.]+\.(ibx|pm|mpex|tmpl|js)\.\d{14}\.\d+\w+/i ) {
+        push @patch_files_to_delete, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^[^\.]+\.(ibx|pm|mpex|tmpl|js)[\._]/i ) {
+        push @source_backups_to_delete, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^[^\.]+\.scc$/i || $filename =~ /^[^\.]+\.err$/i ) {
+        push @specific_files_to_delete, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^fatal\.log/i ) {
+        if ( $filename eq 'fatal.log' ) {
+          $filename .= '-'.$date;
+          rename $basedir . 'fatal.log', $basedir . $filename;
+        }
+        push @log_files_to_archive, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^dtfl\.txt/i ) {
+        if ( $filename eq 'dtfl.txt' ) {
+          $filename .= '-'.$date;
+          rename $basedir . 'dtfl.txt', $basedir . $filename;
+        }
+        push @log_files_to_archive, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^ibexpatch\.log$/i ) {
+        $filename .= '-'.$date;
+        rename $basedir . 'ibexpatch.log', $basedir . $filename;
+        push @log_files_to_archive, $folder . '/' . $filename;
+      } elsif ( $filename =~ /^ibexpatchlog$/i ) {
+        $filename .= '-'.$date;
+        rename $basedir . 'ibexpatchlog', $basedir . $filename;
+        push @log_files_to_archive, $folder . '/' . $filename;
+      }
+    }
+  } else {
+    push @errors, 'failed to access folder (' . $basedir . ')';
+  }
+  return @errors;
+};
+
+
+sub util_copy_files {
+  my $step      = shift;
+  my $type      = shift;
+  my $ver       = shift;
+  my $copy_files = shift;
+
+  my @err;
+  for my $sel ( @{$copy_files} ) {
+    my $file = util_format_path ( $sel->{CONTENT()} );
+    log_update ( "MOVE FILE: $file" );
+    my $destFile   = $file;
+    my $sourceFile = $file;
+    if ($file =~ /^\$perl/i) {
+      $destFile   =~ s/^\$perl/$PERLROOT/i;
+      $sourceFile =~ s/^\$perl/$perlsource/i;
+    } elsif ($file =~ /^\$root/i) {
+      $destFile   =~ s/^\$root/$DOCROOT/i;
+      $sourceFile =~ s/^\$root/$rootsource/i;
+    }
+    my @parts = split /\\/, $destFile;
+    my $destdir = join '\\', @parts[0..(@parts-2)];
+    my $filename = $parts[-1];
+    if ( ! -d $destdir && ! mkpath($destdir)) {
+      push @err, "Unable to create directory $destdir\n - $!";
+      last;
+    }
+    if ( -e $sourceFile ) {
+      my $att = util_remove_attributes( $destFile ) if ( -e $destFile );
+      unless ( copy ( $sourceFile, $destFile ) ) {
+        services_stop();
+        unless ( copy ( $sourceFile, $destFile ) ) {
+          push @err, "Unable to copy $file TO $destFile\n - $!";
+        } else {
+          log_update ( "FILE COPY: $destFile" );
+        }
+      }
+      util_reset_attributes ( $destFile,$att ) if $att;
+    } else {
+      push @err, "$file does not exist";
+    }
+  }
+  if ( @err ) {
+    Tk_pop_up ( $step, $type, $ver, "FILE COPY Failures", ' - ' . join ( "\n - ", @err ) );
+  }
+}
+
+
+sub util_copy_folder {
+  my $step      = shift;
+  my $type      = shift;
+  my $ver       = shift;
+  my $copy_dirs = shift;
+
+  my ( @DIRS, @missing_dirs, @fail_dirs );
+  for my $sel ( @{$copy_dirs} ) {
+    my $source = my $dest = $sel->{CONTENT()};
+    log_update ( "MOVE FOLDER - $source" );
+    if ( $source =~ /^\$perl/i ) {
+      $source =~ s/^\$perl/$perlsource/i;
+      $dest   =~ s/^\$perl/$PERLROOT/i;
+    } elsif ( $source =~ /^\$root/i ) {
+      $source =~ s/^\$root/$rootsource/i;
+      $dest   =~ s/^\$root/$DOCROOT/i;
+    }
+    $source = util_format_path($source);
+    $dest = util_format_path($dest);
+    if ( -d $source ) {
+      push @DIRS, $source;
+    } else {
+      push @missing_dirs, $source;
+    }
+  }
+  if ( @missing_dirs ) {
+    Tk_pop_up( $step, $type, $ver, "SOURCE FOLDER(s) MISSING", " - " . join ( "\n - ", @missing_dirs ));
+    return;
+  }
+
+  my @files;
+  find (
+    sub {
+      my $path = util_format_path($File::Find::dir);
+      push @files, "$path\\$_" if $_ !~ /^\./ && -f "$path/$_";
+    },
+    @DIRS
+  );
+  unless ( @files ) {
+    Tk_pop_up( $step, $type, $ver, "No files in folder(s) to be coppied", " - " . join ( "\n - ", @{$copy_dirs} ) . "\n ** $!" );
+    return;
+  }
+
+  my @failed_files;
+  my $EXCTR;
+  my $diff = $WIDTH / @files;
+  for my $sourceFile ( @files ) {
+    next if ($sourceFile =~ /thumbs.db$/i); ## special
+    my $destFile = $sourceFile;
+    $destFile =~ s/^\Q$CD\E\\files//;
+    if ( $destFile =~ /^perl\\/ ) {
+      $destFile = util_format_path("$PERLROOT\\$destFile");
+    } else {
+      $destFile = util_format_path("$DOCROOT\\$destFile");
+    }
+    my @parts = split /\\/, $destFile;
+    my $destdir = join '\\', @parts[0..(@parts-2)];
+    if ( ! -d $destdir ) {
+      if ( ! mkpath($destdir) ) {
+        push @failed_files, "Unable to create directory $destdir for $parts[-1]\n - $!";
+        next;
+      }
+    }
+    if ( ! -e $sourceFile ) {
+      push @failed_files, " - '$sourceFile' not found";
+    } else {
+      my $att = util_remove_attributes( $destFile ) if -e $destFile;
+      push @failed_files, "'$sourceFile' not coppied" if ! copy ( $sourceFile, $destFile );
+      util_reset_attributes( $destFile, $att ) if $att;
+    }
+    $EXCTR++;
+    Tk_update_percents( $diff, $EXCTR );
+  }
+  if ( @failed_files ) {
+    Tk_pop_up( $step, $type, $ver, "Copy of Folder FAILED", ' - ' . join ( "\n - ", @failed_files ) );
+  }
+  return;
+}
+
+
+# Process a group of Sql statements as a transaction.
+# The entire group of statements must execute with no errors or the updater
+# must be in Prompt mode and the user selects that a statement be skipped in
+# order to  attempt to commit the transaction.
+
+sub util_execute_sql {
+  my ( $step, $ver, $sql, $safetofail ) = @_;
+  
+  log_update ( "Process CV entry $ver" );
+  
+  my @sql;
+  for my $sel ( @{$sql} ) {
+    push @sql, $sel->{CONTENT()} . "\n";
+  }
+  
+  # Create a .sql file to be executed
+  open my $fp, ">$CD\\files\\execute_$ver.sql";
+  print $fp
+    "USE ibex\n",
+    "GO\n",
+    "BEGIN TRANSACTION cv_entry_$ver\n",
+    @sql, "\n",
+    "GO\n",
+    "COMMIT TRANSACTION cv_entry_$ver\n",
+    "PRINT N'SUCCESS';\n";
+  close $fp;
+  
+  my $instance = ($INSTANCE_NAME ? "-S $INSTANCE_NAME" : '');
+  system ( "sqlcmd -S CRHPICIS-LSTNR -i \"$CD\\files\\execute_$ver.sql\" -o \"$CD\\files\\execute_$ver.rpt\"" );
+  open $fp, '<', "$CD\\files\\execute_$ver.rpt";
+  my @error_info;
+  my $author = $VERSIONS->{$ver}->{'LAST_EDITOR'} || $VERSIONS->{$ver}->{'AUTHOR'};
+  while ( <$fp> ) {
+    push @error_info, $_;
+    if ( $_ =~ /^SUCCESS/ ) {
+      log_update ( "SQL PASSED: CV entry $ver, author - $author", split ( "\n", join ( '', @sql ) ) );
+      close $fp;
+      return;
+    }
+  }
+  log_update ( "SQL FAILED: CV entry $ver, author - $author", split ( "\n", join ( '', @sql ) ) );
+  Tk_set_labels( 1, "FAILED SQL - CV version: $ver" );
+  Tk_pop_up ( $step, SQL(), $ver, "SQL FAILED", join ( '', @sql, "----------------------------\n", @error_info ) );
+}
+
+# the first response option will be returned when Prompt mode is off
+sub util_get_response { ## CMDMODE ##
+  my ( $question, @responses ) = @_;
+  
+  return $responses[0] unless $PROMPT;
+  
+  my $answer = '';
+  while ( ! grep { $answer eq $_ } @responses ) {
+    print $question;
+    $answer = lc <STDIN>;
+    chomp $answer;
+    print "\n";
+  }
+  return $answer;
+}
+
+sub util_format_path {
+  my $path = shift;
+  $path =~ s/\//\\/g;    # Convert all '/' to '\'
+  $path =~ s/\\+/\\/g;   # Reduce all groups of more than 1 '\' to a single '\'
+  $path =~ s/^\\/\\\\/g; # convert a leading '\' to '\\' for UNC path names
+  $path =~ s/\\*$//;     # remove any trailing '\'
+  return $path;
+}
+
+sub util_remove_attributes {
+  my ($file) = @_;
+  my $attribs;
+  GetAttributes($file, $attribs);
+  if ($attribs % 2 != 0) { ## is ro set ? ##
+    my $res = SetAttributes($file,0); ## removes all ##
+  }
+  return $attribs;
+}
+
+sub util_reset_attributes {
+  my ($file,$attribs) = @_;
+  my $res = SetAttributes($file,$attribs); ## resets original Attributes ##
+  return;
+}
+
+sub util_syntax {
+  print
+  'Usage: perl ', $0, ' <opt> [blank | -p | -c | -cp] [--standalone --web --db --idb --int]', "\n",
+  '  <-c>   - Command line mode with no prompting', "\n",
+  '  <-cp>  - Command line mode with prompting <Advanced>', "\n",
+  '  <-p>   - GUI mode with prompting <Advanced>', "\n",
+  '  <blank>  - If TK installed GUI will launch else command line interface', "\n",
+  '  <-h|-?,/?>  - Help', "\n",
+  '  <--standalone> - Runs updates for all server types', "\n",
+  '  <--web>        - Runs updates suitable for web servers', "\n",
+  '  <--db>         - Runs updates suitable for database servers', "\n",
+  '  <--idb>        - Runs updates suitable for instanced database servers', "\n",
+  '  <--int>        - Runs updates suitable for interface servers', "\n\n",
+  '  Example: perl $0 -c --web      <Command line mode with no prompting>', "\n",
+  '  Example: perl $0 -cp --int     <Command line mode with prompting> <ADVANCED>', "\n",
+  '  Example: perl $0 -p --db       <GUI mode with prompting> <ADVANCED>', "\n",
+  '  Example: perl $0 --standalone  <Defaut mode: either GUI or command line user mode no prompting>', "\n";
+  exit 1;
+}
+
+# Try this way to find the ibex root if the db supplied version is invalid
+# I'm looking at you, remote/instanced db servers!
+sub _find_ibex_root {
+  my $root;
+  for my $drive ( 67 .. 90 ) {
+    my $dr = chr($drive);
+    my $path = "$dr:/ibex/";
+    if ( -d $path ) {
+      $root = $path;
+      if ( $drive < 90 ) {
+        for my $test_drive ( ($drive+1) .. 90 ) {
+          my $tdr = chr($test_drive);
+          if ( -d "$tdr:/ibex/" ) {
+            Tk_pop_up( INITIALIZATION, CRITICAL, undef, 'INITIALIZATION FAILED', "/ibex folder on multiple drives ($dr: & $tdr:)" );
+          }
+        }
+      }
+      last;
+    }
+  }
+  return $root;
+}

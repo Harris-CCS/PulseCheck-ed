@@ -1,0 +1,1012 @@
+#
+#  Picis Digital Signature Processor
+#
+#
+# methods:
+#
+#  create_interface_file
+#  create_interface_files
+#  get_patient_name
+#  get_site_settings
+#  get_user_info
+#  ibex_db_check
+#  logit
+#  notify_users_of_error
+#  sql_exec
+#  sql_get_info
+#  sql_get_list
+#
+
+#
+#  Drop process priority
+#  Include the local ibex root in the path
+#
+use strict;
+
+my $local_root;
+my $err_file;
+use constant LOG_FILE =>  'digsig_%s.log';   # Digital Signature daily log file name
+
+BEGIN {
+  use Win32::Process;
+  Win32::Process::Open( my $p, $$, undef );
+  $p->SetPriorityClass( IDLE_PRIORITY_CLASS );
+  # get the local root
+  # this allows the local ibex root to be visible in the path for execution
+  my $key = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\';
+  use Win32::TieRegistry( TiedHash => '%reg' );
+  my $ai = 'Picis Digital Signature';
+  $local_root = $reg{$key.$ai.'\\Parameters\\AppParameters'};
+  $local_root =~ s{(\\|/)+}{\\}g; # All / and \ multiples converted to 1 \
+  $local_root =~ s{^\\}{\\\\};    # conversion for UNC path
+  $local_root =~ s{(root\\)?link\\digsig.*}{}; # local version of 'root' in the org table
+  unless ( $reg{$key.$ai.'\\Parameters'} ) {
+    my $time = scalar localtime;
+    my ($d, $m, $y) = (localtime)[3 .. 5];
+    my $timestamp = sprintf '%4d%02d%02d', $y + 1900, $m + 1, $d;
+    my $err_file = $local_root . 'link\\' . sprintf ( LOG_FILE, $timestamp );
+    open my $logfh, '>>', $err_file;
+    print $logfh "[$time] '$ai' service is not installed\n";
+    close $logfh;
+    exit 1;
+  }
+
+  unshift @INC, $local_root . 'root/'; # Make sure PulseCheck directories are in @INC
+}
+
+#
+# process is shutting down due to an internal failure
+#
+# Only log output or do a stop on the service of properly started
+#
+my $service_started;
+END {
+  if ( $service_started ) {
+    my %services;
+    use Win32::Service;
+
+    eval{ Win32::Service::GetServices('',\%services); };
+    if ($@) {
+      logit( 'FAIL getting services:', $@ );
+    }
+    else {
+      if ($services{ WINDOW_SERVICE() }) {
+        my %status;
+        eval{ Win32::Service::GetStatus('', WINDOW_SERVICE(), \%status); };
+        if ($@) {
+          logit( 'FAIL getting status of service:' . WINDOW_SERVICE(), $@ );
+        }
+        elsif ($status{'CurrentState'} == Win32::Service::SERVICE_RUNNING()) {
+          logit( 'Asking Windows service (' . WINDOW_SERVICE() . ') to stop' );
+          eval{ Win32::Service::StopService('', WINDOW_SERVICE() ); };
+          if ($@) {
+            logit( "FAIL stopping Windows service '" . WINDOW_SERVICE() . "': $@");
+          }
+        }
+        else {
+          logit( "The Windows service '" . WINDOW_SERVICE() . "' was not started" );
+        }
+      }
+      else {
+        logit( "'" . WINDOW_SERVICE() . "' is not installed as a Windows service");
+      }
+    }
+  }
+  
+  # The error file is created on startup and will contain any STDERR output
+  # identifying why the process is exiting.
+  open ( my $fp, $err_file );
+  my  @msgs = ( <$fp> );
+  unshift @msgs, 'STDERR output:' if @msgs;
+  logit ( 'Service exiting',  @msgs );
+}
+
+use strict;
+
+use DBI;        # for service use
+use IBEX::DB;   # for signature processing and PuleCheck mail use
+use IBEX::Time; # Time routines
+use IBEX::Mail::Internal;
+use IBEX::Mail::External;
+use IBEX::Org;
+use IBEX::Interfaces::Trigger;
+
+use IO::Handle;
+use Fcntl qw/:DEFAULT :flock/;
+use Cwd   qw/chdir/;
+use Win32::File qw/SetAttributes/;
+
+require 'lib09.ibx';            # Signature routines
+
+use constant  LOCK_FILE        =>  'digsig.lock';     # Digital Signature lock file name
+use constant  DIG_SIG_ROOT_DIR =>  'link';            # Digital Signature root directory
+use constant  DIG_SIG_DIR      =>  'digsig';          # Digital Signature directory
+
+use constant  UNKNOWN_VAL      =>  'UNKNOWN';
+use constant  UNKNOWN_FNAME    =>  UNKNOWN_VAL;
+use constant  UNKNOWN_LNAME    =>  UNKNOWN_VAL;
+use constant  UNKNOWN_EMAIL    =>  UNKNOWN_VAL;
+
+use constant  USER_INFO_SQL    =>  'select num, first, last, type, email, apager from drs ';
+
+use constant  WINDOW_SERVICE   =>  'Picis Digital Signature';
+use constant  DIG_SIG_PROC     =>  'Digital Signature Process';
+use constant  FILE_NUM_FOR_UPDATE_PMT => 100;
+
+# Email-related constants
+use constant  SUBJECT           =>  'Digital Signature Error';
+use constant  ADMIN_PMAIL       =>  '%s attempted to sign the chart of %s from %s but it was unsuccessful.  ' .
+                                    'The signature was made at %s.  ';
+use constant  ADMIN_PMAIL_OPT   =>  '%s has been notified via PulseMail to retry.';
+use constant  USER_PMAIL        =>  'The attempt to sign the chart of %s, from his/her %s visit was unsuccessful.  ' .
+                                    'Please try again.  Sorry for any inconvenience.';
+use constant  LINK_TO_CHART     =>  '<a href="ibex70.mpex?f=d&p=%s" target="_top">%s</a>';
+
+
+my $VERSION = '5.2.1';
+
+# create the database handle used by internal code
+my $dbh = sql_connect();
+
+# The signature and mail operations will fail if the $dbh handle is used, they needs the object create by IBEX::DB
+my $ibex_db = IBEX::DB->create('ibex');
+
+# Get root directory
+my $root;
+my $sql = 'select root from org where site = 1';
+if ( my $info = sql_get_info( $sql ) ) {
+  $root = $info->{'root'} . '/';
+}
+unless ( $root ) {
+  # If we can't get valid info from the org table, the service cannot start and no pulsemail can be processed.
+  # The logging will be to the local file system
+  logit ( "Cannot get root from 'org' table" );
+  exit 1;
+}
+$root =~ s{(\\|/)+}{\\}g; # All / and \ multiples converted to 1 \
+$root =~ s{^\\}{\\\\};    # conversion for UNC path
+
+# Get site-related information for all sites
+
+my %site_info;
+unless ( get_site_settings( \%site_info ) ) {
+  # We can't get any info on who to notify or the logging destination, so simply log the failure locally
+  logit( "Cannot get site information from 'org' table" );
+  exit 1;
+}
+
+# Get information for all active users
+my %user_info;
+$sql = USER_INFO_SQL . "where status = 'A'";
+if ( my $user_info = sql_get_list ( $sql ) ) {
+  foreach my $info ( @{ $user_info } ) {
+    $info->{'full'} = $info->{'first'} . ' ' . $info->{'last'};
+    %{ $user_info{ $info->{'num'} } } = %{ $info };
+  }
+} else {
+  # without user information, PulseMail won't work
+  logit( "Cannot get user information from 'drs' table" );
+  exit 1;
+}
+
+# Construct directory names used
+#
+# These folders exist on the database server
+#
+# $dsr_dir => digital signature root directory (i.e., /ibex/link/)
+#             Contains this program, error log and daily log files
+#             If the $dsr_dir value isn't loaded, the logging occurs
+#             in the current directory. This is where logging will go
+#             on startup or certain failure conditions.
+# $ds_dir  => digital signature directory (i.e., /ibex/link/digsig/)
+#             Contains queued digital signature request files
+#
+my $dsr_dir = ( $root ? $root : $local_root ) . DIG_SIG_ROOT_DIR . '\\';
+my $ds_dir  = $dsr_dir . DIG_SIG_DIR      . '\\';
+
+unless ( -d $dsr_dir ) {
+  notify_users_of_error( $site_info{1}, 0, '', 0, "Cannot find digital signature root directory ($dsr_dir):\n-- $!" );
+  my $err_dir = $dsr_dir;
+  $dsr_dir = '';
+  logit( "Cannot find digital signature root directory ($err_dir):", $! );
+  exit 1;
+}
+unless ( -d $ds_dir || mkdir $ds_dir, 0777 ) {
+  notify_users_of_error( $site_info{1}, 0, '', 0, "Cannot create digital signature directory ($ds_dir):\n-- $!" );
+  logit( "Cannot create digital signature directory ($ds_dir):", $! );
+  exit 1;
+}
+# Set current working directory to where the service is running for local logging
+# of the digsig service log and any fatal logs that might occur
+chdir $local_root . DIG_SIG_ROOT_DIR . '\\';
+
+
+# Only allow the service to run on the interface server
+# The environment variable contains the IP of the interface server
+# and is assigned on all servers other than the interface server
+if ( $ENV{'IBEX_INTERFACE'} ) {
+  notify_users_of_error( $site_info{1}, 0, '', 0, "Service can only be executed on an interface server" );
+  logit( "Service can only be executed on an interface server" );
+  exit 1;
+}
+
+# Open lock (semaphore) files
+#
+# The lock file must be on its local filesystem in case the system hosting the PulseCheck file
+# systen becomes unavailable and the lock goes away.
+#
+# If it exists and there is a lock on it, the digital signature process is already running.
+#
+my $ds_lockfile = $local_root . DIG_SIG_ROOT_DIR . '/' . LOCK_FILE;
+my $dslfh;
+unless ( open $dslfh, '>>', $ds_lockfile ) {
+  notify_users_of_error( $site_info{1}, 0, '', 0, "Cannot open log lock file $ds_lockfile:\n--  $!" );
+  logit( "Cannot open log lock file $ds_lockfile:", $! );
+  exit 1;
+}
+unless ( flock $dslfh, LOCK_EX | LOCK_NB ) {
+  notify_users_of_error( $site_info{1}, 0, '', 0, "Cannot get lock on lock file $ds_lockfile - digital signature process already running:\n--  $!" );
+  logit( "Cannot get lock on lock file $ds_lockfile - digital signature process already running:", $! );
+  exit 1;
+}
+
+$service_started = 1;
+
+# Capture error output that may occur if the service dies during execution
+# The error info will be logged in the END block of code
+$err_file = $local_root . '/link/digsig.err';
+if ( open STDERR, '>', $err_file ) {
+  STDERR->autoflush( 1 );
+} else {
+  # if the errors can't be captured, the service can still to run.
+  logit ( 'Cannot open error file:', $! );
+}
+
+my ($cur_timestamp, $logfh);
+logit( "Starting Digital Signature processor",
+       "Version $VERSION",
+       "Digital Signature Folder - $ds_dir",
+       "Local execution base     - $local_root" );
+
+# Find computer name or leave it empty so that it won't cause problem when updating pmt table
+my $dig_sig_svr = $ENV{'COMPUTERNAME'} ? $ENV{'COMPUTERNAME'} : '';
+my $pmt_entry;
+
+my $ds_dir_failure;
+my %stuck_done_day;
+my %stuck_done_hour;
+# Main loop
+while (1) {
+  
+  # Update pmt table to show Digital Signature process is running
+  my $href = sql_get_info ( 'select process_name from pmt where process_name = ?', DIG_SIG_PROC );
+  
+  # Queue PMT table to find out whether digital signature process entry exists in pmt table.
+  if ( $href->{'process_name'} ) {
+    # Digital Signature Process entry exists in PMT table
+    sql_exec ( 'UPDATE pmt set pid = ?, server = ?, status = ? where process_name = ? ',
+        $$, $dig_sig_svr, 'A', DIG_SIG_PROC );
+  }
+  else {
+    # Digital Signature Process entry does not exist in pmt table, insert an entry
+    sql_exec ( 'INSERT INTO PMT (process_name, pid, server, status, retry) VALUES (?,?,?,?,?)',
+        DIG_SIG_PROC, $$, $dig_sig_svr, 'A', 0 );
+  }
+
+  logit(); # start a new logfile when changing day.
+  
+  # Get all digital signature request files
+  #
+  # We are only interested in files with 0 length and not '.' or '..'
+  #
+  my $ds_dh;
+  unless ( opendir $ds_dh, $ds_dir ) {
+    # If this failed, the logging will wait for the re-connect since
+    # the log, queue and chart files reside on the same filesystem
+    logit ( "Cannot open digital signature directory ($ds_dir):", $! ) unless $ds_dir_failure;
+    $ds_dir_failure = 1;
+    next;
+  }
+  
+  $ds_dir_failure = 0;
+  
+  # Process in order of request submission
+  # - sort on creation time (mtime in stat)
+  # process everything except '.' and '..' files, nothing except valid signature queue files belong.
+  chdir $ds_dir;
+  my @ds_req_files = sort {(stat $a)[9] <=> (stat $b)[9]} grep -z, grep !/^\.{1,2}$/, readdir $ds_dh;
+  closedir $ds_dh;
+  chdir $local_root . DIG_SIG_ROOT_DIR . '\\';
+
+  my $count = 0;
+  my ( $current_hour, $current_day ) = (localtime)[2,3];
+  
+  for my $reqfile ( @ds_req_files ) {
+    
+    if ( $reqfile eq 'settings.dat' ) {
+      logit( 'Administrative settings reloaded.' );
+      @{IBEX::Time::site_org} = (); # force the site_time/site_localtime requests to reload the org info
+      get_site_settings( \%site_info ); # reload the site settinngs that can be modified on Admin->Sites
+      unlink $ds_dir . $reqfile;
+      next;
+    }
+    
+    my $workfile = $ds_dir . $reqfile;
+    
+    SetAttributes($workfile,0);
+    
+    # always start the loop with a handle that is known to be working to avoid failures
+    # of the repeating signature process until the retry count is exceeded where the
+    # attempt to mail fails due to the db connection loss
+    ibex_db_check();
+    
+    # Naming convention for dig sig request files:
+    #
+    # <site #>_<ibex #>_<drs #>_<losecs>(_R<retry #>)?
+    #
+    # info within () is a retry count appended when appropriate.
+
+    if ($reqfile =~ /^(\d+)_(\d{14})_(\d+)_(\d+)(_R(\d))?$/) {
+      my $site   = $1;
+      my $ibex   = $2;
+      my $user   = $3;
+      my $losecs = $4;
+      my $retry  = $5 ? $6 : 0;
+
+      if ( IBEX::SIGN::sign_done( $ibex, $site, $losecs ) ) {
+        
+        # attempt to remove stuck queue files every loop, but only log the failures once an hour
+        if ( unlink $workfile ) {
+          logit( "The stuck Signature Key file '$reqfile' has been removed" );
+          delete $stuck_done_hour{$reqfile};
+          delete $stuck_done_day{$reqfile};
+          next;
+        } elsif ( $stuck_done_hour{$reqfile} ne $current_hour ) {
+          logit( "The stuck Signature Key file '$reqfile' has NOT been removed" );
+          $stuck_done_hour{$reqfile} = $current_hour;
+          next;
+        }
+        
+        # log or send pulsemail to the administrator no more than once a day
+        if ( $stuck_done_day{$reqfile} ne $current_day ) {
+          my $site_info = $site_info{$site};
+          my $admin_msg = "There is a problem removing the Signature Key file '$reqfile'";
+          notify_users_of_error( $site_info{ $site }, $user, $ibex, $losecs, $admin_msg );
+          $stuck_done_day{$reqfile} = $current_day;
+          $stuck_done_hour{$reqfile} = $current_hour;
+        }
+        next;
+      }
+
+      logit( "Processing: $reqfile" );
+
+      # XXX Begin critical section
+      # Perform signature
+      my $error = IBEX::SIGN::sign_new_chart( $ibex, $site, $root, $user, $losecs );
+      if ($error) {
+        # Error during signature.  Log message and requeue if necessary
+        logit( "Error in signing chart ($reqfile):", $error );
+        if (++$retry <= $site_info{ $site }{'digsig_retries'}) {
+          if ($error = IBEX::SIGN::create_queue_file( $root, $site, $ibex, $user, $losecs, $retry )) {
+            logit( "   Failure: Error creating requeue file for $reqfile", $error );
+          } else {
+            # Requeued file has a different filename - remove the current queue file
+            logit( "Re-queuing: $reqfile" );
+          }
+        } else {
+          logit( "Failure: $reqfile - after $site_info{ $site }{'digsig_retries'} retries" );
+        }
+        if ($error) {
+          # Errors processing signatures occur for 2 reasons
+          #  1) failure of an Sql operation
+          #  2) failure entering Chart information
+          #
+          # Notify admin and user of errors
+          my $site_info = $site_info{$site};
+          my %pat         = get_patient_name( $ibex );
+          my $pat_name    = ($pat{'fname'} eq UNKNOWN_FNAME or $pat{'lname'} eq UNKNOWN_LNAME)
+                          ? UNKNOWN_FNAME
+                          : "$pat{'fname'} $pat{'lname'}";
+          my %user = get_user_info( $user );
+          my $triage_date = IBEX::Time::date2str( $ibex );
+          my $sig_date    = IBEX::Time::date2str( IBEX::SIGN::get_signature_date( $ibex, $losecs ) );
+          my $admin_msg  = sprintf ADMIN_PMAIL, $user{'full'}, $pat_name, $triage_date, $sig_date;
+          $admin_msg    .= sprintf ADMIN_PMAIL_OPT, $user{'full'} if $site_info->{'digsig_pmail_user_flag'} eq 'Y';          
+          my $user_msg = sprintf USER_PMAIL, (sprintf LINK_TO_CHART, $ibex, $pat_name), $triage_date;
+          notify_users_of_error( $site_info{ $site }, $user, $ibex, $losecs, $admin_msg, $user_msg );
+          # Need to reverse trx and sgn record changes and inactivate chart entry
+          IBEX::SIGN::undo_chart_signing( $root, $site, $ibex, $user, $losecs );
+        }
+      } else {
+        # Signature successful - notify interfaces
+        create_interface_files( $site_info{ $site }, $ibex, $user_info{ $user }, $root );
+        logit( "Complete: $reqfile" );
+      }
+      # XXX End critical section
+    } else {
+      # File does not have a recognized format - log it and delete it
+      unless ( $stuck_done_hour{$reqfile} eq $current_hour ) {
+        logit( "Filename ($reqfile) has an unrecognized format - deleting" );
+      }
+    }
+    
+    if ( unlink $workfile ) {
+      if ( exists $stuck_done_hour{$reqfile} ) {
+        logit( "The stuck Signature Key file '$reqfile' was removed" );
+        delete $stuck_done_hour{$reqfile};
+      }
+    } else {
+      if ( $stuck_done_hour{$reqfile} ne $current_hour ) {
+        logit( "The Signature Key file '$reqfile' remove failed", $! );
+        $stuck_done_hour{$reqfile} = $current_hour;
+      }
+    }
+
+    $count++;
+    if (($count % FILE_NUM_FOR_UPDATE_PMT) == 0) {
+      # Update pmt table digital signature process status for every 100 files.
+      sql_exec ( 'UPDATE pmt set pid = ?, server = ?, status = ? where process_name=?',
+          $$, $dig_sig_svr, 'A', DIG_SIG_PROC );
+    }
+    sleep 1;
+  }
+  sleep 5;
+}
+
+# Interface trigger constants
+
+# Indexes into org opts field for interface-specific trigger settings
+use constant  {
+                TXT_CHART_SIGN          =>   92,
+                TXT_MD_SIGN             =>  158,
+                BIL_CHART_SIGN          =>  212,
+                BIL_MD_SIGN             =>  213,
+                CLN_CHART_SIGN          =>  231,
+                CLN_MD_SIGN             =>  232,
+                ECODE_CHART_SIGN        =>  249,
+                ECODE_MD_SIGN           =>  248,
+              };
+
+use constant  ALL_SIG_TRIGGER           =>  'A';
+use constant  MD_SIG_TRIGGER            =>  'D';
+use constant  DOCTOR                    =>  'D';
+
+# Interfaces
+use constant  {
+                TEXT_INTERFACE      =>  'txt',
+                BILLING_INTERFACE   =>  'bil',
+                CLINICAL_INTERFACE  =>  'cln',
+                ECODE_INTERFACE     =>  'ecd',
+                HIE_INTERFACE       =>  'hie',
+              };
+
+#
+#
+#  Subroutine create_interface_file
+#
+#  - Create interface trigger file
+#
+#  Inputs:
+#
+#  interface - interface name (ie bil, chg ...)
+#  ibex      - Ibex number of patient on which signature was requested
+#  trigger   - condition that caused the trigger: either MD_SIG_TRIGGER or ALL_SIG_TRIGGER
+#  user_info - hashref containing user information
+#  org       - IBEX::Org
+#
+#  Outputs:
+#
+#  None
+#
+sub create_interface_file {
+  my ($interface, $ibex, $trigger, $user_info, $org) = @_;
+  
+  # Write to new trigger file
+  my $text = $interface eq HIE_INTERFACE() ? $trigger : 'digsig:' . $trigger;
+  my $error = IBEX::Interfaces::Trigger::create(
+    interface => $interface,
+    ibex      => $ibex,
+    userid    => $user_info->{'num'},
+    source    => 'digsig:' . ( $user_info->{'type'} eq 'D' ? 'D' : 'A' ),
+    text      => $text,
+    org       => $org,
+    site      => $org->site(),
+  );
+  
+  if ($error) {
+    logit( "Cannot create trigger file for $interface interface:", $error );  
+  }
+  
+}
+
+#
+#  Subroutine create_interface_files
+#
+#  - Creates trigger files for all appropriate interfaces
+#
+#  Inputs:
+#
+#  site_info - hash reference containing site information
+#  ibex      - Ibex number of patient on which signature was requested
+#  user_info - hash reference containing user information of user
+#              who submitted the signature request
+#  root      - ED PulseCheck root directory
+#
+#  Outputs:
+#
+#  None
+#
+sub create_interface_files {
+  my ($site_info, $ibex, $user_info, $root) = @_;
+
+  my @interfaces = (
+  
+      # text interface parameters
+      {
+        chart_sign       =>  TXT_CHART_SIGN(),
+        md_sign          =>  TXT_MD_SIGN(),
+        name             =>  TEXT_INTERFACE(),
+      },
+      
+      # billing interface parameters
+      {
+        chart_sign       =>  BIL_CHART_SIGN(),
+        md_sign          =>  BIL_MD_SIGN(),
+        name             =>  BILLING_INTERFACE(),
+      },
+      
+      # clinical/discrete interface parameters
+      {
+        chart_sign       =>  CLN_CHART_SIGN(),
+        md_sign          =>  CLN_MD_SIGN(),
+        name             =>  CLINICAL_INTERFACE(),
+      },
+ 
+      # E/Code interface parameters
+      {
+        chart_sign       =>  ECODE_CHART_SIGN(),
+        md_sign          =>  ECODE_MD_SIGN(),
+        name             =>  ECODE_INTERFACE(),
+      },
+       
+      # CCD interface parameters
+      {
+        ccd             => 1,
+        name            => HIE_INTERFACE(),
+      },
+  );
+
+  # Create interface files
+  my $org = IBEX::Org->new( $site_info->{'site'} );
+  foreach my $interface (@interfaces) {
+    
+    # Only create the trigger for CCD if the interface is turned on
+    if ( $interface->{'ccd'} ) {
+      my %pat = get_patient_name( $ibex, $dbh );
+      if ( $pat{'table'} eq 'hst' ) {
+        my $trigger = 'digsig|' . ( $user_info->{'type'} eq 'D' ? 'D' : 'A' ) . '|' . $user_info->{'num'};
+        create_interface_file( $interface->{'name'},  $ibex, $trigger, $user_info, $org);
+      }
+    }
+
+    # Only create the trigger if the interface is turned on
+    # and either the chart signature trigger setting is on
+    #         or the MD signature trigger setting is on and the user is a MD
+    elsif ( ( substr( $site_info->{'opts'}, $interface->{'chart_sign'}, 1 ) eq 'Y' )
+                or ( substr( $site_info->{'opts'}, $interface->{'md_sign'},    1 ) eq 'Y' and $user_info->{'type'} eq DOCTOR ) )
+           {
+            
+      # Determine trigger setting to write to trigger file
+      # Per Dmitriy, MD signing takes precedence over chart signing if in the very unlikely case that
+      # both settings are turned on
+      my $trigger = 
+        ( substr( $site_info->{'opts'}, $interface->{'md_sign'}, 1 ) eq 'Y' and $user_info->{'type'} eq DOCTOR ) ? MD_SIG_TRIGGER :
+                                                                                                                   ALL_SIG_TRIGGER;
+                                                                                                                   
+        create_interface_file( $interface->{'name'}, $ibex, $trigger, $user_info, $org );
+      
+    }
+  }
+}
+
+
+#
+#  Subroutine get_patient_name
+#
+#  - get name for requested patient
+#  - if name cannot be found in database, values of UNKNOWN are returned
+#
+#  Inputs:
+#
+#  ibex - Ibex number of patient
+#  dbh  - database handle
+#
+#  Outputs:
+#
+#  hash of patient name data
+#
+sub get_patient_name {
+  my $ibex = shift;
+
+  my (%pat_info, $info);
+  for my $tbl (qw/ pat hst /) {
+    my $sql = sprintf 'select ibex, lname, fname from %s where ibex = ?', $tbl;
+    unless ( my $info = sql_get_info ( $sql, $ibex ) ) {
+      next if $tbl eq 'pat';    # Suppress error if not found in pat table
+      logit( "Cannot get patient information for ibex $ibex" );
+      return (
+                lname =>  UNKNOWN_LNAME,
+                fname =>  UNKNOWN_FNAME,
+              );
+    }
+    else {
+      next unless $info->{'ibex'};
+      %pat_info = %{ $info };
+      $pat_info{'table'} = $tbl;
+      last;
+    }
+  }
+
+  return %pat_info;
+}
+
+
+#
+#  Subroutine get_site_settings
+#
+#  Inputs:
+#    hash pointer to where the information will be stored;
+#
+#  Outputs:
+#    1 - read succesful / 0 - read failed
+# 
+sub get_site_settings {
+  my $site_info = shift;
+  
+  %{$site_info} = ();
+  $sql = 'select site, opts, mailroot, smtpserver, smtpport, gottxt, gotbil, gotecode, gothie,
+                 digsig_retries, digsig_pmail_admin, digsig_page_admin, digsig_pmail_user_flag
+          from org';
+  if ( my $site_list = sql_get_list ( $sql ) ) {
+    foreach my $info ( @{ $site_list } ) {
+      %{ $site_info->{ $info->{'site'} } } = %{ $info };
+    }
+    return 1;
+  }
+  return 0;
+}
+
+
+#
+#  Subroutine get_user_info
+#
+#  - return data for the requested user
+#  - use cache for user information
+#  - if data is not in cache, get it from the database
+#
+#  Inputs:
+#
+#  user - user number in drs table
+#
+#  Outputs
+#
+#  hash of user data
+#
+sub get_user_info {
+  my $user = shift;
+  my %h;
+
+  unless (exists $user_info{$user}) {
+    # User info doesn't exist in cache - get it from DB
+    # Note that we are purposely ignoring status
+    my $sql = USER_INFO_SQL . 'where num = ?';
+    unless ( my $info = sql_get_info ( $sql, $user )) {
+      logit( "No user information for user $user." );
+      return (
+             num   => $user,
+             first => UNKNOWN_FNAME,
+             last  => UNKNOWN_LNAME,
+             email => UNKNOWN_EMAIL,
+             full  => UNKNOWN_FNAME,
+           );
+    }
+    else {
+      # Cache new user information
+      $info->{'full'} = $info->{'first'} . ' ' . $info->{'last'};
+      $user_info{ $info->{'num'} } = $info;
+    }
+  }
+
+  return %{ $user_info{$user} };
+}
+
+
+#
+#  Subroutine ibex_db_check
+#
+#  - check for a working 'ibex_db' handle
+#  - close and re-connect if needed
+#
+sub ibex_db_check {
+  # Check to see that the $ibex_db handle can process data.
+  # Re-create the handle if there is a communication failure
+  unless ( $ibex_db->execute ( 'USE ibex' ) ) {
+    logit ( 'PulseCheck Database communication failed', $ibex_db->error() );
+    $ibex_db->close();
+    $ibex_db = undef; # attempt to clear any memory allocations that may leak.
+    while ( ! ( $ibex_db = IBEX::DB->create('ibex') ) ) {
+      sleep 30;
+    }
+    logit ( 'PulseCheck Database communication restored' );
+  }
+}
+
+
+#
+#  Subroutine logit
+#
+#  - if the service attempts to log before the $dsr_dir can be established, the logiing is local
+#
+#  - writes a message to a log file
+#  - will create a new log file on date change
+#
+#  Inputs:
+#
+#  msg - message to print to log
+#
+#  Outputs:
+#
+#  None.
+#
+sub logit {
+  my $msg = join "\n -- ", grep { /\S/ } @_;
+  
+  my $time = scalar localtime;
+  my ($d, $m, $y) = (localtime)[3 .. 5];
+  my $timestamp = sprintf '%4d%02d%02d', $y + 1900, $m + 1, $d;
+  my $logfile = $dsr_dir . sprintf ( LOG_FILE, $timestamp );
+  $msg = "[$time] $msg\n" if $msg;
+  my $log_msg;
+  if ($timestamp ne $cur_timestamp) {
+    $log_msg = "[$time] PID: $$\n";  # Write process ID when creating new log file.
+    $log_msg .= "[$time] Continuation of Digital Signature log\n" if $cur_timestamp;
+    $log_msg .= $msg;
+    close $logfh if defined $logfh;
+    $cur_timestamp = $timestamp;
+    SetAttributes($logfile,0);
+    unless ( open $logfh, '>>', $logfile ) {
+      $log_msg =  "[$time] Cannot open logfile $logfile: $!\n" . $log_msg;
+      while ( ! open $logfh, '>>', $logfile ) {
+        sleep 10;
+      }
+      $time = scalar localtime;
+      $log_msg .= "[$time] open of logfile $logfile succesful\n";
+    }
+    $logfh->autoflush( 1 );
+  } else {
+    $log_msg = $msg;
+  }
+  # only attempt the print and possible re-connect if there is content in the message
+  while ( $log_msg && ! print $logfh $log_msg ) {
+    $log_msg = "[$time] Failure writing to logfile\n" . $log_msg;
+    while ( ! ( open $logfh, '>>', $logfile ) ) {
+      sleep 10;
+    }
+    $time = scalar localtime;
+    $log_msg .= "[$time] re-open of logfile $logfile succesful\n";
+    $logfh->autoflush( 1 );
+  }
+  print $log_msg;
+}
+
+
+#
+#  Subroutine notify_users_of_error
+#
+#  - Notifies appropriate users of a digital signature error
+#  - Notifications are done via PulseMail and Alpha paging
+#  - All notification parameters are site settings
+#
+#  Inputs:
+#
+#  site_info - hash reference containing site information
+#  dbh       - current database pointer
+#  user      - user number who submitted the signature request
+#  ibex      - Ibex number of patient on which signature was requested
+#  losecs    - losecs number of digital signature trx entry
+#
+#  Outputs:
+#
+#  None
+#
+sub notify_users_of_error {
+  my ($site_info, $user, $ibex, $losecs, $admin_msg, $user_msg) = @_;
+  
+  ibex_db_check();
+  
+  # Send PulseMail if necessary
+  #
+  # For the purposes of the timestamps on PulseMail, the tiemstamp can be associated
+  # with the site of the patient.
+  #
+  if ($site_info->{'digsig_pmail_admin'} or $site_info->{'digsig_pmail_user_flag'} eq 'Y') {
+    logit( "PulseMailing error notification", $admin_msg, $user_msg );
+    my %mail_init = (
+                      'db'       => $ibex_db,
+                      'site'     => $site_info->{'site'},
+                      'mailroot' => $site_info->{'mailroot'},
+                    );
+    my $mail;
+    eval { $mail = IBEX::Mail::Internal->new( \%mail_init ); };
+    if ($mail) {
+      my %send_info;
+
+      if ($site_info->{'digsig_pmail_admin'}) {
+        my %admin = get_user_info( $site_info->{'digsig_pmail_admin'} );
+        # Construct message to administrator
+        %send_info = (
+                       'recipient'  => $site_info->{'digsig_pmail_admin'},
+                       'subject'    => SUBJECT,
+                       'message'    => $admin_msg,
+                       'sender'     => 0,
+                       'othersite'  => $site_info->{'site'}
+                     );
+        unless ($mail->sendmsg( %send_info )) {
+          logit( "Error sending PulseMail to $admin{'full'} ($site_info->{'digsig_pmail_admin'})", @{$mail->{'errors'}} );
+        }
+        else {
+          logit( "Sending PulseMail to $admin{'full'} ($site_info->{'digsig_pmail_admin'})" );
+        }
+      }
+      $mail->{'errors'} = [];
+      
+      if ($user && $user_msg && $site_info->{'digsig_pmail_user_flag'} eq 'Y') {
+        my %user = get_user_info( $user );
+        # Construct message to user
+        %send_info = (
+                       'recipient'  => $user,
+                       'subject'    => SUBJECT,
+                       'message'    => $user_msg,
+                       'sender'     => 0,
+                       'othersite'  => $site_info->{'site'}
+                     );
+        unless ($mail->sendmsg( %send_info )) {
+          logit( "Error sending PulseMail to $user{'full'} ($user)", @{$mail->{'errors'}} );
+        }
+        else {
+          logit( "Sending PulseMail to $user{'full'} ($user)" );
+        }
+      }
+    }
+    else {
+      logit( 'Unable to create PulseMail object', $@ );
+    }
+  } # end send PulseMail
+
+  # Send alpha page if necessary
+  if ($site_info->{'digsig_page_admin'}) {
+    logit( "Alpha paging error notification" );
+    my %admin = get_user_info( $site_info->{'digsig_page_admin'} );
+    my %mail_init = (
+                      db         => $ibex_db,
+                      site       => $site_info->{'site'},
+                      smtpserver => $site_info->{'smtpserver'},
+                      smtpport   => $site_info->{'smtpport'},
+                    );
+    my $mail;
+    eval { $mail = IBEX::Mail::External->new( \%mail_init ); };
+    if ($mail) {
+      my %send_info = (
+                        recipient  => $admin{'apager'},
+                        subject    => SUBJECT,
+                        message    => SUBJECT,
+                        sender     => $admin{'apager'},
+                      );
+      unless ($mail->sendmsg( %send_info )) {
+        logit( "Error sending alpha page to $site_info->{'digsig_page_admin'}", @{$mail->{'errors'}} );
+      }
+      else {
+        logit( "Sending alpha page to $site_info->{'digsig_page_admin'}" );
+      }
+    }
+    else {
+      logit( 'Unable to create alpha page mail object', $@ );
+    }
+  } # end send alpha page
+}
+
+
+#
+#  Subroutine sql_connect
+#
+#  - connect to the database for DBI connection
+#
+sub sql_connect {
+  while ( ! ( $dbh = DBI->connect( "dbi:ODBC:ibex" ) ) ) {
+    sleep 30;
+  }
+  $dbh->{'ChopBlanks'}  = 1;
+  return $dbh;
+}
+
+
+#
+#  Subroutine sql_exec
+#
+#  - process an sql command
+#  - re-open the handle if there is a loss of communication.
+#
+#  Inputs:
+#
+#  sql command - Sql command to process
+#
+#  Outputs:
+#
+#  handle for output processing.
+#
+sub sql_exec {
+  my ( $sql, @parms ) = @_;
+  my ( $sth, $err );
+  while ( ! ( $sth = $dbh->prepare( $sql ) ) || ! ( $sth->execute( @parms ) ) ) {
+    $err = $sth ? $sth->errstr : $dbh->errstr;
+    # determine if this is a communication failure or sql command error
+    if ( $dbh->do ( 'USE ibex' ) ) {
+      # Communication is OK, command must be bad.
+      logit ( "Failure execute of Sql command: $err\n ** $sql", join ( ', ', map { "'$_'" } @parms ) );
+      return undef;
+    } else {
+      # attempt to re-connect
+      logit ( "Sql communication failure:", $err );
+      $dbh->disconnect();
+      $dbh = sql_connect();
+      logit ( "Sql communication restored" );
+    }
+  }
+  return $sth;
+}
+
+#
+#  Subroutine sql_get_info
+#
+#  - process an sql command and fetch its data for a single row
+#
+#  Inputs:
+#
+#  sql command - Sql command to process
+#
+#  Outputs:
+#
+#  hash pointer to single fetch of data.
+#
+sub sql_get_info {
+  my $info;
+  if ( my $sth = sql_exec ( @_ ) ) {
+    $info = $sth->fetchrow_hashref();
+    $sth->finish();
+  }
+  return $info;
+}
+
+#
+#  Subroutine sql_get_list
+#
+#  - process an sql command and fetch its data for multiple rows
+#
+#  Inputs:
+#
+#  sql command - Sql command to process
+#
+#  Outputs:
+#
+#  array pointer to an array of hashes of returned data.
+#
+sub sql_get_list {
+  my @info;
+  if ( my $sth = sql_exec ( @_ ) ) {
+    while ( my $sel = $sth->fetchrow_hashref() ) {
+      push @info, $sel;
+    }
+    $sth->finish();
+  }
+  return \@info;
+}

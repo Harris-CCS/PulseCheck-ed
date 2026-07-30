@@ -1,0 +1,415 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                  ###
+##################################################################
+use strict;
+
+use IBEX::AUTH;
+use IBEX::die_handler;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my( $USER, undef, $IDB, $master_page ) = IBEX::AUTH::ibexinit('ibex6u');
+
+require 'lib12.ibx';
+
+my(@DEFAULTLIST, $DEPARTMENT, $DEFAULTFIELD, $DEFAULTVALUE, $DEFAULTREQ,
+   $WRITEIT, $LOGSTART, $display_on_chart
+);
+our %drs_cache = ();
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'noupdate' ) {
+    IBEX::Utils::loc('ibex6u.ibx');
+  }
+  elsif ( $NAM eq 'department' ) {
+    $DEPARTMENT = $VAL;
+  }
+  elsif ( $NAM eq 'defaultfield' ) {
+    $DEFAULTFIELD = $VAL;
+  }
+  elsif ( $NAM eq 'defaultvalue' ) {
+    $VAL =~ tr/'//d;
+    $DEFAULTVALUE = $VAL;
+  }
+  elsif ( $NAM eq 'defaultlist' ) {
+    $VAL =~ tr/'//d;
+    push @DEFAULTLIST, $VAL;
+  }
+  elsif ( $NAM eq 'defaultreq' ) {
+    $DEFAULTREQ = $VAL;
+  }
+  elsif ( $NAM eq 'writeit' ) {
+    $WRITEIT = $VAL;
+  }
+  elsif ( $NAM eq 'logstart' ) {
+    $LOGSTART = $VAL;
+  }
+  elsif ( $NAM eq 'display_on_chart' ) {
+    $display_on_chart = $VAL
+  }
+}
+
+my $DRS = $master_page->drs();
+
+IBEX::Utils::wlr( 'U' ) if $DRS->is_invalid_user();
+
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr( 'G' ) unless $GRID->is_write( IBEX::Permission::SERVICES() );;
+
+my $ORG = $master_page->org();
+my $ROOT = $ORG->get_field('root');
+my $have_ordcodes = substr( $ORG->get_field('orderentry'), 2, 1 ) eq 'Y';
+
+my $query_info = IBEX::OE::load_query_info( $SITE, $IDB );
+my %ordcodesets = map { $query_info->{ $_ }{ 'type_options' } => 1 } keys %{ $query_info };
+
+my $order_codes;
+if ( $have_ordcodes ) {
+  $order_codes = IBEX::OE::Codeset->new( $ORG->get_field('svccs') );
+}
+
+$master_page->set_all_params ( { screen_name => 'Order Entry Administration' } );
+print $master_page->get_display();
+
+my %DEPTNAME;
+my $sql = 'SELECT id,name FROM idx WHERE status = ? AND type = ? AND site = ?';
+while ( my $res = $IDB->select_rows( $sql, 'A', '8', $SITE ) ) {
+  $DEPTNAME{ $res->{ 'id' } } = $res->{ 'name' };
+}
+
+my %fieldsreq = ( Y => 'Required', N => 'Optional', A => 'Absent' );
+my %display_chart_values = ( Y => 'Yes', N => 'No' );
+my $LOG_FILE = $ROOT . $IBEX::DIR . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'orderadminlog.txt';
+if ( $WRITEIT == 1 ) {
+  chomp $DEFAULTFIELD;
+
+  my $TX;
+  if (length($DEFAULTVALUE) > $query_info->{$DEFAULTFIELD}{'max_length'}) {
+    $TX .= "Default is too large. Limit is $query_info->{$DEFAULTFIELD}{'max_length'} characters.";
+  }
+
+  if ( $TX ) {
+    $master_page->editchecks( [ $TX ] );
+    bye();
+  }
+
+  print '<CENTER>Click "Yes" to confirm the following irreversible change to all hospital services in the ',
+        $DEPTNAME{ $DEPARTMENT }, ' department.', "\n",
+        '<TABLE class="grid">', "\n",
+        '<FORM METHOD="POST" NAME="FRM" ACTION="ibex6u.ibx">', "\n";
+
+  hid( 'writeit',    2 );
+  hid( 'department', $DEPARTMENT );
+
+  print '<TR class="grid_header"><TH>Department</TH><TH>Order Query</TH><TH>Default Value</TH>';
+
+  if ( @DEFAULTLIST ) {
+    print '<TH>Default List</TH>';
+  }
+
+  print '<TH>Required/Optional</TH><TH>Display on Chart</TH></TR>', "\n",
+        '<TR class="data_row0">';
+
+  fts( $DEPTNAME{ $DEPARTMENT } );
+  fts( $query_info->{ $DEFAULTFIELD }{ 'name' } );
+  fts( $DEFAULTVALUE );
+
+  if ( @DEFAULTLIST ) {
+    fts( join ':', @DEFAULTLIST );
+  }
+
+  fts( $fieldsreq{ $DEFAULTREQ } );
+  fts( $display_chart_values{$display_on_chart} );
+
+  print '</TR>', "\n";
+
+  hid( 'defaultfield', $DEFAULTFIELD );
+  hid( 'defaultvalue', $DEFAULTVALUE );
+
+  foreach my $list_item ( @DEFAULTLIST ) {
+    hid( 'defaultlist',  $list_item );
+  }
+
+  hid( 'defaultreq', $DEFAULTREQ );
+  hid( 'display_on_chart', $display_on_chart );
+
+  print '</TABLE><INPUT TYPE=SUBMIT VALUE="Yes" NAME="update"> <INPUT TYPE=SUBMIT VALUE="No" NAME="noupdate"x></FORM>', "\n";
+}
+elsif ( $WRITEIT == 2 ) {
+  my $sql = 'SELECT code FROM svc WHERE site=? and department = ?';
+  my @defaults;
+  my %SVCCODE;
+  while ( my $res = $IDB->select_rows($sql, $SITE, $DEPARTMENT) ) {
+    $SVCCODE{$res->{'code'}} = 1;
+  }
+
+  my $svccodes = join(',', (('?') x keys %SVCCODE));
+
+  ##delete all of the codeset values not in the list, regardless of gender
+  $IDB->execute("DELETE FROM query_restricted_codeset WHERE site = ? and mnemonic=? AND svccode IN ($svccodes)", 1, $DEFAULTFIELD, keys %SVCCODE);
+
+  foreach my $svccode ( keys %SVCCODE ) {
+    foreach my $gender ( qw(O M F) ) {##other (default), male, female
+      foreach my $codevalue ( @DEFAULTLIST ) {
+        $IDB->execute("INSERT INTO query_restricted_codeset (site, svccode, mnemonic, codevalue, gender) VALUES (?, ?, ?, ?, ?)",
+                      $SITE, $svccode, $DEFAULTFIELD, $codevalue, $gender
+        );
+      }
+    }
+  }
+
+  ##If a service in the department doesn't have the query, it needs to be added.
+  foreach my $new_code ( keys %SVCCODE ) {
+    IBEX::OE::save_query_defaults(
+                                   $IDB,
+                                   {
+                                     svccode          => $new_code,
+                                     site             => $SITE,
+                                     mnemonic         => $DEFAULTFIELD,
+                                     req              => $DEFAULTREQ,
+                                     defvalue         => $DEFAULTVALUE,
+                                     display_on_chart => $display_on_chart,
+                                   },
+                                   substr( $ORG->get_field('orderentry'), 0, 1 )
+    );
+  }
+
+  open my $order_entry_log, '>>', $LOG_FILE;
+
+  my ( $seconds, $minute, $hour, $day, $month, $year ) = IBEX::Time::formatted_times();
+  my $timestamp = sprintf( '%d%02d%02d%02d%02d%02d', $year, $month, $day, $hour, $minute, $seconds );
+  my $vallist = join ':', $DEFAULTVALUE, grep { /\S/ } @DEFAULTLIST;
+
+  print $order_entry_log "$timestamp|$USER|$DEPARTMENT|$DEFAULTFIELD|$vallist|$DEFAULTREQ|$display_on_chart\n";
+  close $order_entry_log;
+}
+
+if ( $WRITEIT != 1 ) {
+  print '<CENTER><A class="tabbed_link" HREF=ibex6u.ibx>Last 5 Updates</A>', '&nbsp;' x 3;
+  print '<A class="tabbed_link" HREF=ibex6u.ibx?viewlog=y&logstart=1>Entire Log</A>', "\n";
+  print '<TABLE class="grid">', "\n";
+  print <<EOH;
+  <TR class="grid_header">
+    <TH>Time</TH>
+    <TH>User</TH>
+    <TH>Department</TH>
+    <TH>Query</TH>
+    <TH>Default Value</TH>
+    <TH>Required/Optional</TH>
+    <TH>Display on Chart</TH>
+  </TR>
+EOH
+
+  open my $order_entry_log, '<', $LOG_FILE;
+  my @LOG;
+  my $count;
+  my $LOGEND = $LOGSTART + 9;
+
+  while ( <$order_entry_log> ) {
+    $count++;
+    chomp();
+
+    push @LOG, $_ ;
+
+    if ( $LOGSTART ) {
+      if ( $count < $LOGSTART ) {
+        shift( @LOG );
+      }
+      elsif ( $count > $LOGEND ) {
+        pop( @LOG );
+      }
+    }
+    else {
+      if ( @LOG > 5 ) {
+        shift( @LOG );
+      }
+    }
+  }
+
+  close $order_entry_log;
+
+  unless ( $LOGSTART ) {
+    @LOG = reverse @LOG;
+  }
+
+  foreach my $LOG_ENTRY ( @LOG ) {
+    my ( $ts, $user, $department, $order_prompt, $default_value_list, $required, $on_chart_value ) = split( /\|/, $LOG_ENTRY );
+
+    $default_value_list =~ s/:/|/;
+
+    $ts = IBEX::Time::date2str( $ts );
+    print '<TR class="data_row0">';
+    fts( $ts );
+    fts( user_name($user) );
+    fts( $DEPTNAME{ $department } );
+    fts( $query_info->{ $order_prompt }{ 'name' } );
+    fts( $default_value_list );
+    fts( $fieldsreq{ $required } );
+    fts( $on_chart_value );
+    print '</TR>', "\n";
+  }
+
+  if ( $LOGSTART ) {
+    my ( $previous, $next );
+
+    if ( $LOGSTART > 1 ) {
+      my $previous_start = $LOGSTART - 10;
+      $previous = "<A HREF=\"ibex6u.ibx?viewlog=y&logstart=$previous_start\">Previous Entries</A> ";
+    }
+
+    if ( $count > $LOGEND ) {
+      my $next_start = $LOGEND + 1;
+      $next =
+        " <A HREF=\"ibex6u.ibx?viewlog=y&logstart=$next_start\">Next Entries</A>";
+    }
+
+    if ( $LOGEND > $count ) {
+      $LOGEND = $count;
+    }
+
+    print <<"END";
+    <TR class="grid_footer">
+      <TD class="grid" style="text-align: center" COLSPAN=7>${previous}Entries $LOGSTART through $LOGEND out of $count$next</TD>
+    </TR>
+END
+  }
+
+  print '</TABLE><BR>Set default query for each order department.<TABLE class="template" cellpadding="5">', "\n";
+  print <<EOH;
+  <TR class="grid_header">
+    <TH>Department</TH>
+    <TH>Query</TH>
+    <TH>Default Value</TH>
+    <TH>Required/Optional</TH>
+    <TH>Display on Chart</TH>
+    <TH>Update</TH>
+  </TR>
+EOH
+
+  my %query_depts;
+  $sql = 'SELECT DISTINCT(mnemonic), dept FROM query_depts WHERE site = ? AND ord_or_adreq = ?';
+  while ( my $res = $IDB->select_rows( $sql, $SITE, 'O' ) ) {
+    push @{ $query_depts{$res->{'dept'}} }, $res->{'mnemonic'};
+  }
+
+  my $formcount;
+  foreach my $dept (sort { lc $DEPTNAME{$a} cmp lc $DEPTNAME{$b} } keys %DEPTNAME) {
+    unless ( exists $query_depts{$dept} ) {
+      next;
+    }
+
+    print '<FORM METHOD=POST NAME="FRM', $formcount, '" ACTION=ibex6u.ibx>', "\n";
+
+    hid( 'writeit',    1 );
+    hid( 'department', $dept );
+
+    print '<TR class="template_row"><TD class="rowlabel">', $DEPTNAME{ $dept }, '</TD>', "\n",
+          '<TD class="template">', "\n";
+
+    my $JS;
+    if ( $have_ordcodes ) {
+      $JS = qq[onChange="document.FRM$formcount.elements['writeit'].value = 0; document.FRM$formcount.submit();"];
+    }
+
+    print qq[<SELECT NAME="defaultfield" $JS><option value=""></option>\n];
+
+    foreach my $mnemonic ( sort { lc $query_info->{$a}->{'name'} cmp lc $query_info->{$b}->{'name'} } @{ $query_depts{$dept} } ) {
+      print qq[<option value="$mnemonic" ],
+            ( $mnemonic eq $DEFAULTFIELD && $dept eq $DEPARTMENT ? 'selected' : '' ),
+            ">$query_info->{$mnemonic}->{'name'}</option>\n";
+    }
+
+    print '</SELECT></TD>', "\n", '<TD class="template">', "\n";
+
+    if (
+         $DEPARTMENT eq $dept &&
+         $query_info->{$DEFAULTFIELD}{'type_options'} &&
+         ( $query_info->{$DEFAULTFIELD}{'type'} eq 'code' ||
+           $query_info->{$DEFAULTFIELD}{'type'} eq 'other' ) &&
+         $have_ordcodes
+      ) {
+      my %codes = %{ $order_codes->get_values( $query_info->{$DEFAULTFIELD}{'type_options'} ) };
+      print '<TABLE WIDTH=100%>';
+      print '<TR><TD VALIGN=MIDDLE>';
+      print '<SELECT NAME="defaultvalue"><OPTION VALUE=""></OPTION>', "\n";
+
+      foreach my $code ( sort { $codes{$a}{'name'} cmp $codes{$b}{'name'} } keys %codes ) {
+        print qq[<OPTION VALUE="$code">$codes{$code}{'name'}</OPTION>\n];
+      }
+      print '</SELECT>', "\n";
+      print '</TD><TD VALIGN=MIDDLE>';
+      print '<SELECT NAME="defaultlist" MULTIPLE SIZE=3>', "\n";
+      print '<OPTION VALUE="">All</OPTION>',               "\n";
+      foreach my $code ( sort { $codes{$a}{'name'} cmp $codes{$b}{'name'} } keys %codes ) {
+        print qq[<OPTION VALUE="$code">$codes{$code}{'name'}</OPTION>\n];
+      }
+      print '</SELECT></TD></TR></TABLE>', "\n";
+    }
+    elsif ( $DEFAULTFIELD && $DEPARTMENT eq $dept ) {
+      print qq[<INPUT TYPE="TEXT" NAME="defaultvalue" SIZE="8" maxlength="$query_info->{$DEFAULTFIELD}{'max_length'}">\n];
+    }
+
+    print '</TD>', "\n", '<TD class="template" COLSPAN=1 style="text-align: center">';
+
+    if ( $DEFAULTFIELD && $DEPARTMENT eq $dept ) {
+      print '<SELECT NAME="defaultreq">',          "\n",
+            '<OPTION VALUE="Y">Required</OPTION>', "\n",
+            '<OPTION VALUE="N">Optional</OPTION>', "\n",
+            '<OPTION VALUE="A">Absent</OPTION>',   "\n",
+            '</SELECT>';
+    }
+
+    print '</TD>', '<TD class="template" style="text-align: center">';
+
+    if ( $DEFAULTFIELD && $DEPARTMENT eq $dept ) {
+      print '<SELECT NAME="display_on_chart">', "\n",
+            '<OPTION VALUE="N">No</OPTION>',    "\n",
+            '<OPTION VALUE="Y">Yes</OPTION>',   "\n",
+            '</SELECT>';
+    }
+
+    print '</TD>', '<TD class="template">';
+
+    print '<INPUT TYPE="SUBMIT" VALUE="Enter" NAME="update">' if $DEFAULTFIELD && $DEPARTMENT eq $dept;
+
+    print '</TD></FORM></TR>', "\n";
+    $formcount++;
+  }
+}
+print '</TABLE></center>', "\n";
+
+print $master_page->bottom();
+
+sub bye {
+  print '<FORM METHOD=POST ACTION=dummy.ibx>';
+  print '<div class="back"><INPUT TYPE=BUTTON VALUE=Back OnClick=window.history.go(-1)></div></FORM></BODY></HTML>';
+  exit 0;
+}
+
+sub fts {
+  my $val = shift || '&nbsp;';
+  print qq(<TD class="grid">$val</TD>);
+}
+
+sub hid {
+  print '<INPUT TYPE=HIDDEN NAME="', $_[0], '" VALUE="', $_[1], '">',
+    "\n";
+}
+
+sub user_name {
+  my $num = shift;
+
+  unless($drs_cache{$num}) {
+    my $res = $IDB->select_row('SELECT first,last FROM drs WHERE site=? AND num=?', $SITE, $num);
+    $drs_cache{$num} = $res->{'last'} . ', ' . $res->{'first'};
+  }
+
+  return $drs_cache{$num};
+}
+

@@ -1,0 +1,856 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Constants qw(EMAIL_REG_EXP);
+use IBEX::Department;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::UserPreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use lib54;
+use lib55;
+
+use constant {
+  PERMISSIONS     => IBEX::Permission::PERMISSIONS(),
+  SECURITY_TOKENS => IBEX::Permission::SECURITY_TOKENS(),
+
+  # Get Grid column number for Staff Access Level
+  DOCTOR_ACCESS => IBEX::Permission::DOCTORS(),
+  NURSE_ACCESS  => IBEX::Permission::NURSES(),
+  ADMIN_ACCESS  => IBEX::Permission::ADMINISTRATORS(),
+  ASSOC_ACCESS  => IBEX::Permission::ASSOCIATES(),
+  ERX_ACCESS    => IBEX::Permission::ERX(),
+
+  DOCTOR        => 'D',
+  NURSE         => 'N',
+  ADMINISTRATOR => 'A',
+  ASSOCIATE     => 'S',
+
+  # QL Manager type identifiers
+  ALLERGIES     => 'A',
+  CURRENT_MEDS  => 'C',
+  MED_SVC       => 'M',
+  PRESCRIPTIONS => 'P',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex25');
+
+my $staff_num = 0;
+my $ACT       = 'Add';
+my ($REC, $bio_mode, $query_type, $lookup_val);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ($NAM eq 'active') {
+    act('A');
+  } elsif ($NAM eq 'inactive') {
+    act('I');
+  } elsif ($NAM eq 't') {
+    $REC = $VAL;
+  } elsif ($NAM eq 'b') {
+    $bio_mode = 1;
+  } elsif ($NAM eq 'n') {
+    $staff_num = $VAL;
+    IBEX::Utils::wlr('K') if ($VAL =~ /\D/);
+  } elsif ($NAM eq 'q') {
+    $query_type = $VAL;
+  } elsif ($NAM eq 'l') {
+    $lookup_val = $VAL;
+  }
+}
+
+my $DRS = $MP->drs();
+my $OPTS = $MP->org()->org_options();
+my $SITE = $DRS->get_field('site');
+
+if ($query_type =~ /\S/ && $lookup_val =~ /\S/) {
+  my $count;
+  if ($query_type eq 'l') {
+    $count = $IDB->select_row("SELECT count(num) AS cnt FROM drs WHERE loginid=? AND site=? AND num <> ?", $lookup_val, $SITE, $staff_num)->{'cnt'};
+  } elsif ($query_type eq 'i') {
+    $count = $IDB->select_row("SELECT count(num) AS cnt FROM drs WHERE init=? AND site=? AND num <> ?", $lookup_val, $SITE, $staff_num)->{'cnt'};
+  }
+  print HTTP_CONTENT_HTML(), "\n", HTTP_NO_CACHE(), "\n\n", ($count ? 'true' : 'false');
+  exit;
+}
+
+my $LIC      = 'N';
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $usr_grid = $DRS->permissions();
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT     = $ORG->{ 'root' };
+my $BIO_PORT = $ORG->{ 'bio_port' };
+my $BIO_IP   = $ORG->{ 'bio_ip' };
+
+# always use site 1 values for the Biometrics IP and port.
+if ($SITE > 1) {
+  my $ORG_1 = $IDB->select_row("SELECT bio_ip,bio_port FROM org WHERE site=?", 1);
+  $BIO_PORT = $ORG_1->{ 'bio_port' };
+  $BIO_IP   = $ORG_1->{ 'bio_ip' };
+}
+
+my $WHO;
+if ($staff_num != 0) {
+  $WHO = $IDB->select_row('SELECT num,type,grid,license,first,last,addr1,usradd,usrchg,state,country,init,loginid,ctr,'
+                               . 'phone,fax,email,apager,addr2,addr3,city,zip,ldapdn,windowsdomainuser,mln,timeout,npi,'
+                               . 'direct_address,ptrack,penuser,rxcustom,ordonly,rcopia_username,dea,nadean,dept,role,'
+                               . 'subord,hospid,hospid2,status,dateadd,datechg FROM drs WHERE num=? AND site=?', $staff_num, $SITE);
+  IBEX::Utils::wlr('K') if (!$WHO->{ 'num' });
+  $ACT = 'Change';
+  $REC = $WHO->{ 'type' };
+
+  my $USER_PREFS = IBEX::UserPreferences->new($IDB, $staff_num);
+  $WHO->{'startpage'} = $USER_PREFS->get(IBEX::UserPreferences::LOGIN_STARTPAGE());
+}
+
+###   Verify permission to access Staff info   ###
+my ($TITLE, $BUTTON, $access_perm);
+if ($REC eq DOCTOR) {
+  $access_perm = DOCTOR_ACCESS;
+  $TITLE       = 'Physician';
+  $BUTTON      = 'Physician';
+  $LIC         = 'M';
+} elsif ($REC eq NURSE) {
+  $access_perm = NURSE_ACCESS;
+  $TITLE       = 'Nursing';
+  $BUTTON      = 'Nurse';
+} elsif ($REC eq ASSOCIATE) {
+  $access_perm = ASSOC_ACCESS;
+  $TITLE       = 'Associate';
+  $BUTTON      = 'Associate';
+} elsif ($REC eq ADMINISTRATOR) {
+  $access_perm = ADMIN_ACCESS;
+  $TITLE       = 'Administrative';
+  $BUTTON      = 'Administrator';
+}
+
+IBEX::Utils::wlr('G') if $usr_grid->is_exclude($access_perm);
+
+my %penusers;
+my $sql = "SELECT init,num,penuser,loginid FROM drs WHERE site=?";
+while (my $res = $IDB->select_rows($sql, $SITE)) {
+
+  # skip storing info based on current user
+  next if (($staff_num > 0) && ($res->{ 'num' } == $staff_num));
+  if ($res->{ 'penuser' } =~ /\S/) {
+    $penusers{ $res->{ 'penuser' } } = 1;
+  }
+}
+
+my %drs;
+my $rxl_sql = "SELECT TOP 1 num FROM rxl WHERE usr=? AND type=? AND site=?";
+my $rxl_usr_sql = "SELECT DISTINCT usr FROM rxl WHERE site=? AND type=?";
+
+my (@A_QL, @C_QL, @P_QL, @M_QL);
+my %EPre = ('' => '');
+my %EAlg = ('' => '');
+my %EMol = ('' => '');
+my %EMed = ('' => '');
+
+my %qls = (
+  ALLERGIES() => {
+    'list' => \@A_QL, 'perm' => 109, 'staff' => \%EAlg, 'title' => 'Allergy Quick List',      'input' => 'allergies',
+  },
+  CURRENT_MEDS() => {
+    'list' => \@C_QL, 'perm' =>   5, 'staff' => \%EMed, 'title' => 'Medication Quick List',   'input' => 'med',
+  },
+  PRESCRIPTIONS() => {
+    'list' => \@P_QL, 'perm' =>  31, 'staff' => \%EPre, 'title' => 'Rx Quick List',           'input' => 'pres',
+  },
+  MED_SVC() => {
+    'list' => \@M_QL, 'perm' =>  75, 'staff' => \%EMol, 'title' => 'Med Services Quick List', 'input' => 'mol',
+  },
+);
+
+foreach my $type (keys %qls) {
+  my $info = $qls{$type};
+  next unless ((substr($WHO->{'grid'}, $info->{'perm'}, 1) eq 'W') || $staff_num == 0);
+  my $res = $IDB->select_row($rxl_sql, $staff_num, $type, $SITE);
+  next if $res->{'num'}; # Staff already has QL entries of this type, so skip it
+  while(my $res = $IDB->select_rows($rxl_usr_sql, $SITE, $type)) {
+    push(@{$info->{'list'}}, $res->{'usr'});
+    $drs{$res->{'usr'}} = 1;
+  }
+}
+
+my %PEOPLE;
+$sql = 'SELECT num,first,last FROM drs WHERE status=? AND site=? AND num IN (' . join(',', keys %drs) . ')';
+while (my $res = $IDB->select_rows($sql, 'A', $SITE)) {
+  $PEOPLE{$res->{'num'}} = $res->{'last'} . ', ' . $res->{'first'};
+}
+
+foreach my $type (keys %qls) {
+  my $info = $qls{$type};
+  foreach(@{$info->{'list'}}) {
+    $info->{'staff'}->{$_} = $PEOPLE{$_} if $PEOPLE{$_} =~ /\S/;
+  }
+}
+
+# Break the staff members license string into 12 character chunks and then split the licence ID and date to store
+my $temp_license = $WHO->{ 'license' };
+my %user_credential;
+for (my $start = 0;
+      $start < length($WHO->{ 'license' });
+      $start += 12)
+{
+  my $id = substr($temp_license, $start, 4);
+  $id =~ s/\s+$//;    # trim trailing whitespace to match the idx codes
+  $user_credential{ $id } = substr($temp_license, $start + 4, 8);
+}
+
+# Get the sites licenses. Limit of 20 since that is all that can be stored in the 'drs' entry
+my %credentials;
+$sql = "SELECT top 20 name,id FROM idx WHERE type=? AND site=? AND status=?";
+while (my $res = $IDB->select_rows($sql, $LIC, $SITE, 'A')) {
+  $credentials{ $res->{ 'name' } } = $res->{ 'id' };
+}
+
+# Prepare the common page header
+
+$MP->set_all_params('calendar' => 1, 'screen_name' => "$TITLE Staff");
+$MP->focus('init') unless $staff_num;
+
+# Template operations...
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex25.tmpl');
+
+my ($staffname, %usrname);
+if ($staff_num != 0) {
+  $tmpl->param('change_entry' => 1);
+
+  # set the name of the staff member
+  $staffname = "$WHO->{first} $WHO->{'last'}";
+  $staffname = $WHO->{ 'addr1' } unless $staffname =~ /\S/;
+
+  # get the names of who added/changed the record
+  $sql =
+      'SELECT num,last,first FROM drs WHERE num in ('
+    . $WHO->{ 'usradd' } . ','
+    . $WHO->{ 'usrchg' } . ')';
+  while (my $res = $IDB->select_rows($sql)) {
+    $usrname{ $res->{ 'num' } } =
+      $res->{ 'first' } . '&nbsp;' . $res->{ 'last' };
+  }
+} else {
+  $staffname = 'Add&nbsp;' . $BUTTON;    # Localization issue
+}
+$tmpl->param(
+              name            => $staffname,
+              timeout_label   => 'Timeout',
+              dept_label      => 'Dept.',
+              staff_label     => 'Staff',
+              role_label      => 'Role',
+              subord_label    => 'Subordinate',
+              id_label        => 'ID',
+              second_id_label => 'Second ID',
+              password_label  => 'Password',
+              change_label    => 'Change',
+              add_label       => 'Add',
+              repeat_label    => 'Repeat',
+              bio_mode        => $bio_mode,
+              email_reg_exp   => EMAIL_REG_EXP
+           );
+
+my $GOT_CCOW = substr($ORG->{ opts }, 116, 1);
+if ($GOT_CCOW eq 'Y' || $GOT_CCOW eq 'D') {
+  my $ccow_map_id_label = "CCOW MAP ID";
+  $ccow_map_id_label =~ s/\s/&nbsp;/g;
+
+  my $ALTID = (split /\|/, $ORG->{ 'ccowsuffix' })[1];
+  $tmpl->param(
+                ccow_user         => "$ORG->{'sitelic'}$staff_num",
+                ccow_map_id       => $ALTID.$SITE,
+                user_label        => "User",
+                ccow_map_id_label => $ccow_map_id_label
+             );
+}
+
+my @tabs = ("Staff Information");
+
+my @tab_options;
+my $count = 0;
+foreach my $tab_name (@tabs) {
+  $count++;
+  my $selected;
+  if ($count == 1 && !$bio_mode) { $selected = 1 }
+  if ($count == 2 && $bio_mode)  { $selected = 1 }
+  push(
+        @tab_options,
+        {
+          'SELECTED'  => $selected,
+          'HREF'      => "javascript:showOpts($count);",
+          'LINK_TEXT' => $tab_name,
+          'ID'        => $count
+        }
+     );
+}
+$tmpl->param('tabs' => \@tab_options);
+
+# Only show the link if we're on an entered user and have permission to permissions
+if ($staff_num && !$usr_grid->is_exclude(PERMISSIONS)) {
+  $tmpl->param('permissions' => 'Permissions');
+}
+
+###   Display states from idx table   ###
+my $states_array_ref = IBEX::address::get_states($IDB);
+
+###   Loop through the states and turn on the selected one   ###
+foreach my $state_rec (@$states_array_ref) {
+  if ($WHO->{ 'state' } eq $state_rec->{ 'id' }) {
+    $state_rec->{ 'state_sel' } = 'selected';
+    $tmpl->param('state_header' => $state_rec->{'country'} eq 'US' ? 'State & Country' : $state_rec->{'country'} eq 'CA' ? 'Province & Country' : 'State/Province & Country');
+  }
+}
+
+###   Call module to get country codes and names   ###
+my $country_array_ref = IBEX::address::get_countries($IDB);
+
+###   Loop through the countries and turn on the selected one   ###
+foreach my $country_rec (@$country_array_ref) {
+  $country_rec->{ 'country_sel' } = 'selected'
+    if ($WHO->{ 'country' } eq $country_rec->{ 'country_code' });
+}
+
+# parameters used in the vb/java scripts
+
+$tmpl->param(
+  'fn_req'       => 'First name is required.',
+  'ln_req'       => 'Last name is required.',
+
+  'inits_req' => 'Initials are required.',
+  'inits_used' =>
+    'Those initials are already being used. Please select new ones.',
+
+  'loginid_req'    => 'Login ID is required.',
+  'loginid_spaces' => 'Login ID cannot contain spaces.',
+  'loginid_quotes' => 'Login ID cannot contain single quotes.',
+  'loginid_used' =>
+    'That Login ID is already being used. Please select a new one.',
+  'nadean_form' =>
+    'The NADEAN number must be 2 Alpha characters followed by 7 Numeric characters.',
+
+  'email_invalid' => 'Email Address is not valid.',
+
+  'alert_checkhospid' =>
+    'Physicians must have a valid Hospital ID to be ordering only.',
+  'confirm_cfm' => "If you change this person to a doctor or nurse\\n"
+    . "you will not be able to change them back to an associate or administrator.\\n\\n"
+    . "Are you sure you want to do this?"
+);
+
+# paramaters used in the HTML
+
+$tmpl->param(
+  'staff_num'  => $staff_num,
+  'staff_role' => $REC,
+
+  'inits_title'  => 'View Initials already assigned',
+  'inits_header' => 'Initials',
+  'inits'        => $WHO->{ 'init' },
+
+  'loginid_title'  => 'View Login IDs already assigned',
+  'loginid_header' => 'Login ID',
+  'loginid'        => $WHO->{ 'loginid' },
+  'ctr'            => $WHO->{ 'ctr' },
+  'clr_ctr'        => 'Clear Password Attempts',
+           );
+
+# Fixed from the top in the left column
+$tmpl->param(
+  'first_header' => 'First Name',
+  'first'        => $WHO->{ 'first' },
+  'last_header'  => 'Last Name',
+  'last'         => $WHO->{ 'last' },
+  'phone_header'  => 'Phone',
+  'phone'         => $WHO->{ 'phone' },
+  'fax_header'    => 'Fax',
+  'fax'           => $WHO->{ 'fax' },
+  'email_header'  => 'Email',
+  'email'         => $WHO->{ 'email' },
+  'apager_header' => 'Alpha Pager',
+  'apager'        => $WHO->{ 'apager' },
+
+# Fixed from the top in the right column
+  'addr1_header' => 'Address 1',
+  'addr1'        => $WHO->{ 'addr1' },
+  'addr2_header' => 'Address 2',
+  'addr2'        => $WHO->{ 'addr2' },
+  'addr3_header' => 'Address 3',
+  'addr3'        => $WHO->{ 'addr3' },
+  'city_header'  => 'City',
+  'city'         => $WHO->{ 'city' },
+  'state'        => $states_array_ref,
+  'zip_header'   => $ORG->{ 'ziplabel' },
+  'zip'          => $WHO->{ 'zip' },
+  'country_list' => $country_array_ref,
+);
+
+my $security_tokens_write = $usr_grid->is_write(SECURITY_TOKENS);
+
+# Only gets displayed if the user has write permissions for security tokens
+if (!$usr_grid->is_exclude(SECURITY_TOKENS)) {
+  $tmpl->param(
+                'write_perm'               => $security_tokens_write,
+                'ldapdn_header'            => 'LDAP DN',
+                'ldapdn'                   => $WHO->{ 'ldapdn' },
+                'windowsdomainuser_header' => 'Windows Domain\User',
+                'windowsdomainuser' => $WHO->{ 'windowsdomainuser' }
+             );
+}
+
+$WHO->{ 'timeout' } = 'N' if $WHO->{ 'timeout' } !~ /\S/;
+$tmpl->param(
+              'mln_header'                     => 'Medical License',
+              'mln'                            => $WHO->{ 'mln' },
+              'timeout_header'                 => 'Timeout',
+              'timeout_all'                    => 'All',
+              'timeout_none'                   => 'None',
+              'timeout_except'                 => 'Except Auto-Refresh',
+              'timeout_' . $WHO->{ 'timeout' } => 1
+           );
+
+# In order to fit the following enties in the table, use a left/right fill
+# Each array entry will have;
+#  left/right column selector
+#  Header name
+#  a tag that identifies the type of info to be presented
+#  any additional info required for the type
+
+my %side = ('left' => 'right', 'right' => 'left');
+my $side_sel = 'right'; # this needs to be the right/left loccation of the last fixed user option displayed
+my $tab = 100;    # start above the fixed cell tabs
+
+# the following entry is the first of the table elements that use the cell placement operation
+# It uses the cell placement to avoid a blank cell. If another entry field that is always used,
+# the DEA number can be made fixed along with the new field.
+my @CELLS;
+
+push @CELLS, qry('Start Page', 'startpage', $WHO->{'startpage'} || 'T', {
+    'D' => 'Dashboards',
+    'T' => 'Tracking Board',
+  }
+);
+
+# the following cells are displayed based on specific conditions
+
+if ($REC eq 'D') {
+  push @CELLS, textbox('NPI Number', 'npi', $WHO->{ 'npi' }, 20, 20);
+}
+
+if ($OPTS->is_YES(IBEX::OrgOptions::DIRECT_MESSAGING())) {
+  push @CELLS, email('Direct Address', 'direct_address', $WHO->{'direct_address'});
+}
+
+if ($ORG->{ ptrackip } =~ /\S/ && $ORG->{ ptrackport } > 0) {
+  # only allow selections of badges not already assigned, while selecting the users current badge if any.
+  my %info = (' ' => ' ');
+  my $sql = "SELECT name,id FROM idx WHERE type=? AND site=? AND status=? AND (misc=? OR misc=?) ORDER BY name";
+  while (my $res = $IDB->select_rows($sql, 'Q', $SITE, 'S', '', $staff_num)) {
+    $info{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+  push @CELLS, qry('Badge ID', 'ptrack', $WHO->{ 'ptrack' }, \%info);
+}
+if ($ORG->{ penroot } =~ /\S/) {
+  my %info = ('' => '');
+  my $SQL = "SELECT name,id FROM idx WHERE type=? AND site=? AND status=? AND id NOT IN (" . join(',', keys(%penusers)) . ")";
+  while (my $res = $IDB->select_rows($SQL, 'AX', $SITE, 'A')) {
+    $info{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+  push @CELLS,
+    qry('Digital Pen', 'penid', $WHO->{ 'penuser' }, \%info);
+}
+
+my @HIDDEN;
+if ($ORG->{ rxcustomid } =~ /\S/) {
+  push @CELLS,
+    textbox($ORG->{ rxcustomid },
+              'rxcustom', $WHO->{ 'rxcustom' },
+              40, 40);
+} else {
+  push @HIDDEN, hidden('rxcustom', $WHO->{ rxcustom });
+}
+
+if ($REC eq 'D') {
+  push @CELLS,
+    checkbox('Ordering Only',
+               $WHO->{ ordonly },
+               'Y', 'ordon', 'Make Ordering Only',
+               'checkhospid');
+}
+
+if ($staff_num) {
+  push @HIDDEN, hidden('setdefbar', 0, 'setdefbar');
+  push @CELLS,
+    button('Toolbar Default',               'rtrd',
+             'Reset Toolbar to Role Default', 'changedefval');
+}
+
+# The DEA, NADEAN and Rcopia Username and EPCS Status are best as the last elements
+my $do_epcs = $MP->org()->get_setting( 'erx_epcs' ) eq 'Y' && $WHO->{'rcopia_username'};
+my $dea_on_condition = $do_epcs ? 'onchange="epcsSetPrescriberStatus(this.value)"' : '';
+if ($OPTS->is_ERX_ORDER(IBEX::OrgOptions::ERX()) || $OPTS->is_ERX_BOTH(IBEX::OrgOptions::ERX())) {
+  push @CELLS, textbox('Rcopia Username', 'rcopia_username', $WHO->{'rcopia_username'}, 20, 35);
+}
+push @CELLS, textbox(
+  ( $ORG->{ 'dealabel' } =~ /\S/ ? IBEX::Escape::html_escape($ORG->{ 'dealabel' }) : 'DEA' ),
+  'dea', $WHO->{ 'dea' }, 20, 20, $dea_on_condition
+);
+if ( $do_epcs ) {
+  push @CELLS, textbox(
+    ( 'NADEAN' ),
+    'nadean', $WHO->{ 'nadean' }, 20, 20
+  );
+}
+
+if ( $do_epcs ) {
+  my $display = IBEX::RenderObject::Element->new('div', {
+    'id' => 'epcs_get_prescriber_status',
+    'text' => '',
+    'children' => [
+      ['img', {
+        'src' => 'rmi/images/progress_indicator.gif', ## set this as the source, even though it will be replaced
+        'id' => 'epcs_get_prescriber_status_indicator',
+      }],
+    ],
+  });
+  $tmpl->param( 'rcopia_username' => $WHO->{'rcopia_username'} );
+  $tmpl->param( 'dea' => $WHO->{'dea'} );
+  $tmpl->param( 'nadean' => $WHO->{'nadean'} );
+  $tmpl->param( 'epcs_header' => 'EPCS Status' );
+  $tmpl->param( 'epcs_info' => $display->get_html() );
+
+  # Determine if user has LAC permission.
+  # The provider must have e-Rx write permission.
+  # The admin user (grantor) must have write permission to the role of the provider.
+  my $provider_grid = IBEX::Permission->new($WHO->{'grid'});
+  if (has_lac_permission($usr_grid, $provider_grid)) {
+    my $epcs_lac_display = IBEX::RenderObject::Element->new('div', {
+      'id' => 'epcs_lac_launch',
+      'style' => 'display: none;', # hide the LAC button initially until the EPCS status is determined to be active
+      'children' => [
+        ['input', {
+          'type' => 'button',
+          'id' => 'epcs_lac_launch_button',
+          'value' => 'EPCS Logical Access Control',
+        }],
+      ],
+    });
+    $tmpl->param('epcs_lac_launch' => $epcs_lac_display->get_html());
+  }
+}
+
+sub has_lac_permission {
+  my ($user_grid, $provider_grid) = @_;
+  my $has_permission = 0;
+  if ($provider_grid->is_write(ERX_ACCESS)) {
+    if ($WHO->{'type'} eq DOCTOR && $user_grid->is_write(DOCTOR_ACCESS)) {
+      $has_permission = 1;
+    } elsif ($WHO->{'type'} eq NURSE && $user_grid->is_write(NURSE_ACCESS)) {
+      $has_permission = 1;
+    } elsif ($WHO->{'type'} eq ASSOCIATE && $user_grid->is_write(ASSOC_ACCESS)) {
+      $has_permission = 1;
+    } elsif ($WHO->{'type'} eq ADMINISTRATOR && $user_grid->is_write(ADMIN_ACCESS)) {
+      $has_permission = 1;
+    }
+  }
+  return $has_permission;
+}
+
+# Provide Quick List entries for lists not already created.
+# Do these last since they are most likely to only display for newer staff
+foreach my $type (ALLERGIES, PRESCRIPTIONS, MED_SVC, CURRENT_MEDS) {
+  my $info = $qls{$type};
+  next unless (keys(%{$info->{'staff'}}) > 1);
+  push @CELLS, qry($info->{'title'}, $info->{'input'}, '', $info->{'staff'});
+}
+
+# Make sure there are an even number of entries and create an empty table entry if needed
+if ((scalar @CELLS) & 1) {
+  push @CELLS, { 'cell_type_empty' => 1 };
+}
+
+# Place the info for the cells into the template structure
+$tmpl->param('hidden' => \@HIDDEN, 'cells'  => \@CELLS);
+
+# Display Credentials selections
+if (%credentials) {
+  $tmpl->param('credentials_title' => 'Credentials');
+  $tmpl->param('credentials_role'  => $REC);
+
+  # prepare the month, day, year options selectors
+  # process the credential info
+  $side_sel = 'left';
+  my @credentials;
+
+  # collect the data for the selections
+  foreach my $name_sel (sort keys %credentials) {
+    my $license_id = $credentials{ $name_sel };
+    my $datetime   = $user_credential{ $license_id } . '000000';
+
+    push @credentials,
+      {
+        "side_$side_sel" => 1,
+        'name'           => $name_sel,
+        'id'             => $license_id,
+        'widget' =>
+          IBEX::LocalizedDateTimeEntry::short_widget(
+                                 {
+                                   'prefix'   => "l_$license_id",
+                                   'datetime' => $datetime,
+                                   'type'     => 'S',
+                                   'beg_year' => 1980,
+                                   'end_year' => (localtime)[5] + 1920
+                                 }
+         ),
+        'm_tab' => $tab++,
+        'd_tab' => $tab++,
+        'y_tab' => $tab++,
+      };
+    $side_sel = $side{ $side_sel };
+  }
+
+  push @credentials, {}
+    if scalar @credentials & 1
+  ; # Make sure there are an even number of entries and create an empty table entry if needed
+  $tmpl->param('credentials' => \@credentials);
+}
+
+# display hospital designations
+
+$WHO->{ 'dept' } = 'ED' if $WHO->{ 'dept' } !~ /\S/;
+$tmpl->param('DEPT' => $WHO->{ 'dept' });    ##needed for biometrics
+my (@assignment_dept, @assignment_staff, @assignment_role);
+my $dept_info = IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()});
+foreach my $dept ( sort { lc $dept_info->{$a}->{'name'} cmp lc $dept_info->{$b}->{'name'} } keys %{$dept_info}) {
+  push(@assignment_dept, {
+    'id'   => $dept,
+    'name' => $dept_info->{$dept}->{'name'},
+    'selected' => ($WHO->{'dept'} eq $dept),
+  });
+}
+
+# only allow a person to be changed to admin and assoc to change because of the reports.
+if (($REC eq ASSOCIATE || $REC eq ADMINISTRATOR)
+     && $ACT eq 'Change')
+{
+  if ($usr_grid->is_write(ADMIN_ACCESS)) {
+    push @assignment_staff,
+      {
+        'id'       => ADMINISTRATOR,
+        'name'     => 'Administrator',
+        'selected' => ($WHO->{ type } eq ADMINISTRATOR)
+      };
+  }
+  if ($usr_grid->is_write(ASSOC_ACCESS)) {
+    push @assignment_staff,
+      {
+        'id'       => ASSOCIATE,
+        'name'     => 'Associate',
+        'selected' => ($WHO->{ type } eq ASSOCIATE)
+      };
+  }
+  if ($usr_grid->is_write(DOCTOR_ACCESS)) {
+    push @assignment_staff,
+      {
+        'id'       => DOCTOR,
+        'name'     => 'Physician',
+        'selected' => ($WHO->{ type } eq DOCTOR)
+      };
+  }
+  if ($usr_grid->is_write(NURSE_ACCESS)) {
+    push @assignment_staff,
+      {
+        'id'       => NURSE,
+        'name'     => 'Nurse',
+        'selected' => ($WHO->{ type } eq NURSE)
+      };
+  }
+}
+$sql = "SELECT name,id FROM idx WHERE type=? AND site=? AND status=? ORDER BY name";
+while (my $res = $IDB->select_rows($sql, '7', $ORG->{'rolecs'}, 'A')) {
+  push @assignment_role,
+    {
+      'id'       => $res->{ 'id' },
+      'name'     => $res->{ 'name' },
+      'selected' => ($WHO->{ 'role' } eq $res->{ 'id' })
+    };
+}
+
+$tmpl->param(
+  'assignment_header'      => 'Assignment',
+  'assignment_maxdepts'    => $ORG->{ 'maxdepts' },
+  'assignment_dept'        => \@assignment_dept,
+  'assignment_do_staff'    => (scalar @assignment_staff),
+  'assignment_staff'       => \@assignment_staff,
+  'assignment_role'        => \@assignment_role,
+  'assignment_subordinate' => ($WHO->{ 'subord' } eq 'Y'),
+  'hospital_header'        => 'Hospital',
+  'hospital_id'            => $WHO->{ hospid },
+  'hospital_id2'           => $WHO->{ hospid2 },
+  'hospital_pwd'           => $security_tokens_write,
+);
+
+if ($staff_num != 0) {
+  my @status_opts;
+  push @status_opts, { id => ' ', 'name' => ' ', 'selected' => 0 };
+  push @status_opts,
+    {
+      id         => 'A',
+      'name'     => 'Active',
+      'selected' => ($WHO->{ status } eq 'A')
+    };
+  push @status_opts,
+    {
+      id         => 'I',
+      'name'     => 'Inactive',
+      'selected' => ($WHO->{ status } eq 'I')
+    };
+  $tmpl->param('status_header' => 'Status',
+                'status_opts'   => \@status_opts);
+}
+
+if ($staff_num != 0 || $GOT_CCOW eq 'Y' || $GOT_CCOW eq 'D') {
+  $tmpl->param('status_or_ccow' => 1);
+}
+
+# display the record modifications and footer information
+
+if ($staff_num != 0) {
+  $tmpl->param('rec_started_header' => 'Record<BR>Started');
+  $tmpl->param('rec_by'             => 'by');
+  $tmpl->param(
+    'rec_started_date' => IBEX::Time::date2str($WHO->{ 'dateadd' }));
+  $tmpl->param('rec_started_user' => $usrname{ $WHO->{ 'usradd' } });
+  $tmpl->param('rec_changed_header' => 'Record<BR>Changed');
+  if ($WHO->{ 'usrchg' }) {
+    $tmpl->param('rec_changed_id' => $staff_num);
+  }
+  $tmpl->param(
+    'rec_changed_date' => IBEX::Time::date2str($WHO->{ 'datechg' }));
+  $tmpl->param('rec_changed_user' => $usrname{ $WHO->{ 'usrchg' } });
+}
+
+$tmpl->param('write_ok' => 1) if ($usr_grid->is_write($access_perm));
+
+if (   $usr_grid->is_write($access_perm)
+     && $ORG->{ 'gotbio' } eq 'A'
+     && $ACT eq 'Change')
+{
+  $tmpl->param(
+    'DOBIO'         => 1,
+    'BIOMODE'       => 'E',
+    'BIOSELECT'     => $staff_num,
+    'SITE'          => $SITE,
+    'BIOSERVERIP'   => $BIO_IP,
+    'BIOSERVERPORT' => $BIO_PORT,
+    'COOKIE'        => (IBEX::AUTH::cookietype())[1]
+    ,   ##need to pass the cookie to biometrics to prove we're logged in
+             );
+}
+
+print $MP->get_display(), $tmpl->output(), $MP->bottom();
+
+sub act {
+  my $res  = $IDB->select_row("SELECT shw FROM drs WHERE num=?", $USER);
+  substr($res->{'shw'}, 8, 1, $_[0]);
+  $IDB->execute("UPDATE drs SET shw=? WHERE num=?", $res->{'shw'}, $USER);
+  IBEX::Utils::loc($ENV{ 'HTTP_REFERER' });
+}
+
+sub qry {
+  my ($hdr, $key, $match, $info) = @_;
+  my @opts;
+  use locale;
+  foreach my $sel (sort { lc $info->{ $a } cmp lc $info->{ $b } } keys %{$info}) {
+    push @opts,
+      {
+        'id'       => $sel,
+        'name'     => $info->{ $sel },
+        'selected' => ($match eq $sel)
+      };
+  }
+  $side_sel = $side{ $side_sel };
+  return {
+           "side_$side_sel"   => 1,
+           'cell_type_select' => 1,
+           'cell_header'      => $hdr,
+           'cell_id'          => $key,
+           'cell_opts'        => \@opts,
+           'cell_tab'         => $tab++
+         };
+}
+
+sub textbox {
+  my ($hdr, $key, $text, $size, $maxwidth, $on_condition) = @_;
+  $side_sel = $side{ $side_sel };
+  return {
+           "side_$side_sel"    => 1,
+           'cell_type_textbox' => 1,
+           'cell_header'       => $hdr,
+           'id'                => $key,
+           'text'              => $text,
+           'size'              => $size,
+           'maxwidth'          => $maxwidth,
+           'tab'               => $tab++,
+           'on_condition'      => $on_condition,
+         };
+}
+
+sub email {
+  my $label = shift;
+  my $id = shift;
+  my $value = shift;
+
+  my $data = textbox($label, $id, $value, 30, 60);
+  $data->{'class'} = 'email_field';
+  $data->{'invalid_message'} = $label.' is not valid.';
+  return $data;
+}
+
+sub checkbox {
+  my ($hdr, $value, $check, $name, $text, $java) = @_;
+  $side_sel = $side{ $side_sel };
+  return {
+           "side_$side_sel"     => 1,
+           'cell_type_checkbox' => 1,
+           'cell_header'        => $hdr,
+           'value'              => $check,
+           'checked'            => ($value eq $check),
+           'name'               => $name,
+           'text'               => $text,
+           'java'               => $java,
+           'tab'                => $tab++
+         };
+}
+
+sub button {
+  my ($hdr, $name, $value, $java) = @_;
+  $side_sel = $side{ $side_sel };
+  return {
+           "side_$side_sel"   => 1,
+           'cell_type_button' => 1,
+           'cell_header'      => $hdr,
+           'name'             => $name,
+           'value'            => $value,
+           'java'             => $java,
+           'tab'              => $tab++
+         };
+}
+
+sub hidden {
+  my ($name, $text, $id) = @_;
+  return {
+           'name'  => $name,
+           'value' => $text,
+           'id'    => $id
+         };
+}

@@ -1,0 +1,579 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+our ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex5e', undef, undef, undef,
+                        { 'use_dbi' => 1 } );
+require 'lib34.ibx';
+require 'lib14.ibx';
+use Digest::SHA1 qw(sha1_hex);
+use Fcntl qw(:DEFAULT :flock);
+use XML::Parser;
+use File::Copy;
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+    IBEX::Utils::loc( substr( $NAM, 4 ) );
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'a' ) {
+    $PEND = $VAL;
+  }
+  elsif ( $NAM eq 'inact' ) {
+    $INACT = $VAL;
+  }
+  elsif (    substr( $NAM, 0, 5 ) eq 'title'
+          && substr( $NAM, 5 ) eq $PEND )
+  {
+    $VAL =~ tr/'//d;
+    $TITLE = $VAL;
+  }
+  elsif ( $NAM eq 'xml' ) {
+    $XML = 1;
+  }
+}
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,init
+             FROM drs WHERE num=$USER" );
+$GRID = $DRS->{ 'grid' };
+$SITE = $DRS->{ 'site' };
+
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+IBEX::Utils::wlr( 'G' )
+  if ( substr( $GRID, 86, 1 ) ne 'W' && substr( $GRID, 6, 1 ) ne 'R' );
+
+my @ED_MESSAGES;
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,gottxt,name,ccowclsid,ccowsuffix,
+             ccowpage,generic,gotadt,root,penroot,scanroot,nctcs,svccs FROM org
+             WHERE site=$SITE"
+                       );
+IBEX::Utils::wlr( 'K' ) if ( $ORG->{ 'penroot' } !~ /\S/ );
+$ROOT = $ORG->{ 'root' };
+
+$TRXDATE = IBEX::Time::timestamp_no_seconds();
+$SYSDATE = IBEX::Time::timestamp();
+
+require 'lib28.ibx';
+
+if ( $PEND !~ /\S/ ) {
+  push( @ED_MESSAGES, 'Pen document is required' );
+}
+if ( $IBEX !~ /\S/ ) {
+  push( @ED_MESSAGES, 'ED PulseCheck patient is required' );
+}
+
+if ( @ED_MESSAGES > 0 ) {
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, \@ED_MESSAGES );
+}
+
+opendir PEN, $ORG->{ 'penroot' };
+my @PEN = grep !/^\./, readdir PEN;
+closedir PEN;
+my %UPEN;
+unroll( \%UPEN, \@PEN, $ORG );
+
+my $res = $IDB->select_row(
+  "SELECT ibex,bed,resident,doctor,primarynurse,ward,dept FROM pat WHERE ibex='$IBEX' AND site=$SITE"
+);
+unless ( $res->{ 'ibex' } ) {
+  $res = $IDB->select_row(
+    "SELECT ibex,resident,doctor,primarynurse FROM hst WHERE ibex='$IBEX' AND site=$SITE"
+  );
+  IBEX::Utils::wlr( 'K' ) unless $res->{ 'ibex' };
+}
+my $PAT = $res;
+
+$TRXNAME    = $TITLE || 'Digital pen chart';
+$ALIENKEY   = $UPEN{ $PEND }->{ 'imagecount' };
+$RISKGREEN  = $UPEN{ $PEND }->{ 'paperid' };
+$INGREEN    = $RISKGREEN;
+$TRXNUM     = 0;
+$TRXTYPE    = 'K';
+$TRXLVL     = 0;
+$TRXLMRP    = 'N';
+$TRXCPT     = '';
+$TRXAPC     = '';
+$TRXAMT     = 0;
+$TRXFACE    = '';
+$TRXSVCTYPE = '';
+$TRXQTY     = '0';
+
+if ( $ALIENKEY > 0 ) {
+  $IMAGELOSECS = &trx;
+  $NCTFILE =
+      $ROOT . 'inc'
+    . $IBEX::DIR . ''
+    . $SITE . ''
+    . $IBEX::DIR . 'nct'
+    . $IBEX::DIR . ''
+    . substr( $IBEX, 0, 4 )
+    . $IBEX::DIR
+    . substr( $IBEX, 4, 2 )
+    . $IBEX::DIR
+    . $IBEX . '.txt';
+  &writechart;
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+}
+my $scanrootdir = $ORG->{ 'scanroot' } . substr( $IBEX, 0, 4 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR . substr( $IBEX, 4, 2 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR . substr( $IBEX, 6, 2 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR;
+my @correct_pagenumbers
+  ; #reassign page numbers in case they don't start with 1 and progress one step at a time
+{
+  my $num = 1;
+  my @new;
+  my $tot = scalar @{ $UPEN{ $PEND }->{ 'images' } };
+  foreach ( @{ $UPEN{ $PEND }->{ 'images' } } ) {
+    push @correct_pagenumbers, ( &fmt_data( $_ ) )[1];
+  }
+  for ( 0 .. $tot - 1 ) {
+    my $tmp = \( sort { $a <=> $b } @correct_pagenumbers )[$_];
+    push( @new, $tmp );
+  }
+  foreach ( @new ) {
+    ${ $_ } = $num++;
+  }
+
+}
+my $ix;
+for ( $ix = 0; $ix < @{ $UPEN{ $PEND }->{ 'images' } }; $ix++ ) {
+  $_ = $UPEN{ $PEND }->{ 'images' }->[$ix];
+  my $ofile = $ORG->{ 'penroot' } . $_;
+  my $page  = $correct_pagenumbers[$ix];
+  while ( length( $page ) < 3 ) { $page = '0' . $page; }
+  my $nfile = $scanrootdir
+    . $IBEX
+    . $IMAGELOSECS . '.'
+    . $page . '.jpg';
+  local $/ = undef;
+  if ( !open OF, $ofile ) {
+    $ERR++;
+    last;
+  }
+  binmode OF;
+  my $tmp = <OF>;
+  close( OF );
+  my $digest = sha1_hex( $tmp );
+  open OUT, '>' . $nfile;
+  binmode OUT;
+  print OUT $tmp;
+  close( OUT );
+  $IDB->execute(
+    "INSERT INTO sgn (ibex,losecs,site,page,type,data) VALUES ('$IBEX',$IMAGELOSECS,$SITE,'$page','S','$digest')"
+  );
+  unlink $ofile;
+}
+
+#Routine to inactivate previous chart entry if not signed and the document is a continuation
+if ( $INACT eq '1' ) {
+
+  #get last losec
+  my $LOSEC = $IDB->select_row(
+    "SELECT losecs FROM trx where type='K' and ibex='$IBEX' and site=$SITE and usr='$USER' and riskgreen='$INGREEN' and status='A' and losecs<>'$IMAGELOSECS' order by losecs desc"
+  )->{ 'losecs' };
+
+  #read in chart
+  my @DATS = IBEX::CHART::read_chart( $NCTFILE );
+  my $ix;
+  for ( $ix = scalar( @DATS ) - 1; $ix > -1; $ix-- ) {
+    my @flds = split /\|/, $DATS[$ix];
+    my @subs = split /\:/, $flds[0];
+    last if ( $flds[1] eq '6' && $subs[1] eq $USER );
+    if ( $subs[2] eq $LOSEC ) {
+      IBEX::CHART::chart_inactive( $NCTFILE, $ix );
+      $IDB->execute(
+        "UPDATE trx set status='I',datechg='$TRXDATE' where type='K' and site=$SITE and losecs='$LOSEC' and riskgreen='$INGREEN' and usr='$USER' and ibex='$IBEX'"
+      );
+      last;
+    }
+  }
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+}
+
+if ( !$ERR ) {
+  unlink $ORG->{ 'penroot' } . $PEND . '.xml';
+}
+if ( %UPEN || $XML ) {
+  print "Content-type: text/html\n\n", '<ibexml status="1" />';
+  exit( 0 );
+}
+
+sub trx {
+  undef $GOODLOSECS;
+  my %trxhash = (
+                  service   => $TRXNUM,
+                  type      => $TRXTYPE,
+                  name      => $TRXNAME,
+                  qty       => $TRXQTY,
+                  alienkey  => $ALIENKEY,
+                  amt       => $TRXAMT,
+                  face      => $TRXFACE,
+                  svtype    => $TRXSVCTYPE,
+                  riskred   => $RISKRED,
+                  riskgreen => $RISKGREEN,
+                  apc       => $TRXAPC,
+                  lvlpts    => $TRXLVL,
+                  cpt       => $TRXCPT,
+                  lmrp      => $TRXLMRP
+                );
+
+  $GOODLOSECS =
+    IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT,
+                                        \%trxhash );
+  return $GOODLOSECS;
+}
+
+sub writechart {
+  my %entry;
+  my $default_entry = '21|IMAGING|' . uc( $TRXNAME );
+  my $extra         = 'Pen Document';
+  if (
+       open( EXTRA,
+                 $ROOT . 'inc'
+               . $IBEX::DIR . '1'
+               . $IBEX::DIR
+               . 'pen_wording.txt'
+           )
+     )
+  {
+    local $/ = undef;
+    $extra = <EXTRA>;
+    chomp( $extra );
+    $extra =~ s/\n//g;
+    close( EXTRA );
+  }
+  $entry{ $default_entry } =
+    [ $SYSDATE, $USER, $GOODLOSECS, '', '^C=' . $extra ];
+
+# Risk should consider all the controls the user selected whether its value is true or false.
+  my %fvals = %{ $UPEN{ $PEND }->{ 'fvals' } };
+  my $fvals = join "', '", keys %fvals;
+  $fvals = "'" . $fvals . "'";
+  my $SQL =
+    "SELECT ctl,riskid FROM pen where ctl IN ($fvals) AND status='A' ORDER BY ctl";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    my $ctl = $res->{ 'ctl' };
+    my $rid = $res->{ 'riskid' };
+    if ( $rid =~ /\S/ ) {
+      push( @rred, $rid );    # Has the new riskgreen values
+    }
+  }
+  my %vals = %{ $UPEN{ $PEND }->{ 'values' } };
+  my $vals = join "', '", keys %vals;
+  $vals = "'" . $vals . "'";
+  $SQL =
+    "SELECT type,wording,ctl,abnormal,partnum,partname,billing,riskid,snomed,lmrp,billingqty,options_reviewed,data_reviewed,level_of_risk FROM pen WHERE ctl IN ($vals) AND status='A' ORDER BY pseq, ctl";
+  my @pentbl;
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    my $ctl = $res->{ 'ctl' };
+    my $rid = $res->{ 'riskid' };
+    if ( $rid =~ /\S/ ) {
+      push( @rgreen, $rid );    # Has the new riskgreen values
+    }
+    push @pentbl, $res;
+  }
+
+  # the partnum of the pen table should match the num in the nct table.
+  my ( $arow, %nctnums, %chg, %nctdoctype, %uniqnum, $GOODLOSECS );
+  foreach ( @pentbl ) {
+    my $pnum = $_->{ 'partnum' };
+    $uniqnum{ $pnum } = 1;
+  }
+  my $nctnums;
+  if ( scalar keys %uniqnum > 0 ) {
+    $nctnums = join ',', keys %uniqnum;
+  }
+
+  if ( $nctnums ) {
+    my $SQL =
+      "SELECT DISTINCT tname,num,doctype,lvlpts FROM nct WHERE site=$ORG->{nctcs} AND num IN ($nctnums) AND status='A'";
+    while ( my $res = $IDB->select_rows( $SQL ) ) {
+      my $n = $res->{ 'num' };
+      $nctnums{ $n }    = $res->{ 'tname' };
+      $nctdoctype{ $n } = $res->{ 'doctype' };
+      $nctlvl{ $n }     = $res->{ 'lvlpts' };
+    }
+  }
+
+  # the doctypes of the nct table should match the id in the idx table.
+  foreach ( values %nctdoctype ) {
+    my $cnt = grep( /$_/, @docvals );
+    if ( $cnt == 0 ) { push( @docvals, $_ ); }
+  }
+  my $docvals = join "', '", @docvals;
+  $docvals = "'" . $docvals . "'";
+  $SQL =
+    "SELECT id,name,misc,misc2 FROM idx WHERE site=$ORG->{nctcs} AND id IN ($docvals) AND type='Y' and status='A'";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    my $ID    = $res->{ 'id' };
+    my $NAME  = $res->{ 'name' };
+    my $MISC  = $res->{ 'misc' };
+    my $MISC2 = $res->{ 'misc2' };
+    if ( substr( $MISC, -3, 1 ) eq 'Y' ) {
+      push( @trxy, $ID );
+    }
+    $MISC2{ $ID } = $MISC2;
+  }
+
+  # pat update statements for pat.ord columns
+  foreach ( keys %MISC2 ) {
+    my ( $col, $val ) = ( split /\|/, $MISC2{ $_ } )[ 2, 3 ];
+    if ( $col && $val ) {
+      push @misc2, 'ord' . $col . "='" . $val . "'";
+    }
+  }
+  $misc2 = join ', ', @misc2;
+  $IDB->execute(
+            "UPDATE pat SET $misc2 WHERE ibex='$IBEX' AND site=$SITE" );
+
+# A new trx type 'I' record should be inserted if it is not there for the patient with that service type.
+# If there is already an entry for the user, it needs to be updated with the new riskred and riskgreen values.
+  $SQL =
+    "SELECT ibex,service,riskred,riskgreen FROM trx WHERE ibex='$IBEX' and site=$SITE AND type='I'";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    $RRED   = $res->{ 'riskred' };
+    $RGREEN = $res->{ 'riskgreen' };
+    my $rvals = $RRED . "|" . $RGREEN;
+    $trx{ $res->{ 'ibex' } }{ $res->{ 'service' } } = $rvals;
+  }
+
+# If the doctype should insert transaction record, then insert a type I record in the trx table.
+  foreach ( keys %nctnums ) {
+    $TRXNUM  = $_;
+    $TRXTYPE = 'I';
+    $TRXNAME = $nctnums{ $_ };
+    $TRXLVL  = $nctlvl{ $_ };
+    $TRXLVL  = 0 if ( $TRXLVL !~ /\S/ );
+    $DOCTYPE = $nctdoctype{ $_ };
+    my $cnt = grep( /$DOCTYPE/, @trxy );
+    if ( $cnt > 0 ) {
+
+      if ( $trx{ $IBEX }{ $TRXNUM } =~ /\S/ )
+      {    # if trx record exists for that user,update trx with new risk
+        ( $red, $green ) = split( /\|/, $trx{ $IBEX }{ $TRXNUM } );
+        @red   = split( /\,/, $red );
+        @green = split( /\,/, $green );
+
+        foreach ( @rred ) {    # combine the old and new riskred values
+          my $cnt1 = 0;
+          foreach $i ( @red ) {
+            $cnt1++ if ( $_ == $i );
+          }
+          if ( $cnt1 == 0 ) {
+            push( @red, $_ );
+          }
+        }
+        foreach ( @red ) {
+          $red{ $_ } = 1;
+        }
+
+        foreach ( @rgreen ) { # combine the old and new riskgreen values
+          my $cnt2 = 0;
+          foreach $i ( @green ) {
+            if ( $_ == $i ) { $cnt2++; }
+          }
+          if ( $cnt2 == 0 ) { push( @green, $_ ); }
+
+        }
+
+        foreach ( @green )
+        { # if the value in riskred is also in riskgreen,then that value should be deleted from riskred.
+          my $cnt3 = 0;
+          foreach $i ( @red ) {
+            if ( $_ == $i ) { $cnt3++; }
+          }
+          delete $red{ $_ } if ( $cnt3 > 0 );
+          $green{ $_ } = 1;
+        }
+        $RISKRED   = join ",", keys %red;
+        $RISKGREEN = join ",", keys %green;
+        $IDB->execute(
+          "UPDATE trx set riskred='$RISKRED',riskgreen='$RISKGREEN' WHERE ibex='$IBEX' and site=$SITE AND type='I' AND service=$TRXNUM"
+        );
+
+# If the trx record does not exist, insert the type 'I' record with the new risk values
+      }
+      else {
+        foreach ( @rred ) {
+          $red{ $_ } = 1;
+        }
+        foreach ( @rgreen ) {
+          my $cnt4 = 0;
+          foreach $i ( @rred ) {
+            $cnt4++ if ( $_ == $i );
+          }
+          delete $red{ $_ } if ( $cnt4 > 0 );
+          $green{ $_ } = 1;
+        }
+        $RISKRED   = join ",", keys %red;
+        $RISKGREEN = join ",", keys %green;
+        &trx;
+      }
+    }
+  }
+
+  foreach $arow ( @pentbl ) {
+    if ( $arow->{ 'type' } eq 'I' ) {
+      my $v = $arow->{ 'wording' };
+      $v =~ s/\&/and/g;
+      $v =~ tr/|//d;
+      if ( $v !~ /\S/ ) { next; }
+      my $ttype   = '';
+      my $section = $default_entry;
+      if ( $arow->{ 'abnormal' } eq 'Y' ) { $ttype = 'U'; }
+      my $e = '^D^'
+        . $arow->{ 'ctl' } . '^'
+        . $arow->{ 'billing' } . '^'
+        . $arow->{ 'riskid' } . '^'
+        . $arow->{ 'snomed' } . '^'
+        . $arow->{ 'options_reviewed' }
+        . $arow->{ 'data_reviewed' }
+        . $arow->{ 'level_of_risk' } . '='
+        . $v . '^^'
+        . $ttype . '^^^'
+        . $arow->{ 'lmrp' } . '^';
+
+      if (    $arow->{ 'partnum' } > 0
+           && exists $nctnums{ $arow->{ 'partnum' } }
+           && $arow->{ 'partname' } )
+      {
+        $section = join( '|',
+                         $arow->{ 'partnum' },
+                         $nctnums{ $arow->{ 'partnum' } },
+                         $arow->{ 'partname' } );
+      }
+      if ( $arow->{ 'billing' } ) {
+        push @{ $chg{ $section } },
+          $arow->{ 'billing' } . '|' . $arow->{ 'billingqty' };
+      }
+      if ( $arow->{ 'lmrp' } ) {
+        $TRXLMRP = 'Y';
+      }
+      if ( exists $entry{ $section } ) {
+        $entry{ $section }->[4] .= '&' . $e;
+      }
+      else {
+        @{ $entry{ $section } } =
+          ( $SYSDATE, $USER, $GOODLOSECS, '', $e );
+      }
+    }
+  }
+
+  foreach $arow ( keys %chg ) {
+    my @goodlosecs = split /\,/, $entry{ $arow }->[2];
+    foreach ( @{ $chg{ $arow } } ) {
+      my ( $code, $qty ) = split /\|/, $_;
+      push( @goodlosecs, &chg( $code, $qty ) );
+    }
+    if ( ( split /\|/, $arow )[0] ne '21' ) {
+      $entry{ $arow }->[2] = join( ',', grep { /\S/ } @goodlosecs );
+    } #don't rewrite losecs on imaging chart entry because losecs is needed to display image
+  }
+
+  open TX, ">>", $NCTFILE;
+  IBEX::CHART::file_lock( \*TX, 1 );
+  my $aet;
+  foreach $aet ( keys %entry ) {
+    print TX
+      join( ':', ( @{ $entry{ $aet } } )[ 0, 1, 2, 100, 101, 3 ] ), '|',
+      $aet, '|', ( @{ $entry{ $aet } } )[4], "\n";
+  }
+  foreach ( @{ $UPEN{ $PEND }->{ 'ibex_area' } } ) {
+    s/\&caret;/\^/g;
+    print TX $entry, $_, "\n";
+  }
+  close TX;
+}
+
+sub chg {
+  my @retlos = ();
+  $TRXTYPE    = 'Q';
+  $RISKRED    = '';
+  $RISKGREEN  = '';
+  $TRXLMRP    = $TRXLMRP || 'N';
+  $TRXCPT     = '';
+  $ALIENKEY   = '';
+  $TRXAMT     = 0;
+  $TRXFACE    = '';
+  $TRXSVCTYPE = '';
+  $TRXQTY     = $_[1] || '1';
+  my $cbd = substr( $ORG->{ 'opts' }, 94, 1 );
+  my ( $type, $code ) = ( substr( $_[0], 0, 1 ), substr( $_[0], 1 ) );
+  return unless $code;
+  my ( $sql, $res );
+
+  if (    $type eq 'C'
+       && $cbd eq 'Y'
+       && substr( $ORG->{ 'opts' }, 144, 1 ) eq 'Y' )
+  {
+    $TRXNUM = 220;
+    $res = $IDB->select_row(
+                 "SELECT name,apc,lvlpts FROM cpt WHERE code='$code'" );
+    $TRXCPT = $code;
+  }
+  elsif ( $type eq 'I' ) {
+    $TRXNUM = 200;
+    $res =
+      $IDB->select_row( "SELECT name FROM icd WHERE code='$code'" );
+  }
+  elsif ( $type eq 'P' ) {
+    $TRXNUM = 201;
+    $res =
+      $IDB->select_row( "SELECT name FROM icd WHERE code='$code'" );
+  }
+  elsif ( $type eq 'S' && $cbd eq 'Y' ) {
+    $TRXNUM = 210;
+    $res = $IDB->select_row(
+      "SELECT name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE code='$code' AND site=$ORG->{svccs}"
+    );
+  }
+  elsif ( $type eq 'X' && $cbd eq 'Y' ) {
+    my @x;
+    $sql = "SELECT grp.type,grp.code FROM grp,cde
+                 WHERE cde.num=grp.num AND cde.altcode='$code' AND grp.type<>'X'
+                 AND cde.status='A' AND cde.site=$ORG->{'svccs'} AND cde.type='G'";
+    while ( $res = $IDB->select_rows( $sql ) ) {
+      push @x, $res->{ 'type' } . $res->{ 'code' } . '|' . $TRXQTY;
+    }
+    my $abil;
+    foreach $abil ( @x ) {
+      my ( $billing, $qty ) = split /\|/, $abil;
+      if ( substr( $billing, 0, 1 ) ne 'X' ) {
+        my @tmplos = &chg( $billing, $qty );
+        push( @retlos, @tmplos ) if ( @tmplos );
+      }
+    }
+    $TRXNAME = '';
+  }
+  $TRXNAME = $res->{ 'name' };
+  if ( $TRXNAME =~ /\S/ ) {
+    $TRXAPC     = $res->{ 'apc' };
+    $TRXLVL     = $res->{ 'lvlpts' } || 0;
+    $TRXFACE    = $res->{ 'face' };
+    $ALIENKEY   = $code;
+    $TRXCPT     = $TRXCPT || substr( $res->{ 'cpt' }, 0, 5 );
+    $TRXAMT     = $res->{ 'amt' } || 0;
+    $TRXSVCTYPE = $res->{ 'svctype' } || 0;
+    &trx;
+    push( @retlos, $GOODLOSECS );
+  }
+  @retlos;
+}

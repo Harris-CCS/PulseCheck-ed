@@ -1,0 +1,389 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+use locale;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex76' );
+my ( $IBEX, $WHAT );
+my $REP = 's';
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 't' ) {
+    $REP = $VAL;
+  }
+  elsif ( $NAM eq 'w' ) {
+    $WHAT = $VAL;
+  }
+}
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $DRS = $MP->drs();
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr( 'U' ) if $DRS->is_invalid_user();
+IBEX::Utils::wlr( 'G' ) if $PERM->is_exclude( IBEX::Permission::VISIT_HISTORY() );
+IBEX::Utils::wlr( 'K' ) if !$IBEX;
+
+my $PAT = $MP->pat($IBEX);
+
+my $ACROSSFIELD       = 'medrec';
+my $ACROSSDESCRIPTION = 'Medical Record Number';
+if ( $ORG->org_options->get_option( IBEX::OrgOptions::VISIT_HIST_ID ) eq IBEX::OrgOptions::PERSON_ID ) {
+  $ACROSSFIELD       = 'person';
+  $ACROSSDESCRIPTION = 'Person ID';
+}
+
+my $SITES = { $SITE => $ORG->get_field('name') };
+if ( $ORG->get_field('siteshare') eq 'Y' ) {
+    my $sql = "SELECT site,name FROM org WHERE status='A' AND siteshare='Y'";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+        $SITES->{ $res->{'site'} } = $res->{'name'};
+    }
+}
+
+my $visitchoice;
+my $MEDREC;
+
+if ( $REP eq 'l' ) {
+    $visitchoice = 'Detail';
+}
+else {
+    $visitchoice = $REP eq 'a' ? 'Details' : 'History';
+    $MEDREC      = $PAT->get_field( $ACROSSFIELD );
+    $MEDREC =~ s/\s+$//;
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex76.tmpl' );
+
+$tmpl->param(
+              'scan_cond'     => ( $PERM->is_at_least_read( IBEX::Permission::IMAGING() ) ),
+              'pdf_cond'      => ( $PERM->is_at_least_read( IBEX::Permission::FORMS() ) ),
+              'medrec_desc'   => $ACROSSDESCRIPTION,
+              'usr'           => $IBEX,
+              'medrec'        => $MEDREC || '',
+              'visit_' . $REP => 1
+            );
+
+if ( $WHAT ) {
+    require 'lib34.ibx';
+
+    $MP->screen_name('Charting');
+    $MP->no_pulsecheck_header(1);
+    $MP->header_content( IBEX::CHARTING::menu( $ORG->get_field('root'), $USER, $SITE, $IBEX, $PERM, $PAT->get_all_fields(), $ORG->get_all_fields() ) );
+    $MP->javascript('/javascript/chart_menu.js');
+    $tmpl->param( 'cht_visit'   => 1 );
+    $tmpl->param( visits_label  => 'Visits' );
+    $tmpl->param( visit_details => 'Visit Detail' );
+}
+else {
+    require 'lib19.ibx';
+
+    $MP->screen_name("Visit $visitchoice");
+    my $input;
+    my $dd = IBEX::Utils::capture_stdout( sub {$input = lib19_dropdown($DRS->get_field('grid'), $ORG->get_all_fields());} );
+    $tmpl->param( 'dropdowns' => $dd.$input );
+}
+
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? qq[ onclick="location.replace('\#end')"] : '';
+
+my @tables = $REP ne 'l' ? ('hst','pat') :
+             $PAT->archived() ? ('hst') : ('pat');
+
+my $res_cond  = ( $ORG->get_field('residents')  eq 'Y' );
+my $drex_cond = ( $ORG->get_field('drextender') eq 'Y' );
+my $ext_cond  = ( $ORG->get_field('extender')   eq 'Y' );
+
+my ( @pat_info, %table_info );
+foreach my $table ( @tables ) {
+  my $swapsite = $table eq 'pat' ? $SITE : join ',', keys %{$SITES};
+  my $SQL = $MEDREC ? "$ACROSSFIELD='$MEDREC'" : "ibex='$IBEX'";
+  my $sql = "SELECT ibex,age,ageunits,gender,lname,fname,mname,suffix,site,
+               resident,doctor,drextender,complaint,primarynurse,extender,care_coordinator,
+               diagnosis,admitday,acctnum,exitcode
+             FROM $table WHERE $SQL AND site IN ($swapsite)";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+      my $patient = IBEX::Patient->new();
+      $patient->load($res);
+
+      $res->{'autoscroll'} = $AUTOSCROLL;
+      $res->{'site_cond'}  = 1 if ( $res->{'site'} == $SITE && !$WHAT );
+      $res->{'losecs_cond'} = ( $PERM->is_at_least_read( IBEX::Permission::PHYSICIAN_CHART() ) || $PERM->is_at_least_read( IBEX::Permission::NURSE_CHART() ) );
+      $res->{'pat_name'} = $patient->get_name();
+      $res->{'pat_age'} = $patient->get_gender_age();
+      $res->{'triage'} = IBEX::Time::date2str( $res->{'ibex'} );
+      $res->{'site_name'}  = $SITES->{ $res->{'site'} };
+      $res->{'res_cond'}   = $res_cond;
+      $res->{'drext_cond'} = $drex_cond;
+      $res->{'ext_cond'}   = $ext_cond;
+      $res->{ comp_label }   = 'Complaint';
+      $res->{ triage_label } = 'Triage';
+      $res->{'diagnosis'} = IBEX::Escape::html_escape($res->{'diagnosis'});
+      $res->{'complaint'} = IBEX::Escape::html_escape($res->{'complaint'});
+      $table_info{$res->{'ibex'}} = $res;
+  }
+}
+
+# Ording/sorting is done from most recent visit to oldest visit
+foreach my $ibex ( sort {$b cmp $a} keys %table_info ) {
+  push @pat_info, $table_info{$ibex};
+}
+# set the first visit radio button as checked
+$pat_info[0]->{'site_sel'} = 1 if (@pat_info);
+
+# 'a' = Visit Details
+# 'l' = Visit Detail
+# 'm' = Visit History
+
+if ( $REP eq 'a' || $REP eq 'l' || $REP eq 'm' ) {
+  my ( %trx_info, %med_info, %rx_info );
+  foreach my $table ( @tables ) {
+    my $swapsite = $table eq 'pat' ? $SITE : join ',', keys %{$SITES};
+    my $SQL = $MEDREC ? "$table.$ACROSSFIELD='$MEDREC'" : "$table.ibex='$IBEX'";
+    my $sql =
+      "SELECT trx.ibex,trx.type,trx.name,trx.resident,trx.doctor,trx.nurse,trx.trxdate,trx.thrudate,
+         trx.ward,trx.bed,trx.mins,trx.usr,trx.trxday,trx.qty,trx.tid,trx.alienkey,trx.dispense,
+         trx.site,trx.losecs,trx.service,trx.dept,trx.cr,trx.extender,trx.drextender,trx.care_coordinator
+        FROM trx,$table
+        WHERE trx.site IN ($swapsite) AND trx.status<>'I' AND NOT trx.type IN ('N','P')
+        AND $table.site IN ($swapsite) AND $SQL AND trx.ibex=$table.ibex
+        ORDER BY trx.ibex,trx.trxdate,trx.thrudate,trx.type,trx.service";
+
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      next if $res->{'type'} eq 'V' && $res->{'service'} =~ /^2[6-9]0$/;
+
+      $res->{'qty'} = ($res->{'qty'} < 2 || $res->{'type'} eq 'P') ? '' : $res->{'qty'};
+
+
+      $res->{'scan_show'} = $res->{'type'} eq 'K' && $PERM->is_at_least_read(IBEX::Permission::IMAGING());
+      $res->{'pdf_show'} = $res->{'type'} eq 'I' && $PERM->is_at_least_read(IBEX::Permission::FORMS())
+                        && $res->{'service'} == 5000
+                        && substr( $res->{'alienkey'}, -4 ) eq '.pdf';
+      $res->{'start'} = IBEX::Time::short_time( $res->{'trxdate'} );
+      $res->{'end'} = length( $res->{'thrudate'} ) == 12 ? IBEX::Time::short_time($res->{'thrudate'}) : '';
+      $res->{'trx_date'} = IBEX::Time::date2str($res->{'trxdate'});
+      $res->{'time'} = $res->{'type'} eq 'P' ? '' : IBEX::Time::minutes_to_los( $res->{'mins'} );
+      $res->{'bed'} = edt(($REP eq 'm' && $ORG->get_field('maxdepts') > 1 ? $res->{'dept'} . ' ' : '')
+                          . $res->{'ward'} . ' '
+                          . $res->{'bed'}
+      );
+      $res->{'site_name'}  = $SITES->{ $res->{'site'} };
+      $res->{'res_cond'}   = $res_cond;
+      $res->{'drext_cond'} = $drex_cond;
+      $res->{'ext_cond'}   = $ext_cond;
+      $res->{'name'} = IBEX::Escape::html_escape($res->{'name'});
+      push @{ $trx_info{ $res->{'ibex'} } }, $res;
+    }
+
+    $sql =
+      "SELECT rx.ibex,rx.site,rx.name,rx.usr,rx.dose,rx.unit,rx.schedule,rx.sysdate,rx.dispense,rx.refills
+       FROM rx,$table
+       WHERE rx.site IN ($swapsite) AND rx.status<>'I' AND $table.site IN ($swapsite) AND $SQL AND rx.ibex=$table.ibex
+       ORDER BY rx.ibex,rx.sysdate";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      $res->{'type'}       = 'P';
+      $res->{'dose'}       = $res->{'dose'};
+      $res->{'order_date'} = IBEX::Time::date2str($res->{'sysdate'});
+      $res->{'site_name'}  = $SITES->{ $res->{'site'} };
+      $res->{'name'}       = IBEX::Escape::html_escape($res->{'name'});
+      push @{ $rx_info{ $res->{'ibex'} } }, $res;
+    }
+  }
+
+  require IBEX::Patient::Meds::MedSvc;
+  foreach my $sel ( @pat_info ) {
+    my $meds = IBEX::Patient::Meds::MedSvc->new($IDB, $sel->{'ibex'}, $sel->{'site'}, 1 );
+
+    foreach my $med ( $meds->get_orders() ) {
+      next unless $med->is_active();
+      my $info = {
+         'name'          => $med->get_full_name(),
+         'order_usr'     => $med->{'order_usr'},
+         'order_for_usr' => $med->{'order_for_usr'},
+         'give_usr'      => $med->{'give_usr'},
+         'order_date'    => IBEX::Time::date2str( $med->{'order_date'} ),
+         'site_name'     => $SITES->{ $med->{'site'} },
+      };
+
+      if ( $med->is_combo() ) {
+        $info->{'components'} = [
+          map { 'name' => $_->get_full_name()},
+          $med->get_components()
+                                  ];
+      }
+      push @{ $med_info{ $sel->{'ibex'} } }, $info
+    }
+  }
+
+  # adjust the coslpan sized for the various conditions
+  my ( $trx_column_span, $med_column_span, $rx_sched_span );
+  # the basic spans if all staff used with meds & rx
+  $trx_column_span = 0;
+  $med_column_span = 4;
+  $rx_sched_span   = 3;
+  # adjust colspans for unused staff types
+  $med_column_span-- unless $res_cond;
+  $med_column_span-- unless $drex_cond;
+  $med_column_span-- unless $ext_cond;
+  $rx_sched_span--   if $med_column_span < 4;
+  # adjust colspans for prescriptions
+  if ( keys %rx_info ) {
+    $trx_column_span = 2 - $med_column_span if $med_column_span < 4;
+    $med_column_span = 1 + $rx_sched_span;
+  }
+
+  foreach my $sel ( @pat_info ) {
+    $sel->{ 'visit_' . $REP } = 1;
+
+    $sel->{'trx_info'} = $trx_info{ $sel->{'ibex'} };
+    for ( @{ $sel->{'trx_info'} } ) {
+      $_->{'trx_colspan'} = $trx_column_span,
+    }
+    $sel->{'med_info'} = $med_info{ $sel->{'ibex'} };
+    for ( @{ $sel->{'med_info'} } ) {
+      $_->{'med_colspan'} = $med_column_span,
+    }
+    $sel->{'rx_info'} = $rx_info{ $sel->{'ibex'} };
+    for ( @{ $sel->{'rx_info'} } ) {
+      $_->{'rx_sched_span'} = $rx_sched_span,
+    }
+
+    $sel->{'Service_hdr'}   = 'Service';
+    $sel->{'Qty_hdr'}       = 'Qty';
+    $sel->{'Entry_hdr'}     = 'Entry';
+    $sel->{'ATT_hdr'}       = 'ATT';
+    $sel->{'RES_hdr'}       = 'RES';
+    $sel->{'DRX_hdr'}       = 'DRX';
+    $sel->{'RN_hdr'}        = 'RN';
+    $sel->{'RNX_hdr'}       = 'RNX';
+    $sel->{'CC_hdr'}        = 'Care Coordinator';
+    $sel->{'Date_hdr'}      = 'Date';
+    $sel->{'Start_hdr'}     = 'Start';
+    $sel->{'End_hdr'}       = 'End';
+    $sel->{'Time_hdr'}      = 'Time';
+    $sel->{'Bed_hdr'}       = 'Bed';
+    $sel->{'Site_hdr'}      = 'Site';
+    $sel->{'trx_colspan'}   = $trx_column_span;
+    $sel->{'Med_Svc_hdr'}   = 'Medication Service';
+    $sel->{'Order_hdr'}     = 'Order';
+    $sel->{'Give_hdr'}      = 'Give';
+    $sel->{'DateOrder_hdr'} = 'Date Ordered';
+    $sel->{'med_colspan'}   = $med_column_span;
+    $sel->{'Rx_hdr'}        = 'Prescription';
+    $sel->{'Rx_dose'}       = 'Dose';
+    $sel->{'Rx_unit'}       = 'Unit';
+    $sel->{'Rx_schedule'}   = 'Schedule';
+    $sel->{'Rx_dispense'}   = 'Dispense';
+    $sel->{'Rx_refills'}    = 'Refills';
+    $sel->{'rx_sched_span'} = $rx_sched_span,
+  }
+
+  lookup_drs(\@pat_info);
+  $tmpl->param( 'visit_info' => \@pat_info );
+
+}
+elsif ( $REP eq 's' ) {
+  lookup_drs(\@pat_info);
+  my $column_span;
+  $column_span++ if $res_cond;
+  $column_span++ if $drex_cond;
+  $column_span++ if $ext_cond;
+  $tmpl->param(
+                'Patient_hdr'     => 'Patient',
+                'Age_hdr'         => 'Age',
+                'Complaint_hdr'   => 'Complaint',
+                'Diagnosis_hdr'   => 'Diagnosis',
+                'ATT_hdr'         => 'ATT',
+                'RES_hdr'         => 'RES',
+                'DRX_hdr'         => 'DRX',
+                'RN_hdr'          => 'RN',
+                'RNX_hdr'         => 'RNX',
+                'CC_hdr'          => 'Care Coordinator',
+                'Triage_hdr'      => 'Triage',
+                'Account_hdr'     => 'Account',
+                'Site_hdr'        => 'Site',
+                'Disposition_hdr' => 'Disposition',
+                'res_cond'        => $res_cond,
+                'drext_cond'      => $drex_cond,
+                'ext_cond'        => $ext_cond,
+                'colspan'         => $column_span,
+                'visit_data'      => \@pat_info
+              );
+}
+
+if ( $REP ne 'm' ) {
+    my $numvisits = !@pat_info     ? 'No visits found' :
+                    @pat_info == 1 ? '1 visit' :
+                                     @pat_info.' visits';
+    $tmpl->param( 'visit_count' => $numvisits );
+}
+
+$MP->body_content($tmpl->output);
+print $MP->get_display();
+
+sub edt {
+  my $val = shift;
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+  $val =~ tr/ / /s;
+  return $val;
+}
+
+my $drs_inits = {
+    $USER => $DRS->get_field('init'),
+};
+
+sub drs_init {
+    my $num = shift;
+    if (!exists $drs_inits->{$num}) {
+        $drs_inits->{$num} = $IDB->select_row('SELECT init FROM drs WHERE num=?', $num)->{'init'};
+    }
+    return $drs_inits->{$num};
+}
+
+sub lookup_drs {
+    my $pat_list = shift;
+    foreach my $pat (@{$pat_list}) {
+        foreach my $type ('doctor','resident','drextender','primarynurse','extender','care_coordinator') {
+            $pat->{$type.'_init'} = drs_init($pat->{$type});
+        }
+        if ($pat->{'trx_info'}) {
+            foreach my $trx (@{$pat->{'trx_info'}}) {
+                foreach my $type ('usr','doctor','resident','drextender','nurse','extender','care_coordinator') {
+                    $trx->{$type.'_init'} = drs_init($trx->{$type});
+                }
+            }
+        }
+        if ($pat->{'med_info'}) {
+            foreach my $med (@{$pat->{'med_info'}}) {
+                foreach my $type ('order_usr','order_for_usr','give_usr') {
+                    $med->{$type.'_init'} = drs_init($med->{$type});
+                }
+            }
+        }
+        if ($pat->{'rx_info'}) {
+            foreach my $rx (@{$pat->{'rx_info'}}) {
+                $rx->{'usr_init'} = drs_init($rx->{'usr'});
+            }
+        }
+    }
+    return;
+}

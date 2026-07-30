@@ -1,0 +1,492 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Patient;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib14.ibx';
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep16' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my ($FROMDATE, $THRUDATE, $DDOWN, $DBED, $AGE, $AGEUNITS, $AGEFILTER, $DOGRID, $DOGRID1);
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'drillb' ) {
+    $DDOWN = 'y';
+  }
+  elsif ( $NAM eq 'bed' ) {
+    $DBED = $VAL;
+    $DBED =~ tr/+/ /;
+  }
+  elsif ( $NAM eq 'age' ) {
+    $AGE = $VAL;
+  }
+  elsif ( $NAM eq 'ageunits' ) {
+    $AGEUNITS = $VAL;
+  }
+  elsif ( $NAM eq 'filterage' ) {
+    $AGEFILTER = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid1' ) {
+    $DOGRID1 = $VAL;
+  }
+}
+
+my ( $ADTHRUYY, $ADTHRUMM, $ADTHRUDD ) = unpack( "A4A2A2", $THRUDATE );
+
+if ( $ADTHRUDD > IBEX::Time::days_in_month( $ADTHRUMM - 1 ) ) {
+  $ADTHRUDD = IBEX::Time::days_in_month( $ADTHRUMM - 1 );
+}
+
+my $DRS = $IDB->select_row( "SELECT site,shw,grid,tb,first,last,timeout,init,autoscroll FROM drs WHERE num=$USER" );
+my $SITE = $DRS->{ 'site' };
+my $GRID = $DRS->{ 'grid' };
+
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 50, 1 ) !~ /[WR]/ );
+my $AUTOSCROLL = $DRS->{ 'autoscroll' } eq 'Y' ? 'onClick="reportLocationEnd()"' : '';
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,site,
+          root,exitcs,gotord,gotrad,gotrx,gotmeds,scanroot,reportproxy,
+          altrepdb,penroot,gotmail FROM org WHERE site=$SITE"
+                       );
+my $ROOT       = $ORG->{ 'root' };
+my $EXTF       = substr( $ORG->{ 'opts' }, 58, 1 );
+my $GREETINLOS = substr( $ORG->{ 'opts' }, 147, 1 );
+substr( $GRID, 2, 1 ) = 'X' if $ORG->{ 'gotord' } eq 'N' && $ORG->{ 'gotrad' } eq 'N';
+
+my $FILTER;
+if ( $AGE =~ /\S/ ) {
+  require 'lib20.ibx';
+  $FILTER = IBEX::Age::agesql( $AGE, $AGEUNITS, $AGEFILTER eq 'less' ? '<' : '>' );
+  $FILTER .= ' AND ';
+}
+my @ED_MESSAGES;
+push( @ED_MESSAGES, 'Not a valid date range' ) if $FROMDATE gt $THRUDATE;
+
+error(\@ED_MESSAGES) if @ED_MESSAGES > 0;
+
+IBEX::HEADER::top( $DRS, 'Occupancy Report', $ORG );
+
+our $PROXYERROR;
+if ( $ORG->{ 'altrepdb' } =~ /\S/ ) {
+  require 'lib25.ibx';
+  altrepdb( $ORG->{ 'altrepdb' } );
+}
+print "$PROXYERROR<CENTER>", IBEX::Time::date2str( $FROMDATE ), ' - ', IBEX::Time::date2str( $THRUDATE ), "\n";
+
+my $SHFROMDATE = substr( $FROMDATE, 0, 12 );
+my $SHTHRUDATE = substr( $THRUDATE, 0, 12 );
+
+print '<BR>Patients column represents unique patients that occupied the bed in the report time range.';
+print ' The total patients across all beds will not accurately reflect the census of the time range.';
+print '<TABLE class="grid highlightable">', "\n";
+
+my $GRIDFILE  = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep16.grid';
+my $GRIDFILE1 = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep16drill.grid';
+my $BASEURL = "rep16.ibx?dogrid=rep16&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&age=$AGE&ageunits=$AGEUNITS&filterage=$AGEFILTER";
+
+my ( $IBEXGRID, $IBEXGRID1, $ROWSC );
+if ( !$DDOWN ) {
+  print '<FORM ACTION=rep16.ibx METHOD=POST>', "\n";
+
+  ## to make the sql faster, constraining the ibex numbers needs to happen.
+  ## I randomly chose 5 days, assuming people aren't in the ED for more than 5 days
+  my $fivedaysbefore = IBEX::Time::subtract_days( 5, $SHFROMDATE );
+  my $fivedaysafter = IBEX::Time::add_days( 5, $SHTHRUDATE );    ##end 5 days after the report to get the patients
+  my ( %BED1, %MINS, %BEDCT, %BEDTM, %BEDPAT, %bedtransfer );
+  my $SQL_QRY =
+    "SELECT trx.ward,trx.bed,trx.ibex as ibex,trx.mins,trx.trxdate, trx.thrudate,hst.losmins,hst.gtime FROM trx,hst WHERE
+               trx.ibex=hst.ibex and type='B' and service <> 30 and mins >= 1
+               AND hst.site=$SITE AND trx.site=$SITE
+               AND $FILTER trx.thrudate > '$SHFROMDATE'
+               AND trx.trxdate < '$SHTHRUDATE'
+               AND hst.ibex > '$fivedaysbefore'
+               AND hst.ibex < '$fivedaysafter'
+               ORDER BY trx.ward,trx.bed";
+
+  ##count the number of stays in the beds, which is the transfers in plus the patients who were in before the report's start date
+  my ( %bedstaycount, $totbedstaycount );
+  my ( $TOTBEDTRANSFERS, $TOTPATIENTS, $TOTMINS, $TOTLMINS );
+  my ( @MIN, @BED );
+  while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+    my $trxdate     = $res->{ 'trxdate' };
+    my $trxthrudate = $res->{ 'thrudate' };
+    my $MINSDB      = $res->{ 'mins' };
+
+    ##Only count the minutes the patient was in the bed during the time being reported on
+    if ( $trxdate < $SHFROMDATE ) {
+      $MINSDB -= IBEX::Time::diff_minutes( $trxdate, $SHFROMDATE );
+      $trxdate = $SHFROMDATE;
+    }
+    if ( $trxthrudate > $SHTHRUDATE ) {
+      $MINSDB -= IBEX::Time::diff_minutes( $trxthrudate, $SHTHRUDATE );
+    }
+
+    my $trxdatehr = substr( $trxdate, 8, 2 );
+
+    my $wardbed = $res->{ 'ward' } . "|" . $res->{ 'bed' };
+    $bedtransfer{ $wardbed } = 0 unless exists $bedtransfer{ $wardbed };
+    $BEDTM{ $wardbed }{ $res->{'ibex'} } = ( $GREETINLOS eq 'Y' ) ? $res->{ 'gtime' } : $res->{ 'losmins' };    ##don't count the patient los twice
+
+    #New Timer Loop
+    my $hourcounter = $trxdatehr;
+    my $timetracker = $trxdate;
+
+    ##loop thru the hours the bed was occupied by the patient.  Because of the different scenarios
+    ## (i.e. multiple days reported or one day or multiple hours in a day, etc), a while loop is the
+    ## best way to go.
+    while ( 1 ) {
+      $BED1{ $wardbed }{ sprintf( '%02d', $hourcounter ) }{ $res->{ 'ibex' } } = 1;    ##make sure to count each patient once per hour
+
+      my $temptime = IBEX::Time::add_hours( 1, $timetracker );
+
+      ##Daylight savings time will blow everything up if we don't do this
+      $temptime = IBEX::Time::add_hours( 2, $timetracker ) if $temptime == $timetracker;
+      $timetracker = $temptime;
+
+      $hourcounter = substr( $timetracker, 8, 2 );
+
+      ##make sure not to mark the time the patients were there after the search date
+      last if $timetracker > $SHTHRUDATE || $timetracker > $trxthrudate;
+    }
+
+    $BEDCT{ $wardbed }++;
+    $bedtransfer{ $wardbed }++ if $trxdate > $SHFROMDATE;    ##get only the transfer into the bed
+    $bedstaycount{ $wardbed }++;
+
+    $BEDPAT{ $wardbed }{ $res->{ 'ibex' } } = 1;
+    push @BED, $wardbed;
+    push @MIN, $MINSDB;
+  }
+
+  my $TOTAL;
+  my $CKBD = $BED[0];
+  for ( my $IAX = 0; $IAX <= @BED; $IAX++ ) {
+    if ( $BED[$IAX] eq $CKBD ) {
+      $TOTAL += $MIN[$IAX];
+      $MINS{ $CKBD } = $TOTAL;
+    }
+    else {
+      $MINS{ $CKBD } = $TOTAL;
+      $TOTAL         = $MIN[$IAX];
+      $CKBD          = $BED[$IAX];
+    }
+  }
+  my @ctot;
+
+  $IBEXGRID = IBEX::Report->new($GRIDFILE);
+
+  print '<!--Output Start-->', "\n";
+  if ( $DOGRID ) {
+    $IBEXGRID->extract( $params );
+  }
+  else {
+    my @FLDNAMES = ( "Bed" );
+    for ( my $IX = 0; $IX < 24; $IX++ ) {
+      push @FLDNAMES, $IX . 'H';
+    }
+
+    push @FLDNAMES, ( "Bed Transfers", "Patients", "Avg Bed Stay", "Avg LOS" );
+
+    $IBEXGRID->set_header( \@FLDNAMES );
+
+    my ( $CURR, $PREV, $bed );
+    foreach my $bed1 ( sort sort_beds keys %BED1 ) {
+      my @FLDS;
+      $ROWSC++;
+      ( $CURR, $bed ) = split( /\|/, $bed1 );
+      $PREV = $CURR unless $PREV;
+
+      #if we have changed beds then we can now print bed totals before going on to the next beds data
+      if ( $CURR ne $PREV && $PREV ne '' ) {
+        my @FOOTR;
+        push @FOOTR, $PREV;
+
+        for ( my $x = 0; $x < 24; $x++ ) {
+          push @FOOTR, $ctot[$x];
+        }
+
+        push( @FOOTR, ( $TOTBEDTRANSFERS, $TOTPATIENTS ) );
+        push @FOOTR, $totbedstaycount > 0 ? int( $TOTMINS / $totbedstaycount ) : '';
+        push @FOOTR, IBEX::Time::minutes_to_los( $TOTPATIENTS > 0 ? int( $TOTLMINS / $TOTPATIENTS ) : '' );
+
+        my $new_foot = $IBEXGRID->add_row( @FOOTR );
+        $new_foot->set_class( "grid_footer" );
+        $new_foot->get_cell( 0 )->set_html_prefix( qq[<INPUT TYPE="RADIO" NAME="bed" VALUE="$PREV" $AUTOSCROLL>] );
+
+        ##reset the counters for doing the new bed
+        $totbedstaycount = $TOTBEDTRANSFERS = $TOTMINS = $TOTLMINS = $TOTPATIENTS = 0;
+        @ctot = ();
+      }
+
+      #Display row data
+      push @FLDS, "$CURR $bed";
+      for ( 0 .. 23 ) {
+        $_ = sprintf '%02d', $_;
+
+        if ( exists $BED1{ $bed1 }{ $_ } ) {
+          my $numpats = scalar keys %{ $BED1{ $bed1 }{ $_ } };
+          $ctot[$_] += $numpats;
+          push @FLDS, $numpats;
+        }
+        else {
+          push @FLDS, '';
+        }
+      }
+
+      #Counters
+      my $bedsminutes;
+      foreach ( keys %{ $BEDTM{ $bed1 } } ) {
+        $bedsminutes += $BEDTM{ $bed1 }{ $_ };
+      }
+
+      $TOTMINS         += $MINS{ $bed1 };
+      $TOTBEDTRANSFERS += $bedtransfer{ $bed1 };
+      $totbedstaycount += $bedstaycount{ $bed1 };
+      $TOTPATIENTS     += scalar keys %{ $BEDPAT{ $bed1 } };
+      $TOTLMINS        += $bedsminutes;
+
+      push @FLDS, $bedtransfer{ $bed1 };
+      push @FLDS, scalar keys %{ $BEDPAT{ $bed1 } };
+      push @FLDS,
+        (
+          $bedstaycount{ $bed1 } > 0
+          ? int( $MINS{ $bed1 } / $bedstaycount{ $bed1 } )
+          : ''
+        );
+      push @FLDS, IBEX::Time::minutes_to_los( int( $bedsminutes / scalar keys %{ $BEDPAT{ $bed1 } } ) );
+
+      $PREV = $CURR;
+
+      my $new_row = $IBEXGRID->add_row( @FLDS );
+      $new_row->get_cell( 0 )->set_html_prefix( qq[<INPUT TYPE="RADIO" NAME="bed" VALUE="$CURR $bed" $AUTOSCROLL>] );
+    }
+
+    #End of Report check to see if we need a final total column for standard beds
+    if ( $CURR ne '' ) {
+      my @FOOTR;
+      push @FOOTR, $PREV;
+
+      for ( my $x = 0; $x < 24; $x++ ) {
+        push( @FOOTR, $ctot[$x] );
+      }
+
+      push( @FOOTR, ( $TOTBEDTRANSFERS, $TOTPATIENTS ) );
+      push @FOOTR, $totbedstaycount > 0 ? int( $TOTMINS / $totbedstaycount ) : '';
+
+      push @FOOTR, IBEX::Time::minutes_to_los( $TOTPATIENTS > 0 ? int( $TOTLMINS / $TOTPATIENTS ) : '' );
+
+      my $new_foot = $IBEXGRID->add_row( @FOOTR );
+      $new_foot->set_class( "grid_footer" );
+      $new_foot->get_cell( 0 )->set_html_prefix( qq[<INPUT TYPE="RADIO" NAME="bed" VALUE="$PREV" $AUTOSCROLL>] );
+
+      $totbedstaycount = $TOTBEDTRANSFERS = $TOTMINS = $TOTLMINS = $TOTPATIENTS = 0;
+      $PREV = $CURR;
+      @ctot = ();
+    }
+
+    $IBEXGRID->add_submit( "Drill Down", "bed" );
+  }    # ! $DOGRID
+
+  print '<!--Output Stop-->' . "\n";
+
+  $IBEXGRID->html_render( $BASEURL );
+
+  print "</FORM></TABLE>\n";
+}
+else {
+  ###### Drilldown routine is here #####
+  my (%SIDX, %EIDX);
+  my $sql = "SELECT num,init FROM drs WHERE site=$SITE";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $SIDX{ $res->{ 'num' } } = $res->{ 'init' };
+  }
+
+  $sql = "SELECT type,id,name FROM idx WHERE type in('E','ET') AND site=$ORG->{exitcs}";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $EIDX{$res->{'type'}}{$res->{'id'}} = $res->{ 'name' };
+  }
+
+  my $wd = $DBED;
+  $wd = $wd =~ /(\S+)\s+(.+)/ ? qq['$1' and bed='$2'] : qq['$wd'];
+
+  print '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST onSubmit="return window.CheckPatient ? CheckPatient() : true;">';
+
+  $IBEXGRID1 = IBEX::Report->new( $GRIDFILE1 );
+  if ( $DOGRID1 ) {
+    $IBEXGRID1->extract( $params );
+  }
+  else {
+    print '<!--Output Start-->', "\n";
+
+    my @FLDNAMES = (
+                     'Patient',     $gender_system_label,
+                     'Age',         'Ward Bed',
+                     'Acuity',      'Complaint',
+                     'Diagnosis',   'MD',
+                     'RS',          'RN',
+                     'Triage',      'Disposition Type',
+                     'Disposition', 'Flag',
+                     'LOS',         'ibex'
+                   );
+
+    $IBEXGRID1->set_header( \@FLDNAMES );
+
+    ## to make the sql faster, constraining the ibex numbers needs to happen.
+    ## I randomly chose 5 days, assuming people aren't in the ED for more than 5 days
+    my $fivedaysbefore = IBEX::Time::subtract_days( 5, $SHFROMDATE );
+    my $fivedaysafter = IBEX::Time::add_days( 5, $SHTHRUDATE );    ##end 5 days after the report to get the patients
+    my $SQL_QRY =
+      "SELECT distinct hst.ibex,hst.lname,hst.fname,hst.mname,
+                   hst.suffix,hst.age,hst.ageunits,hst.complaint,hst.acuity,
+                   hst.losmins,hst.gender,hst.gender_system,hst.doctor,hst.primarynurse,
+                   hst.resident,hst.flag,hst.diagnosis,hst.exitdate,
+                   hst.exittype,hst.exitcode,hst.gtime,admitday,trx.ward,bed
+                   FROM trx,hst WHERE trx.ibex=hst.ibex
+                   and type='B' and service<>30 and mins>=1
+                   AND trx.site=$SITE AND hst.site=$SITE
+                   AND hst.ibex > '$fivedaysbefore'
+                   AND hst.ibex < '$fivedaysafter'
+                   AND $FILTER trx.thrudate > '$SHFROMDATE'
+                   AND trx.trxdate < '$SHTHRUDATE' and trx.ward=$wd";
+
+    $ROWSC = 0;
+    while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+      my %data = %{ $res };
+      my @FLDS;
+
+      $ROWSC++;
+
+      push @FLDS, IBEX::HEADER::patname( \%data );
+      push @FLDS, IBEX::Patient::get_gender_map($data{ 'gender' }, $data{ 'gender_system'})->{'label'};
+
+      if ( $data{ 'age' } ) {
+        push @FLDS, $data{ 'age' } . ' ' . $data{ 'ageunits' };
+      }
+      else {
+        push @FLDS, "";
+      }
+
+      push @FLDS, $data{ 'ward' } . ' ' . $data{ 'bed' };
+
+      push(
+            @FLDS,
+            (
+              $data{ 'acuity' },
+              $data{ 'complaint' },
+              IBEX::Escape::html_escape($data{ 'diagnosis' })
+            )
+          );
+
+      push(
+            @FLDS,
+            (
+              $SIDX{ $data{ 'doctor' } }, $SIDX{ $data{ 'resident' } }
+            )
+          );
+
+      push @FLDS, $SIDX{ $data{ 'primarynurse' } };
+
+      my $ibex = $data{ 'ibex' };
+
+      push @FLDS, $ibex, $EIDX{'ET'}{$data{'exittype'}}, $EIDX{'E'}{$data{'exitcode'}}, $data{ 'flag' };
+
+      if ( $GREETINLOS eq 'Y' ) {
+        push @FLDS, IBEX::Time::minutes_to_los( $data{ 'gtime' } );
+      }
+      else {
+        push @FLDS, IBEX::Time::minutes_to_los( $data{ 'losmins' } );
+      }
+
+      push( @FLDS, $data{ 'ibex' } );
+
+      my $new_row = $IBEXGRID1->add_row( @FLDS );
+      $new_row->get_cell( 0 )->set_html_prefix(   qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="] . $data{ 'ibex' } . qq[" $AUTOSCROLL>] );
+    }
+  }    # ! $DOGRID1
+
+  print $IBEXGRID1->html_render(
+    "rep16.ibx?dogrid1=rep16&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&age=$AGE&ageunits=$AGEUNITS&filterage=$AGEFILTER&drill=y&bed=$DBED&drillb=1"
+  );
+
+  $IBEXGRID1->write_to_file( $GRIDFILE1 );
+
+  print '<!--Output Stop-->', "\n";
+
+  if ( $IBEXGRID1 && $IBEXGRID1->row_count() > 0 ) {
+    print '<TR class="entry_row"><TD COLSPAN=33 class="grid">', "\n";
+    print IBEX::Report::enter_and_display_dropdowns( $GRID, $ORG );
+    print "</TD></TR>\n";
+  }
+
+  print "<INPUT TYPE=HIDDEN NAME=dogrid VALUE=\"rep16\">\n";
+  print "</FORM></TABLE>\n";
+}
+
+my $GRIDTMP = 'rep16';
+my $GRIDOBJ = $IBEXGRID;
+if ( $IBEXGRID1 ) {
+  $GRIDOBJ = $IBEXGRID1;
+  $GRIDTMP .= 'drill';
+}
+
+if ( $GRIDOBJ && $GRIDOBJ->row_count() > 0 && substr( $GRID, 62, 1 ) ne 'X' ) {
+  IBEX::Report::extract_form( 'rep16.ibx', undef, $EXTF, $GRIDTMP );
+}
+
+print IBEX::HEADER::bottom();
+
+sub error {
+  my ($message) = @_;
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, $message );
+  exit 0;
+}
+
+sub sort_beds {
+  use locale;
+  my $la = lc( $a );
+  my $lb = lc( $b );
+  my ( $wa, $ba ) = split( /\|/, $la );
+  my ( $wb, $bb ) = split( /\|/, $lb );
+
+  return ( $ba cmp $bb ) if $wa eq $wb;
+
+  if ( $ba && $bb ) {
+    return ( $wa cmp $wb );
+  }
+  elsif ( $ba ) {
+    return ( -1 );
+  }
+  elsif ( $bb ) {
+    return ( 1 );
+  }
+  else {
+    return ( $wa cmp $wb );
+  }
+}

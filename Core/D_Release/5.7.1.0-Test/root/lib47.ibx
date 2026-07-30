@@ -1,0 +1,280 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+#
+# Print the prescription in its various printer formats
+#
+
+use strict;
+use IBEX::die_handler;
+use IBEX::DB;
+use IBEX::Drug;
+use IBEX::Time;
+use IBEX::DrugDB;
+use numbers;
+
+#
+# Parameters:
+#  $FL - Filename where output is stored
+#  $ORG - Hash Address reference to 'org' database info
+#  $DRS - Hash Address reference to 'drs' database info
+#  $PAT - Hash Address reference to 'pat' database info
+#  $POPTS - Hash Address reference to program defined options used for print control
+#  $extopts - Array Address reference of data to be print
+#
+sub lib47_RxPrint {
+  my ($ORG, $DRS, $PAT, $POPTS, $extopts) = @_;
+  my $now = IBEX::Time::date2str(IBEX::Time::timestamp_no_seconds());
+
+  my $ESC  = chr(27);
+  my $BOLD = $ESC . '(s1B';
+  my $NORM = $ESC . '(s0B';
+
+  my $DB  = IBEX::DB->create();
+  my $SQL = 'SELECT name FROM idx WHERE type=? AND id=? AND site=?';
+  my $name = $DB->select_row($SQL, 'S', $ORG->{'tid'}, $ORG->{'tidcs'})->{'name'};
+  if ($name =~ /\S/) {
+    $POPTS->{'tid'} = $name;
+  }
+
+
+  my @output;
+  my $hfdir = $ORG->{'root'} . "inc" . $IBEX::DIR . $DRS->{'site'} . $IBEX::DIR;
+  
+  # output the Hospital defined header
+  if (open my $HF, '<', $hfdir . 'prehead.txt') {
+    push @output, <$HF>;
+    close $HF;
+  }
+  push(@output, 
+    ' ',
+    " Date: $now",
+    ' By: ' . $POPTS->{'ordered_user'},
+    ' For: ' . $PAT->{'patname'},
+  );
+  
+  # generate the text version of the Date of Birth
+  if ($PAT->{'dob'} =~ /\S/) {
+    push @output, ' Date of Birth: ' . IBEX::Time::date2str($PAT->{'dob'}, 1);
+  }
+  
+  # Include patient address if it exists
+  if ($PAT->{'addr1'}) {
+    push(@output,
+      ' Patient Address:',
+      "     $PAT->{'addr1'}",
+    );
+    push @output, "     $PAT->{'addr2'}" if $PAT->{'addr2'};
+    push @output, "     $PAT->{'city'}, $PAT->{'state'} $PAT->{'zip'}"
+  }
+  
+  $PAT->{'medrec'}  =~ s/\s+$//;
+  $PAT->{'acctnum'} =~ s/\s+$//;
+  if ($POPTS->{'ptype'} ne 'P' &&
+      ($PAT->{'medrec'} =~ /\S/ || $PAT->{'acctnum'} =~ /\S/)) {
+
+    # these items are output in the PostScript header and are needed in PCL output
+    my @info;
+    if ($PAT->{'medrec'} =~ /\S/) {
+      require IBEX::Print;
+      push @info, ' Medrec: ' . IBEX::Print::mask_medrec($PAT->{'medrec'});
+    }
+    if ($PAT->{'acctnum'} =~ /\S/) {
+      push @info, ' Acct #: ' . $PAT->{'acctnum'};
+    }
+    push @output, '     --  ' . join('   --  ', @info);
+  }
+  
+  push @output, ' ';
+
+  # Get quantity and dispense numbers and types
+  my ($qt_typ, $qt_nums) = _parse_numbers($POPTS->{'quantity'});
+  my ($di_typ, $di_nums) = _parse_numbers($POPTS->{'dispense'});
+
+  # Turn quantity and dispense numbers into words
+  $qt_nums = words_from_numbers($qt_nums);
+  $di_nums = words_from_numbers($di_nums);
+
+  push @output, ' Rx: ' . $POPTS->{'drugname'};
+
+  ## If we are free text (which means no NDC), don't print the fields we can't change  
+  if ($POPTS->{'ndc'}) {
+    my $dispense_unit;
+    if ($POPTS->{'dispense_unit'} =~ /\S/) {
+      $dispense_unit = " Unit: $POPTS->{'dispense_unit'}";
+    }
+    push(@output, 
+      '     Quantity (per dose): *** ' . $POPTS->{'quantity'} . ' ***' . (($qt_nums) ? "    ($qt_nums$qt_typ)" : ' '),
+      '     Unit: ' . $POPTS->{'unit'},
+      '     Route: ' . $POPTS->{'route'},
+      '     Schedule: ' . $POPTS->{'tid'}
+    );
+    push(@output, '     Daily MED/MME: ' . $POPTS->{'daily_med_mme'}) if $POPTS->{'daily_med_mme'} =~ /\S/;
+    push(@output, 
+      '     Dispense (total): *** ' . $POPTS->{'dispense'} . " ***" . (($di_nums) ? " ($di_nums$di_typ)" : ' ') . $dispense_unit,
+    );
+  
+    if ($POPTS->{'drc_rationale'} =~ /\S/) {
+      push(@output, "   $POPTS->{'drc_rationale'}");
+    }
+
+    # $POPTS->{'duration'} is always populated in IBEX::Drug::Order from a variable that is defined iff the input duration
+    # is /\S/, so "defined" is correct here rather than "exists".  The second test against /\S/ is thus redundant, but there just in case.
+    if (defined($POPTS->{'duration'}) && $POPTS->{'duration'} =~ /\S/) {
+      push @output, '     Duration Override Reason: ' . $POPTS->{'duration'};
+    }
+
+    if (defined($POPTS->{'ctl_sub_indication'}) && $POPTS->{'ctl_sub_indication'} =~ /\S/) {
+      push @output, '     Rx Indication: ' . $POPTS->{'ctl_sub_indication'};
+    }
+
+    my $refill_nums = words_from_numbers($POPTS->{'refills'});
+    push @output, 
+      '     ' . ($POPTS->{'substitute'} eq 'Y' ? 'May substitute' : 'Dispense as written'),
+      '     ' . ($POPTS->{'refills'} ? 'Refills: *** ' . $POPTS->{'refills'} . " *** ($refill_nums)"  : 'No refills');
+  }
+
+  if ($POPTS->{'notes'} =~ /\S/ or $POPTS->{'shortnote'} =~ /\S/) {
+    push @output, ' ', ' Notes:';
+
+    ##make sure that each of the notes (separated by a line feed) are given their own line,
+    ## which meanes pushing each line onto the array, not just one element with new lines in it
+    if ($POPTS->{'notes'} =~ /\S/) {
+      push @output, map { '     ' . $_ } split /\n/, $POPTS->{'notes'};
+    }
+    if ($POPTS->{'shortnote'} =~ /\S/) {
+      push @output, map { '   ' . $_ } split /\n/, $POPTS->{'shortnote'};
+    }
+  }
+
+  if (ref($extopts) eq ref []) {
+    push @output, ' ';
+    foreach (@{$extopts}) {
+      push @output, "   " . $_ . " ";
+    }
+  }
+
+  push @output, IBEX::Drug::known_allergies_printout($PAT->{'ibex'}, $PAT->{'medrec'}, $ORG->{'site'});
+  if ($POPTS->{'cs_reprint'}) {
+    push @output, "\n\n$BOLD**** THIS IS A DUPLICATE COPY. NOT VALID FOR DISPENSING. ****$NORM\n\n";
+  }
+  # output the Hospital defined footer
+  if (open my $HF, '<', $hfdir . 'prefoot.txt') {
+    push @output, ' ', <$HF>;
+    close $HF;
+  }
+
+  return @output;
+}
+
+# Turns a fraction into words
+sub make_fraction_word {
+  my $fraction = shift;
+  
+  $fraction =~ s/^\s+//;
+  $fraction =~ s/\s+$//;
+  my @denoms = (
+    "0",         "1",       "hal",        "third",      "fourth",   "fifth",
+    "sixth",     "seventh", "eighth",     "ninth",      "tenth",
+    "eleventh",  "twelfth", "thirteenth", "fourteenth", "fifteenth",
+    "sixteenth",
+  );
+  my @parts = split(/\s+/, $fraction);
+  my $first_num;
+  if ($parts[1]) {
+    $first_num = numbers::as_words($parts[0]) . " and ";
+    $fraction  = $parts[1];
+  } else {
+    $first_num = "";
+    $fraction  = $parts[0];
+  }
+
+  my $num = substr($fraction, 0, index($fraction, "/"));
+  my $den = substr($fraction, index($fraction, "/") + 1);
+
+  my $words;
+  if ($den <= $#denoms) {
+    if ($den == 0) {
+      $words = $fraction;
+    } elsif ($den == 1) {
+      $words = $first_num . numbers::as_words($num);
+    } else {
+      $words = $first_num . numbers::as_words($num) . " " . $denoms[$den];
+      if ($den == 2) {
+        $words .= ($num > 1) ? 'ves' : 'f';
+      } else {
+        $words .= ($num > 1) ? 's' : '';
+      }
+    }
+  }
+  
+  return $words;
+}
+
+# Processes numbers and turns them into words
+sub words_from_numbers {
+  my $number = shift;
+  $number = ($number =~ /\S/) ? $number : '0';
+  my @parts;
+
+  # Handle ranges with fractions and no real numbers
+  if ((index($number, "/") > 0) &&
+      (index($number, "-") > 0) &&
+      (index($number, ".") < 0)) {
+    $number =~ s/\s*\-\s*/\-/;
+    @parts = split(/\-/, $number);
+    if (index($parts[0], "/") > 0) {
+      $number = make_fraction_word($parts[0]);
+    } else {
+      $number = numbers::as_words($parts[0]);
+    }
+    $number .= " To ";
+    if (index($parts[1], "/") > 0) {
+      $number .= make_fraction_word($parts[1]);
+    } else {
+      $number .= numbers::as_words($parts[1]);
+    }
+
+  # Handle fractions
+  } elsif ((index($number, "/") > 0) && (index($number, ".") < 0)) {
+    $number = make_fraction_word($number);
+
+  # Handle ranges that only use integers
+  } elsif ((index($number, "-") > 0) && (index($number, ".") < 0)) {
+    $number =~ s/\s*\-\s*/\-/;
+    @parts = split(/\-/, $number);
+    $number = numbers::as_words($parts[0]) . " To " . numbers::as_words($parts[1]);
+
+  # Handle non-integer real numbers and numbers less than 1
+  } elsif (($number < 1) || (index($number, ".") > 0)) {
+    $number = "";
+
+  # Handle integers
+  } else {
+    $number = numbers::as_words($number);
+  }
+
+  # Capitalize the first letter of each word
+  $number =~ s/\b(\w)/\U$1/g;
+  
+  return $number;
+}
+
+sub _parse_numbers {
+  my $nums = shift;
+  $nums ||= 0;
+ 
+  my $typ;
+  if ($nums =~ /([A-Za-z\%\s]+)$/) {
+    $typ = $1;
+    $typ = " " . $typ;
+    $typ  =~ s/\s+/ /g;
+    $typ  =~ s/\%/ percent/g;
+    $nums =~ s/[A-Za-z\%]//g;
+  }
+  
+  return ($typ, $nums);
+}
+
+1;

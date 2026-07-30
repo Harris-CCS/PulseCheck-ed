@@ -1,0 +1,224 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep68');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $type, $msg);
+my ($legend, @dispos, $hst_col);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+  } elsif ($NAM eq 'dogrid') {
+    $DOGRID = $VAL;
+  } elsif ($NAM eq 'drillb') {
+    $drilling = $VAL;
+  } elsif (substr($NAM, -2) eq 'rp') {
+    $drill_downs{substr( $NAM, 0, -2)} = 1;
+  } elsif ($NAM eq 'type') {
+    $type = $VAL;
+  } elsif ($NAM eq 'legend') {
+    $legend = $VAL;
+  } elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+}
+unless (@dispos) {
+  $page->editchecks('Disposition Type or Disposition is required.');
+}
+
+my $grid_file_name = 'rep68' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep68.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE";
+$BASEURL    .= "&$hst_col=" . join "&$hst_col=", @dispos;
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+my ($sql, $sqllimit, $limit);
+
+my $dispo_vals = join ',', map { "'$_'" } @dispos;
+if ( !$drilling ) {
+  $sql = "SELECT (SELECT count(DISTINCT hst.ibex)
+                  FROM hst
+                  WHERE hst.ibex BETWEEN ? AND ? AND
+                  hst.site = ? AND
+                  hst.$hst_col in ($dispo_vals)) AS 'total',
+                 (SELECT count(DISTINCT hst.ibex)
+                  FROM hst
+                  INNER JOIN trx ON hst.ibex=trx.ibex
+                  WHERE trx.ibex BETWEEN ? AND ? AND trx.site = ? AND
+                  trx.status = 'A' AND trx.type = 'M' AND trx.service=100 AND
+                  hst.$hst_col in ($dispo_vals)) AS 'with'";
+} else{
+  my $sql_cols = 'hst.lname,hst.fname,hst.ibex';
+  foreach ('exitcode', 'exittype', 'ageunits', 'mname', 'suffix', keys %drill_downs) {
+    next if ( $_ eq 'lname' or $_ eq 'fname' or $_ eq 'ibex' );
+    $sql_cols .= ',hst.' . $_;
+  }
+  $sqllimit = $page->org->get_field('sqllimit');
+  $limit = $sqllimit;
+  $limit =~ tr/0-9//dc;
+  if ( $type eq 'nomeets' ) {
+    $sql = "SELECT DISTINCT $sql_cols,
+                 CASE WHEN trx.status = 'A' AND trx.type = 'M' AND trx.service = 100
+                 THEN 1 ELSE 0 END AS [temp]
+                 FROM hst
+                 LEFT OUTER JOIN trx ON hst.ibex=trx.ibex
+                 WHERE hst.ibex BETWEEN ? AND ? AND
+                 hst.$hst_col in ($dispo_vals) AND
+                 hst.site = ?
+                 GROUP BY $sql_cols, trx.status, trx.type, trx.service
+                 ORDER BY hst.lname,hst.fname,hst.ibex /* ??? */";
+  } else {
+    $sql = "SELECT DISTINCT $sqllimit $sql_cols
+                 FROM hst
+                 INNER JOIN trx ON hst.ibex=trx.ibex
+                 WHERE trx.ibex BETWEEN ? AND ? AND trx.site = ? AND
+                 trx.status = 'A' AND trx.type = 'M' AND trx.service=100 AND
+                 hst.$hst_col in ($dispo_vals)
+                 ORDER BY lname,fname /* ??? */";
+  }
+}
+
+my ( @tdata, $with, $total, @data );
+if ( !$drilling ) {
+  while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site,
+                                   $FROMDATE, $THRUDATE, $page->site ) ) {
+    $total = $res->{'total'};
+    $with = $res->{'with'};
+
+  }
+} else {
+   while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site) ) {
+    push @tdata, $res;
+  }
+}
+
+
+# process the query results
+if ( @tdata ) {
+  if ( $type eq 'nomeets' ) {
+    # no meets case: keep only data with temp == 0
+    #                temp == 1 implies a meets case
+    $data[0] = $tdata[0] if ( @tdata == 1 && !$tdata[0]->{'temp'} );
+    my $i = 1;
+    # loop through all rows
+    while( $i <= $#tdata ) {
+      if ( $tdata[$i]->{'ibex'} !=  $tdata[$i-1]->{'ibex'} ) {
+        # if adjacent ibexes are different, keep lower ibex if 'nomeets' case
+        push @data, $tdata[$i-1] if ( !$tdata[$i-1]->{'temp'} );
+        last if ( @data >= $limit );
+        $i++;
+      } else {
+        # adjacent ibexes match, so skip them both
+        $i += 2;
+      }
+    }
+    # save the last ibex if preceding adjacent not equal and limit not exceeded
+    # and not 'meets' case
+    push @data,$tdata[$#tdata] if ( @tdata == $i and @data < $limit and !$tdata[$#tdata]->{'temp'} );
+  } else {
+    # meets case: keep all data
+    @data = @tdata;
+  }
+}
+
+if (!$drilling) {
+  $msg = '<br><br><span style="font-weight:bold">Numerator (Meets Criteria):</span> Patients '
+         . 'who have a documented Medication Reconciliation'
+         . '<br><span style="font-weight:bold">Denominator:</span> '
+         . 'Total patients for the specified range with a Disposition Type or Disposition as selected on the previous page.';
+
+  if ( $total ) {
+    $REPORT->set_header(['','Numerator','Denominator','Percent']);
+    my $without = $total - $with;
+    my $row1 = $REPORT->add_row( 'Meets Criteria',
+                                 $with,
+                                 $total,
+                                 100 * ($with/$total) );
+    $row1->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="type" CHECKED VALUE="meets">');
+    my $row2 = $REPORT->add_row( 'Does not meet Criteria',
+                                 $without,
+                                 $total,
+                                 100 * ($without/$total) );
+    $row2->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="type" VALUE="nomeets">');
+    $REPORT->add_submit('Drill Down');
+  }
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+
+} else {
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  } else {
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', undef, 'rep68', {'exittype' => 1, 'exitcode' => 1});
+    foreach my $res ( @data ) {
+      $REPORT->drill_output( $res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, undef, 'rep68' );
+    }
+  }
+  $BASEURL .= "&dogrid=rep68&drillb=$drilling&type=$type";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="' , ($drilling ? 'ibex37.mpex' : 'rep68.ibx'),
+      '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if $legend =~ /\S/;
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">',$cases,'</div>';
+}
+
+if ($sqllimit && $row_count >= $limit) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $sqllimit
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep68', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep68.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

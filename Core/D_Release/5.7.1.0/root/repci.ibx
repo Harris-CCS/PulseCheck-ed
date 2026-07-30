@@ -1,0 +1,256 @@
+use strict;
+
+use IBEX::die_handler;
+
+use DBI;
+
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use POSIX qw(ceil);
+
+use lib54;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('repci');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my ($DOGRID, $FROMDATE, $THRUDATE, $FROMDATE_DT, $THRUDATE_DT, %INP);
+
+my $BASEURL = 'repci.ibx?dogrid=repci';
+my $params = IBEX::Utils::get_params();
+my @clinical_ids;
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  $INP{$NAM} = $VAL;
+
+  if ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+    next;
+  }
+  elsif ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+    bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+    bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adfrom_dt') {
+    $FROMDATE_DT = $VAL;
+    bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adthru_dt') {
+    $THRUDATE_DT = $VAL;
+    bse( $NAM, $VAL);
+  }
+  elsif ($NAM eq 'ci_inp_select') {
+    push @clinical_ids, $VAL;
+  }
+}
+
+if ($FROMDATE gt $THRUDATE) {
+  ($FROMDATE,    $THRUDATE)    = ($THRUDATE,    $FROMDATE);
+  ($FROMDATE_DT, $THRUDATE_DT) = ($THRUDATE_DT, $FROMDATE_DT);
+}
+
+my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+$MP->set_all_params(
+  'screen_name' => 'Clinical Identifiers Report',
+  'calendar'    => 1,
+);
+
+my $SITE      = $MP->site;
+my $usr_perms = $MP->drs->permissions;
+my $cs_site = IBEX::CodeShare->new($IDB, $SITE)->get_cs_site(IBEX::CodeShare::PHARMACY_CATEGORY());
+my $can_edit = $cs_site == $SITE;
+
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user();
+IBEX::Utils::wlr('G') unless $usr_perms->is_at_least_read(IBEX::Permission::CORE_MEASURES_RPT());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $AUTOSCROLL;
+if ( $MP->drs->get_field('autoscroll') eq 'Y' ) {
+  $AUTOSCROLL = q[onClick="reportLocationEnd()"];
+}
+
+my $ORG = $MP->org;
+
+my $ROOT   = $ORG->get_field('root');
+my $OPTS   = $ORG->org_options();
+my $LOSSEL = ($OPTS->get_option(IBEX::OrgOptions::GREET_TIME_IN_LOS()) eq IBEX::OrgOptions::YES()) ? 'gtime' : 'losmins';
+my (%EXITNAM, %PARMS);
+
+open my $saved_clinical_ids, '>', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'repci.txt';
+my %found_ids;
+my $id_list = join(',', map { "'$_'" } @clinical_ids);
+my $ci_sql = qq[SELECT c.clinical_id, c.description
+    FROM clinical_id_info c
+    WHERE c.site=? AND c.clinical_id in($id_list)
+    UNION ALL
+    SELECT m.identifier AS clinical_id,
+      CASE
+        WHEN m.wording = '' THEN m.label
+        ELSE m.wording
+      END AS description
+    FROM tpl_part p, tpl_markup m
+    WHERE p.id = m.part_id
+    AND p.status = 'A'
+    AND m.status = 'A'
+    AND m.identifier in($id_list)
+    AND p.site=?
+];
+while(my $res = $IDB->select_rows($ci_sql, $SITE, $SITE)) {
+  next if exists $found_ids{$res->{'clinical_id'}};
+  $found_ids{$res->{'clinical_id'}} = $res->{'description'};
+  print $saved_clinical_ids "$res->{'clinical_id'}=$res->{'description'}\n";
+}
+close $saved_clinical_ids;
+
+my $report = IBEX::Report->new($ROOT . 'temp' . $IBEX::DIR . $USER . 'repci.grid');
+
+my %patients;
+while (my $res = $IDB->select_rows_sp('pc_report_clinical_ids', [
+  {'name' => 'site', 'value' => $SITE, 'type' => DBI::SQL_TINYINT},
+  {'name' => 'clinical_ids', 'value' => join(',', @clinical_ids), 'type' => DBI::SQL_VARCHAR},
+  {'name' => 'from', 'value' => $FROMDATE, 'type' => DBI::SQL_VARCHAR},
+  {'name' => 'to', 'value' => $THRUDATE, 'type' => DBI::SQL_VARCHAR},
+  {'name' => 'have_clinical_ids', 'value' => $INP{'res_needed'} eq 'all_pat' ? 0 : $INP{'res_needed'} eq 'some_ci' ? 1 : 2 , 'type' => DBI::SQL_TINYINT},
+])) {
+  $patients{$res->{'ibex'}} = $res;
+}
+
+my %patient_ids;
+my $id_sql = 'select patient_id, ibex, type_desc_short, pi.patient_id_type_id ' .
+  'from patient_id pi ' .
+  'left join patient_id_type pit on pit.patient_id_type_id = pi.patient_id_type_id ' .
+  'where ibex in(' . join(',', map { "'$_'" } keys %patients) . ')';
+while (my $res = $IDB->select_rows($id_sql)) {
+  $patients{$res->{'ibex'}}->{'ids'}->{$res->{'patient_id_type_id'}} = $res->{'patient_id'};
+  $patient_ids{$res->{'patient_id_type_id'}} = $res->{'type_desc_short'};
+}
+
+my @sorted_ids = sort { $patient_ids{$a} cmp $patient_ids{$b} } keys %patient_ids;
+
+# Get Primary diagnosis code
+my $diag = get_diagnosis(\%patients);
+my @header_cols = (
+  'Patient', $gender_system_label, 'DOB', 'Age', 'Medical Record', 'Account', (map { $patient_ids{$_} } @sorted_ids), 'Triage', 'Discharge Date',
+  'Diagnosis Code', 'Diagnosis', 'Disposition Type', 'Disposition', map { $found_ids{$_} } @clinical_ids,
+);
+$report->set_header(\@header_cols);
+
+$report->set_column_type('Age', IBEX::Report::AGE());
+
+foreach my $patient_data (sort { $a->{'lname'} cmp $b->{'lname'} } values %patients) {
+  my $ibex = $patient_data->{'ibex'};
+  my $emr = IBEX::EMR->new($SITE, $ibex);
+
+  my $patient = IBEX::Patient->new({ibex => $patient_data});
+  my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+  my $row = $report->add_row(
+    $patient->get_name,
+    ucfirst($patient->get_gender(1)),
+    $patient->get_field('dob'),
+    $patient->get_age(1),
+    $patient->get_field('medrec'),
+    $patient->get_field('acctnum'),
+    @{$patients{$ibex}->{'ids'}}{@sorted_ids},
+    $patient_data->{'ibex'},
+    $patient->get_field('exitdate'),
+    $diag_code,
+    $patient->get_field('diagnosis'),
+    $EXITNAM{'ET'}{$patient->get_field('exittype')},
+    $EXITNAM{'E'}{$patient->get_field('exitcode')},
+    @{$patients{$ibex}}{@clinical_ids},
+  );
+  $row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+}
+
+print $MP->get_display();
+print '<center><a class="tabbed_link" href="rep03.ibx?r=0">', IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), '<a><br>';
+print '<table class="grid highlightable"><form name="forma" action="ibex37.mpex" method="POST"><!--Output Start-->';
+
+if ($DOGRID) {
+  $report->extract($params);
+  end($report);
+}
+
+if ( $ORG->get_field('altrepdb') ) {
+  require 'lib25.ibx';
+  altrepdb( $ORG->get_field('altrepdb') );
+}
+
+my $SQL = "SELECT type, id, name FROM idx WHERE site=? AND type in(?, ?)";
+while ( my $res = $IDB->select_rows($SQL, $ORG->get_field('exitcs'), 'E', 'ET' ) ) {
+  $EXITNAM{ $res->{'type'} }{ $res->{'id'} } = $res->{'name'};
+}
+
+end($report);
+print $MP->get_display(), '<center>';
+
+print '<BR><TABLE class="grid highlightable"><TR class="grid_header"><TH>Parameter</TH><TH>Values</TH></TR>',
+      '<FORM METHOD=POST ACTION=repci.ibx>';
+
+print '<tr class="template_footer"><td class="template_footer" colspan=2>';
+print '<input type=submit name="Enter" value="Enter">' if $can_edit; ## don't allow users to change it from a site if they're code sharing
+print '</td></tr></form></table>';
+print $MP->bottom();
+
+
+sub bse {
+  my( $NAM, $VAL ) = @_;
+  $BASEURL .= '&' . $NAM . '=' . $VAL;
+}
+
+sub end {
+  my $report = shift;
+  $report->html_render($BASEURL);
+
+  if ( $report->row_count() > 0 ) {
+    print '<tr class="entry_row"><td colspan=', (scalar @header_cols), ' class="grid" style="{ text-align: center }">';
+    print IBEX::Report::enter_and_display_dropdowns($MP->drs->get_field('grid'), $MP->org->get_all_fields());
+    print '</td></tr>', "\n";
+  }
+
+  print '<!--Output Stop-->', "\n", '</form></table>';
+
+  print '<div class="select_info">';
+  if ($report->row_count() > 0 ) {
+    print $report->row_count() . ' case' . ( $report->row_count() > 1 ? 's' : '' );
+  }
+  else {
+    print '<BR>No cases found';
+  }
+  print '</div>';
+
+  if ($report->row_count() > 0 && $usr_perms->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('repci.ibx', undef, substr( $ORG->get_field('opts'), 58, 1 ), 'repci');
+  }
+
+  print $MP->bottom();
+  exit 0;
+}
+
+# Get Diagnosis info for the patient
+sub get_diagnosis {
+  my $patients = shift;
+  my $diag;
+  my $ibex_str = join ',', map { "'$_'" } keys %{$patients};
+  my $sql = "SELECT ibex, name, alienkey FROM trx WHERE site=$SITE AND type='Q' AND service=201 AND ibex IN ($ibex_str)";
+  while (my $res = $IDB->select_rows($sql)) {
+    $diag->{$res->{'ibex'}} = $res;
+  }
+  return $diag;
+}

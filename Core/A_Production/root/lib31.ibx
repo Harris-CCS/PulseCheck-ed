@@ -1,0 +1,510 @@
+use strict;
+
+## Package: IBEX::IMAGES
+##
+## Purpose: Image printing library
+##
+## Methods: convert_colorspace
+##          conversion_extension
+##          convert_format
+##          file_extension
+##          fix_path
+##          get_date_path
+##          get_image_path
+##          is_valid_extension
+##          is_valid_file
+##          multi_page_list
+##          page_count
+##          print_images
+##          print_scan
+##          scanfiles
+##          _print_scan
+##
+## Tests: lib31.t
+
+*lib31print_images  = \&IBEX::IMAGES::print_images;
+*lib31print_scan    = \&IBEX::IMAGES::print_scan;
+*lib31scanfiles     = \&IBEX::IMAGES::scanfiles;
+*lib31_getimagepath = \&IBEX::IMAGES::get_image_path;
+
+package IBEX::IMAGES;
+
+use IBEX::DB;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Org;
+use IBEX::OrgOptions::Admin;
+
+# Extensions for files supported for scanning/uploading into PulseCheck.
+# Each entry is a hash reference with the following:
+#   - display: "User-friendly" extension name display
+#   - match:   A regular expression used to identify files of this type
+#              (multiple extensions for some files)
+#   - std:     "Standard" extension/format that will be used by ImageMagick
+#   - convert: Type of file that the provided file should be converted to when
+#              it is brought into PusleCheck
+#
+# Note that currently only 'jpg' is supported for 'convert'. If we decide to
+# store documents in other formats later on, more work will need to be done
+# for image printing to work properly.
+use constant SUPPORTED_EXTENSIONS => [
+  {'display' => 'JPEG', 'match' => qr/^(?:jpg|jpeg|jpe|jif|jfif|jfi)$/i, 'std' => 'jpg', 'convert' => 'jpg'},
+  {'display' => 'PDF',  'match' => qr/^pdf$/i,                           'std' => 'pdf', 'convert' => 'jpg'},
+  {'display' => 'TIFF', 'match' => qr/^tiff?$/i,                         'std' => 'tif', 'convert' => 'jpg'},
+];
+
+## Method: convert_colorspace
+##
+## Purpose: Convert a document's colorspace (make it black and white,
+##          grayscale, etc.)
+##
+## Parameters: 0 - File path
+##             1 - Desired colorspace identifier ('BW' for black and white,
+##                 otherwise use something from the ImageMagick documentation)
+##
+## Returns: None
+sub convert_colorspace {
+  my ($file, $colorspace) = @_;
+
+  my $ROOT = IBEX::Utils::get_root();  
+  my $cmd = $ROOT . 'utils' . $IBEX::DIR . 'ImageMagick' . $IBEX::DIR . qq[convert "$file" -quiet];
+  if ($colorspace eq 'BW') {
+    $cmd .= ' -monochrome';
+  } else {
+    $cmd .= " -colorspace $colorspace";
+  }
+  
+  my $ext = conversion_extension($file);
+  my $output_file = $ROOT . 'temp' . $IBEX::DIR . time() . '_' . int(rand(100000)) . '.' . $ext;
+  $cmd .= qq[ "$output_file" 2>NUL];
+  
+  chomp(my $res = `$cmd`);
+      
+  # Conversion failed. Write a DTFL with some information about it.
+  if ($res || !-s $output_file) {
+    require IBEX::AUTH;
+    IBEX::Utils::dtfl("Error converting colorspace of $file to $colorspace using '$cmd'", $res, undef, $IBEX::AUTH::USER_SITE);
+    return '';
+  }
+ 
+  return $output_file;
+}
+
+## Method: conversion_extension
+##
+## Purpose: Determine the extension for a file to be converted to a new format
+##
+## Parameters: 0 - File path
+##
+## Returns: Conversion extension if found, otherwise empty string
+sub conversion_extension {
+  my $file = shift;
+  
+  my $current_extension = file_extension($file);
+  my $standard_extension = is_valid_extension($current_extension);
+  
+  if ($standard_extension) {
+    foreach(@{SUPPORTED_EXTENSIONS()}) {
+      return $_->{'convert'} if ($_->{'std'} eq $standard_extension) ;
+    }
+  }
+  
+  return '';
+}
+
+## Method: convert_format
+##
+## Purpose: Convert a document to its format for use within PulseCheck.
+##
+## Parameters: 0 - File path
+##
+## Returns: Reference to an array of file names resulting from conversion, 
+##          which will be empty if the conversion fails.
+sub convert_format {
+  my $file = shift;
+
+  my $current_extension = file_extension($file);
+  my $conversion_extension = conversion_extension($file);
+  my $standard_extension = is_valid_extension($current_extension); 
+  
+  return [] unless $standard_extension;
+  
+  my @temp_files = ($file);
+    
+  # Need to convert
+  if ($standard_extension ne $conversion_extension) {
+    my $pages = is_valid_file($file);
+
+    # This file is corrupt
+    return [] unless $pages;
+
+    # Get the selected resolution from site admin; if that's not valid then use the default.
+    my $dpi_index = IBEX::OrgOptions::SCAN_CONVERT_DPI;
+    my $valid_options = IBEX::OrgOptions::Admin::VALID_OPTS;
+    my $selected_dpi = IBEX::Org->new($IBEX::AUTH::USER_SITE)->org_options()->get_option($dpi_index);
+    my $dpi;
+    foreach my $dpi_option (@{ $valid_options->{$dpi_index}}) {
+      $dpi //= $dpi_option->{'description'}; # First item in VALID_OPTS is default; use this in case $selected_dpi isn't valid ('X' for example)
+      if ( $dpi_option->{'value'} eq $selected_dpi ) {
+        $dpi = $dpi_option->{'description'};
+        last;
+      }
+    }
+
+    $dpi = ($dpi =~ /^\d+$/) ? "-density ${dpi}x${dpi}" : ''; # If VALID_OPTS is empty or garbage, we are in trouble anyway; leave $dpi entirely blank
+
+    my $ROOT = IBEX::Utils::get_root();
+    my $output_file = $ROOT . 'temp' . $IBEX::DIR . time() . '_' . int(rand(100000)) . '.' . $conversion_extension;
+    @temp_files = multi_page_list($output_file, $pages);
+    my $cmd = $ROOT . 'utils' . $IBEX::DIR . 'ImageMagick' . $IBEX::DIR . qq[convert $dpi "$file" -quiet -compress none $conversion_extension:"$output_file" 2>NUL];
+    chomp(my $res = `$cmd`);
+
+    # Conversion failed. Write a DTFL with some information about it.
+    if ($res =~ /\S/ || !-s $temp_files[0]) {
+      require IBEX::AUTH;
+      IBEX::Utils::dtfl("Error converting $file to " . join(', ', @temp_files) . " using '$cmd'", $res, undef, $IBEX::AUTH::USER_SITE);
+      return [];
+    }
+  }
+
+  # All documents are initially converted to the RGB colorspace. CMYK JPEGs will
+  # not display properly in Internet Explorer.
+  foreach(@temp_files) {
+    my $remove_file = $_;
+    $_ = convert_colorspace($_, 'RGB');
+    unless(@temp_files == 1) {
+      unlink $remove_file;
+    }
+  }
+
+  return [grep { /\S/ } @temp_files];
+}
+
+## Method: file_extension
+##
+## Purpose: Get the extension of a provided file
+##
+## Parameters: 0 - File name
+##
+## Returns: Lowercase file extension, without the '.'.
+sub file_extension {
+  my $file = shift;
+  
+  my ($extension) = ($file =~ /\.(\w+)$/i);
+  
+  return lc $extension;
+}
+
+## Method: fix_path
+##
+## Purpose: Append a missing directory separator to the end of a path
+## if necessary.
+##
+## Parameters: 0 - Path
+##
+## Returns: Modified path
+sub fix_path {
+  my $path = shift;
+  
+  $path .= $IBEX::DIR if ($path !~ /(\\|\/)$/);
+  
+  return $path;
+}
+
+## Method: get_date_path
+##
+## Purpose: Get the directory-level path for the date portion of the image.
+##
+## Parameters: 0 - Ibex number
+##                 Note: This must be previously-validated. This routines does
+##                 not validate input.
+##
+## Returns: Directory-level path scalar
+sub get_date_path {
+  my $ibex = shift;
+
+  return substr($ibex, 0, 4) . $IBEX::DIR .
+         substr($ibex, 4, 2) . $IBEX::DIR .
+         substr($ibex, 6, 2) . $IBEX::DIR;
+}
+
+## Method: get_image_path
+##
+## Purpose: Get the directory-level path to images for a particular patient
+##          on a specified site.
+##
+## Parameters: 0 - Patient's ibex number
+##             1 - Patient's site number
+##
+## Returns: Scalar for directory-level path to images for this patient if
+##          found, undef otherwise.
+sub get_image_path {
+  my ($ibex, $site) = @_;
+
+  return 0 unless $ibex;
+
+  my $DB = IBEX::DB->allocate();
+  my @scandrives;
+  push(@scandrives, $DB->select_row('SELECT scanroot FROM org WHERE site=?', $site)->{'scanroot'});
+  my $sql = 'SELECT name FROM idx WHERE type=? AND status=? AND site=?';
+  while (my $res = $DB->select_rows($sql, 'AL', 'A', $site)) {
+    push(@scandrives, $res->{'name'});
+  }
+  foreach (@scandrives) {
+    my $file = fix_path($_) . get_date_path($ibex);
+    opendir my $dh, $file;
+    my @images = grep /^$ibex/, readdir($dh);
+    closedir $dh;
+    return ($file) if (@images);
+  }
+
+  return (undef);
+}
+
+## Method: is_valid_extension
+##
+## Purpose: Check a provided extension and make sure it is something that
+##          the system supports.
+##
+## Parameters: 0 - File extension
+##
+## Returns: Undef if extension is not valid, otherwise 'std' value out of
+##          SUPPORTED_EXTENSIONS for matched extension.
+sub is_valid_extension {
+  my $extension = shift;
+  
+  my $matched;
+  foreach my $ext (@{SUPPORTED_EXTENSIONS()}) {
+    if ($extension =~ $ext->{'match'}) {
+      $matched = $ext->{'std'};
+      last;
+    }
+  }
+
+  return $matched;
+}
+
+## Method: is_valid_file
+##
+## Purpose: Check a provided file for a supported extension and a valid
+##          number of pages. If either of these checks fail, the file
+##          is not considered a valid image.
+##
+## Parameters: 0 - Input file path
+##
+## Returns: 0 for invalid file, otherwise number of pages contained in file
+sub is_valid_file {
+  my $file = shift;
+  
+  # Only allow files with valid extensions (see SUPPORTED_EXTENSIONS)
+  my $extension = file_extension($file);
+  return 0 unless is_valid_extension($extension);
+
+  # Determine number of pages in a file/validity of file
+  my $pages = page_count($file);
+  return 0 unless $pages;
+  
+  return $pages;
+}
+
+## Method: multi_page_list
+##
+## Purpose: Given an output file name and number of pages, generate the
+##          list of files that will be generated (one per page).
+##
+## Parameters: 0 - Input file name
+##             1 - Number of pages
+##
+## Returns: List of files
+sub multi_page_list {
+  my ($file, $pages) = @_;
+  
+  return ($file) if ($pages < 2);
+  
+  my @files;
+  my @range = (0 .. ($pages - 1));
+  
+  my $extension = file_extension($file);
+  if ($extension =~ /\S/) {
+    $extension = ".$extension";
+    $file =~ s/\Q$extension\E$//i;
+  }
+ 
+  foreach(@range) {
+    push(@files, "$file-$_$extension");
+  }
+
+  return @files; 
+}
+
+## Method: page_count
+##
+## Purpose: Determine the number of pages present in an image
+##
+## Parameters: 0 - Full path for image
+##
+## Returns: The number of pages in the image. Will be 0 if image is corrupted.
+sub page_count {
+  my $file = shift;
+  
+  my $ROOT = IBEX::Utils::get_root();
+  my $extension = file_extension($file);    
+  
+  my $cmd = $ROOT . 'utils' . $IBEX::DIR . 'ImageMagick' . $IBEX::DIR . qq[identify -format %n -quiet $extension:"$file" 2>NUL];
+  chomp(my $pages = `$cmd`);
+  
+  return $pages;
+}
+
+## Method: print_images
+##
+## Purpose: Print a number of scanned images with patient-identifying information
+##          included.
+##
+## Parameters: 0 - Full path for output file
+##             1 - Reference to a hash of patient information
+##             2 - Reference to a list of LOS values to identify images that
+##                 should be printed
+##             3 - Reference to a list of scanned file locations
+##             4 - ibex..org.opts scalar
+##
+## Returns: Count of the number of images that were printed
+sub print_images {
+  my ($outfile, $rpat, $rlos, $rscandrive, $org_opts) = @_;
+
+  # 'convert' key is used here because by the time this routine is being used,
+  # the documents in question have already been converted to what PulseCheck uses.
+  my $extensions = join('|', (map { $_->{'convert'} } @{SUPPORTED_EXTENSIONS()}));
+  
+  open my $fh, '>>', $outfile;
+  my $IBEX = $rpat->{'ibex'};
+
+  require IBEX::Patient;
+  my $patient = IBEX::Patient->new({'ibex' => $rpat, 'site' => {'opts' => $org_opts}});
+
+  require IBEX::Print;
+  my @BOX = (
+    'Name: '    . $patient->get_name({ 'truncate' => 1 }), 
+    'MedRec: '  . IBEX::Print::mask_medrec($rpat->{'medrec'}), 
+    'AcctNum: ' . $rpat->{'acctnum'},
+  );
+
+  my $printed;
+  foreach my $LOS (@{$rlos}) {
+    $BOX[3] = $LOS->[1];
+    $BOX[4] = IBEX::Time::date2str($LOS->[2]);
+    my $losecs = $LOS->[0];
+    my $dir;
+    ADIR: foreach $dir (@{$rscandrive}) {
+      $dir = fix_path($dir);
+      my $found = 0;
+      foreach (scanfiles($dir, $IBEX . $losecs)) {
+        my $fileexist = $dir . get_date_path($IBEX) . $_;
+        next ADIR unless (-e $fileexist);
+        next unless (-s $fileexist > 0);
+        if ($_ =~ /\d+\.(\d\d\d)\.(?:$extensions)/i) {
+          $BOX[5] = 'Page ' . $1;
+        }
+        $printed += _print_scan($fileexist, \@BOX, $fh);
+        $found++;
+      }
+      last ADIR if ($found);
+    }
+  }
+  close $fh;
+
+  return $printed;
+}
+
+## Method: print_scan
+##
+## Purpose: Print scanned images. This routine is used by the text and
+##          billing interfaces and requires a named file handle, LIB31OUT,
+##          to be opened by the calling program
+##
+## Parameters: 0 - Full path to input file for printing
+##
+## Returns: Result of _print_scan call
+sub print_scan {
+  my $file = shift;
+
+  return _print_scan($file, undef, *main::LIB31OUT);
+}
+
+## Method: scanfiles
+##
+## Purpose: Find all of the scanned files for a particulare file prefix
+##          (could be ibex number only, could be ibex number and losecs),
+##          within a particular directory.
+##
+## Parameters: 0 - Scan file directory to look in
+##             1 - File prefix to match against
+##
+## Returns: A list of matching files found
+sub scanfiles {
+  my ($SCANDIR, $FILEPRE) = @_;
+
+  $SCANDIR = fix_path($SCANDIR) . get_date_path($FILEPRE);
+
+  opendir my $dh, $SCANDIR;
+  my @DFILES = grep /^\Q$FILEPRE./, readdir($dh);
+  close $dh;
+
+  return @DFILES;
+}
+
+## Method: _print_scan
+##
+## Purpose: Internal routine to handle scanned image printing
+##
+## Parameters: 0 - Full path to input file for printing
+##             1 - Reference to a list of information to include in a 'box'
+##                 on the printed image
+##             2 - Open file handle where image will be printed
+##
+## Returns: Flag indicating the success of the print
+sub _print_scan {
+  my ($file, $rBOX, $fh) = @_;
+
+  my $ROOT = IBEX::Utils::get_root();
+
+  # Conversion to postscript chokes on .bmp (and possibly other formats) files...
+  # Don't allow anything except the supported extensions through, and only if the
+  # file(s) appear valid.
+  return 0 unless is_valid_file($file);
+
+  my $prog = $ROOT . 'utils' . $IBEX::DIR . 'jpeg2ps.exe -p letter -q ';
+  my $GSAVE    = q[/Data RawData << >> /DCTDecode filter def];
+  my $GRESTORE = q[  RawData flushfile];        
+  my ($good, $pfh);
+  
+  open $pfh, $prog . qq[ "$file" |];
+  while (<$pfh>) {
+    print $fh $_;
+    if ($GSAVE && $_ =~ /^$GSAVE/) {
+      print $fh 'gsave', "\n";
+      $GSAVE = '';
+    }
+    if ($_ =~ /^$GRESTORE/) {
+      $good = 1;
+      print $fh "grestore\n100 100 moveto\n1.0 setgray\n507 698 86 65 rectfill\n0.0 setgray\n";
+      my ($PSLINES, $PSOFFSET, $PSINC) = (750, 508, 8);
+      require IBEX::PostScript;
+      my $font_obj = IBEX::PostScript->new('Helvetica');
+      print $fh $font_obj->ps_start(), $font_obj->ps_font(8), "$PSOFFSET $PSLINES moveto\n";
+
+      if ($rBOX) {
+        foreach (@{$rBOX}) {
+          print $fh '(', $_, ') show', "\n";
+          $PSLINES -= $PSINC;
+          print $fh "$PSOFFSET $PSLINES moveto\n";
+        }
+      }
+    }
+  }
+  close $pfh;
+  
+  return $good;
+}
+
+1;

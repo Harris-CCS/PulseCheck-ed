@@ -1,0 +1,176 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+our ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex14', undef, undef, undef,
+                        { 'use_dbi' => 1 } );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+    IBEX::Utils::loc( substr( $NAM, 4 ) );
+  }
+  if ( $NAM eq 'stop' ) {
+    push( @STOP, $VAL );
+  }
+  elsif ( $NAM eq 'start' ) {
+    push( @START, $VAL );
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'discard' ) {
+    push @DISCARD, $VAL;
+  }
+}
+
+if ( ( @DISCARD == 0 ) && ( @STOP == 0 ) && ( @START == 0 ) ) {
+  IBEX::Utils::loc( 'ibex13.ibx?p=' . $IBEX );
+}
+
+$SYSDATE = IBEX::Time::timestamp_no_seconds();
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,init FROM drs WHERE num=$USER"
+);
+$GRID = $DRS->{ 'grid' };
+
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 5, 1 ) ne 'W' );
+
+$SITE     = $DRS->{ 'site' };
+$USERIP   = $DRS->{ 'ip' };
+$USESSION = $DRS->{ 'sess' };
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,root,site,timercs FROM org WHERE site=$SITE"
+);
+$TIMERCS = $ORG->{ 'timercs' };
+$TIMEOUT = $ORG->{ 'timeout' };
+$ROOT    = $ORG->{ 'root' };
+
+my $pat_ref = $IDB->select_row(
+  "SELECT ibex,bed,resident,extender,doctor,drextender,primarynurse,ward,dept FROM pat WHERE ibex='$IBEX' AND site=$SITE"
+);
+if ( $pat_ref->{ 'ibex' } eq '' ) {
+  push( @ED_MESSAGES, 'This patient has been discharged' );
+  &err;
+}
+$BED          = $pat_ref->{ 'bed' };
+$WARD         = $pat_ref->{ 'ward' };
+$DEPT         = $pat_ref->{ 'dept' };
+$DOCTOR       = $pat_ref->{ 'doctor' };
+$RESIDENT     = $pat_ref->{ 'resident' };
+$DREXTENDER   = $pat_ref->{ 'drextender' } || 0;
+$PRIMARYNURSE = $pat_ref->{ 'primarynurse' };
+$EXTENDER     = $pat_ref->{ 'extender' };
+
+my $sql = "SELECT num,name FROM cde WHERE type='W' AND site=$TIMERCS";
+while ( my $cde_ref = $IDB->select_rows( $sql ) ) {
+  push( @CNUM, $cde_ref->{ 'num' } );
+  push( @CNAM, $cde_ref->{ 'name' } );
+}
+
+my $sql_trx =
+  "SELECT service,name,resident,extender,doctor,drextender,nurse,trxdate,thrudate,mins,usr,trxday,usrchg,datechg FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='T' and status='A'";
+while ( my $trx_ref = $IDB->select_rows( $sql_trx ) ) {
+  unless ( $trx_ref->{ 'thrudate' } =~ /\S/ ) {
+    $TIMERS{ $trx_ref->{ 'service' } } = 1;
+  }
+  for ( $IX = 0; $IX < @START; $IX++ ) {
+    if ( $trx_ref->{ 'service' } == $START[$IX] ) { $START[$IX] = 0 }
+  }
+  if ( $trx_ref->{ 'thrudate' } =~ /\S/ ) {
+    for ( $IX = 0; $IX < @STOP; $IX++ ) {
+      if ( $trx_ref->{ 'service' } == $STOP[$IX] ) { $STOP[$IX] = 0 }
+    }
+  }
+}
+
+for ( $IX = 0; $IX < @START; $IX++ ) {
+  if ( $START[$IX] > 0 ) {
+    $SERVNAME = '';
+    for ( $AX = 0; $AX < @CNUM; $AX++ ) {
+      if ( $START[$IX] == $CNUM[$AX] ) {
+        $SERVNAME = $CNAM[$AX];
+        last;
+      }
+    }
+    if ( $SERVNAME ne '' ) {
+      $TIMERS{ $START[$IX] } = 1;
+      &trx( $START[$IX] );
+    }
+  }
+}
+for ( $IX = 0; $IX < @STOP; $IX++ ) {
+  if ( $STOP[$IX] > 0 ) {
+    my $trx_rf = $IDB->select_row(
+      "SELECT name,trxdate FROM trx WHERE ibex='$IBEX' AND site=$SITE AND service=$STOP[$IX] AND type='T' AND status<>'I' AND thrudate=' '"
+    );
+    $TRXDATE  = $trx_rf->{ 'trxdate' };
+    $SERVNAME = $trx_rf->{ 'name' };
+    if ( $TRXDATE ne '' ) {
+      my $upmins = IBEX::Time::diff_minutes( $TRXDATE, $SYSDATE );
+      delete $TIMERS{ $STOP[$IX] };
+      if ( $upmins == 0 ) { $upmins = 1 }
+      $IDB->execute(
+        "UPDATE trx SET mins=$upmins,thrudate='$SYSDATE',usrchg=$USER,datechg='$SYSDATE' WHERE ibex='$IBEX' AND site=$SITE AND service=$STOP[$IX] AND type='T' AND thrudate=' '"
+      );
+    }
+  }
+}
+
+foreach ( @DISCARD ) {
+  delete $TIMERS{ $_ };
+  $IDB->execute(
+    "UPDATE trx SET status='I' WHERE ibex='$IBEX' AND site=$SITE AND service=$_ AND type='T' AND status='A' and thrudate=' '"
+  );
+}
+
+if   ( scalar keys %TIMERS > 0 ) { $ORD24 = 'Y'; }
+else                             { $ORD24 = 'N'; }
+$IDB->execute(
+    "UPDATE pat SET ord24='$ORD24' WHERE ibex='$IBEX' AND site=$SITE" );
+
+# No, nothing was written to the chart.  We're calling this routine to
+# trigger the creation of a queue file for this patient so that the InSight ED
+# knows that this patient has changed.  (This is done to increase the chances
+# of timer-specific rules firing)
+require 'lib34.ibx';
+IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+IBEX::Utils::loc( 'ibex13.ibx?p=' . $IBEX );
+
+sub trx {
+  my $PAT = {
+              drextender => $DREXTENDER,
+              nurse      => $PRIMARYNURSE,
+              doctor     => $DOCTOR,
+              resident   => $RESIDENT,
+              extender   => $EXTENDER,
+              bed        => $BED,
+              ward       => $WARD,
+              dept       => $DEPT
+            };
+  my $trxhash = {
+                  service => $_[0],
+                  type    => 'T',
+                  name    => $SERVNAME
+                };
+
+  IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT,
+                                      $trxhash );
+}
+
+sub err {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, \@ED_MESSAGES );
+  exit 0;
+}

@@ -1,0 +1,395 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::Utils;
+use IBEX::Time;
+use Win32::Service;
+use XML::Simple;
+use File::Copy;
+use Win32::File qw/SetAttributes/;
+use Fcntl qw(:DEFAULT :flock);
+require 'lib34.ibx';
+
+our ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex6j', undef, undef, 1, { 'use_dbi' => 1 } );
+
+sub err {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck( \%DRS, \%ORG, 1, \@ED_MESSAGES );
+}
+
+sub opn {
+  $res = $IDB->select_row(
+    "SELECT first,last,grid,site,shw,timeout,tb,init FROM drs WHERE num=$USER"
+  );
+  %DRS  = %{ $res };
+  $SITE = $DRS{ 'site' };
+  $GRID = $DRS{ 'grid' };
+  if ( $GRID eq '' ) {
+    IBEX::Utils::wlr( 'U' );
+  }
+  if ( substr( $GRID, 25, 1 ) ne 'W' && substr( $GRID, 25, 1 ) ne 'R' )
+  {
+    IBEX::Utils::wlr( 'G' );
+  }
+  $res = $IDB->select_row(
+    "SELECT name,root,timeout,generic,opts,nct,ccowclsid,ccowsuffix,ccowpage
+			FROM org WHERE site=$SITE" );
+  %ORG  = %{ $res };
+  $ROOT = $ORG{ root };
+  $OPTS = $ORG{ opts };
+}
+
+my $AUDITINPUT = '';
+
+sub audit {
+  $AUDITDATE = IBEX::Time::timestamp();
+
+  chop $AUDITINPUT;
+  IBEX::Audit::audit( $IDB, $SITE, $AUDITDATE, $USER,
+                       $ENV{ REMOTE_ADDR },
+                       'ibex6j', $SITE, $AUDITINPUT );
+}
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'f' ) {
+    $FACE = $VAL;
+  }
+  if ( $NAM eq 'ft' ) {
+    $FACETYPE = $VAL || 0;
+    next;
+  }
+  if ( $NAM eq 's' ) {
+    $SEL = $VAL;
+  }
+  if ( $NAM eq 'rt' ) {
+    $RULETYPE = $VAL;
+  }
+  if ( $NAM eq 'd' ) {
+    $xml = $VAL;
+    $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+  }
+  if ( $NAM eq 't' ) {
+    $TYP = $VAL;
+  }
+  if ( $NAM eq 'fopts' ) {
+    $FOPTS = $VAL;
+    $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+  }
+  if ( substr( $NAM, 0, 2 ) eq 'fv' ) {
+  	$VAL =~ s/^\s+//;
+    $FVALS{ substr( $NAM, 2 ) } = $VAL;
+    $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+  }
+  if ( $NAM eq 'tfld' ) {
+    $TOFLD = $VAL;
+  }
+  if ( $NAM eq 'fseg' ) {
+    $FROMSEG = $VAL;
+  }
+  if ( $NAM eq 'ffld' ) {
+    $FROMFLD = $VAL;
+  }
+  if ( $NAM eq 'fcmp' ) {
+    $FROMCMP = $VAL;
+  }
+  if ( $NAM eq 'fscmp' ) {
+    $FROMSCMP = $VAL;
+  }
+  if ( $NAM eq 'dflt' ) {
+    $DEFAULT = $VAL;
+  }
+  if ( $NAM eq 'unmap' ) {
+    $UNMAP = 1;
+  }
+  if ( $NAM eq 'sx' ) {
+    $savexml = $VAL;
+    $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+  }
+  if ( $NAM eq 'rx' ) {
+    $restorexml  = 1;
+    $restoredate = $VAL;
+    $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+  }
+  if ( $NAM eq 'dd' ) {
+    $DD = $VAL;
+  }
+}
+
+if ( $savexml == 1 ) {
+  &buildbackup( $xml );
+}
+
+if ( $restorexml == 1 ) {
+  &restorebackup( $xml, $restoredate );
+}
+
+if ( $TOFLD || $FOPTS ) {
+  &opn;
+  if ( substr( $GRID, 25, 1 ) ne 'W' ) {
+    IBEX::Utils::wlr( 'G' );
+  }
+
+  my $XMLPATH =
+      $ROOT . 'link'
+    . $IBEX::DIR . 'pie'
+    . $IBEX::DIR
+    . 'config'
+    . $IBEX::DIR
+    . $xml;
+  my $XML =
+    XMLin( $XMLPATH, KeepRoot => 1, ForceArray => 1, KeyAttr => [] );
+  $savexml = 2;
+  $AUDITINPUT .= 'sx=2|';
+  &buildbackup( $xml );
+
+  if ( defined $TOFLD ) {
+    my $MAPENTRY;
+    if ( $FACETYPE ne 'OUT' ) {
+      $MAPENTRY =
+        $XML->{ 'instance' }->[0]->{ 'paths' }->[0]->{ $FACE }->[0]
+        ->{ 'rule' };
+    }
+    else {
+      $MAPENTRY =
+        $XML->{ 'instance' }->[0]->{ 'outbound' }->[0]->{ 'paths' }->[0]
+        ->{ $FACE }->[0]->{ 'rule' };
+    }
+
+    foreach ( @{ $MAPENTRY } ) {
+      if (    $_->{ to }->[0]->{ 'field' } eq $TOFLD
+           && $_->{ type } eq $RULETYPE
+           && $_->{ from }->[0]->{ 'segment' } eq $TYP )
+      {
+        if ( defined $UNMAP ) {
+          $OLDVALUE =
+            "$_->{from}->[0]->{'segment'}:$_->{from}->[0]->{'field'}.$_->{from}->[0]->{'component'}.$_->{from}->[0]->{'subcomponent'}";
+          if ( $_->{ from }->[0]->{ 'subcomponent' } ) {
+            $_->{ from }->[0]->{ 'subcomponent' } = '';
+          }
+          $_->{ from }->[0]->{ 'component' } = '';
+          $_->{ from }->[0]->{ 'segment' }   = '';
+          $_->{ from }->[0]->{ 'field' }     = '';
+          $_->{ default }->[0]->{ val }      = '';
+          $NEWVALUE                          = 'unmapped';
+        }
+        else {
+          if ( $FROMSCMP =~ /\D/ ) {
+            my $msg = 'The subcomponent field must be numeric';
+            $err_msg = "$msg $FROMSCMP";
+            push( @ED_MESSAGES, $err_msg );
+            &err;
+          }
+          if ( $FROMCMP =~ /\D/ ) {
+            my $msg = 'Component not numeric:';
+            $err_msg = "$msg $FROMCMP";
+            push( @ED_MESSAGES, $err_msg );
+            &err;
+          }
+          if ( $FROMFLD =~ /\D/ ) {
+            my $msg = 'Field not numeric:';
+            $err_msg = "$msg $FROMFLD";
+            push( @ED_MESSAGES, $err_msg );
+            &err;
+          }
+          if ( $_->{ from }->[0]->{ 'segment' } gt '' ) {
+            $OLDVALUE =
+              "$_->{from}->[0]->{'segment'}:$_->{from}->[0]->{'field'}.$_->{from}->[0]->{'component'}.$_->{from}->[0]->{'subcomponent'} = $_->{'default'}->[0]->{val}";
+          }
+          else {
+            $OLDVALUE = 'unmapped';
+          }
+          $_->{ from }->[0]->{ 'field' }     = $FROMFLD;
+          $_->{ from }->[0]->{ 'component' } = $FROMCMP;
+          if ( defined $_->{ from }->[0]->{ 'subcomponent' } ) {
+            $_->{ from }->[0]->{ 'subcomponent' } = $FROMSCMP
+          }
+          $_->{ from }->[0]->{ 'segment' } = uc( $FROMSEG );
+          $_->{ default }->[0]->{ val } = $DEFAULT;
+          $fromscmp = defined( $FROMSCMP ) ? ".$FROMSCMP" : '';
+          $default  = defined( $DEFAULT )  ? "$DEFAULT"   : '';
+          $NEWVALUE =
+            uc( $FROMSEG ) . ":$FROMFLD.$FROMCMP$fromscmp = $default";
+        }
+
+        # log changes
+        my $LOG_FILE =
+            "${ROOT}inc"
+          . $IBEX::DIR . "$SITE"
+          . $IBEX::DIR
+          . "piemapadminlog.txt";
+        open( LOG_FILE, ">> $LOG_FILE" );
+        my $timestamp = IBEX::Time::timestamp();
+        print LOG_FILE
+          "$timestamp|$USER|$xml|$FACE|$TOFLD|$OLDVALUE|$NEWVALUE\n";
+        close LOG_FILE;
+      }
+    }
+  }
+
+  if ( defined $FOPTS ) {
+    &audit;    # log changes
+    my $OPTION;
+    if ( $FACETYPE ne 'OUT' ) {
+      $OPTION =
+        $XML->{ 'instance' }->[0]->{ 'paths' }->[0]->{ $FACE }->[0]
+        ->{ 'module' }->[0]->{ 'options' }->[0];
+    }
+    else {
+      $OPTION =
+        $XML->{ 'instance' }->[0]->{ 'outbound' }->[0]->{ 'paths' }->[0]
+        ->{ $FACE }->[0]->{ 'module' }->[0]->{ 'options' }->[0];
+    }
+    foreach my $opt ( keys %FVALS ) {
+      if ( $opt =~ /\|/ ) {
+        my ( $ddopt, $ddvalue, $ddtype ) = split( /\|/, $opt );
+        $OPTION->{ $ddtype }->[0]->{ 'drilldown' }->[0]->{ $ddvalue }
+          ->[0]->{ $ddopt }->[0]->{ 'val' }->[0] = $FVALS{ $opt };
+      }
+      else {
+        $OPTION->{ $opt }->[0]->{ 'val' }->[0] = $FVALS{ $opt };
+      }
+    }
+  }
+
+  my $res =
+    SetAttributes( "$XMLPATH", 0 ); ## Removes All attribute settings ##
+
+  open my $xmlfh, '>', $XMLPATH;
+  open IBEX::CHART::file_lock( $xmlfh, 1 );
+  $XML =
+    XMLout( $XML, KeepRoot => 1, RootName => '', OutputFile => $xmlfh );
+  close $xmlfh;
+}
+
+if ( $SEL eq 'm' ) {
+  $LOC =
+    "ibex6i.ibx?s=${SEL}&f=${FACE}&ft=${FACETYPE}&t=${TYP}&d=$xml&rt=$RULETYPE"
+    ;                               # return to same mapping screen
+}
+elsif ( $SEL eq 'o' and $DD eq '1' ) {
+  $LOC = "ibex6i.ibx?s=${SEL}&f=${FACE}&ft=${FACETYPE}&d=$xml"
+    ;                               # return to same options screen
+}
+else {
+  $LOC = "ibex6i.ibx";              # return to main mapping menu
+}
+IBEX::Utils::loc( $LOC );
+
+sub buildbackup {
+  my $xml = shift;
+  &opn;
+  my $PATH =
+      $ROOT . 'link'
+    . $IBEX::DIR . 'pie'
+    . $IBEX::DIR
+    . 'config'
+    . $IBEX::DIR
+    . $xml;
+  my $TDIR = $PATH;
+  $TDIR =~ s/\d+\.xml$//;
+  my $DATETIME = IBEX::Time::timestamp();
+  my $DATE     = IBEX::Time::timestamp_no_seconds();
+
+  # get list of saved xml files
+  opendir DIR, $TDIR;
+  foreach $til ( grep /^$xml\.\d+$/, readdir( DIR ) ) {
+    push( @currentdates, $til );
+  }
+
+  # save only 5 copies of xml changes
+  while ( scalar( @currentdates ) > 5 ) {
+    $file = shift( @currentdates );
+    unlink $TDIR . $file;
+  }
+
+  if ( $savexml ) {
+
+    # check if file already saved for today
+    $file = pop( @currentdates );
+    ( $cnt, $hold1, $fulldate ) = split( /\./, $file );
+    $savedate = substr( $fulldate, 0, 8 );
+    $curdate  = substr( $DATE,     0, 8 );
+
+    # do not copy if a data change for the current day (savexml = 2)
+    return if ( ( $savedate eq $curdate ) && ( $savexml == 2 ) );
+
+    $AUDITINPUT .= "$PATH.$DATETIME|";
+    &audit;
+    copy( $PATH, $PATH . '.' . $DATETIME );
+
+    # note copy in log file
+    my $LOG_FILE =
+        "${ROOT}inc"
+      . $IBEX::DIR . "$SITE"
+      . $IBEX::DIR
+      . "piemapadminlog.txt";
+    open( LOG_FILE, ">> $LOG_FILE" );
+    my $timestamp = IBEX::Time::timestamp();
+    my $newpath   = $xml . '.' . $DATETIME;
+    my $msg       = 'save copy';
+    print LOG_FILE "$timestamp|$USER|$xml||$msg|$xml|$newpath\n";
+    close LOG_FILE;
+  }
+}
+
+sub restorebackup {
+  my $xml  = shift;
+  my $DATE = shift;
+  my $msg;
+  my $LOG_FILE;
+  my $timestamp;
+  &opn;
+  my $PATH =
+      $ROOT . 'link'
+    . $IBEX::DIR . 'pie'
+    . $IBEX::DIR
+    . 'config'
+    . $IBEX::DIR
+    . $xml;
+  my $DATETIME = IBEX::Time::timestamp();
+
+  # save current file
+  $AUDITBASE  = $AUDITINPUT;
+  $AUDITINPUT = $AUDITBASE . "$PATH.$DATETIME|";
+  &audit;
+  copy( $PATH, $PATH . '.' . $DATETIME );
+
+  # note copy in log file
+  $LOG_FILE =
+      "${ROOT}inc"
+    . $IBEX::DIR . "$SITE"
+    . $IBEX::DIR
+    . "piemapadminlog.txt";
+  open( LOG_FILE, ">> $LOG_FILE" );
+  $timestamp = IBEX::Time::timestamp();
+  my $newpath = $xml . '.' . $DATETIME;
+  $msg = 'save copy';
+  print LOG_FILE "$timestamp|$USER|$xml||$msg|$xml|$newpath\n";
+  close LOG_FILE;
+
+  # restore selected file
+  $AUDITINPUT = $AUDITBASE . "$PATH.$DATE|";
+  &audit;
+  copy( $PATH . '.' . $DATE, $PATH );
+
+  # note copy in log file
+  $LOG_FILE =
+      "${ROOT}inc"
+    . $IBEX::DIR . "$SITE"
+    . $IBEX::DIR
+    . "piemapadminlog.txt";
+  open( LOG_FILE, ">> $LOG_FILE" );
+  $timestamp = IBEX::Time::timestamp();
+  my $oldpath = $xml . '.' . $DATE;
+  $msg = 'restore copy';
+  print LOG_FILE "$timestamp|$USER|$xml||$msg|$oldpath|$xml\n";
+  close LOG_FILE;
+}

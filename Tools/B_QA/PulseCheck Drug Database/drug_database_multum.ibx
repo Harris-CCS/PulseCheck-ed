@@ -1,0 +1,2180 @@
+##############################################################################
+# Drug database loading/translation script
+# drug_database.ibx
+#
+# This script replaces the now obsolete cvmultum.txt script
+#
+# This script rebuilds the multum database in PulseCheck from a variety of sources
+# The sources of data include:
+#
+# 1. Multum drug database CD (Access Database file) -> should have the DSN multumMDB pointing to it
+# 2. Multum leaflet drug information sheets from multum CD (HTML files) -> leaflet folder should exist on the root of any drive
+# 3. First Data Bank drug database zip file from First Data Bank CD (tab delimited files) -> this script will extract the needed tables from that zip file.
+#    The zip file can either be located in the same directory as this script or in the directory hiearchy on the original CD.
+#
+# Copyright 2006 Picis
+##############################################################################
+
+use strict;
+use warnings;
+
+use Cwd;
+use DBI;
+use Win32::File qw(SetAttributes);
+use HTML::Parser;
+use Data::Dumper;
+use Archive::Zip qw( :ERROR_CODES );
+use Cwd;
+use Win32::ODBC;
+use Win32::OLE; 
+use File::Path qw(rmtree);
+use Fcntl qw/:DEFAULT :flock/;
+
+require './build_setup.pl';
+
+our $LOG;
+my $lock_fp;
+my $dds_fdb = 0; 
+my $multum_build = 'multum';
+my $use_source;
+my $rxn_location = 'ROSS-DEVMAIN';
+
+for ( @ARGV ) {
+  if ( $_ eq 'dds_fdb' ) {
+    # build the MS Access database file using the FDB data
+    $dds_fdb = 1;
+  } elsif ( $_ =~ /odbc=(.+)/i ) {
+    # use an alternate ODBC connection for generating the updater package
+    $multum_build = $1;
+  } elsif ( $_ =~ /source=(.+)/i ) {
+    # Use the Multum '.mdb' file at the specified location instead of unzipping a package
+    $use_source = $1;
+  } elsif ( $_ =~ /rxnorm=(.+)/i ) {
+    # use a generic RXNorm database intalled on a specific Sql server.
+    $rxn_location = $1;
+  } else {
+    print "Command: $0 [dds_fdb] [odbc=<odbc name>] [source=<path>] [rxnorm=<server ip>]\n";
+    exit;
+  }
+}
+
+use constant STRIP_QUOTES                 => 1; # for pre 5.1 brand/allergy names
+
+use constant OUTFILE                      => 'tables\\install.sql';
+use constant DDS_OUTFILE                  => 'tables\\install_dds.sql';
+use constant OUTINI                       => 'tables\\install.ini';
+use constant LOGPREFIX                    => 'drug_database_';
+use constant LOGSUFFIX                    => '.log';
+use constant LEAFLETS_OUTPUT_DIRECTORY    => 'leaflets';
+use constant LEAFLETS_INPUT_DIRECTORY     => 'leaflets\\HTML\\';
+use constant FDB_ZIP_FILE                 => 'NDDF PLUS DB.ZIP';
+use constant FDB_PRODUCT_INFO_FILE        => 'NDDF_PRODUCT_INFO.TXT';
+use constant FDB_INPUT_DIRECTORY          => 'NDDF PLUS DB';
+use constant SAFE_DROP_TABLE_SQL          => "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('%s') and OBJECTPROPERTY(id, 'IsUserTable') = 1) DROP TABLE %s";
+use constant MULTUM_ZIP_LOCATION          => '\\\\Picischi-public\\rosemont_public\\Drug Databases\\Multum\\Downloads';
+use constant PULSECHECK_DRUG_DATABASE     => 'multum';
+use constant MULTUM_MDB_DSN               => 'multumMDB';
+use constant MULTUM_CAN_MDB_DSN           => 'multumCanMDB';
+use constant BOGUS_GCN_SEQNO              => '000000';  #per Trung Do at FDB, 000000 is a bogus gcn_seqno. Why is it entered into the rmiid1_med table then?
+use constant MULTUM_FDB_MISMATCH_PREFIX   => 'multum_fdb_mismatch_';
+use constant MAX_DRUG_IS_OBSOLETE_DAYS    => 0;
+use constant CANADIAN_DOMAIN_NAME         => 'Canada';
+use constant UNITED_STATES_DOMAIN_NAME    => 'United States';
+use constant CANADA_ABREVIATION           => 'Ca';
+use constant UNITED_STATES_ABREVIATION    => 'US';
+use constant MULTUMACCESS                 => 'MultumAccess';
+use constant VANTAGE_RX_MDB               => 'VantageRx.mdb';
+use constant VANTAGE_RX_CAN_MDB           => 'VantageRXCan.mdb';
+use constant MULTUM_FILES                 => 'Multum_files';
+use constant FLOAT                        => 'float';
+# List all tables that will appear in all versions of Multum (Canada and US)
+use constant MULTUM_TABLES                => qw(   database_info drc_denorm int_drug_interactions int_interaction_description
+                                                   multum_alrcat multum_alrlookup multum_cat multum_denorm multum_dname
+                                                   multum_mdrug multum_ndc_codes multum_ndcdnum multum_severity multum_syst_id
+                                                   xp_clinical_text xp_clinical_text_xref drug_routes alg_picklist
+                                               );
+# List all tables that will only appear in the US version of Multum
+use constant MULTUM_TABLES_US            => qw(
+                                                   rxn_xref rxn_map rxn_ndc_rxcui
+                                               );
+
+## Dosing Decision Support info
+use constant DDS_FILES_DIR   => 'dds_files\\';
+use constant DDS_UPDATE_DIR  => DDS_FILES_DIR() . 'dds_update_files\\';
+use constant DDS_CHANGE_FILE => DDS_UPDATE_DIR() . 'RecordCounts.txt';
+use constant DDS_SCHEMA      => 'MDS';
+use constant DDS_DB          => 'dosing_decision_support';
+
+our $START_TIME = time;
+our $WARN       = 0;
+our $ERROR      = 0;
+
+our $DATABASE_VERSION;
+
+
+# additional custom entries as class entries in the multum_alrcat and multum_alrlookup tables
+our %no_known_allergies = (
+  -1 => 'No Known Allergies',
+  -2 => 'No Known Drug Allergies',
+  -3 => 'No Known Intolerances',
+  -4 => 'No Known Drug Intolerances',
+  -5 => 'No Allergy Information Available',
+  -6 => 'Unable to Assess'
+);
+
+###############################################################################
+#setup structures for loading certain tables
+###############################################################################
+#define MULTUM tables to load into memory as maps
+our %MULTUM_TABLES = (
+  # dups allowed because an active ingredient (DNUM) CAN belong to two different drug categories.
+  # Validation below guarantees an active ingredient does not belong to two different allergy classes though.
+  # Allergy interactions are done at the class level.
+  'alr_category_drug_map'     => {
+			mem_read       => ['drug_id','alr_category_id'],
+			allow_dup_keys => 1,
+			use_dup_keys   => 1,
+		},
+  'alr_category_class_map'    => {
+			mem_read       => ['alr_category_id','class_id'],
+		},
+  'alr_category'              => {
+			mem_read       => ['alr_category_id','category_description_plural'],
+		},
+  'alr_class'                 => {
+			mem_read       => ['class_id','class_description'],
+		},
+  # dups allowed because an active ingredient (DNUM) CAN actually belong to more than one drug category at a time with Multum
+  'multum_category_drug_xref' => {
+			mem_read       => ['drug_id','multum_category_id'],
+			allow_dup_keys => 1,
+		},
+  'multum_drug_categories'    => {
+			mem_read       => ['multum_category_id','category_name'],
+		},
+  # read-only used to eliminate the third category level for multum_category_sub_xref
+  'distinct_categories'       => {
+			alt_table_name => 'multum_category_sub_xref',
+			mem_read       => ['multum_category_id', 'sub_category_id'],
+			allow_dup_keys => 1,
+		},
+  'multum_category_sub_xref'  => {
+			mem_read       => ['sub_category_id','multum_category_id'],
+			filter         => sub {
+					my $sub_cat = shift;
+					my %cats = get_multum_map_table( 'distinct_categories' );
+					my_die("distinct categories not loaded") unless %cats;
+					$cats{$sub_cat} ? 0 : 1; #if the sub cat is marked as a cat as well... skip row
+				},
+			},
+);
+
+#define tables to load in their entirety from Multum (i.e. no translation)
+our %ENTIRE_MULTUM_TABLES = (
+  'multum_syst_id'              => {
+			'columns' => [
+					{'name' => 'syst_id',   'schema' => 'int NOT NULL'},
+					{'name' => 'syst_name', 'schema' => 'varchar(30) NOT NULL'}
+				]
+		},
+    
+  'int_interaction_description' => {
+			'columns' => [
+					{'name' => 'int_id',          'schema' => 'int NOT NULL'},
+					{'name' => 'int_description', 'schema' => 'TEXT NOT NULL'}
+				],
+			'indexes' => {
+					'int_id_ix' => {'columns' => 'int_id', 'type'    => 'UNIQUE'}
+				}
+		},
+    
+  'xp_clinical_text'            => {
+			'columns' => [
+					{'name' => 'text_id', 'schema'       => 'int NOT NULL'},
+					{'name' => 'clinical_text', 'schema' => 'TEXT NOT NULL'}
+				],
+			'indexes' => {
+					'clinical_text_ix' => {'columns' => 'text_id', 'type'    => 'UNIQUE'}
+				},
+			'exclude_domains' => [ CANADIAN_DOMAIN_NAME ]
+
+		},
+    
+  'xp_clinical_text_xref'       => {
+    	'columns' => [
+					{'name' => 'drug_id',       'schema' => 'char(6) NOT NULL'},
+					{'name' => 'function_id',   'schema' => 'INT',              'default' => 0},
+					{'name' => 'level_id',      'schema' => 'INT',              'default' => 0},
+					{'name' => 'syst_id',       'schema' => 'INT',              'default' => 0},
+					{'name' => 'severity_id',   'schema' => 'INT',              'default' => 0},
+					{'name' => 'text_id',       'schema' => 'INT',              'default' => 0},
+					{'name' => 'display_order', 'schema' => 'INT',              'default' => 0},
+				],
+			'indexes' => {
+					'xref_drug_only' => { 'columns' => 'drug_id'},
+					'xref_text_id'   => { 'columns' => 'text_id'}
+				},
+			'exclude_domains' => [ CANADIAN_DOMAIN_NAME ]
+  	},
+    
+  'multum_severity'             => {
+			'columns' => [
+					{'name' => 'severity_id',   'schema' => 'int NOT NULL'},
+					{'name' => 'severity_desc', 'schema' => 'varchar(50) NOT NULL'},
+				],
+			'indexes' => {
+					'severity_idx' => {'columns' => 'severity_id', 'type' => 'UNIQUE'}
+				}
+		},
+
+  'drc_denorm'                  => {
+			'columns' =>       [
+					{'name' => 'main_multum_drug_code',  'schema' => 'INT NULL'},
+					{'name' => 'type_description',       'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'age_description',        'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'weight_description',     'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'condition1_description', 'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'renal_description',      'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'route_description',      'schema' => 'varchar(255) NOT NULL'},
+					{'name' => 'amount_low',             'schema' => 'varchar(32) NOT NULL', 'format' => FLOAT},
+					{'name' => 'amount_high',            'schema' => 'varchar(32) NOT NULL', 'format' => FLOAT},
+					{'name' => 'unit_dose_abbreviation', 'schema' => 'char(20) NOT NULL'},
+					{'name' => 'max_frequency',          'schema' => 'varchar(255) NOT NULL'},
+				],
+			'indexes'       => {
+					'multumkey' => {'columns' => 'main_multum_drug_code'}
+				},
+			'exclude_domains' => [ CANADIAN_DOMAIN_NAME ],
+		},
+
+);
+
+our %FDB_TABLES = (
+  'rgcnseq4_gcnseqno_mstr' => {
+                                cols     => 13,
+                                mem_read => [0, 2]
+                              },
+  'rndc14_ndc_mstr'        => {
+                                cols     => 68,
+                                mem_read => [0, 2]
+                              },
+);
+
+######################################################################################
+
+# Verify that it is OK to run and then create a lockfile and a file generating the database being generated
+if ( -e '- Create in Progress' ) {
+  print 'Cannot create Multum database if a create is in progress', "\n";
+  exit;
+}
+
+my $multum_mdb_path;
+if ( -e './' . MULTUM_FILES . '/' . VANTAGE_RX_MDB ) {
+  my $answer = '';
+  while ( lc $answer ne 'y' && lc $answer ne 'n' ) {
+    print "Do you want to use the current VantageRx.mdb file and existing folders ('y' or 'n')? ";
+    $answer = readline STDIN;
+    chomp $answer;
+  }
+  if ( lc $answer eq 'y' ) {
+    $use_source = cwd() . '/' . MULTUM_FILES;
+  }
+}
+if ( $use_source ) {
+  $multum_mdb_path = $use_source . '\\';
+} else {
+  $multum_mdb_path = cwd() . '/' . MULTUM_FILES;
+  # locate the Multum zip files and allow the user to select which one to run
+  my @zip_files;
+  if ( opendir ( my $dp, MULTUM_ZIP_LOCATION() ) ) {
+    @zip_files = grep { /\.(?:zip)$/i } readdir $dp;
+    closedir $dp;
+  } else {
+     my_die( "Unable to locate Multum Zip file location\n - $@" );
+  }
+  
+  # order files by date;
+  my %month = ( 'Jan' => 1, 'Feb' => 2, 'Mar' => 3, 'Apr' => 4, 'May' => 5, 'Jun' => 6, 'Jul' => 7, 'Aug' => 8, 'Sep' => 9, 'Oct' => 10, 'Nov' => 11, 'Dec' => 12 );
+  my %zip_hash;
+  for ( @zip_files ) {
+    if ( $_ =~ /(\w)_(\w{3})(\d{2})\.zip/ ) {
+      $zip_hash{$1}{$3}{$month{$2}} = $_;
+    }
+  }
+  @zip_files = ();
+  for my $locale ( sort keys %zip_hash ) {
+    for my $year ( sort keys %{$zip_hash{$locale}} ) {
+      for my $month_sel ( sort { $a <=> $b } keys %{$zip_hash{$locale}{$year}} ) {
+        push @zip_files, $zip_hash{$locale}{$year}{$month_sel};
+      }
+    }
+  }
+  
+  my $zip_sel = 1;
+  for ( @zip_files ) {
+    printf "%2d - %s\n", $zip_sel, $zip_files[$zip_sel-1];
+    $zip_sel++;
+  }
+  $zip_sel = 0;
+  while ( 1 ) {
+    print 'Select Multum package to process (0 to exit): ';
+    $zip_sel = readline STDIN;
+    exit unless $zip_sel;
+    last if $zip_sel > 0 && $zip_sel <= @zip_files;
+  }
+  
+  # Check again and then mark this run in progress
+  my_die ( 'Cannot create Multum database if a create is in progress' ) if -e   '- Create in Progress';
+  open my $lock_fp, '>', '- Create in Progress' or my_die ( 'ERROR: Cannot create lockfile' );
+  unless ( flock $lock_fp, LOCK_EX | LOCK_NB ) {
+    print 'Cannot get lock on lock file',, "\n";
+    exit;
+  }
+  open my $fp, '>', '- Database - Multum';
+  close $fp;
+  
+  rmtree ( MULTUM_FILES );
+  my_die ( 'Initialization failed' ) if -e MULTUM_FILES;
+  
+  my $multum_zip_file = $zip_files[$zip_sel-1];
+  print "Un-zip '$multum_zip_file'\n";
+  my $ZIP = Archive::Zip->new( MULTUM_ZIP_LOCATION() . '\\' . $multum_zip_file );
+  my_die( "Cannot open FDB zip archive ", $multum_zip_file ) unless $ZIP;
+  
+  $| = 1; # non-buffered output
+  foreach my $full_name ( $ZIP->memberNames() ) {
+    my $member = $full_name;
+    $member =~ s{^[^\/]*\/}{};
+    next unless $member;
+    next if $member =~ /^Images/;
+    next if $member =~ /^Update/;
+    next if $member =~ /^Leaflets\/(?:RTF|SGML|HTMLICONS)/;
+    print "file = '$member'", '                                         ', "\r";
+    if ($ZIP->extractMemberWithoutPaths( $full_name, MULTUM_FILES.'\\'.$member ) ne AZ_OK) {
+      my_die( 'Failed to extract ', $member, ' from FDB zip ', $multum_zip_file );
+    }
+  }
+  print "\n";
+}
+
+my $multum_mdb_name_used;
+if ( -e $multum_mdb_path . '\\' . VANTAGE_RX_MDB ) {
+  $multum_mdb_name_used = VANTAGE_RX_MDB;
+} elsif ( -e $multum_mdb_path . '\\' . VANTAGE_RX_CAN_MDB ) {
+  $multum_mdb_name_used = VANTAGE_RX_CAN_MDB;
+} else {
+  my_die ( 'No valid Access database file found' );
+}
+
+print "name='$multum_mdb_name_used'\n";
+{
+  # Include the constants for the Microsoft Access "Data Access Object".
+  use Win32::OLE::Const 'Microsoft DAO';
+  my $DSN      = MULTUMACCESS;
+  my @Drivers  = ( 'Microsoft Access Driver (*.mdb, *.accdb)', 'Microsoft Access Driver (*.mdb)' );
+  my $Desc     = 'Multum Drug Database';
+  my $Fullname = "$multum_mdb_path\\$multum_mdb_name_used";
+  Win32::ODBC::ConfigDSN(ODBC_REMOVE_DSN(), '', "DSN=$DSN") if Win32::ODBC::DataSources($DSN);
+  # Add new ODBC database name
+  my $Driver;
+  foreach my $check_driver ( @Drivers ) {
+    foreach ( Win32::ODBC->Drivers() ) {
+      if ( $_ =~ /\Q$check_driver\E$/ ) {
+        $Driver = $check_driver;
+        last;
+      }
+    }
+    last if $Driver;
+  }
+  my_die ( 'Failed to find an ODBC driver for the Access database' ) unless $Driver;
+  print "use Driver '$Driver'\n";
+  Win32::ODBC::ConfigDSN ( ODBC_ADD_DSN(), $Driver, "DSN=$DSN", "Description=$Desc", "DBQ=$Fullname", "DEFAULTDIR=$multum_mdb_path", "UID=", "PWD=" ) 
+    or my_die ( 'Failed to create ODBC connection for the Access database' );
+}
+
+my $OLD = new Win32::ODBC( MULTUMACCESS );
+my_die ( "Cannot open Multum Access database\n" . Win32::ODBC::Error()) unless $OLD;
+
+
+# Establish the Multum version that is being worked with,
+# in both the multum and dds databases
+select_from_mdb_source("SELECT data_version, change_date, domain_name FROM database_info");
+$OLD->FetchRow();
+my %db_info = $OLD->DataHash();
+
+# Get the domain of the source DB
+our $change_date = substr $db_info{'change_date'}, 0, 10;
+our $multum_version = $db_info{'data_version'};
+our $domain = $db_info{'domain_name'};
+
+my $log = LOGPREFIX . formatted_times() . LOGSUFFIX;
+open ( $LOG,'>'. $log ) or my_die("Cannot open log file");    #open log
+{
+  my $ofh = select $LOG;
+  $| = 1;
+  select $ofh;
+}
+logit("Using log $log");
+
+$SIG{__WARN__} = \&my_warn; #trap warning messages thrown by use warnings
+$SIG{__DIE__} = \&my_die; #trap unexpected exceptions thru my_die()
+
+foreach ('tables', 'tables\multum', 'tables\multum\dbo', 'tables\dosing_decision_support', 'tables\dosing_decision_support\mds', 'tables\dosing_decision_support\dbo') {
+  mkdir $_ unless -e $_ and -d $_;
+}
+
+
+if (-e OUTFILE) {
+  if (unlink(OUTFILE)) {
+    logit("Purging previous SQL file " . OUTFILE);
+  }
+  else {
+    my_die("Cannot delete previous SQL file ",OUTFILE);
+  }
+}
+
+if (-e DDS_OUTFILE) {
+  if (unlink(DDS_OUTFILE)) {
+    logit("Purging previous SQL file " . DDS_OUTFILE);
+  }
+  else {
+    my_die("Cannot delete previous SQL file ", DDS_OUTFILE);
+  }
+}
+
+my $multum_sql = [];
+open my $multum_sql_file, '>', OUTFILE or my_die("can't create SQL file ",OUTFILE);    # Multum SQL file
+{
+  my $ofh = select $multum_sql_file;
+  $| = 1;
+  select $ofh;
+}
+logit("Writing to " . OUTFILE);
+
+my $dds_sql = [];
+open my $dds_sql_file, '>', DDS_OUTFILE or my_die("can't create SQL file ",DDS_OUTFILE);    # DDS SQL file
+logit("Writing to " . DDS_OUTFILE);
+
+if (-e OUTINI) {
+  if (unlink(OUTINI)) {
+    logit("Purging previous ini file " . OUTINI);
+  }
+  else {
+    my_die("Cannot delete previous ini file ",OUTINI);
+  }
+}
+
+open my $ini_file, ">" . OUTINI or my_die ("Cannot create ini file ",OUTINI);      # output ini file for the Multum TK loader
+
+# locate the path to the FDB - NDDF PLUS DB.ZIP file for PulseCheck DB and DDS generation
+my $fdb_zip_path = '';
+my $fdb_input_path = '';
+my $fdb_product_version;
+if ( $dds_fdb ) {
+  if ( -e FDB_INPUT_DIRECTORY . '\\' . FDB_ZIP_FILE ) {
+    logit( "Found " . FDB_ZIP_FILE . ' in ' . FDB_INPUT_DIRECTORY );
+    $fdb_zip_path = FDB_INPUT_DIRECTORY . '\\';
+    $fdb_input_path = '.\\';
+  } else {
+    foreach my $adrive ('C'..'Z') {
+      my $path = $adrive . ':\\' . FDB_INPUT_DIRECTORY . '\\';
+      logit( "Searching $path for FDB zip file" );
+      if ( -e $path . FDB_ZIP_FILE ) {
+        $fdb_zip_path = $path;
+        $fdb_input_path =  $adrive . ':\\';
+        last;
+      }
+    }
+  }
+  my_die( "Cannot find First Databank zip file ", FDB_ZIP_FILE ) unless $fdb_zip_path;
+  my_die( "Cannot find First Databank version info file ", FDB_ZIP_FILE ) unless -e $fdb_input_path . FDB_PRODUCT_INFO_FILE;
+  my_die( 'Cannot find '.FDB_PRODUCT_INFO_FILE.' file' ) unless open my $FP, $fdb_input_path . FDB_PRODUCT_INFO_FILE;
+  $fdb_product_version = <$FP>;
+  chomp $fdb_product_version;
+  close $FP;
+  my_die( "Failure loading FDB_PRODUCT_INFO_FILE file" ) unless $fdb_product_version;
+
+  # unpack the First Data Bank tab delimited files from the fdb zip file into the current directory (US only)
+  my $fdb_zip_file = $fdb_zip_path . FDB_ZIP_FILE;
+  mkdir 'FDB_files';
+  if ($domain eq UNITED_STATES_DOMAIN_NAME) {
+    my $ZIP = Archive::Zip->new( $fdb_zip_file );
+    my_die( "Cannot open FDB zip archive " , $fdb_zip_file ) unless $ZIP;
+  
+    foreach my $amember (keys %FDB_TABLES) {
+      my $tfile     = uc $amember;
+      my @real_name = grep /$tfile$/, $ZIP->memberNames();  # files in the zip file are stored with full path info... find the right file
+      if (@real_name < 1) {
+        my_die( "Cannot find table " , $tfile , " in " , $fdb_zip_file );
+      }
+      elsif (@real_name > 1) {
+        my_die( "Found multiple instances of " , $tfile , " in " , $fdb_zip_file );
+      }
+      logit( "Extracting $amember from $fdb_zip_file into current directory" );
+      if ($ZIP->extractMemberWithoutPaths( $real_name[0], 'FDB_files\\'.$amember ) ne AZ_OK) {
+        my_die( "Failed to extract " , $tfile , " from FDB zip " , $fdb_zip_file );
+      }
+    }
+  }
+}
+
+# open SQL Server to DSN multum pointing to multum database
+my $dbr = DBI->connect('dbi:ODBC:'.$multum_build) || my_die ("Failed to connnect to database: $DBI::errstr");
+
+
+my %table_size;
+
+# Prepare the Dosing Decision Support database if it does not exist
+my $error_message = dds_build_setup ( $dbr, $dds_sql );
+if ( $error_message ) {
+	logit ( $error_message );
+  my_die ( 'dds_build_setup.pm failed' );
+}
+# Process the Dosing Decision Support database 
+while ( 1 ) {
+  unlink './dds_files/dds_update_files/RecordCounts.txt';
+	run_dds_builder();
+  last if -e 'dds_files/dds_update_files/RecordCounts.txt';
+}
+$error_message = update_dds_tables( $dbr, $LOG, $dds_sql, \%table_size );
+my_die ( $error_message ) if $error_message;
+my @dds_bcp_tables = ( keys %table_size );
+
+
+# Prepare the 'multum' database if it does not exist
+exec_and_write_sql( $multum_sql, "IF NOT EXISTS (SELECT dbid FROM master..sysdatabases WHERE name='multum')
+  BEGIN
+    CREATE DATABASE multum;
+  END" );
+exec_and_write_sql( $multum_sql, 'USE multum' );
+
+# create the testdatabase_info table to check for the ability to do BCP
+exec_sql( sprintf ( SAFE_DROP_TABLE_SQL, 'test_database_info', 'test_database_info' ) );
+exec_sql ( 'CREATE TABLE dbo.test_database_info( data_version CHAR(4) NOT NULL, change_date VARCHAR(20) NOT NULL, domain_name VARCHAR(30) NOT NULL, date_loaded DATETIME, disclaimer VARCHAR(2000) )' );
+exec_sql ( 'INSERT INTO test_database_info(data_version,change_date,domain_name) VALUES(?,?,?)', '100', 'date', $domain );
+# Verify that the BCP operation will be able to create the data files
+unlink 'test_database_info.dat';
+system ( "bcp multum.dbo.test_database_info out test_database_info.dat -T -n -E > NUL" );
+exec_sql( sprintf ( SAFE_DROP_TABLE_SQL, 'test_database_info', 'test_database_info' ) );
+my_die ( 'Unable to create BCP data' ) unless -e 'test_database_info.dat';
+unlink 'test_database_info.dat';
+
+
+##############################################################################
+#Holds Multum database version and date information. Informational only.
+##############################################################################
+our $multum_change_date;
+{
+  my $dv      = int $db_info{'data_version'};
+  my $cd      = $db_info{'change_date'};
+  my $dn      = $db_info{'domain_name'};
+
+  $cd =~ s/\s*$//;
+  $cd =~ s/ [\d:]*$//;
+
+  $multum_change_date = $cd;
+  logit("Using Multum data version $dv from $cd");
+  $DATABASE_VERSION = $dv;
+
+	my $table = 'database_info';
+	my $cmd = 'INSERT INTO database_info (data_version, change_date, domain_name) VALUES (?,?,?)';
+	my $table_create_cmd = 'CREATE TABLE dbo.database_info(
+    data_version char(4) NOT NULL,
+    change_date varchar(20) NOT NULL,
+    domain_name varchar(30) NOT NULL,
+    date_loaded DATETIME,
+    disclaimer VARCHAR(2000) )';
+
+  logit( "Begin database_info - Multum" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $table, $table ) );
+  exec_and_write_sql( $multum_sql, $table_create_cmd );
+  exec_and_write_sql( $multum_sql, $cmd, $dv, "Multum - $cd", $dn );
+	
+  logit( "Begin database_info - DDS" );
+	exec_and_write_sql( $dds_sql, 'use ' . DDS_DB );
+  exec_and_write_sql( $dds_sql, sprintf ( SAFE_DROP_TABLE_SQL, $table, $table ) );
+  exec_and_write_sql( $dds_sql, $table_create_cmd );
+  exec_sql( $cmd, $dv, "Multum - $cd", $dn );
+	if ( $dds_fdb ) {
+		# Also add the FDB database info
+	  exec_sql( $cmd, 'FDB', $fdb_product_version, $domain );
+	}
+}
+
+exec_sql( 'USE multum' );
+
+# load pre-defined MULTUM map tables from Multum MDB
+foreach my $atable (sort keys %MULTUM_TABLES) {
+  if (ref $MULTUM_TABLES{$atable}->{'mem_read'}) {
+    logit( "Pre-loading $atable" );
+    my $counter = LOG_COUNTER->new( $atable, 10000, \&logit );
+    my @flds = @{ $MULTUM_TABLES{$atable}->{'mem_read'} };
+    my $flds = join ', ', @flds;
+    my %table;
+
+    my $real_table_name = $MULTUM_TABLES{$atable}->{'alt_table_name'} || $atable;
+    my @whole_table;
+    select_from_mdb_source( "SELECT $flds FROM $real_table_name ORDER BY $flds" );
+    while ($OLD->FetchRow()) {
+      my %row = $OLD->DataHash();
+      push @whole_table, \%row;
+    }
+    foreach my $arow (@whole_table) {
+      my $key = $arow->{$flds[0]};
+      unless ($MULTUM_TABLES{$atable}->{'allow_dup_keys'}) {
+        my_die( "Key collision on $key while loading $atable" ) if exists $table{$key};
+      }
+      my $code = $MULTUM_TABLES{$atable}->{'filter'};
+      if ($code) {
+        my_die( "filter is not a code reference" ) if ref($code) ne 'CODE';
+        next unless &$code($key);
+      }
+      if ($MULTUM_TABLES{$atable}->{'use_dup_keys'}) {
+        push @{$table{$key}}, $arow->{$flds[1]};
+      } else {
+        $table{$key} = $arow->{$flds[1]};
+      }
+      $counter->tick();
+    }
+    my_die( "$atable had no rows" ) unless scalar %table;
+    $MULTUM_TABLES{$atable}->{'table'} = \%table;
+  }
+}
+
+#######################################################################################
+# Main execution
+#######################################################################################
+# translate the original Multum database tables into the SQL Server multum database that PulseCheck uses
+# some re-organization is done for efficiency
+
+
+# Ancillary processes. This can be run first since it only increases the size of some columns when necessary
+alter_pulsecheck_tables();
+
+exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'multum_drc', 'multum_drc' ) );
+
+my %ndc_in_denorm;
+multum_denorm( 'multum_denorm' );
+if ( $domain eq UNITED_STATES_DOMAIN_NAME ) {
+  rxn_build();
+}
+%ndc_in_denorm = ();
+
+#load those tables that should be loaded in their entirety from Multum into SQL
+foreach my $atable_set ( \%ENTIRE_MULTUM_TABLES ) {
+  foreach my $load_all (keys %{$atable_set}) {
+    entire_table( $load_all, $atable_set->{$load_all} );
+  }
+}
+
+#run the translation routines on the following tables
+allergy_cats( 'multum_alrcat' );
+multum_dname( 'multum_dname' );
+multum_mdrug( 'multum_mdrug' );
+multum_alrlookup( 'multum_alrlookup' );
+multum_cat( 'multum_cat' );
+int_drug_interactions( 'int_drug_interactions' );
+multum_ndcdnum( 'multum_ndcdnum' );
+alg_picklist();
+drug_routes();  
+
+my @multum_tables = map { 'multum.dbo.'.$_ } MULTUM_TABLES();
+push @multum_tables, map { 'multum.dbo.'.$_ } MULTUM_TABLES_US() if $domain eq UNITED_STATES_DOMAIN_NAME;
+foreach my $table ( @multum_tables, DDS_DB.'.dbo.database_info', @dds_bcp_tables ) {
+  logit ( "Create the bcp data for table '$table'" );
+  print $ini_file "$table=", count_of_table( $table ), "\n";
+  my $bcp_file = $table;
+  $bcp_file =~ s/\./\//g;
+  system ( "bcp $table out tables/${bcp_file}.dat -T -n -E > NUL" );
+}
+
+logit("Writing loader ini file: " . OUTINI);
+print $ini_file "sqlcmds=", get_total_sql(),  "\n";
+print $ini_file "leaflets=", int(leaflets()), "\n";
+
+END {
+  my $date = formatted_times(1);
+  if ( $LOG ) {
+    my $COUNTRY_ABREVIATION = $domain eq UNITED_STATES_DOMAIN_NAME ? UNITED_STATES_ABREVIATION : CANADA_ABREVIATION;
+    if ($ERROR) {
+      logit("A fatal error occurred ($ERROR)");
+      exit;
+    }
+    elsif ( $WARN ) {
+      logit( "$WARN total warnings" . ($WARN) ? '. See log for more details' : '' );
+    }
+    $OLD->Close() if $OLD;
+    
+    unless ( $ERROR ) {
+			push @{$multum_sql}, [ 'TRUNCATE TABLE multum.dbo.database_info' ]; # allow the bcp to load the current data
+	    print $multum_sql_file Dumper ( $multum_sql );
+	    close $multum_sql_file;
+	    
+	    print $dds_sql_file Dumper ( $dds_sql );
+	    close $dds_sql_file;
+	    
+	    close $ini_file;
+    
+      logit (  "Create 'Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_updater_$date.zip' package\n" );
+      eval { system ( "perl zip_database.pl Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_updater_$date.zip" ); };
+      logit ( "Failure: $@" ) if $@;
+      open my $fp, '<', 'updater.vsn';
+      logit ( 'Package Version: ' . <$fp> );
+      close $fp;
+      logit ( "Preparing 'Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_TCG_5.0_$date.txt'" );
+      eval { system ( "perl multum_denorm_extractor.pl odbc=$multum_build > Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_TCG_5.0_$date.txt " ); };
+      logit ( "Failure: $@" ) if $@;
+      logit ( "Preparing 'Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_TCG_5.1_$date.txt'" );
+      eval { system ( "perl multum_denorm_extractor.pl brand_full odbc=$multum_build > Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_TCG_5.1_$date.txt " ); };
+      logit ( "Failure: $@" ) if $@;
+      unlink $log;
+    }
+    logit("End $0 - runtime: " . int((time() - $START_TIME)/60) . ' minutes');
+    close $LOG;
+    rename $log, "Multum_${COUNTRY_ABREVIATION}_${DATABASE_VERSION}_$date" . LOGSUFFIX;
+  }
+  # rmtree ( MULTUM_FILES );
+  close $lock_fp if $lock_fp;
+  unlink '- Create in Progress';
+  unlink '- Database - Multum';
+}
+######################################################################################
+
+
+
+##########################################################################
+# MULTUM table routines for loading and translating data in the Multum database
+##########################################################################
+
+##########################################################################
+# Multum allergy categories
+##########################################################################
+sub allergy_cats {
+
+  my $TABLE = shift;
+  logit( "Begin  $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE (
+    class int NOT NULL,
+    cat int NOT NULL,
+    status char(1) NOT NULL,
+    alrname varchar(60) NOT NULL)");
+
+  my $tot = LOG_COUNTER->new( $TABLE, 100, \&logit );
+  select_from_mdb_source( "SELECT alr_category_class_map.class_id, alr_category.alr_category_id, alr_category.category_description_plural
+    FROM alr_category INNER JOIN alr_category_class_map ON alr_category.alr_category_id = alr_category_class_map.alr_category_id" );
+  while ($OLD->FetchRow()) {
+    $tot->tick();
+    my $class   = $OLD->Data( 'class_id' );
+    my $cat     = $OLD->Data( 'alr_category_id' );
+    my $alrname = fancy_capitals( $OLD->Data( 'category_description_plural' ) );
+    exec_sql( 'INSERT INTO multum_alrcat(class,cat,status,alrname) VALUES (?,?,?,?)', $class, $cat, 'A', $alrname );
+  }
+
+  my %alr_class = get_multum_map_table( 'alr_class' );
+  foreach my $aclass ( keys %alr_class, keys %no_known_allergies ) {
+    $tot->tick();
+    my $CT = $alr_class{$aclass} || $no_known_allergies{$aclass};
+    $CT =~ s/' Classification'//;
+    $CT =~ tr/a-z/A-Z/;
+    exec_sql( 'INSERT INTO multum_alrcat(class,cat,status,alrname) VALUES (?,?,?,?)', $aclass, 0, 'A', $CT );
+  }
+  $tot->_do_log();
+  completion_report( $TABLE );
+}
+############################################################################
+
+
+############################################################################
+# Derived Multum table that maps a Multum DNUM to a single name (in reality a DNUM will have multiple names)
+############################################################################
+sub multum_dname {
+  my $TABLE = shift;
+  my $counter = LOG_COUNTER->new($TABLE, 1000, \&logit);
+  logit( "Begin  $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE (
+    drug char(6) NOT NULL,
+    brand varchar(255) NOT NULL,
+    brand_full varchar(255) NOT NULL)" );
+  exec_and_write_sql( $multum_sql, 'CREATE UNIQUE CLUSTERED INDEX PK__multum_dname__06A2E7C5 ON multum_dname (drug,brand)' );
+  
+  select_from_mdb_source( 'SELECT s.drug_id as dni, dn.drug_name as dnf
+  FROM multum_drug_name as dn, multum_drug_id as s
+  WHERE s.drug_synonym_id=dn.drug_synonym_id' );
+  while ($OLD->FetchRow()) {
+    my $TDRUG = escape_sql( $OLD->Data('dni') );
+    my $TNAME = escape_sql( ucfirst $OLD->Data('dnf'), '', STRIP_QUOTES );
+    my $FNAME = escape_sql( ucfirst $OLD->Data('dnf') );
+    exec_sql( 'INSERT INTO multum_dname (drug, brand, brand_full) VALUES (?,?,?)', $TDRUG, $TNAME, $FNAME );
+    $counter->tick();
+  }
+  completion_report( $TABLE, $counter->get_counter(), count_of_table( $TABLE ) );
+}
+############################################################################
+
+
+############################################################################
+#Derived Multum table that maps multi drug combinations DNUM -> one or more DNUM
+############################################################################
+sub multum_mdrug {
+  my $TABLE = shift;
+  logit( "Begin $TABLE" );
+  my $counter = LOG_COUNTER->new( $TABLE, 1000, \&logit );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL,$TABLE,$TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE(
+    drug char(9) NOT NULL,
+    cdrug char(9) NOT NULL,
+    swap char(1) NOT NULL,
+    name varchar(100) NOT NULL,
+    code  varchar(20) NOT NULL,
+    croot char(1) NOT NULL
+    )" );
+
+  my %multum_dname;
+  logit( "Loading DNUM -> name map" );
+  my $sth = $dbr->prepare( "SELECT drug,brand FROM multum_dname" );
+  $sth->execute() || my_die ($DBI::errstr);
+  my ( $drug, $brand );
+  $sth->bind_columns( \$drug, \$brand );
+  while ( $sth->fetch() ) {
+    $multum_dname{$drug} = $brand;
+  }
+  $sth->finish();
+  unless (scalar %multum_dname) {
+    my_die( "multum_dname is empty when needed for $TABLE" );
+  }
+
+  select_from_mdb_source( 'SELECT * FROM multum_combination_drug' );
+  while ($OLD->FetchRow()) {
+    my $TDRUG  = $OLD->Data( 'drug_id' );
+    my $TDRUG2 = $OLD->Data( 'member_drug_id' );
+    my $TNAME  = $multum_dname{$TDRUG2};
+    exec_sql( 'INSERT INTO multum_mdrug (drug, cdrug,swap,name,code,croot) VALUES (?,?,?,?,?,?)', $TDRUG, $TDRUG2, 'N', $TNAME, '', 'N' );
+    $counter->tick();
+    my $TNAME2 = $multum_dname{$TDRUG};
+    exec_sql( 'INSERT INTO multum_mdrug (drug, cdrug,swap,name,code,croot) VALUES (?,?,?,?,?,?)', $TDRUG2, $TDRUG, 'Y', $TNAME2, '', 'N' );
+    $counter->tick();
+  }
+  exec_and_write_sql( $multum_sql, "CREATE CLUSTERED INDEX drugix ON $TABLE (drug)" );
+  $counter->_do_log();
+  completion_report( $TABLE, $counter->get_counter(), count_of_table( $TABLE ) );
+}
+############################################################################
+
+
+############################################################################
+# Master Multum drug table loosely based upon ndc_denorm table in the Multum database.
+# This is the primary table that drug lookups are performed from.
+# Redundant NDC codes of the same brand and multum_main_number are dropped and
+# only one drug in a multi-drug combination is preserved.
+# Obsolete drugs are dropped.
+#
+# Another table, multum_ndc_codes, is created.
+# This table contains the ndc code that is stored in the multum_denorm table
+# and the ndc number of any entry that was skipped due to the match.
+# Any drug that has the same brand name and multum number is an matching drug
+# that requires one entry in the multum_denorm table to provide the strength,
+# route, form, etc. that is common to all of those 'ndc' codes. If the multum
+# number matches, the drugs are equivelant with the brand name being the only
+# difference.
+############################################################################
+sub multum_denorm {
+  my ($TABLE) = @_;
+  logit( "Begin $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE(
+    ndc            char(11)     NOT NULL,
+    long_brand     varchar(255) NOT NULL,
+    brand_full     varchar(255) NOT NULL,
+    brand          varchar(255) NOT NULL,
+    multum         int          NOT NULL,
+    dose           varchar(255) NOT NULL,
+    strength       varchar(255) NOT NULL,
+    route          varchar(255) NOT NULL,
+    drug           varchar(9)   NOT NULL,
+    med_name       varchar(255) NOT NULL,
+    med_drug_id    varchar(9)   NOT NULL,
+    alg_name       varchar(255) NOT NULL,
+    alg_drug_id    varchar(9)   NOT NULL,
+    active         varchar(255) NOT NULL,
+    component_list varchar(255) NOT NULL,
+    drugcat        int          NOT NULL,
+    dea_schedule   int          NOT NULL,
+    obsolete       char(1)      NOT NULL,
+    days_obsolete  int          NOT NULL,
+    rx_otc         char         NOT NULL,
+    generic        char         NOT NULL
+)"
+  );
+
+  exec_and_write_sql( $multum_sql, "CREATE CLUSTERED INDEX ndcbrandix ON $TABLE (ndc,brand)" );
+  exec_and_write_sql( $multum_sql, "CREATE UNIQUE INDEX ndcix ON $TABLE (ndc)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drugcatix ON $TABLE (drugcat)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX brandix ON $TABLE (brand)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX mednameix ON $TABLE (brand)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX algnameix ON $TABLE (brand)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX activeix on $TABLE (active)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drugbrandix ON $TABLE (drug,brand)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX _dta_index_multum_denorm_8 ON $TABLE (ndc) INCLUDE (brand,multum,route,dose,strength,drug,active,drugcat)" );
+
+  my $counter = LOG_COUNTER->new( $TABLE, 1000, \&logit );
+  my %drug_cat    = get_multum_map_table( 'multum_category_drug_xref' );
+
+  # some drugs are multi-drugs...
+  # this will assemble the full active ingredient names from the various parts...
+  # below would skip duplicate ndc codes and only get one name
+  my %full_active_ingredients;
+  select_from_mdb_source( "SELECT ndc_code, active_ingredient FROM ndc_denorm" );
+  while ($OLD->FetchRow()) {
+    my $ndc   = $OLD->Data( 'ndc_code' );
+    my $sep = $full_active_ingredients{$ndc} ? '/' : '';
+    $full_active_ingredients{$ndc} .= $sep . $OLD->Data( 'active_ingredient' );
+  }
+  
+  # Gather the combination drug ids
+  my %multi_comp;
+  select_from_mdb_source( 'SELECT * FROM multum_combination_drug' );
+  while ($OLD->FetchRow()) {
+    push @{$multi_comp{$OLD->Data('drug_id')}}, $OLD->Data('member_drug_id');
+  }
+  
+  my ( %skip, %denorm, %days_obsolete, %UNDC );
+
+  select_from_mdb_source(
+    "SELECT DateDiff('d',ndc_denorm.obsolete_date,database_info.change_date) AS days_obsolete, *
+     FROM ndc_denorm,database_info
+     ORDER BY main_multum_drug_code,brand_description" );
+  no warnings 'uninitialized';   #temporarily shutup some warnings
+ 
+  my %warning;
+  while ($OLD->FetchRow()) {
+    my %db_info = $OLD->DataHash();
+    my $NDC = $db_info{'ndc_code'};
+    next if $skip{$NDC};
+    $skip{$NDC} = 1;
+
+    $days_obsolete{$NDC} = $db_info{'obsolete_date'} && int( $db_info{'days_obsolete' } ) > MAX_DRUG_IS_OBSOLETE_DAYS ? int $db_info{'days_obsolete'} : 0;    
+    
+    my $package_info = '';
+    my %package_form = ( 'intravenous' => 1, 'intraperitoneal' => 1, 'injectable' => 1, 'suspension' => 1 );
+    if ( exists $package_form{$db_info{'route_description'}} && $db_info{'inner_package_description'} eq 'milliliter(s)' ) {
+      my $val = $db_info{'inner_package_size'};
+      $val =~ s/^0*//;     # trim leading 0's
+      $val =~ s/^\./0\./;  # replace a 0 if there is no number before the '.'
+      if ( $val =~ /\./ ) {
+        $val =~ s/0*$//;   # trim trailing 0's
+        $val =~ s/\.$//;   # trim '.' if integer value
+      }
+      $package_info = ' : ['. $val . ' mL(s)]';
+    }
+    $db_info{'package_info'} = $package_info;
+   
+    my $MULTUM = $db_info{'main_multum_drug_code'};
+    my $lc_BRAND = lc $db_info{'brand_description'};
+    if ( exists $UNDC{$MULTUM}{$lc_BRAND}{$package_info} ) {
+      # The matching drug is already in the multum_denorm table
+      my $denorm_ndc = $UNDC{$MULTUM}{$lc_BRAND}{$package_info}{'ndc_code'};
+      # Check for mismatches of the otc_status
+      $db_info{'otc_status'} = $denorm{$denorm_ndc}->{'otc_status'} unless $db_info{'otc_status'};
+      if ( $denorm{$denorm_ndc}->{'otc_status'} ne $db_info{'otc_status'} ) {
+        # otc/rx only will display both if there is a mismatch 
+        $db_info{'otc_status'} = $denorm{$denorm_ndc}->{'otc_status'} = 'B';
+        $warning{'otc'}{$lc_BRAND.$package_info}{$MULTUM} = 1;
+      }
+      # Check for mismatches of the generic/brand name state
+      $db_info{'gbo'} = $denorm{$denorm_ndc}->{'gbo'} unless $db_info{'gbo'};
+      if ( $denorm{$denorm_ndc}->{'gbo'} ne $db_info{'gbo'} ) {
+        # generic has priority over brand
+        $db_info{'gbo'} = $denorm{$denorm_ndc}->{'gbo'} = 'G';
+        $warning{'gen'}{$lc_BRAND.$package_info}{$MULTUM} = 1;
+      }
+      # Adjust the denorm table content based on the days obsolete
+      if ( $days_obsolete{$denorm_ndc} > $days_obsolete{$NDC} ) {
+        # make the obsolete NDC in the denorm a skip ndc
+        push @{$UNDC{$MULTUM}{$lc_BRAND}{$package_info}{'ndc_skip'}}, $denorm_ndc;
+        delete $denorm{$denorm_ndc};
+        # make the non-obsolete NDC the denorm NDC
+        $UNDC{$MULTUM}{$lc_BRAND}{$package_info}{'ndc_code'} = $NDC;
+        $denorm{$NDC} = \%db_info;
+      } else {
+        push @{$UNDC{$MULTUM}{$lc_BRAND}{$package_info}{'ndc_skip'}}, $NDC;
+      }
+    } else {
+      # the 'ndc' code to be saved in the multum_denorm table
+      $UNDC{$MULTUM}{$lc_BRAND}{$package_info}{'ndc_code'} = $NDC;
+      $denorm{$NDC} = \%db_info;
+    }
+  }
+  
+  for my $type ( 'gen', 'gbo' ) {
+    my @warning_info;
+    if ( $warning{$type} ) {
+      push @warning_info, 'WARNING: Multiple ' . ( $type eq 'gen' ? 'generic/brand' : 'rx only/otc' ) . ' definitions';
+      for my $name ( sort %{$warning{$type}} ) {
+        for my $multum ( sort { $a <=> $b } keys %{$warning{$type}{$name}} ) {
+          push @warning_info, "$name ($multum)"; 
+        }
+      }
+    }
+    logit ( @warning_info );
+  }
+  
+  for my $ndc ( sort keys %denorm ) {
+    my $db_info = $denorm{$ndc};
+    
+    my $BRAND          = escape_sql ( $db_info->{'brand_description'}, '', STRIP_QUOTES );
+    $BRAND             =~ s/ +/ /; # translate sequential spaces to a single space
+    my $BRAND_FULL     = escape_sql ( $db_info->{'brand_description'} );
+    $BRAND_FULL        =~ s/ +/ /; # translate sequential spaces to a single space
+    my $MULTUM         = $db_info->{'main_multum_drug_code'};
+    my $ROUTE          = fancy_capitals( escape_sql( $db_info->{'route_description'} ) ); 
+    my $DOSE           = fancy_capitals( escape_sql( $db_info->{'dose_form_description'} ) );
+    my $STRENGTH       = escape_sql( fancy_capitals( $db_info->{'product_strength_description'} . $db_info->{'package_info'} ) );
+    my $DRUG           = $db_info->{'drug_id'};
+    my $ACTIVE         = substr( fancy_capitals( escape_sql( $full_active_ingredients{$ndc} || $db_info->{'active_ingredient'} ) ), 0, 255 );
+    my $DRUGCAT        = $drug_cat{$DRUG}    || 0;
+    my $DEA_SCHEDULE   = $db_info->{'csa_schedule'};
+    my $COMPONENT_LIST = exists $multi_comp{$DRUG} ? join '|', @{$multi_comp{$DRUG}} : $DRUG;
+    my $LONG_BRAND     = $BRAND_FULL . ' ' . $STRENGTH . ' ' .$DOSE;
+    my $obsolete_flag  = $days_obsolete{$ndc} ? 'Y' : 'N';
+    my $rx_otc         = $db_info->{'otc_status'} eq 'T' ? 'O' : 'R'; # (O)TC or (R)x only
+    my $generic_brand  = $db_info->{'gbo'};
+    
+    exec_sql(
+      'INSERT INTO multum_denorm (ndc,long_brand,brand_full,brand,multum,dose,strength,route,drug,med_name,med_drug_id,alg_name,
+        alg_drug_id,active,component_list,drugcat,dea_schedule,obsolete,days_obsolete,rx_otc,generic)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      $ndc, $LONG_BRAND, $BRAND_FULL, $BRAND,
+      $MULTUM, $DOSE, $STRENGTH, $ROUTE, $DRUG,
+      $BRAND_FULL, $DRUG, $BRAND_FULL, $DRUG,
+      $ACTIVE, $COMPONENT_LIST, $DRUGCAT, $DEA_SCHEDULE, $obsolete_flag, $days_obsolete{$ndc},
+      $rx_otc, $generic_brand
+    );
+    $ndc_in_denorm{$ndc} = 1;
+    $counter->tick();
+  }
+  $counter->_do_log();
+  completion_report( $TABLE );
+
+  #############################################################################
+  # Build the multum_denorm cross-reference table for ndc codes that were not
+  # placed in the denorm table because a matching entry already existed.
+  #############################################################################
+  $TABLE = 'multum_ndc_codes';
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE (
+    ndc_code char(11) NOT NULL,
+    ndc_skip char(11) NOT NULL,
+    obsolete char(1)  NOT NULL,
+    days_obsolete int)" );
+  exec_and_write_sql( $multum_sql, "CREATE UNIQUE INDEX ndc_codes ON $TABLE (ndc_skip)" );
+
+  $counter = LOG_COUNTER->new( $TABLE, 10000, \&logit );
+  foreach my $multum_key ( keys %UNDC ) {
+    foreach my $brand_key ( keys %{$UNDC{$multum_key}} ) {
+      foreach my $package_key ( keys %{$UNDC{$multum_key}{$brand_key}} ) {
+        next if ! exists $UNDC{$multum_key}{$brand_key}{$package_key}{'ndc_skip'};
+        my $ndc_code = $UNDC{$multum_key}{$brand_key}{$package_key}{'ndc_code'};
+        foreach my $ndc_skip ( @{$UNDC{$multum_key}{$brand_key}{$package_key}{'ndc_skip'}} ) {
+          next if $ndc_code eq $ndc_skip;
+          $counter->tick();
+          my $obsolete_flag = $days_obsolete{$ndc_skip} ? 'Y' : 'N';
+          exec_sql(
+            'INSERT INTO multum_ndc_codes (ndc_code, ndc_skip, obsolete, days_obsolete) VALUES (?,?,?,?)',
+            $ndc_code, $ndc_skip, $obsolete_flag, $days_obsolete{$ndc_skip} );
+        }
+      }
+    }
+  }
+  $counter->_do_log();
+  completion_report( $TABLE );
+}
+
+
+###############################################################################
+#Multum allergy drug-category-class cross reference table. Lists all drugs (DNUM) that have an
+#allergy category and class.
+###############################################################################
+sub multum_alrlookup {
+  my $TABLE = shift;
+  logit( "Begin $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.$TABLE (
+    class int NOT NULL,
+    cat int NOT NULL,
+    drug char(6) NOT NULL,
+    name varchar(255) NOT NULL,
+    name_full varchar(255) NOT NULL,
+    type char(1) NOT NULL,
+    status char(1) NOT NULL)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drugix ON $TABLE (drug,cat,class)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drug_only ON $TABLE (drug)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drugnameix ON $TABLE (name)" );
+  exec_and_write_sql( $multum_sql, "CREATE CLUSTERED INDEX idx_multum_alrlookup ON $TABLE (class,type,status)" );
+
+  my $counter       = LOG_COUNTER->new( $TABLE, 1000, \&logit );
+  my %alrcat_drug   = get_multum_map_table( 'alr_category_drug_map' );
+  my %alr_cat_class = get_multum_map_table( 'alr_category_class_map' );
+
+  #determine if a drug is a combo drug or part of a multi-drug combination
+  my %combo_drugs;
+  select_from_mdb_source( 'SELECT drug_id, member_drug_id FROM multum_combination_drug' );
+  while ($OLD->FetchRow()) {
+    $combo_drugs{$OLD->Data( 'drug_id' )}        = 1;
+    $combo_drugs{$OLD->Data( 'member_drug_id' )} = 1;
+  }
+
+  #try to get brand names from ndc_denorm
+  my %brands;
+  select_from_mdb_source( "SELECT DISTINCT drug_id,brand_description FROM ndc_denorm ORDER BY drug_id" );
+  while ($OLD->FetchRow()) {
+    my $drug = $OLD->Data( 'drug_id' );
+    push @{ $brands{$drug} }, ucfirst $OLD->Data( 'brand_description' );
+  }
+
+  #additional brand names from multum_drug_name
+  my %brands2;
+  select_from_mdb_source( "SELECT multum_drug_name.drug_name, multum_drug_name_map.drug_id
+                           FROM multum_drug_name, multum_drug_name_map
+                           WHERE multum_drug_name.drug_synonym_id = multum_drug_name_map.drug_synonym_id" );
+  while ($OLD->FetchRow()) {
+    $brands2{ $OLD->Data( 'drug_id' ) } = $OLD->Data( 'drug_name' );
+  }
+
+  foreach my $adrug (keys %alrcat_drug) {
+    unless ($brands{$adrug}) { #try to get a brand name
+      unless ($brands2{$adrug}) {
+        # for some reason not all active ingredients are in ndc_denorm...
+        # perhaps because some drugs are ONLY combined with others (and
+        # therefore practically speaking impossible to be allergic to just the one)?
+        my_warn( "Cannot find a name for drug $adrug in multum table ndc_denorm" );
+      }
+      else {
+        push @{ $brands{$adrug} }, $brands2{$adrug};
+      }
+    }
+    foreach  my $ALRCAT ( @{$alrcat_drug{$adrug}} ) {
+      my $ALRCLASS = $alr_cat_class{$ALRCAT} || 0;
+      my $TYPE     = (exists $combo_drugs{$adrug}) ? 'M' : 'D';
+      my $status   = 'I'; #first entry goes in with a status of 'I' -> ingredient
+      foreach my $abrand ( @{$brands{$adrug}} ) {
+        my $fbrand = escape_sql ( $abrand );
+        $abrand = escape_sql ( $abrand, '', STRIP_QUOTES );
+        exec_sql( 'INSERT INTO multum_alrlookup (drug,cat,class,type,status,name,name_full) VALUES (?,?,?,?,?,?,?)', $adrug, $ALRCAT, $ALRCLASS, $TYPE, $status, $abrand, $fbrand );
+        $counter->tick();
+        $status = 'B';  #the rest of the entries goes in with a status of 'B' -> auxillary brand names
+      }
+    }
+  }
+  completion_report( $TABLE );
+
+  $counter = LOG_COUNTER->new( 'alr_category', 1000, \&logit );
+  my %alr_cat = get_multum_map_table( 'alr_category' );
+  foreach my $acat (keys %alr_cat) {
+    $counter->tick();
+    my $brand      = ucfirst escape_sql( $alr_cat{$acat}, '', STRIP_QUOTES );
+    my $brand_full = ucfirst escape_sql( $alr_cat{$acat} );
+    my $alrclass   = $alr_cat_class{$acat} || 0;
+    exec_sql( 'INSERT INTO multum_alrlookup (drug,cat,class,type,status,name,name_full) VALUES (?,?,?,?,?,?,?)', '', $acat, $alrclass, 'C', 'I', $brand, $brand_full );
+  }
+  $counter->_do_log();
+  completion_report( 'alr_category' );
+
+  $counter = LOG_COUNTER->new( 'alr_class', 1000, \&logit );
+  my %alr_class = get_multum_map_table( 'alr_class' );
+  foreach my $aclass (keys %alr_class, keys %no_known_allergies) {
+    $counter->tick();
+    my $brand_name = ucfirst escape_sql ( ( $alr_class{$aclass} || $no_known_allergies{$aclass} ), '', STRIP_QUOTES );
+    my $brand_full = ucfirst escape_sql ( $alr_class{$aclass} || $no_known_allergies{$aclass} );
+    exec_sql( 'INSERT INTO multum_alrlookup (drug,cat,class,type,status,name,name_full) VALUES (?,?,?,?,?,?,?)', '', 0, $aclass, 'L', 'I', $brand_name, $brand_full );
+  }
+  $counter->_do_log();
+  completion_report( 'alr_class' );
+}
+####################################################################################
+
+
+####################################################################################
+#Multum drug categories and sub-categories
+####################################################################################
+sub multum_cat {
+  my $TABLE = shift;
+  logit( "Begin $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql,"CREATE TABLE dbo.$TABLE (
+    cat int NOT NULL,
+    subcat int NOT NULL,
+    catname varchar(60) NOT NULL)" );
+
+  my $counter = LOG_COUNTER->new($TABLE,100,\&logit);
+  my %multum_drug_categories = get_multum_map_table('multum_drug_categories');
+  my %multum_category_sub_xref = get_multum_map_table('multum_category_sub_xref');
+  foreach my $acat (keys(%multum_drug_categories)){
+    my ($cat,$sub,$name);
+    $counter->tick();
+    if(exists($multum_category_sub_xref{$acat})){ #is a sub category
+      $cat = $multum_category_sub_xref{$acat};
+      $sub = $acat;
+      $name = fancy_capitals($multum_drug_categories{$acat});
+    } else {  #is a category
+      $cat = $acat;
+      $sub = $acat;
+      $name = uc($multum_drug_categories{$acat});
+    }
+    $name = escape_sql($name);
+    exec_sql( 'INSERT INTO multum_cat (cat,subcat,catname) VALUES (?,?,?)', $cat, $sub, $name );
+  }
+  $counter->_do_log();
+  completion_report($TABLE,scalar(keys(%multum_drug_categories)),count_of_table($TABLE));
+}
+###################################################################################
+
+
+###################################################################################
+#Multum drug interaction cross reference. Drugs interactions are also swapped to allow for faster
+#lookup, otherwise they will interact one way but not the other.
+###################################################################################
+sub int_drug_interactions {
+  my $TABLE = shift;
+  my @F = ('drug_id_1','drug_id_2','int_id','severity_id');
+  logit( "Begin $TABLE" );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql,"CREATE TABLE dbo.$TABLE (
+    $F[0] char(6) NOT NULL,
+    $F[1] char(6) NOT NULL,
+    $F[2] int NOT NULL,
+    $F[3] int NOT NULL)" );
+  exec_and_write_sql( $multum_sql, "CREATE CLUSTERED INDEX id_1 ON $TABLE (drug_id_1)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX drug_interact_idx ON $TABLE (drug_id_2,severity_id)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX _dta_index_int_drug_interactions_8 ON $TABLE (drug_id_1,severity_id,drug_id_2,int_id)" );
+
+  my $counter = LOG_COUNTER->new($TABLE,1000,\&logit);
+  select_from_mdb_source("SELECT count(*) as cnt FROM $TABLE");
+  $OLD->FetchRow();
+  my $OTC = $OLD->Data('cnt');
+  my $FR  = join ', ', @F;
+  
+  select_from_mdb_source("SELECT $FR FROM $TABLE");
+  
+  my $sql_cmd = "INSERT INTO $TABLE ($FR) VALUES(?,?,?,?)";
+  while ($OLD->FetchRow()) {
+    $counter->tick();
+    my @FF = map{ escape_sql($OLD->Data($_)) } @F;
+    exec_sql( $sql_cmd, $FF[0], $FF[1], $FF[2], $FF[3] );
+    my %mdrug_interact = ();
+    my $sth = $dbr->prepare( "SELECT drug FROM multum_mdrug WHERE cdrug=?" );
+    $sth->execute($FF[1]) || my_die($DBI::errstr);
+    my ( $drug );
+    $sth->bind_columns( \$drug );
+    while ( $sth->fetch() ) {
+      $mdrug_interact{$drug } = 1;
+    }
+    $sth->finish();
+    foreach my $interact ( keys %mdrug_interact) {
+      exec_sql( $sql_cmd, $FF[0], $interact, $FF[2], $FF[3] );
+      $OTC++;   # because we are inserting additional rows from the original table (unrolling multi drugs)
+      $counter->tick();
+    }
+  }
+  $counter->_do_log();
+  completion_report($TABLE,$OTC,count_of_table($TABLE));
+
+  {
+    my $count = LOG_COUNTER->new($TABLE . ' (swapped)',10000,\&logit);
+    logit("Swapping drug interactions");
+    my $otc = count_of_table($TABLE);
+    my @rows;
+    my $sth = $dbr->prepare( "select $FR from $TABLE" );
+    $sth->execute() || my_die($DBI::errstr);
+    while ( my $row = $sth->fetchrow_hashref() ) {
+      push @rows, $row;
+    }
+    $sth->finish();
+    foreach my $arow (@rows) {
+      my @FF = map{ escape_sql($arow->{$_}) } @F;
+      next unless $FF[1];
+      exec_sql( $sql_cmd, $FF[1], $FF[0], $FF[2], $FF[3] );    #swap first two column values
+      $count->tick();
+    }
+    $count->_do_log();
+    completion_report($TABLE . ' (swapped)',($otc * 2),count_of_table($TABLE));
+  }
+
+}
+############################################################################
+
+
+############################################################################
+#Derived Multum table that lists every ndc ever existed mapped to multum_main_number
+#and DNUM.
+#This table is key for many lookups in PulseCheck, especially the formulary
+############################################################################
+sub multum_ndcdnum {
+  my $TABLE=shift;
+  logit("Begin $TABLE");
+  my $counter = LOG_COUNTER->new($TABLE,10000,\&logit);
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, $TABLE, $TABLE ) );
+  exec_and_write_sql( $multum_sql,"CREATE TABLE dbo.$TABLE(
+    ndc varchar(20) NOT NULL,
+    dnum varchar(10) NOT NULL,
+    multum int NOT NULL)" );
+  exec_and_write_sql( $multum_sql, "CREATE UNIQUE INDEX ndckey ON $TABLE (ndc)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX ndcdnum_all ON $TABLE (ndc,dnum,multum)" );
+  exec_and_write_sql( $multum_sql, "CREATE INDEX ndcdnum_multum ON $TABLE (multum)" );
+  exec_and_write_sql( $multum_sql, "CREATE CLUSTERED INDEX _dta_index_multum_ndcdnum_c_8 ON $TABLE (dnum)" );
+
+  select_from_mdb_source('SELECT DISTINCT ndc_code,drug_id,main_multum_drug_code FROM ndc_denorm');
+  while ($OLD->FetchRow()) {
+    $counter->tick();
+    my $NDC  = $OLD->Data('ndc_code');
+    my $DNUM = $OLD->Data('drug_id');
+    my $MULT = $OLD->Data('main_multum_drug_code');
+    exec_sql( 'INSERT INTO multum_ndcdnum (ndc,dnum,multum) VALUES(?,?,?)', $NDC, $DNUM, $MULT );
+  }
+  $counter->_do_log();
+  completion_report($TABLE);
+}
+##############################################################################
+
+
+##############################################################################
+sub rxn_build {
+  
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'rxn_multum_map', 'rxn_multum_map' ) );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'rxn_ndc_synonym', 'rxn_ndc_synonym' ) );
+
+  logit ( 'Create the rxn_xref table' );
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'rxn_xref', 'rxn_xref' ) );
+  exec_and_write_sql ( $multum_sql, 'CREATE TABLE dbo.rxn_xref (
+    tty VARCHAR(16),
+    code_type VARCHAR(20),
+    preference INT)'
+  );
+  my $insert_xref = 'INSERT rxn_xref VALUES(?,?,?)';
+  exec_sql ( $insert_xref, 'SBD',         'form_id',     1 ); # GCNseqno (from Multum)
+  exec_sql ( $insert_xref, 'BPCK',        'form_id',     2 ); # GCNseqno (from Multum)
+  exec_sql ( $insert_xref, 'MTH_RXN_CDC', 'form_id',     3 ); # GCNseqno
+  exec_sql ( $insert_xref, 'BD',          'form_id',     4 ); # GCNseqno
+  exec_sql ( $insert_xref, 'SCD',         'form_id',     5 ); # GCNseqno (from Multum)
+  exec_sql ( $insert_xref, 'CD',          'form_id',     6 ); # GCNseqno
+  exec_sql ( $insert_xref, 'GN',          'alg_drug_id', 7 ); # dnum
+
+  logit('Build the RXNORM mapping');
+
+  select_from_mdb_source( 'SELECT * FROM multum_drug_name' );
+  my ( %drug_name, %name_id );
+  while ( $OLD->FetchRow() ) {
+    $drug_name{$OLD->Data('drug_synonym_id')} = $OLD->Data('drug_name');
+    $name_id{$OLD->Data('drug_name')} = $OLD->Data('drug_synonym_id');
+  }
+  my %derived_ids;
+  select_from_mdb_source( 'SELECT * FROM multum_drug_name_derivation' );
+  while ( $OLD->FetchRow() ) {
+    push @{$derived_ids{$OLD->Data('base_drug_synonym_id')}}, $OLD->Data('derived_drug_synonym_id');
+  }
+  
+  logit('Load Multum supplied information');
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'rxn_map', 'rxn_map' ) );
+  exec_and_write_sql( $multum_sql, 'CREATE TABLE dbo.rxn_map (rxcui INT, tty VARCHAR(16), rxn_description VARCHAR(2048), drug_id VARCHAR(16), name_id INT)' );
+
+  my $counter = LOG_COUNTER->new( 'rxn_map', 1000, \&logit );  
+  # Gather the Multum supplied information
+  select_from_mdb_source( "SELECT * FROM rxn_multum_map ORDER BY rxcui" );
+  while ( $OLD->FetchRow() ) {
+    exec_sql ( 'INSERT INTO rxn_map VALUES  (?,?,?,?,?)', 
+      $OLD->Data('rxcui'), $OLD->Data('tty'), $OLD->Data('rxn_description'), $OLD->Data('mmdc'), $OLD->Data('drug_synonym_id')
+    );
+    $counter->tick();
+  }
+  $counter->_do_log();
+  completion_report('rxn_map');
+  
+  logit('Load generic RXNorm database information');
+  $counter = LOG_COUNTER->new( 'rxn_map', 1000, \&logit );  
+  my $rxn_conn = 'driver={SQL Server};Server=' . $rxn_location . ';Database=rxnorm;';
+  my $rxn_db = DBI->connect( "dbi:ODBC:$rxn_conn" ) or my_die (
+    "Failed to connnect to database: $DBI::errstr",
+    'Or, you may need to specify the ODBC connection name (i.e. odbc=multum_build)'
+  );
+  my $rxn_sth = $rxn_db->prepare( 'SELECT * FROM RXNCONSO WHERE sab=?' );
+  $rxn_sth->execute( 'MMSL' );
+  while ( my $rxn_info = $rxn_sth->fetchrow_hashref() ) {
+    next if $rxn_info->{'TTY'} eq 'BN';
+    next if $rxn_info->{'TTY'} eq 'IN';
+    next if $rxn_info->{'TTY'} eq 'MS';
+    next if $rxn_info->{'TTY'} eq 'SC';
+    exec_sql ( 'INSERT INTO rxn_map VALUES  (?,?,?,?,?)', 
+      $rxn_info->{'RXCUI'}, $rxn_info->{'TTY'}, $rxn_info->{'STR'}, $rxn_info->{'CODE'}, 0 );
+    $counter->tick();
+  }
+  $counter->_do_log();
+  completion_report('rxn_map');
+  
+  logit("Cross-reference ndc codes to RXCUI codes based on mmdc/brand_code");
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'rxn_ndc_rxcui', 'rxn_ndc_rxcui' ) );
+  exec_and_write_sql( $multum_sql, "CREATE TABLE dbo.rxn_ndc_rxcui (ndc VARCHAR(20), rxcui INT)" );
+  $counter = LOG_COUNTER->new( 'rxn_ndc_rxcui', 1000, \&logit );
+  select_from_mdb_source(
+    'SELECT DISTINCT ncd.ndc_code,ncd.main_multum_drug_code,ncd.brand_code,nd.brand_description' .
+    ' FROM ndc_core_description AS ncd, ndc_denorm AS nd' .
+    ' WHERE ncd.ndc_code=nd.ndc_code ORDER BY ncd.ndc_code' );
+  my @rxnorm_entries = ( 0, 0, 0, 0, 0, 0 );
+  my @rxnorm_errors;
+  while ($OLD->FetchRow()) {
+    my $ndc = $OLD->Data('ndc_code');
+    next unless exists $ndc_in_denorm{$ndc};
+    
+    my $multum =  $OLD->Data('main_multum_drug_code');
+    my $brand_code = $OLD->Data('brand_code');
+    my $brand_name = $OLD->Data('brand_description');
+    
+    my ( $rxcui, %rxcui, $sth );
+    for ( 0 .. 6 ) {
+      if ( $_ == 0 ) {
+        $sth = $dbr->prepare( 'SELECT rxcui FROM rxn_map WHERE drug_id=? AND name_id IN (?,?)' );
+        $sth->execute( $multum, $brand_code, $name_id{$brand_name} ) || my_die($DBI::errstr);
+      } elsif ( $_ == 1 ) {
+        next if keys %rxcui;
+        my $id_list = join ',', map { '?' } $brand_code, @{$derived_ids{$brand_code}};
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND name_id in ($id_list)" );
+        $sth->execute( $multum, $brand_code, @{$derived_ids{$brand_code}} ) || my_die($DBI::errstr);
+      } elsif ( $_ == 2 ) {
+        next if keys %rxcui;
+        $brand_name =~ s/%/[%]/g;
+        $brand_name =~ s/\(obsolete\)//g;    
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND rxn_description like ?" );
+        $sth->execute( $multum, '%[[]'.$brand_name.']' ) || my_die($DBI::errstr);
+      } elsif ( $_ == 3 ) {
+        next if keys %rxcui;
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND rxn_description like ?" );
+        $sth->execute( $multum, '%[[]'.$brand_name.' %' ) || my_die($DBI::errstr);
+      } elsif ( $_ == 4 ) {
+        next if keys %rxcui;
+        $brand_name = ( split ' ', $brand_name )[0];
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND ( rxn_description like ? or rxn_description like ? )" );
+        $sth->execute( $multum, '%[[]'.$brand_name.']', '%[[]'.$brand_name.' %' ) || my_die($DBI::errstr);
+      } elsif ( $_ == 5 ) {
+        next if keys %rxcui;
+        $brand_name =~ s/-/ /;
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND ( rxn_description like ? or rxn_description like ? )" );
+        $sth->execute( $multum, '%[[]'.$brand_name.']', '%[[]'.$brand_name.' %' ) || my_die($DBI::errstr);
+      } elsif ( $_ == 6 ) {
+        %rxcui = (); # in cases where previous checks don't match due to multiple branded rxcui values
+        # The last attempt is to simply supply the rxcui code for the generic description of the drug.
+        $sth = $dbr->prepare( "SELECT rxcui FROM rxn_map WHERE drug_id=? AND tty=?" );
+        $sth->execute( $multum, 'CD' ) || my_die($DBI::errstr);
+      }
+      $sth->bind_columns( \$rxcui );
+      while ( $sth->fetch() ) {
+        $rxcui{$rxcui}++;
+      }
+      $sth->finish();
+      if ( keys %rxcui == 1 ) {
+        exec_sql ( 'INSERT INTO rxn_ndc_rxcui VALUES (?,?)', $ndc, $rxcui );
+        $counter->tick();
+        $rxnorm_entries[$_]++;
+        last;
+      }
+      if ( keys %rxcui > 1 ) {
+        logit("WARNING RXNORM ($_): multiple rxcui codes for ndc= $ndc - " . join ( ', ', keys %rxcui) );
+      }
+    }    
+  }
+  $counter->_do_log();
+  completion_report('rxn_ndc_rxcui');
+  use Data::Dumper;
+  logit ( 'Entres loaded by check level: ' . Dumper ( @rxnorm_entries ) );
+  foreach ( @rxnorm_errors ) {
+    logit ( $_ );
+  }
+  
+}
+
+
+##############################################################################
+
+sub alter_pulsecheck_tables {
+  logit("Alter PulseCheck tables (if necessary)");
+  
+  write_sql_to_file( $multum_sql, 'USE ibex' );
+  
+  write_sql_to_file( $multum_sql, "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('med_details') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'brand_name' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column brand_name varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'active_name' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column active_name varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_route' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_route varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_form' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_form varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_strength' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_strength varchar(255)
+        END
+    END" );
+    
+  write_sql_to_file( $multum_sql, "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('rxl') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'brand' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column brand varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'route' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column route varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'doseform' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column doseform varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'strength' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column strength varchar(255)
+        END
+    END" );
+
+  write_sql_to_file( $multum_sql, "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('frm') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'brand' and id = object_id('frm')) < 255
+        BEGIN
+          alter table ibex..frm alter column brand varchar(255)
+        END
+
+      IF (SELECT length FROM syscolumns WHERE name = 'active' and id = object_id('frm')) < 255
+        BEGIN
+          alter table ibex..frm alter column active varchar(255)
+        END
+    END" );
+
+  exec_and_write_sql( $multum_sql, 'USE multum' );
+  
+  for ( 'fdb_ndcdnum', 'multum_fdb_mismatch_dnum', 'multum_fdb_mismatch_gcn', 'multum_fdb_mismatch_hicl', 'multum_fdb_mismatch_multum' ) {
+    exec_and_write_sql( $multum_sql, sprintf(SAFE_DROP_TABLE_SQL, $_, $_) );
+  }
+
+
+  logit("Alteration Sql for PulseCheck tables complete");
+}
+
+##############################################################################
+
+
+##############################################################################
+#load the Multum leaflet files. Leaflets are medicatino instruction sheets meant to give patients
+#information about the drugs they have been given
+##############################################################################
+my $do_text = 1; # needs to be visible in the HTML::Parser processing methods
+sub leaflets {
+  logit("Begin leaflets");
+  
+  my $DRIVEOFLEAF = $multum_mdb_path . '\\' . LEAFLETS_INPUT_DIRECTORY;
+
+  if( -d  LEAFLETS_OUTPUT_DIRECTORY){ # clear local directory if it exists
+    opendir OLDLEAF,  LEAFLETS_OUTPUT_DIRECTORY;
+    foreach my $aold (grep{ ! -d $_ }readdir(OLDLEAF)){
+      unlink( LEAFLETS_OUTPUT_DIRECTORY . '\\' . $aold);
+    }
+    closedir(OLDLEAF);
+  } else {
+    if(! mkdir( LEAFLETS_OUTPUT_DIRECTORY)){
+      my_warn("Cannot create leaflets directory ",  LEAFLETS_OUTPUT_DIRECTORY);
+    }
+  }
+
+  unless ( -e $DRIVEOFLEAF ) {
+    my_warn("Cannot find leaflets... skipping");
+    return(0);
+  }
+
+  opendir fileIN, $DRIVEOFLEAF;
+  my @logData = grep !/^\./, readdir fileIN;
+  close(fileIN);
+
+  my $TOTALLEAFLETS = scalar(@logData);
+  my $counter = LOG_COUNTER->new('leaflets',100,\&logit);
+
+  #use HTML::PARSER to process the HTML leaflets
+  my $parser = HTML::Parser->new( 'api_version' => 3 );
+  $parser->handler( 'start' => \&start, 'tagname' );
+  $parser->handler( 'text'  => \&text,  'text'    );
+  $parser->handler( 'end'   => \&end,   'tagname' );
+#  $parser->handler( '--' => [""]);
+
+  foreach my $aleaf (@logData){
+    $aleaf =~ tr/A-Z/a-z/;
+    $aleaf =~ s/.htm//g;
+    my $filename = $DRIVEOFLEAF.$aleaf . '.htm';
+    unless( -e $filename ) {my_die("$filename does not exist");}
+    open( OUT, '>'. LEAFLETS_OUTPUT_DIRECTORY.'\\'.$aleaf.'.txt' );
+    $parser->parse_file( $filename );
+    close OUT;
+    $counter->tick();
+  }
+  $TOTALLEAFLETS;
+} # end sub leaflets
+##############################################################################
+
+
+##############################################################################
+#Utility routines
+##############################################################################
+
+sub create_table {
+  my ($sql_dest, $source_table, $table_info, $force_drop) = @_;
+
+  my $destination_table = $table_info->{'rename'} || $source_table;
+  logit("Begin $source_table " . ($source_table ne $destination_table ? "$source_table renamed to $destination_table" : ''));
+  
+  my @col_creates = map { $_->{'name'} . ' ' . $_->{'schema'} } @{$table_info->{'columns'}};
+  my @constraints;
+  foreach my $constraint (keys %{$table_info->{'constraint'}}) {
+    push @constraints, "CONSTRAINT $constraint $table_info->{'constraint'}->{$constraint}";
+  }
+  my $create = "CREATE TABLE dbo.$destination_table (" . join ( ', ',  @col_creates, @constraints ) . ')';
+  
+  exec_and_write_sql( $sql_dest, sprintf(SAFE_DROP_TABLE_SQL, $destination_table, $destination_table) );
+  exec_and_write_sql( $sql_dest, $create );
+
+  return;
+}
+
+#loads an entire Multum table into the target database verbatim, performing row count checks
+#(source table name, destination table name, hash reference of columns, hash reference of indexes)
+sub entire_table {
+  my ($source_table, $table_info) = @_;
+
+  my $destination_table = $table_info->{'rename'} || $source_table;
+
+  create_table( $multum_sql, $source_table, $table_info );
+
+  my $counter = LOG_COUNTER->new($source_table, 10000, \&logit);
+  my $OTC = 0;
+  my $new_count = 0;
+  unless ( grep /^$domain$/, @{ $table_info->{'exclude_domains'} } ) {
+    my $source_cols;
+    my @source_cols;
+    my %default;
+    my %format;
+    my @columns = map { 
+        $default{$_->{'name'}} = $_->{'default'};
+        $format{$_->{'name'}}  = $_->{'format'};
+        $_->{'name'}
+      } @{$table_info->{'columns'}};
+    my $FR = join ',', @columns;
+    my $placeholders = join ',', map { '?' } @columns; 
+    if ($table_info->{'orig_column_map'}) {
+      @source_cols = map { my $tmp = $table_info->{'orig_column_map'}->{$_};
+                           my_die("Mismatch renaming column $_ on $source_table") unless defined $tmp;
+                           $tmp;
+                         } @columns;
+      my_die("Wrong number of columns on column rename $source_table") if @columns != @source_cols;
+      $source_cols = join ', ', @source_cols;
+    }
+    else {
+      @source_cols = @columns;
+      $source_cols = $FR;
+    }
+  
+    select_from_mdb_source( "SELECT count(*) as cnt FROM $source_table" );
+    $OLD->FetchRow();
+    $OTC = $OLD->Data('cnt');
+    if (not $OTC) {
+      my_die( "Load of $source_table failed with zero rows to load" );
+    }
+
+    my %entry_done;
+    select_from_mdb_source( "SELECT $source_cols FROM $source_table" );
+    my $sql_cmd = "INSERT INTO $destination_table ($FR) VALUES ($placeholders)";
+    while ($OLD->FetchRow()) {
+      if ( exists $table_info->{'not_duplicated'} ) {
+        my $match_key = join ' - ', map { $OLD->Data($_) || '' } @{$table_info->{'not_duplicated'}};
+        next if exists $entry_done{$match_key};
+        $entry_done{$match_key} = 1;
+      }
+      $counter->tick();
+      my @vals = map { escape_sql( $OLD->Data($_), $default{$_}, '', $format{$_} ); } @source_cols;
+      exec_sql( $sql_cmd, @vals );
+    }
+    foreach my $aindex (keys %{$table_info->{'indexes'}}) {
+      next unless $aindex;
+      my $type = $table_info->{'indexes'}->{$aindex}->{'type'} || '';
+      my $cols = $table_info->{'indexes'}->{$aindex}->{'columns'};
+      exec_and_write_sql( $multum_sql, "CREATE $type INDEX $aindex ON $destination_table ($cols)" );
+    }
+  
+    $new_count = count_of_table( $destination_table );
+    if (not $new_count) {
+      my_die( "Load of $source_table failed with zero rows inserted" );
+    }
+  }
+  
+  $counter->_do_log();
+  completion_report( $source_table, $OTC, $new_count );
+}
+
+# retieve a pre-loaded multum map table
+sub get_multum_map_table {
+  my $table = shift;
+  my %table = %{ $MULTUM_TABLES{$table}->{'table'} };
+  my_die( "$table either does not exist or contains no values" ) unless scalar %table;
+  %table;
+}
+
+# escape a value suitable for an SQL insert
+sub escape_sql {
+  my $value = shift;
+  my $default = shift;
+  my $strip_quotes = shift;
+  my $format = shift;
+  if ( defined($value) ) {
+    if ( $format && $format eq FLOAT ) {
+      $value =~ s/^0*//;     # trim leading 0's
+      $value =~ s/^\./0\./;  # replace a 0 if there is no number before the '.'
+      if ( $value =~ /\./ ) {
+        $value =~ s/0*$//;   # trim trailing 0's
+        $value =~ s/\.$//;   # trim '.' if integer value
+      }
+    }
+    $value =~ tr/\"\'//d if $strip_quotes ; # strip single and double quotes
+    $value =~ s/^\s+$//;                    # Strip leading blank spaces.
+    $value =~ s/\s+/ /g;                    # Compress sequential spaces to 1 space
+    $value =~ s/\s+$//;                     # Strip trailing blank spaces.
+  } elsif ( defined($default) ) {
+  	$value = $default;
+  } else {
+    $value = '';
+  }
+  $value;
+}
+
+#capitalize the first letter of every word
+sub fancy_capitals {
+  my $value = shift;
+  $value =~ s/(\w+)/\u\L$1/g;
+  $value;
+}
+
+#text wrapping routine
+sub wrap {
+  my ($inline, $len) = @_;
+  my ($gloop,$indent);
+  my $tmp_str = "";
+  my $RX;
+  my $MAX_LINE = $len || 60;
+  $indent = '  ';
+  while (length $inline > $MAX_LINE) {
+    my $substr_offset = 1;
+    $RX = rindex($inline,' ',$MAX_LINE);
+    if ($RX == -1) {
+      $RX            = $MAX_LINE - 2;
+      $substr_offset = 0;
+    }
+    my $tmp_str2 = substr($inline,$RX + $substr_offset);
+    $tmp_str = "$tmp_str".substr($inline,0,$RX)."\n".$indent;
+    $inline  = $tmp_str2;
+  }
+  $tmp_str = $tmp_str . $inline;
+  return $tmp_str;
+}
+
+#unit conversion
+sub unt {
+  my $UNIT = shift;
+  $UNIT = escape_sql($UNIT);
+  $UNIT =~ s/\(s\)//g;
+  my %convert = (
+    inhalation           => 'B',
+    microgram            => 'C',
+    drop                 => 'D',
+    'each'               => 'E',
+    gram                 => 'G',
+    hour                 => 'H',
+    'international unit' => 'I',
+    milliliter           => 'L',
+    milligram            => 'M',
+    millimole            => 'O',
+    'square centimeter'  => 'S',
+    liter                => 'T',
+    unit                 => 'U',
+    milliequivalent      => 'V',
+  );
+  $convert{$UNIT} || '';
+}
+
+#get the count of any Multum table on the target
+sub count_of_table {
+  my $table = shift;
+  my $sth = $dbr->prepare("SELECT count(*) AS cnt FROM $table") || my_die ("Failed to prepare the CNT statement: $DBI::errstr");
+  $sth->execute() || my_die($DBI::errstr);
+  my $cnt;
+  $sth->bind_columns( \$cnt );
+  $sth->fetch();
+  $sth->finish();
+  logit ( "Count of table '$table' = $cnt" );
+  $cnt;
+}
+
+#log information to the file log and screen
+sub logit {
+  print scalar(localtime()), ' ', join ( ' - ', map { "$_\n" } @_ );
+  if ( $LOG ) {
+    print $LOG scalar(localtime()), ' ', join ( ' - ', map { "$_\n" } @_ );
+  }
+}
+
+#log a fatal error then exit
+sub my_die {
+  $ERROR = 1;
+  unlink '- Create in Progress';
+  unlink '- Database - Multum';
+  logit( 'FATAL ERROR: ' . join ( "\n- ", @_ ));
+  exit 1;
+}
+
+
+#log a warning
+sub my_warn {
+  logit( 'WARNING: ' . join ( '', @_ ) );
+  ++$WARN;
+}
+
+#only log something to the file log
+sub my_info {
+  # logit( 'INFO: ' ' . join ( '', @_ ) );
+}
+
+#internal log routine
+sub _print_log {
+}
+
+#get formatted time in the pattern YYYYMMDDHHmmSS
+sub formatted_times {
+  my ($SS, $MN, $HH, $DD, $MM, $YY) = (localtime( time ))[0..5];
+  my $format = $_[0] ? "%04d%02d%02d" : "%04d%02d%02d%02d%02d";
+  return sprintf ( $format, $YY + 1900, $MM + 1, $DD, $HH, $MN );
+}
+
+
+# Create the drug_routes table
+#
+# Name: alg_picklist
+#
+# Paremeters: none
+#
+# Return: none
+sub alg_picklist {
+  logit( 'Begin  alg_picklist' );
+	exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'alg_picklist', 'alg_picklist' ) );
+  exec_and_write_sql( $multum_sql,
+	  'CREATE TABLE dbo.alg_picklist(
+	  cat     int NOT NULL,
+	  drug    VARCHAR(9) NOT NULL,
+	  alrname varchar(255) NOT NULL,
+    active  VARCHAR(1024) NOT NULL)'
+	);
+	exec_and_write_sql( $multum_sql, 'CREATE UNIQUE INDEX algcatdrugix ON alg_picklist (cat,drug)');
+	exec_and_write_sql( $multum_sql, 'CREATE UNIQUE INDEX algnameix ON alg_picklist (alrname)');
+	
+	foreach my $id ( keys %no_known_allergies ) {
+	  exec_sql ( 'INSERT into alg_picklist (cat,drug,alrname,active) VALUES (?,?,?,?)', $id, '', $no_known_allergies{$id}, '' );
+	}
+  
+  # add entries that corespond to ingredients that exist in the alrlookup table
+  my %drug_sel;
+  select_from_mdb_source( "SELECT distinct brand_description, drug_id, active_ingredient FROM ndc_denorm" );
+  while ($OLD->FetchRow()) {
+    next if lc $OLD->Data( 'brand_description' ) ne lc $OLD->Data( 'active_ingredient' );
+    $drug_sel{$OLD->Data( 'drug_id' )}{$OLD->Data( 'active_ingredient' )} = 1;
+  }
+  my %alrcat_drug   = get_multum_map_table( 'alr_category_drug_map' );
+  my %alrcat_drug_done;
+  foreach my $id (keys %alrcat_drug) {
+    next if keys %{$drug_sel{$id}} != 1;
+    my $ingredient_name = join ('/', keys %{$drug_sel{$id}}); # only 1 key exists
+    next if $alrcat_drug_done{$id}{$ingredient_name};
+	  exec_sql ( 'INSERT into alg_picklist (cat,drug,alrname,active) VALUES (?,?,?,?)', 0, $id, $ingredient_name, '' );
+    $alrcat_drug_done{$id}{$ingredient_name} = 1;
+  }
+}
+
+
+# Create the drug_routes table
+#
+# Name: drug_routes
+#
+# Paremeters: none
+#
+# Return: none
+sub drug_routes {
+  logit( 'Begin  drug_routes' );
+
+  exec_and_write_sql( $multum_sql, sprintf ( SAFE_DROP_TABLE_SQL, 'drug_routes', 'drug_routes' ) );
+  exec_and_write_sql( $multum_sql,'CREATE TABLE dbo.drug_routes( route_id VARCHAR(10) NOT NULL PRIMARY KEY, route_desc VARCHAR(255) NOT NULL)'  );
+
+  my $sql = "SELECT drc_nomenclature.nomenclature_id, drc_nomenclature.nomenclature_description FROM drc_nomenclature
+             INNER JOIN drc_case_map ON drc_nomenclature.nomenclature_id = drc_case_map.nomenclature_id
+             WHERE drc_case_map.concept_id = 8
+             UNION
+             SELECT multum_product_route.route_code, multum_product_route.route_description
+             FROM multum_product_route
+             WHERE multum_product_route.route_description <> 'injectable'";
+
+  $OLD->Sql($sql);
+  while ($OLD->FetchRow()) {
+    exec_sql( 'INSERT INTO drug_routes (route_id, route_desc) VALUES (?,?)',
+        $OLD->Data('nomenclature_id'), $OLD->Data('nomenclature_description') );
+  }
+}
+
+##########################################################################
+## DDS routines
+
+sub run_dds_builder {
+  my $cwd = cwd();
+  $cwd =~ s/\//\\/g;
+  $fdb_input_path  = $cwd.'\\' if $fdb_input_path  eq '.\\';
+  SetAttributes( 'dds_files\\dds_build\\BulkLoad\\CDS_UNIT.txt', 0 );
+  SetAttributes( 'dds_files\\dds_build\\BulkLoad\\CDS_UNIT_MAPPING.txt', 0 );
+  SetAttributes( 'dds_files\\TerminologyDataBuilder.exe.config', 0 );
+  open my $FP, '<', DDS_FILES_DIR() . 'TerminologyDataBuilder.exe.config';
+  my_die ( "Unable to locate 'dds' configuration file" ) unless $FP;
+  my @xml_info;
+  while ( <$FP> ) {
+    chomp;
+    $_ =~ s/value=".*\\dds_files\\/value="$cwd\\dds_files\\/;
+    $_ =~ s/output_path=".*\\dds_files\\/output_path="$cwd\\dds_files\\/;
+    $_ =~ s/Multum SourceDirectory="[^"]*"/Multum SourceDirectory=\"$multum_mdb_path\"/; #"
+    $_ =~ s/AccessDBFileName="[^"]*"/AccessDBFileName="$multum_mdb_name_used"/; #"
+    $_ =~ s/FirstDataBank SourceDirectory="[^"]*"/FirstDataBank SourceDirectory="$fdb_input_path"/; #"
+    $_ =~ s/FirstDataBankDosing SourceDirectory="[^"]*"/FirstDataBankDosing SourceDirectory="$fdb_input_path"/; #"
+    # enable Multum processing
+    $_ =~ s/<!-- MultumBuildStart\s*$/<!-- MultumBuildStart -->/;
+    $_ =~ s/^\s*MultumBuildEnd -->/<!-- MultumBuildEnd -->/;
+    if ( $dds_fdb ) {
+      # enable FDB processing
+      $_ =~ s/<!-- FirstDataBankBuildStart\s*$/<!-- FirstDataBankBuildStart -->/;
+      $_ =~ s/^\s*FirstDataBankBuildEnd -->/<!-- FirstDataBankBuildEnd -->/;
+    } else {
+      # disable Multum processing
+      $_ =~ s/<!-- FirstDataBankBuildStart -->/<!-- FirstDataBankBuildStart/;
+      $_ =~ s/^<!-- FirstDataBankBuildEnd -->/FirstDataBankBuildEnd -->/;
+    }
+    push @xml_info, $_."\n";
+  }
+  close $FP;
+  open $FP, '>', DDS_FILES_DIR() . 'TerminologyDataBuilder.exe.config';
+  print $FP @xml_info;
+  close $FP;
+  logit('Running DDS builder');
+  my $data_builder = DDS_FILES_DIR() . 'TerminologyDataBuilder.exe';
+  my $run_exec = `$data_builder`;
+  print $run_exec;
+  logit('Finished DDS builder');
+}
+
+
+##########################################################################
+#closure routines
+{
+  my $ERR;
+  my $TOTALSQL;
+  
+  sub exec_sql {
+    my ( $stmt, @parms ) = @_;
+    
+    if ( my $str = $dbr->prepare($stmt) ) {
+      unless ( $str->execute( @parms ) ) {
+        my $parms = join ',', map { "'$_'"} @parms;
+        my_die ("Failed to execute the statement:\n- $stmt\n- ($parms)\n* $DBI::errstr");
+      }
+    }
+    else {
+      my_die( "Failed to prepare the statement:\n\n\n\n- '$stmt'\n- $DBI::errstr" );
+    }
+  }
+  
+  sub write_sql_to_file {
+    my ( $sql_dest, $stmt, @parms ) = @_;
+    $TOTALSQL++;
+    push @{$sql_dest}, [ $stmt, @parms ];
+  }
+
+  sub exec_and_write_sql {
+    my ( $sql_dest, $stmt, @parms ) = @_;
+    exec_sql( $stmt, @parms );
+    write_sql_to_file( $sql_dest, $stmt, @parms );
+  }
+  
+  #get total number of SQL statements run through exec_sql()
+  sub get_total_sql { $TOTALSQL; }
+
+  #log a report of how the table load/tranform succeeded or failed
+  sub completion_report {
+    my ($table, $old_count, $new_count) = @_;
+    my $count_mismatch = (defined($old_count) && defined($new_count)) ? (int($old_count) != int($new_count)) : undef;
+    if( ! $count_mismatch && ! $ERR) {
+      logit("Load of $table successful");
+    } else {
+      my $ae;
+      my $errc;
+      if ( ! $count_mismatch ) {
+        if ( $ERR ) { my_warn("Load of $table had errors"); }
+      }
+      else {
+        my_warn("Load of $table had errors (OLD: $old_count   NEW: $new_count)");
+      }
+    }
+    $ERR = 0;
+  }
+
+  sub select_from_mdb_source {
+    $OLD->Sql( $_[0] );
+    my_info('looking up in ',PULSECHECK_DRUG_DATABASE,' database:',$_[0]);
+    my ($ern, $ert, $erc) = $OLD->Error();
+    if ($ern) {
+      my_die("Error on SELECT from " . PULSECHECK_DRUG_DATABASE . ": $_[0] - $ert");
+    }
+    1;
+  }
+} #end closure
+#############################################################################
+#End utility routines
+#############################################################################
+
+
+##############################################################################
+#HTML parser routines
+##############################################################################
+use constant PCL_ESCAPE => chr(27);
+use constant PCL_BOLD   => PCL_ESCAPE . '(s1B';
+use constant PCL_NORM   => PCL_ESCAPE . '(s0B';
+{ #HTML Parser routines closure
+  my $UPPERCASE;
+  sub start {
+    my $tagname = shift;
+    if (lc $tagname eq 'tr') {
+      print OUT "\n";
+    }
+    elsif (lc $tagname eq 'strong') {
+      print OUT PCL_BOLD, "\n";
+    }
+    elsif (lc $tagname eq 'html') {
+      $UPPERCASE = 1;
+    }
+    elsif ( lc $tagname eq 'style') {
+      $do_text = 0;
+    }
+  }
+
+  sub text {
+    my $text = shift;
+    
+    return unless $do_text;
+    
+    my %replace = (
+      "&#149;"   => '',
+      "&iquest;" => '',
+      "&aacute;" => 'a',
+      "&iacute;" => 'i',
+      "&oacute;" => 'o',
+      "&eacute;" => 'e',
+      "&uacute;" => 'u',
+      "&ntilde;" => 'n',
+    );
+    $text =~ s/\s+$//gi;
+    $text =~ s/^\s+//gi;
+    foreach my $arep (keys %replace) {
+      $text =~ s/\Q$arep/$replace{$arep}/gi;
+    }
+
+    if ($text =~ m/Copyright/) {
+      print OUT "\n\n",PCL_BOLD;
+    }
+    if ($text =~ m/nbsp/) {
+      print OUT ' ';
+      return;
+    }
+    if (length $text > 0) {
+      if ($UPPERCASE) {
+        print OUT uc $text;
+      }
+      else {
+        print OUT $text;
+      }
+    }
+  }
+
+  sub end {
+    my $tagname = shift;
+    if (lc $tagname eq 'strong') {
+      print OUT PCL_NORM,"\n";
+    }
+    elsif ( lc $tagname eq 'p') {
+      $UPPERCASE=0;
+    }
+    elsif ( lc $tagname eq 'html') {
+      print OUT PCL_NORM,"\n";
+    }
+    elsif ( lc $tagname eq 'style') {
+      $do_text = 1;
+    }
+  }
+} #end HTML parser routines closure
+#################################################################################
+
+
+
+
+#################################################################################
+#Log counter object automatically prints to the log on a periodic basis to show progress
+#################################################################################
+package LOG_COUNTER;
+sub new {
+  my ($class, $counter_description, $print_interval, $log_function) = @_;
+  return undef if ref( $log_function ) ne 'CODE';
+  my $self = bless{}, $class;
+  $self->{'log_routine'} = $log_function;
+  $self->{'interval'}    = $print_interval || 100;
+  $self->{'counter'}     = 0;
+  $self->{'suffix'}      = $counter_description;
+  $self;
+}
+
+#Should be called on every row of inserted data
+sub tick {
+  my $self = shift;
+  $self->{'counter'}++;
+  if( $self->{'counter'} % $self->{'interval'} == 0){ $self->_do_log(); }
+}
+
+#gets the tick counter value
+sub get_counter {
+  my $self = shift;
+  int $self->{'counter'};
+}
+
+sub _do_log {
+  my $self = shift;
+  my $sub = $self->{'log_routine'};
+  &$sub( "Loaded $self->{'counter'} to $self->{'suffix'}" );
+}
+
+################################################################################
+#End package LOG_COUNTER

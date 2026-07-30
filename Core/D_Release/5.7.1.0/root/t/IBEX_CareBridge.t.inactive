@@ -1,0 +1,203 @@
+#!/usr/bin/perl
+
+use strict;
+use warnings;
+
+use Test::More qw/no_plan/;
+use TestMethods;
+
+use lib '..';
+use IBEX::DB;
+use IBEX::AUTH;
+
+my $idb = IBEX::DB->create();
+my $site = get_test_site(1);
+my $org = $idb->select_row("SELECT * FROM org WHERE site = $site");
+my $user = get_test_user($site);
+
+# first look for a patient with additional diagnois
+my $pat = $idb->select_row("
+SELECT p.*
+  FROM pat p, trx t, trx s
+ WHERE p.ibex = t.ibex
+   AND p.ibex = s.ibex
+   AND p.site = $site
+   AND p.exittype IN ('OBS','INPT')
+   AND p.gender IN ('F','M')
+   AND t.type = 'Q'
+   AND t.service = 201
+   AND t.status = 'A'
+   AND t.alienkey <> ''
+   AND s.type = 'Q'
+   AND s.service = 200
+   AND s.status = 'A'
+   AND s.alienkey <> ''
+ ORDER BY p.gender desc;");
+
+if (!$pat->{'ibex'})  {
+    # look for a patient with primary diagnosis
+    $pat = $idb->select_row("
+SELECT p.*
+  FROM pat p, trx t
+ WHERE p.ibex = t.ibex
+   AND p.site = $site
+   AND p.exittype IN ('OBS','INPT')
+   AND p.gender IN ('F','M')
+   AND t.type = 'Q'
+   AND t.service = 201
+   AND t.status = 'A'
+   AND t.alienkey <> ''
+ ORDER BY p.gender desc;");
+}
+ok( my $ibex = $pat->{'ibex'}, 'Found patient ibex: '.$pat->{'ibex'} );
+$IBEX::AUTH::USER = $user;
+$IBEX::AUTH::USER_SITE = $site;
+
+BEGIN { use_ok('IBEX::CareBridge'); }
+my $obj;
+
+# params: none
+ok( $obj = IBEX::CareBridge->new(), 'Can create object IBEX::CareBridge without params' );
+isa_ok( $obj, 'IBEX::CareBridge', 'object $obj' );
+
+# params: hash
+ok( $obj = IBEX::CareBridge->new({'ibex'=>$ibex,'site'=>$site,'user'=>$user}), 'can create object IBEX::CareBridge with hash' );
+isa_ok( $obj, 'IBEX::CareBridge', 'object $obj' );
+
+# params: hash with pat
+ok( $obj = IBEX::CareBridge->new({'pat'=>$pat}), 'can create object IBEX::CareBridge with pat' );
+isa_ok( $obj, 'IBEX::CareBridge', 'object $obj' );
+
+# params: hash with org
+ok( $obj = IBEX::CareBridge->new({'ibex'=>$ibex,'org'=>$org}), 'can create object IBEX::CareBridge with org' );
+isa_ok( $obj, 'IBEX::CareBridge', 'object $obj' );
+
+# params: ibex
+ok( $obj = IBEX::CareBridge->new($ibex), 'can create object IBEX::CareBridge with ibex' );
+isa_ok( $obj, 'IBEX::CareBridge', 'object $obj' );
+
+ok( $obj->org, 'org returns something' );
+is( $obj->org('name'), $org->{'name'}, 'match name from org' );
+
+ok( $obj->pat, 'pat returns something' );
+is( my $lname = $obj->pat('lname'), $pat->{'lname'}, 'match lname from pat' );
+is( $obj->pat('lname',$lname), $lname, 'store the same lname' );
+is( $obj->pat('lname','Noname'), 'Noname', 'change lname' );
+is( $obj->pat('lname',$lname), $lname, 'change lname back' );
+
+ok( !eval {$obj->_get_trx(); 1;}, '_get_trx dies without a parameter' );
+
+my $cbaddr = 'https://secure2.lynxmed.com/CareBridgeWS/CareBridge.asmx';
+my @addrs = (
+    {
+        'addr' => '',
+        'test' => [$obj->ERROR(),'timestamp',$obj->DISPO_TX_RX()],
+    },
+    {
+        'addr' => $org->{'lynxaddr'},
+        'test' => [$obj->ERROR(),'timestamp',$obj->DISPO_TX_RX()],
+    },
+    {
+        'addr' => $cbaddr,
+        'test' => [$obj->MESSAGE(),'timestamp',$obj->DISPO_TX_RX(),'body'],
+    }
+);
+
+my $resp;
+foreach my $addr (@addrs) {
+    delete $obj->{'soap'};
+    delete $obj->{'org'};
+    $idb->execute("UPDATE org SET carebridgeaddr = '".$addr->{'addr'}."' WHERE site = $site");
+    ok( $resp = $obj->calculate, 'calculate returns data for uri: \''.$addr->{'addr'}.'\'' );
+    foreach my $test (@{$addr->{'test'}}) {
+      unless(ok($resp->{$test}, 'response contains: '.$test)) {
+        diag(explain($resp));
+      }
+    }
+}
+my $losecs = $obj->{'losecs'};
+
+$idb->execute("UPDATE carebridge_response SET losecs = 111111 WHERE ibex = '$ibex' AND losecs = $losecs");
+ok( $resp = $obj->get_last, 'get_last missing body' );
+ok( $resp->{'timestamp'}, 'response contains a timestamp' );
+ok( !exists $resp->{'body'}, 'response does not contain body' );
+$idb->execute("UPDATE trx SET status = 'I' WHERE ibex = '$ibex' AND losecs = $losecs");
+$obj->{'trx_entry'} = {};
+ok( !$obj->get_last, 'get_last finds nothing' );
+$idb->execute("UPDATE trx SET status = 'A' WHERE ibex = '$ibex' AND losecs = $losecs");
+$idb->execute("UPDATE carebridge_response SET losecs = $losecs WHERE ibex = '$ibex' and losecs = 111111");
+$obj->{'trx_entry'} = {};
+ok( $resp = $obj->get_last, 'get_last returns data' );
+ok( $resp->{'timestamp'}, 'response contains a timestamp' );
+
+is( $obj->get_stamp($resp), $resp->{'timestamp'}, 'get_stamp(trx) matches' );
+is( $obj->get_stamp($losecs), $resp->{'timestamp'}, 'get_stamp(losecs) matches' );
+
+ok( my @diags = $obj->get_diagnoses, 'get_diagnoses returns data' );
+ok( $diags[0]->{'primary'}, 'first diag is primary' );
+
+my $fake = {
+    'match' => {
+        'body' => $resp->{'body'},
+        $obj->DISPO_TX_RX() => ['OBS','OBS'],
+        'timestamp' => $obj->get_stamp($losecs),
+    },
+    'no_match' => {
+        'body' => $resp->{'body'},
+        $obj->DISPO_TX_RX() => ['INPT','OBS'],
+        'timestamp' => $obj->get_stamp($losecs),
+    },
+    'error' => {
+        $obj->DISPO_TX_RX() => ['INPT',$obj->ERR()],
+        $obj->ERROR() => $obj->STATUS_MESSAGE->{$obj->ERROR()},
+        'timestamp' => $obj->get_stamp($losecs),
+    },
+    'not_run' => {}
+};
+$fake->{'match'}->{'body'}->{$obj->MESSAGE()} = 'Documentation consistent with admission.';
+$fake->{'no_match'}->{'body'}->{$obj->MESSAGE()} = 'Consider additional treatment, work up and monitoring documentation.';
+
+like( $obj->get_img($fake->{'no_match'}), qr/cb_not_equal.gif/, 'cb_not_equal.gif' );
+like( $obj->get_img($fake->{'match'}), qr/cb_match.gif/, 'cb_match.gif' );
+like( $obj->get_img($fake->{'no_match'},1), qr/cb_not_equal_large.gif/, 'cb_not_equal_large.gif' );
+like( $obj->get_img($fake->{'match'},1), qr/cb_match_large.gif/, 'cb_match_large.gif' );
+ok( !$obj->get_img($fake->{'error'}), 'No image name returned for error.' );
+
+ok( $obj->get_message($resp), 'get_message returns a message' );
+like( $obj->get_message($fake->{'match'}), qr/supports/, 'supports message' );
+like( $obj->get_message($fake->{'no_match'}), qr/does not/, 'does not support message' );
+is( $obj->get_message($fake->{'error'}), $obj->STATUS_MESSAGE->{$obj->ERROR()}, 'error message' );
+is( $obj->get_message($fake->{'not_run'}), $obj->STATUS_MESSAGE->{$obj->NOTRUN()}, 'not run message' );
+
+ok( $obj->get_status_html($resp), 'get_status_html returns html' );
+ok( $obj->get_status_html($fake->{'match'}), 'get_status_html with matching dispo' );
+ok( $obj->get_status_html($fake->{'no_match'}), 'get_status_html with not matching dispo' );
+ok( $obj->get_status_html($fake->{'error'}), 'get_status_html with error' );
+ok( $obj->get_status_html($fake->{'not_run'}), 'get_status_html with no run' );
+
+ok( my $orr_losecs = $obj->override('override reason text'), 'override with reason text' );
+
+is( $obj->get_override_reason, 'override reason text', 'get_override_reason returns stored text' );
+$idb->execute("UPDATE trx SET status = 'I' WHERE ibex = '$ibex' AND losecs = $orr_losecs");
+$obj->{'trx_entry'} = {};
+ok( !$obj->get_override_reason, 'get_override_reason returns nothing' );
+$idb->execute("UPDATE trx SET status = 'A' WHERE ibex = '$ibex' AND losecs = $orr_losecs");
+$obj->{'trx_entry'} = {};
+is( $obj->get_override_reason, 'override reason text', 'get_override_reason returns stored text' );
+
+ok( $resp = $obj->get_last_override, 'get_last_override returns data for the last entered override reason' );
+ok( $resp->{'sysdate'}, 'returns the date (including seconds) the override was entered' );
+is( $obj->get_override_stamp($orr_losecs), $obj->get_stamp($orr_losecs), 'get_override_stamp(orr_losecs) matches' );
+ok( $obj->get_override_status_html($resp), 'get_override_status_html returns html' );
+
+ok( $obj->process_result($resp), 'process_result on "real" data' );
+ok( $obj->process_result($fake->{'match'}), 'process_result with match' );
+ok( $obj->process_result($fake->{'no_match'}), 'process_result with no match' );
+ok( $obj->process_result($fake->{'error'}), 'process_result with error' );
+ok( $obj->process_result($fake->{'not_run'}), 'process_result with no run' );
+
+ok( $obj->soc_file, 'soc_file returns text');
+
+ok( $obj->match_dispo_type($fake->{'match'}), 'match_dispo_type with match' );
+ok( !$obj->match_dispo_type($fake->{'no_match'}), 'match_dispo_type with no match' );
+ok( !$obj->match_dispo_type($fake->{'error'}), 'match_dispo_type with error' );

@@ -1,0 +1,207 @@
+package IBEX::WS::DDS::Types::StatusInformation;
+use strict;
+use warnings;
+
+
+__PACKAGE__->_set_element_form_qualified(1);
+
+sub get_xmlns { 'http://P.com/schemas/StatusInformation/2009/12' };
+
+our $XML_ATTRIBUTE_CLASS;
+undef $XML_ATTRIBUTE_CLASS;
+
+sub __get_attr_class {
+    return $XML_ATTRIBUTE_CLASS;
+}
+
+use Class::Std::Fast::Storable constructor => 'none';
+use base qw(SOAP::WSDL::XSD::Typelib::ComplexType);
+
+Class::Std::initialize();
+
+{ # BLOCK to scope variables
+
+my %DefaultUnit_of :ATTR(:get<DefaultUnit>);
+my %DefaultUnitType_of :ATTR(:get<DefaultUnitType>);
+my %DRs_of :ATTR(:get<DRs>);
+my %IsBBased_of :ATTR(:get<IsBBased>);
+my %IsCustomMonographAvailable_of :ATTR(:get<IsCustomMonographAvailable>);
+my %IsCustomSingleMaxAvailable_of :ATTR(:get<IsCustomSingleMaxAvailable>);
+my %IsMonographAvailable_of :ATTR(:get<IsMonographAvailable>);
+my %IsHI_of :ATTR(:get<IsHI>);
+my %IsRI_of :ATTR(:get<IsRI>);
+my %IsRR_of :ATTR(:get<IsRR>);
+my %IsSingleMaxAvailable_of :ATTR(:get<IsSingleMaxAvailable>);
+my %IsWB_of :ATTR(:get<IsWB>);
+
+__PACKAGE__->_factory(
+    [ qw(        DefaultUnit
+        DefaultUnitType
+        DRs
+        IsBBased
+        IsCustomMonographAvailable
+        IsCustomSingleMaxAvailable
+        IsMonographAvailable
+        IsHI
+        IsRI
+        IsRR
+        IsSingleMaxAvailable
+        IsWB
+
+    ) ],
+    {
+        'DefaultUnit' => \%DefaultUnit_of,
+        'DefaultUnitType' => \%DefaultUnitType_of,
+        'DRs' => \%DRs_of,
+        'IsBBased' => \%IsBBased_of,
+        'IsCustomMonographAvailable' => \%IsCustomMonographAvailable_of,
+        'IsCustomSingleMaxAvailable' => \%IsCustomSingleMaxAvailable_of,
+        'IsMonographAvailable' => \%IsMonographAvailable_of,
+        'IsHI' => \%IsHI_of,
+        'IsRI' => \%IsRI_of,
+        'IsRR' => \%IsRR_of,
+        'IsSingleMaxAvailable' => \%IsSingleMaxAvailable_of,
+        'IsWB' => \%IsWB_of,
+    },
+    {
+        'DefaultUnit' => 'SOAP::WSDL::XSD::Typelib::Builtin::string',
+        'DefaultUnitType' => 'IBEX::WS::DDS::Types::UnitTypeEnum',
+        'DRs' => 'IBEX::WS::DDS::Types::ArrayOfDR',
+        'IsBBased' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsCustomMonographAvailable' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsCustomSingleMaxAvailable' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsMonographAvailable' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsHI' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsRI' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsRR' => 'SOAP::WSDL::XSD::Typelib::Builtin::string',
+        'IsSingleMaxAvailable' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+        'IsWB' => 'SOAP::WSDL::XSD::Typelib::Builtin::boolean',
+    },
+    {
+
+        'DefaultUnit' => 'DefaultUnit',
+        'DefaultUnitType' => 'DefaultUnitType',
+        'DRs' => 'DRs',
+        'IsBBased' => 'IsBBased',
+        'IsCustomMonographAvailable' => 'IsCustomMonographAvailable',
+        'IsCustomSingleMaxAvailable' => 'IsCustomSingleMaxAvailable',
+        'IsMonographAvailable' => 'IsMonographAvailable',
+        'IsHI' => 'IsHI',
+        'IsRI' => 'IsRI',
+        'IsRR' => 'IsRR',
+        'IsSingleMaxAvailable' => 'IsSingleMaxAvailable',
+        'IsWB' => 'IsWB',
+    }
+);
+
+} # end BLOCK
+
+
+
+
+
+
+
+1;
+
+
+=pod
+
+=head1 NAME
+
+IBEX::WS::DDS::Types::StatusInformation
+
+=head1 DESCRIPTION
+
+Perl data type class for the XML Schema defined complexType
+StatusInformation from the namespace http://P.com/schemas/StatusInformation/2009/12.
+
+
+
+
+
+
+=head2 PROPERTIES
+
+The following properties may be accessed using get_PROPERTY / set_PROPERTY
+methods:
+
+=over
+
+=item * DefaultUnit
+
+
+=item * DefaultUnitType
+
+
+=item * DRs
+
+
+=item * IsBBased
+
+
+=item * IsCustomMonographAvailable
+
+
+=item * IsCustomSingleMaxAvailable
+
+
+=item * IsMonographAvailable
+
+
+=item * IsHI
+
+
+=item * IsRI
+
+
+=item * IsRR
+
+
+=item * IsSingleMaxAvailable
+
+
+=item * IsWB
+
+
+
+
+=back
+
+
+=head1 METHODS
+
+=head2 new
+
+Constructor. The following data structure may be passed to new():
+
+ { # IBEX::WS::DDS::Types::StatusInformation
+   DefaultUnit =>  $some_value, # string
+   DefaultUnitType => $some_value, # UnitTypeEnum
+   DRs =>  { # IBEX::WS::DDS::Types::ArrayOfDR
+     DR =>  { # IBEX::WS::DDS::Types::DR
+       DRID =>  $some_value, # string
+       Unit =>  $some_value, # string
+       UnitType => $some_value, # UnitTypeEnum
+     },
+   },
+   IsBBased =>  $some_value, # boolean
+   IsCustomMonographAvailable =>  $some_value, # boolean
+   IsCustomSingleMaxAvailable =>  $some_value, # boolean
+   IsMonographAvailable =>  $some_value, # boolean
+   IsHI =>  $some_value, # boolean
+   IsRI =>  $some_value, # boolean
+   IsRR =>  $some_value, # string
+   IsSingleMaxAvailable =>  $some_value, # boolean
+   IsWB =>  $some_value, # boolean
+ },
+
+
+
+
+=head1 AUTHOR
+
+Generated by SOAP::WSDL
+
+=cut
+

@@ -1,0 +1,1869 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::CustomIndicators;
+use IBEX::PatientIndicators;
+use Text::Soundex;
+use lib54;
+
+use constant {
+  BLANK_SEARCH    => 'b',
+  CONTAINS_SEARCH => 'a',
+  ENDS_SEARCH     => 'e',
+  STARTS_SEARCH   => 's',
+  EMPTY_CODE      => '****',
+};
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep02');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+our $PROXYERROR;
+
+$ARGV[0] = '' if $ARGV[0] eq $ENV{'QUERY_STRING'};
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $PRN  = $DRS->get_field('prn');
+my $PERMS = $DRS->permissions();
+
+IBEX::Utils::wlr('G') if $PERMS->is_exclude(IBEX::Permission::CHART_ARCHIVE());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $MP->org();
+
+my $ROOT       = $ORG->get_field('root');
+my $IDXROOT    = $ORG->get_field('idxroot');
+my $OPTS       = $ORG->org_options();
+my $LOSSEL     = ($OPTS->get_option(IBEX::OrgOptions::GREET_TIME_IN_LOS()) eq IBEX::OrgOptions::YES()) ? 'gtime' : 'losmins';
+my $GOTPP      = ($OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR()));
+my $SQLLIMIT   = $ORG->get_field('sqllimit');
+my $ORGYEAR    = substr($ORG->get_field('dateadd'), 0, 4);
+$ORGYEAR       = '1998' if ($ORGYEAR lt '1998');
+
+my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+my $LIMIT = $SQLLIMIT;
+$LIMIT =~ tr/0-9//dc;
+
+if ($ORG->get_field('gotord') eq 'N' && $ORG->get_field('gotrad') eq 'N') {
+  $PERMS->set_index(IBEX::Permission::ORDERS(), IBEX::Permission::EXCLUDE_PERM());
+}
+
+my $params = IBEX::Utils::get_params();
+$params = IBEX::Utils::grid_params($params);
+my $tempfile = $ROOT . 'temp' . $IBEX::DIR . 'rep02$' . $USER . '.txt';
+if ($params) {
+  if ($params !~ /dogrid1/) {
+    open my $FL, '>', $tempfile;
+    print $FL $params;
+    close $FL;
+  }
+} else {
+  open my $FL, '<', $tempfile;
+  $params = <$FL>;
+  close $FL;
+}
+
+my ($more, $sql, %CODES, %DEMOS, %CP, %RP, $SOUNDEX, $lastpush, @IDXTYPES, $PRT, $DISREPT, $BOOKMARK, %INP, $PROG);
+my ($DRILLB, $DOGRID1, $REP, $TITLE, $LEGEND, %BOOKMARK, $DEPTS, $NOSQLRUN, $TOT, $NONE, %PRTARRY, $PRINTFILE, $PST);
+my ($BOLD, $NORM, $CHTTL, $PSSTART, $CHSUB, $SKP, $INDICATOR_TYPE, $INDICATOR_CODE, %CUST_IND, @cust_ind_site, %ci_hash);
+my ($TEXTINDEXMENU, $TEXTINDEX, $USETEXTINDEX, $TEXTINDEXSEARCH, $TEXTINDEXERROR, %TEXTINDEX, %ci_blank_hash, $ectasid);
+my %presenting_problems;
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  $VAL =~ s/'/''/g;
+  if (substr($NAM, -2) eq 'ck') {
+    $CP{ substr($NAM, 0, -2) } = $VAL;
+  } elsif (substr($NAM, -2) eq 'rp') {
+    $RP{ substr($NAM, 0, -2) } = 1;
+  } elsif (substr($NAM, -3) eq 'cbx') {
+    $CP{ substr($NAM, 0, -3) } = BLANK_SEARCH;
+  } elsif ($NAM eq 'soundex') {
+    if ($VAL =~ /\S/) {
+      $SOUNDEX = soundex $VAL;
+      $SOUNDEX = 'Z000' if $SOUNDEX eq '';
+    }
+  } elsif ($NAM eq 'textindexmenu') {
+    $TEXTINDEXMENU = 1;
+  } elsif (substr($NAM, 0, 3) eq 'ti-' && $lastpush ne 'ti') {
+    $TEXTINDEX = $VAL;
+    $lastpush = 'ti';
+  } elsif ($NAM eq 'textindex_type' && $VAL =~ /^[a-z]/) {
+    push(@IDXTYPES, substr($VAL, 0, 1));
+  } elsif ($NAM eq 'more') {
+    $more = $VAL;
+  } elsif ($NAM eq 'prt') {
+    $PRT = 1;
+  } elsif ($NAM eq 'disrept') {
+    $DISREPT = 1;
+    $RP{'exitdate'} = 'Y';
+  } elsif ($NAM =~ /^gender_\w+_system$/) {
+    push @{$INP{IBEX::Patient::GENDER()}}, $VAL;
+  } else {
+    if ($NAM eq 'bm') {
+      $BOOKMARK = 1;
+      $INP{'acpat'} = 'Y';
+    } elsif ($NAM eq 'dogrid') {
+      $PROG = $VAL;
+    } elsif ($NAM eq 'drillb') {
+      $DRILLB = 1;
+    } elsif ($NAM eq 'dogrid1') {
+      $DOGRID1 = 1;
+    } elsif ($NAM eq 'rep') {
+      $REP = $VAL;
+    } elsif ($NAM eq 'title') {
+      $TITLE = $VAL;
+    } elsif ($NAM eq 'legend') {
+      $LEGEND = $VAL;
+    } elsif ($NAM eq 'race' || $NAM eq 'race_inp') {
+      push @{$DEMOS{'race'}}, $VAL if $VAL =~ /\S/;
+      $NAM = 'race' if $NAM eq 'race_inp';
+    } elsif ($NAM eq 'ethnicity' || $NAM eq 'ethnicity_inp') {
+      push @{$DEMOS{'ethnicity'}}, $VAL if $VAL =~ /\S/;
+      $NAM = 'ethnicity' if $NAM eq 'ethnicity_inp';
+    } elsif ($NAM eq 'gender_identity' || $NAM eq 'gender_identity_inp') {
+      push @{$DEMOS{'gender_identity'}}, $VAL if $VAL =~ /\S/;
+      $NAM = 'gender_identity' if $NAM eq 'gender_identity_inp';
+    } elsif ($NAM eq 'sexual_orientation') {
+      push @{$DEMOS{'sexual_orientation'}}, $VAL if $VAL =~ /\S/;
+    } elsif ($NAM =~ /^ci_(.*)/ && substr($NAM, -2) ne 'rp') {
+      if ($1 >= 1 && $1 <= 255) {
+        push @cust_ind_site, $VAL;
+        $ci_blank_hash{$1} = $VAL;
+        $ci_hash{$VAL} = $1 if $VAL =~ /\S/; # just in case there's a code that is a number 1 - 255
+      } else {
+        $INDICATOR_TYPE = $1;
+        $INDICATOR_CODE = $VAL;
+        $CUST_IND{$INDICATOR_TYPE} = $VAL if $VAL =~ /\S/;
+      }
+    } elsif ($NAM eq 'ectasid'){
+      $ectasid = $VAL;
+    }
+    $INP{$NAM} = $VAL;
+  }
+}
+
+my $MGMT_RPT = $PROG eq 'rep04';
+
+### Begin Demographics declarations
+my (@DEMOGRAPHICS, %REQUIRED_DEMOS);
+foreach my $code (keys %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+  next if $MGMT_RPT && $INP{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}} eq EMPTY_CODE;
+  if ($INP{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}} =~ /\S/) {
+    push @DEMOGRAPHICS, $code;  ### use %DEMOS here somehow?
+    $REQUIRED_DEMOS{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}} = 1;
+  } elsif ($RP{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}}) {
+    $REQUIRED_DEMOS{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}} = 1;
+  }
+}
+my %DEMOGRAPHICS_REVERSE_MAP;
+while (my ($key,$value) = each %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+  $DEMOGRAPHICS_REVERSE_MAP{$value} = $key;
+}
+my (%DEMO_SORT_LIST, %DEMO_SORT_MAP);
+foreach my $sort_num ('sort1','sort2','sort3') {
+  foreach my $demo_name (keys %DEMOGRAPHICS_REVERSE_MAP) {
+    if ($INP{$sort_num} eq $demo_name) {
+      $DEMO_SORT_LIST{$demo_name} = 1;
+      $DEMO_SORT_MAP{$sort_num} = $demo_name;
+    }
+  }
+}
+my $DEMO_SORT_NEEDED = keys %DEMO_SORT_LIST ? 1 : 0;
+my @DEMO_SKIP_LIST;
+foreach my $code (keys %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+  if (grep {$_ eq $code} @DEMOGRAPHICS || !$DEMOS{IBEX::Patient::DEMOGRAPHICS_MAP()->{$code}} ) {
+    push @DEMO_SKIP_LIST, $code;
+  }
+}
+my %NO_DEMO_CASE_LIST = map {$_=>1} grep {$INP{$_} eq EMPTY_CODE || $CP{$_} eq BLANK_SEARCH} keys %DEMOGRAPHICS_REVERSE_MAP;
+my $NO_DEMO_CASE = keys %NO_DEMO_CASE_LIST ? 1 : 0;
+### End Demographics declarations
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_ci();
+
+my (@other_site_indicators, %other_sites, @display_indicators);
+my @types = map { $_ } keys %{$ci_vals};
+my $ci_sql = 'SELECT site,code,description FROM custom_indicators WHERE code NOT IN (' . join(',', (('?') x @types))  . ')';
+while (my $res = $IDB->select_rows($ci_sql, @types)) {
+  push @other_site_indicators, $res;
+  $other_sites{$res->{'site'}} = 1;
+}
+foreach my $other ( @other_site_indicators ) {
+  if ( $RP{'ci_'.$other->{'site'}} ) {
+    if ( $INP{'ci_'.$other->{'site'}} eq $other->{'code'} ) {
+      delete $RP{'ci_'.$other->{'site'}};
+      $RP{'ci_'.$INP{'ci_'.$other->{'site'}}} = $other->{'description'};
+      push @display_indicators, $other->{'code'};
+    }
+  }
+}
+delete $RP{'ci_'.$_} foreach (keys %other_sites);
+foreach my $type (keys %{$ci_vals}) {
+  if ($RP{'ci_'.$type}) {
+    $RP{'ci_'.$type} = $ci_vals->{$type}->{'description'};
+    push @display_indicators, $type;
+  }
+}
+my $display_ind_str = join ',', map { "'$_'" } @display_indicators if (@display_indicators);
+foreach my $site_ind ( @cust_ind_site ) {
+  if ( $INP{$site_ind.'_hid'} =~ /\S/ ) {
+    $INDICATOR_TYPE = $site_ind;
+    $INDICATOR_CODE = $INP{$site_ind.'_hid'};
+    $CUST_IND{$INDICATOR_TYPE} = $INDICATOR_CODE;
+  } elsif ( $ci_hash{$site_ind} =~ /\S/ ) {
+    # just in case there's a code that is a number 1 - 255 (see above)
+    $CUST_IND{$ci_hash{$site_ind}} = $site_ind;
+  }
+}
+
+my $PTYPE;
+if ($PRT == 1) {
+  $PTYPE = $IDB->select_row("SELECT ptype FROM dvc WHERE site=? AND num=?", $SITE, $PRN)->{'ptype'};
+}
+
+IBEX::Utils::loc($PROG . ".ibx?$params") if ($PROG && !$DRILLB);
+
+$INP{'tdfrom_val'} = $INP{'adfrom_val'} unless $INP{'tdfrom_val'};
+$INP{'tdthru_val'} = $INP{'adthru_val'} unless $INP{'tdthru_val'};
+
+if ($INP{'stridis'} eq 'd') {
+  $DISREPT           = 1;
+  $INP{'tdfrom_val'} = $INP{'ddfrom_val'};
+  $INP{'tdthru_val'} = $INP{'ddthru_val'};
+}
+if ($INP{'adtimeday'}) {
+  my ($yyyy, $mm, $dd) = unpack("A4A2A2", $INP{'adtimeday'});
+  $INP{'tdfrommm'}   = $INP{'tdthrumm'}   = $mm;
+  $INP{'tdfromyy'}   = $INP{'tdthruyy'}   = $yyyy;
+  $INP{'tdfromdd'}   = $INP{'tdthrudd'}   = $dd;
+  $INP{'tdfrom_val'} = $INP{'tdthru_val'} = "$yyyy$mm$dd";
+}
+
+$INP{'age'} = ' ' unless ($INP{'age'} =~ /^\d+$/);
+my $TIFILE = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.ti';
+my @TITYPE = ([ 'n', 'Normal Findings' ], [ 'u', 'Abnormal Findings' ]);
+
+display_text_index_menu()   if ($TEXTINDEXMENU);
+process_text_index_inputs() if ($TEXTINDEX);
+
+read_bookmarks();
+
+my $bookmark_ibexes = join ',', map { "'".IBEX::Time::sql_datetime($_)."'" } keys %BOOKMARK if $BOOKMARK;
+my $bookmark_list = (%BOOKMARK) ? (join '', keys %BOOKMARK) : 1;
+
+my $can_view_inactive_pats = $PERMS->is_at_least_read(IBEX::Permission::INACTIVATE_PATIENTS());
+
+if ($can_view_inactive_pats && $INP{'acpat'} eq 'N') {
+  $SITE *= -1;
+}
+$INP{'acpat'} = 'Y' if $INP{'acpat'} ne 'N';
+
+if ($PRT == 1) {
+  display_columns('ibex',      'gender',   'age',
+                  'dob',       'acuity',   'complaint',
+                  'diagnosis', 'exitcode', 'lname',
+                  'fname'
+  );
+}
+
+display_columns('suffix', 'mname') if ($RP{'fname'} && $RP{'lname'});
+
+$RP{'ageunits'}        = 1 if $RP{'age'};
+$RP{'bilstatusnotes'}  = 1 if $RP{'bilstatus'};
+$RP{'bilstatusnotes2'} = 1 if $RP{'bilstatus2'};
+
+if ($RP{'los'}) {
+  delete $RP{'los'};
+  $RP{$LOSSEL} = 1;
+}
+
+if ($RP{'cc'}) {
+  $RP{'care_coordinator'} = $RP{'cc'};
+  delete $RP{'cc'};
+}
+
+if ($GOTPP) {
+  $RP{"present_prob_$_"} = 1 for (1 .. 5);
+}
+
+# get patient_id_type info
+my $ectas_type_id = join_test('ectasid', $ectasid) ? get_patient_id_type_id('ectas') : 1;
+
+# Get the report keys. Need to create a skip list so they don't appear twice.
+my %rp_skip_list = ('present_prob'=>1, 'ibex'=>1, 'ectasid'=>1);
+foreach my $demographics_type (keys %REQUIRED_DEMOS) {
+  $rp_skip_list{$demographics_type} = 1;
+}
+my $rpkeys = join ',', grep { !$rp_skip_list{$_} && $_ !~ /^ci_/ } map {$_ eq IBEX::Patient::GENDER() ?
+                                                                          (IBEX::Patient::GENDER(), IBEX::Patient::GENDER_SYSTEM()) : ($_)} keys %RP;
+$rpkeys = ',' . $rpkeys if $rpkeys =~ /\S/;
+
+# Management Report uses a random constant string for patients that don't meet the search criteria, '****'
+# Set a flag that represents if the search includes one of these non-matching types
+# We will have a problem if a code is defined that matches this constant but it is unlikely
+
+# Chart archive blank handling for Custom Indicators needs to put the blanks in %CUST_IND
+my @temp_blanks = grep {/^ci\_/ && $CP{$_} eq BLANK_SEARCH} keys %CP;
+my @ci_blanks = map { $ci_blank_hash{substr($_,3)} ? $ci_blank_hash{substr($_,3)} : substr($_,3) } @temp_blanks;
+$CUST_IND{$_} = '' foreach @ci_blanks;
+my $no_indicator_case = $INDICATOR_CODE eq EMPTY_CODE || !(keys %CUST_IND);
+if (!@DEMOGRAPHICS && !$NO_DEMO_CASE && !$DEMO_SORT_NEEDED) {
+  if (keys %CUST_IND && !$no_indicator_case) {
+    # custom indicators in report
+    if ($MGMT_RPT) {
+      $sql = "SELECT $SQLLIMIT h.ibex $rpkeys FROM hst h JOIN pat_indicators i "
+         . "ON h.ibex=i.ibex WHERE h.site=$SITE AND code IN ('" . join( "','", values %CUST_IND )  . "')  AND type = '$INDICATOR_TYPE' AND ";
+    }
+  } else {
+    # report w/o custom indicators
+    $sql = join_sql({'name'=>'ectasid','value'=>$ectasid},
+                     "SELECT $SQLLIMIT ibex $rpkeys FROM hst WHERE site=$SITE AND ",
+                    {'table_name'=>'patient_id','table_alias'=>'pi','col_name'=>'patient_id','extra_clause'=>'pi.patient_id_type_id='.$ectas_type_id});
+  }
+} else {
+   $sql = join_demo("SELECT $SQLLIMIT ibex $rpkeys FROM hst WHERE hst.site=$SITE AND ");
+   $sql = join_sql({'name'=>'ectasid','value'=>$ectasid},
+                    $sql,
+                   {'table_name'=>'patient_id','table_alias'=>'pi','col_name'=>'patient_id','extra_clause'=>'pi.patient_id_type_id='.$ectas_type_id});
+}
+
+# add where clause conditions which were entered on form
+add_where_clause();
+
+my $ci_sort = $INP{'sort1'} !~ /^ci_/ && $INP{'sort2'} !~ /^ci_/ && $INP{'sort3'} !~ /^ci_/ ? 0 : 1;
+if (!$USETEXTINDEX && !$ci_sort) {
+  add_sort_criteria();
+}
+
+start_printout() if ($PRT == 1);
+
+my $TTL = 'Chart Archive';
+if ($can_view_inactive_pats && $INP{'acpat'} eq 'N') {
+  $TTL = 'Inactive ' . $TTL;
+}
+
+$MP->screen_name($TTL);
+print $MP->get_display(), '<CENTER>';
+my $heading = IBEX::Time::date2str($INP{'tdfrom_val'}) . ' - ' . IBEX::Time::date2str($INP{'tdthru_val'});
+if (!$DRILLB && ($TITLE !~ /\S/) && !$BOOKMARK) {
+  $REP = 'chart';
+  print $heading, "\n";
+} elsif ($TITLE =~ /\S/) {
+  $REP = $TITLE;
+
+  # Replace and squeeze all characters that may cause issues when saving the
+  # grid file to the filesystem
+  $REP =~ tr/A-Za-z0-9_./_/cs;
+
+  $TITLE =~ tr/+/ /;
+  print "$TITLE<br>$heading\n";
+}
+
+if ($ENV{'HTTP_REFERER'} !~ /rep01/ &&
+    $PRT != 1 &&
+    $ORG->get_field('altrepdb') =~ /\S/) {
+  require 'lib25.ibx';
+  altrepdb($ORG->get_field('altrepdb'));
+}
+print $PROXYERROR;
+print "<BR>$TEXTINDEXSEARCH" if ($TEXTINDEXSEARCH);
+
+my $BIG = '<P CLASS="larger">';
+if ($INP{'admonth'}) {
+  $INP{'tdfromyy'} = substr($INP{'admonth'}, 0, 4);
+  $INP{'tdfrommm'} = substr($INP{'admonth'}, 4, 2);
+  print $BIG, IBEX::Time::full_months($INP{'tdfrommm'} - 1), ' ', $INP{'tdfromyy'}, '</P>', "\n";
+} elsif ($INP{'addaily'}) {
+  print $BIG, IBEX::Time::date2str($INP{'addaily'}), '</P>', "\n";
+} elsif ($INP{'adtimeday'}) {
+  print $BIG, IBEX::Time::date2str($INP{'adtimeday'}), '</P>', "\n";
+}
+
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep02' . $REP . '.grid';
+my $BASEURL =
+  'rep02.ibx?dogrid1=rep02&tdfrom_val=' . $INP{'tdfrom_val'} . '&tdthru_val=' . $INP{'tdthru_val'} .
+  '&title=' . IBEX::Escape::url_escape($TITLE) . '&rep=' . $REP;
+$BASEURL .= '&bm=Y' if $BOOKMARK;
+$BASEURL .= '&acpat=' . $INP{'acpat'};
+
+print '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST';
+if ($INP{'acpat'} eq 'N' && $can_view_inactive_pats) {
+  print '>', "\n";
+} else {
+  print
+    ' onSubmit="return window.CheckPatient ? CheckPatient() : true;">';
+}
+
+print '<TABLE CLASS="grid highlightable">';
+
+my (@indicator_info, $indicator_info);
+my $get_ci_data = !keys %CUST_IND && !$ci_sort && @display_indicators;
+# To limit searches, only get the patient and custom indicator data for display if for a mgmt report or for an archive report
+#  that only displays custom indicators (no dropdown selections, blanks, or sorts).
+if ( $MGMT_RPT || $get_ci_data ) {
+  my $ind_sql = "SELECT ibex, type, description, pat_indicators.code, template, cs_site FROM pat_indicators, custom_indicators WHERE
+                 ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND admreq='N'
+                 AND pat_indicators.site=$SITE AND pat_indicators.cs_site = custom_indicators.site AND
+                 pat_indicators.type = custom_indicators.code AND type IN ($display_ind_str)";
+  while (my $res = $IDB->select_rows($ind_sql)) {
+    push @indicator_info, $res;
+  }
+  foreach my $ind (@indicator_info) {
+    my $template = $ci_obj->get_code_data($ind->{'type'},$ind->{'code'},$ind->{'cs_site'});
+    $indicator_info->{$ind->{'ibex'}}->{'ci_'.$ind->{'type'}} = $template->{'description'};
+  }
+}
+
+$sql = custom_indicators_query($sql) if (keys %CUST_IND || $ci_sort) && !$no_indicator_case;
+
+print "<!--Output Start-->\n";
+
+my $REPORT;
+if (!$NOSQLRUN and !$TEXTINDEXERROR) {
+  if ($DOGRID1) {
+    $REPORT = IBEX::Report->new($GRIDFILE);
+    $REPORT->extract($params);
+  } else {
+    $REPORT = IBEX::Report::Dynamic->new($GRIDFILE, { 'join_string' => '<BR>' });
+    $RP{'bookmark'} = $bookmark_list;
+    $REPORT->drill_header($IDB, \%RP, $SITE, \$LEGEND, 'Y');
+
+    if ($USETEXTINDEX) {
+      my $in_clause = "ibex IN ('";
+      $in_clause .= join( "','", keys %TEXTINDEX ) . "') AND ";
+      $sql .= $in_clause;
+      add_sort_criteria();
+    }
+    if ($GOTPP) {
+      $REPORT->set_column_type('Presenting Problem', IBEX::Report::AND_OR_SELECT());
+    }
+
+    my $drs = $DRS->get_all_fields();
+
+    # If this report includes a demographic multi-select field and it is for a non-entered type,
+    # create a list of patients that have the type for skipping later.
+    my %skip_list;
+    if (@DEMO_SKIP_LIST && $NO_DEMO_CASE) {
+      my $sel = 'SELECT DISTINCT d.ibex FROM demographics d JOIN hst h ON '
+              . "d.ibex=h.ibex WHERE d.site=$SITE AND type IN (" . (join ',',(('?') x @DEMO_SKIP_LIST)) . ") AND d.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}'";
+      while (my $demo_data = $IDB->select_rows($sel, @DEMO_SKIP_LIST)) {
+        $skip_list{$demo_data->{'ibex'}} = 1;
+      }
+    }
+    my %ind_skip_list;
+    if ($no_indicator_case && $MGMT_RPT) {
+      my $sel = 'SELECT DISTINCT i.ibex FROM pat_indicators i JOIN hst h ON '
+              . "i.ibex=h.ibex WHERE i.site=$SITE AND type='$INDICATOR_TYPE' AND code>'' AND i.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}'";
+      while (my $indicator_data = $IDB->select_rows($sel)) {
+        $ind_skip_list{$indicator_data->{'ibex'}} = 1;
+      }
+    }
+
+    my $last_patient;
+    while (my $patient_data = $IDB->select_rows($sql)) {
+      if ($USETEXTINDEX) {
+        next unless $TEXTINDEX{$patient_data->{'ibex'}};
+      }
+      if ($GOTPP) {
+        $patient_data->{'present_prob'} = [grep { /\S/ } (map { $presenting_problems{ $patient_data->{"present_prob_$_"} } } (1 .. 5))];
+      }
+      # skip patients if $NO_DEMO_CASE set or current patient equals last patient
+      # Note that in these cases, the total returned rows will be less than sql limit
+      next if (($NO_DEMO_CASE && $skip_list{$patient_data->{'ibex'}}) || $patient_data->{'ibex'} eq $last_patient);
+      next if (($no_indicator_case && $ind_skip_list{$patient_data->{'ibex'}}) || $patient_data->{'ibex'} eq $last_patient);
+
+      if ( $MGMT_RPT || $get_ci_data ) {
+        foreach my $ind (@display_indicators) {
+          $patient_data->{'ci_'.$ind} = '';
+        }
+        foreach my $ind (keys %{$indicator_info->{$patient_data->{'ibex'}}}) {
+          $patient_data->{$ind} = $indicator_info->{$patient_data->{'ibex'}}->{$ind} if ($RP{$ind});
+        }
+      }
+
+      $REPORT->drill_output($patient_data, \%RP, $drs, 'Y');
+
+      add_result_to_printout($patient_data) if ($PRT == 1);
+      $last_patient = $patient_data->{'ibex'};
+    }
+
+    # Update the multi-select demographic if it is not a $NO_DEMO_CASE report and the demo field is displayed
+    foreach my $type (keys %DEMOGRAPHICS_REVERSE_MAP) {
+      if (!$NO_DEMO_CASE_LIST{$type} && $RP{$type}) {
+        foreach my $row_num (0..($REPORT->row_count() - 1)) {
+          my $row = $REPORT->fetch_row($row_num);
+          my $title = convert_to_title($type);
+          my $cell = $row->get_cell_by_name($title);
+          last unless $cell;
+          $cell->set_field( 'join_string', ', ' );
+          $REPORT->set_column_type($title, IBEX::Report::AND_OR_SELECT());
+        }
+      }
+    }
+  }
+  $BASEURL = $BASEURL . '&legend=' . $LEGEND;
+  $REPORT->html_render($BASEURL);
+}
+
+print '<!--Output Stop-->', "\n";
+
+finish_printout() if ($PRT == 1);
+
+$IDB->execute("UPDATE drs set home=? WHERE num=?", 'rep02.ibx', $USER);
+
+if (!$NOSQLRUN && $REPORT && $REPORT->row_count() > 0) {
+  $TOT = $REPORT->row_count() . ' case' . ($REPORT->row_count() > 1 ? 's' : '');
+} else {
+  $TOT  = 'No cases found';
+  $NONE = 'Y'
+}
+
+if ($INP{'acpat'} eq 'Y' && $REPORT && $REPORT->row_count() > 0) {
+  print '<TR CLASS="entry_row"><TD COLSPAN=33 CLASS="grid">', "\n";
+  unless ($ARGV[0]) {
+    print IBEX::Report::enter_and_display_dropdowns($PERMS->get_string(), $ORG->get_all_fields());
+  }
+  print "</TD></TR>\n\n";
+}
+
+if (!$INP{'drilldown'} && $OPTS->get_option(IBEX::OrgOptions::PULSECHECK_LITE()) ne IBEX::OrgOptions::YES() && !$MGMT_RPT) {
+  print '</TABLE><TABLE><TR><TD>', "\n";
+
+  # Do not show these buttons when some action is performed on the grid.
+  if (!$DOGRID1) {
+    print '<INPUT TYPE=HIDDEN VALUE="' . $params . '" NAME=query>', "\n";
+    print "<input type=hidden name=more value=$more>\n" if $more;
+    btn('Change Report', 'redo');
+    btn('Make Default',  'make');
+    btn('Save Report:',  'save');
+
+    # Fakes the checkPatient function to make sure the onsubmit works correctly
+    # when there are no records
+    if ($NONE) {
+      print '
+      <script type="text/javascript">
+      function CheckPatient() {
+        return true;
+      }
+      </script>';
+    }
+    print '<INPUT TYPE=TEXT NAME=saverept SIZE=20>', "\n";
+  }
+  if (!$NONE &&
+      ($INP{'acpat'} eq 'Y' || $INP{'acpat'} eq 'N') &&
+      $PERMS->is_write(IBEX::Permission::INACTIVATE_PATIENTS())) {
+    print '<BR>';
+    if ($INP{'acpat'} eq 'N') {
+      btn('Activate Patient', 'inpat');
+    } else {
+      btn('Inactivate Patient', 'acpat', 'return CheckPatient(\'acpat\')');
+    }
+    print ' Reason: <INPUT TYPE="TEXT" NAME="actreason" SIZE="40">';
+  }
+  print "</TD></TR>\n\n";
+}
+
+print '</TABLE></FORM>';
+if (!$NONE && $LEGEND =~ /\S/) {
+  print $LEGEND, '&nbsp;&nbsp;', "\n";
+}
+print '<DIV CLASS="select_info">', $TOT, "<DIV>\n";
+if ($SQLLIMIT && $REPORT && $REPORT->row_count() >= $LIMIT) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $SQLLIMIT . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$NONE && $PERMS->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep02.ibx', undef, $OPTS->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep02' . $REP);
+}
+
+print $MP->get_bottom();
+
+sub custom_indicators_query {
+  my $sql_sort_no_ci = shift;
+
+  my @pat;
+  if ( keys %CUST_IND ) {
+    my ($cnt, $pi_sql);
+    # define blank related vars
+    my %non_blanks = my %blanks = %CUST_IND;
+    foreach my $key (keys %CUST_IND) {
+      delete $non_blanks{$key} unless $CUST_IND{$key} =~ /\S/;
+      delete $blanks{$key} if $CUST_IND{$key} =~ /\S/;
+    }
+    # Find the patients that fit the new criteria - have blank entries
+    foreach my $type (keys %CUST_IND) {
+      $pi_sql = "SELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.code = '$CUST_IND{$type}' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n" unless $cnt;
+      $pi_sql .= ' INTERSECT ' if $cnt;
+      $pi_sql .= "\nSELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.code = '$CUST_IND{$type}' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n" if $cnt;
+      $cnt++;
+    }
+    ### Re-evaluate the following block of code when time permits ###
+    # Find the patients that fit the old criteria - don't have blank entries
+    if ( keys %blanks ) {
+      $pi_sql .= ' UNION ALL ';
+      # Handle the blanks first
+      $cnt = 0;
+      foreach my $type (keys %blanks) {
+        $pi_sql .= "(\nSELECT ibex FROM hst WHERE site=$SITE AND ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}'\n" unless $cnt;
+        $pi_sql .= ' EXCEPT ';
+        $pi_sql .= "\nSELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n";
+        $cnt++;
+      }
+      $pi_sql .= ')';
+      # Next handle the non blanks
+      if ( keys %non_blanks ) {
+        $pi_sql .= ' INTERSECT (';
+        $cnt = 0;
+        foreach my $type (keys %non_blanks) {
+          $pi_sql .= "\nSELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.code = '$non_blanks{$type}' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n" unless $cnt;
+          $pi_sql .= ' INTERSECT ' if $cnt;
+          $pi_sql .= "\nSELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.code = '$non_blanks{$type}' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n" if $cnt;
+          $cnt++;
+        }
+        # Remove the patients that have a blank type
+        foreach my $type (keys %blanks) {
+          $pi_sql .= ' EXCEPT ';
+          $pi_sql .= "\nSELECT pi.ibex FROM pat_indicators pi JOIN hst h ON h.ibex=pi.ibex WHERE pi.type='$type' AND pi.site=$SITE AND pi.ibex BETWEEN '$INP{tdfrom_val}' AND '$INP{tdthru_val}' AND pi.admreq='N'\n";
+        }
+        $pi_sql .= ')';
+      }
+    }
+
+    # get a list of unique ibexes from the query above
+    my %ibexes;
+    while (my $ibex_hash = $IDB->select_rows($pi_sql)) {
+      $ibexes{$ibex_hash->{'ibex'}} = 1;
+    }
+
+    # if no patients found, just return with dummy sql statement for no results
+    return 'select * from hst where 1=2' unless keys %ibexes;
+
+    my @ibexes = (keys %ibexes);
+    my $ibex_pos = 0;
+
+    # get the hst data we need for display in the report's results
+    # limit the 'in' clause to 2000 ibexes at a time - rough guess based upon previous sql statement string length tests
+    my $hst_sql = "SELECT ibex $rpkeys FROM hst WHERE hst.ibex IN (" . (join ',',(('?') x 2000)) . ')';
+    $hst_sql = join_demo($hst_sql);
+    $sql = join_sql({'name'=>'ectasid','value'=>$ectasid}, $hst_sql,
+                    {'table_name'=>'patient_id','table_alias'=>'pi','col_name'=>'patient_id','extra_clause'=>'pi.patient_id_type_id='.$ectas_type_id});
+    $sql .= ' AND ';
+    add_where_clause();
+    $sql =~ s/\sAND\s$//;
+    while (@ibexes >= $ibex_pos + 2000) {
+      while (my $res = $IDB->select_rows($sql, @ibexes[$ibex_pos .. $ibex_pos+1999])) {
+        push @pat, $res;
+      }
+      $ibex_pos += 2000;
+    }
+    my $remainder = @ibexes % 2000;
+    if ( $remainder ) {
+      $hst_sql = "SELECT ibex $rpkeys FROM hst WHERE hst.ibex IN (" . (join ',',(('?') x $remainder)) . ')';
+      $hst_sql = join_demo($hst_sql);
+      $sql = join_sql({'name'=>'ectasid','value'=>$ectasid}, $hst_sql,
+                      {'table_name'=>'patient_id','table_alias'=>'pi','col_name'=>'patient_id','extra_clause'=>'pi.patient_id_type_id='.$ectas_type_id});
+      $sql .= ' AND ';
+      add_where_clause();
+      $sql =~ s/\sAND\s$//;
+      while (my $res = $IDB->select_rows($sql, @ibexes[$ibex_pos .. $ibex_pos+$remainder-1])) {
+        push @pat, $res;
+      }
+    }
+  } else {
+    # clean up the provided sql string
+    # cut off the ' AND ' ending and remove the 'TOP' clause
+    $sql_sort_no_ci = substr($sql_sort_no_ci,0,-5);
+    $sql_sort_no_ci =~ s/\s+TOP\s+\d+/ /i;
+
+    while (my $res = $IDB->select_rows($sql_sort_no_ci)) {
+      push @pat, $res;
+    }
+  }
+
+  # get the patient custom indicator data to merge with the hst data
+  my @cols = split /,/,$rpkeys;
+  $cols[0] = 'ibex' unless $cols[0];
+  foreach my $column ('lname','fname') {
+    push @cols, $column unless $RP{$column};
+  }
+  foreach my $demo_type (keys %DEMOGRAPHICS_REVERSE_MAP) {
+    push @cols, $demo_type if $RP{$demo_type};
+  }
+  push @cols, 'ectasid' if $RP{'ectasid'};
+  my (@ci_cols);
+  foreach my $column (keys %RP) {
+    if ($column =~ /^ci_(\w+)/) {
+      push @cols, $column;
+      push @ci_cols, $1;
+    }
+  }
+  # Add the sort columns to the lists for getting the pat_indicators data and the temp table creation
+  foreach my $sort ( $INP{'sort1'}, $INP{'sort2'}, $INP{'sort3'} ) {
+    next unless $sort =~ /\S/;
+    next if $RP{$sort};
+    if ($sort =~ /^ci_(\w+)/) {
+      push @ci_cols, $1;
+    }
+    push @cols, $sort;
+  }
+
+  # Get the descriptions for all code dropdowns
+  require JSON;
+  my %desc_hash;
+  my $desc_sql = 'SELECT code,template FROM custom_indicators';
+  while (my $desc_res = $IDB->select_rows($desc_sql)) {
+    my $hash = JSON::from_json($desc_res->{'template'});
+    my $results = $hash->{'list'};
+    foreach my $drop_down ( @{$results} ) {
+      $desc_hash{$desc_res->{'code'}}->{$drop_down->{'code'}} = $drop_down->{'description'};
+    }
+  }
+
+  my %demo_cols;
+  # clean up demographics data if included, to deal with trailing blank spaces
+  # beware of the 160 char limit for the string
+  if ( grep {$RP{$_}} keys %DEMOGRAPHICS_REVERSE_MAP ) {
+    foreach my $patient_data ( @pat ){
+      foreach my $type (keys %DEMOGRAPHICS_REVERSE_MAP) {
+        next unless $patient_data->{$type} =~ /\S/;
+        $patient_data->{$type} = join ',', map {s/\s*$//} split /,/,$patient_data->{$type};
+        $demo_cols{$type} = 1;
+      }
+    }
+  }
+
+  # Add the pat_indicators data to the hst data
+  my $ci_sql = 'SELECT type,code FROM pat_indicators WHERE ibex = ? AND site = ? AND type IN ('.(join ',',(('?') x @ci_cols)).')';
+  foreach my $pat ( @pat ) {
+    $pat->{'ci_'.$_} = '' foreach @ci_cols;
+    while (my $pat_hash = $IDB->select_rows($ci_sql, $pat->{'ibex'}, $SITE, @ci_cols)) {
+      $pat->{'ci_'.$pat_hash->{'type'}} = $desc_hash{$pat_hash->{'type'}}->{$pat_hash->{'code'}};
+    }
+  }
+
+  # create temporary table to hold the data
+  # this is because any sorting done on the data becomes excessively burdensome
+  my $create_sql = 'CREATE TABLE #temptable (';
+  my %int_cols = ('extender'=>1,'profeecoder'=>1,'present_prob_2'=>1,'present_prob_3'=>1,'present_prob_4'=>1,
+                  'primarynurse'=>1,'scribe'=>1,'doctor'=>1,'drextender'=>1,'present_prob_1'=>1,'present_prob_5'=>1,
+                  'care_coordinator'=>1,'triagenurse'=>1,'resident'=>1,'facilitycoder'=>1,'admitday'=>1,
+                  'chargenurse'=>1,'age'=>1,'gtime'=>1,'regperson'=>1);
+  foreach my $col ( @cols ) {
+    $create_sql .= $col . ' ' . ( $int_cols{$col} ? 'INT,' : ($demo_cols{$col} ? 'VARCHAR(160),' : 'VARCHAR(80),'));
+  }
+  $create_sql = substr($create_sql,0,-1) . ')';
+  $IDB->execute($create_sql);
+
+  # insert the data we got into the temp table
+  my $insert_sql = 'INSERT INTO #temptable (' . (join ',', @cols) . ') VALUES (' . (join ',',(('?') x @cols)) . ')';
+  foreach my $row ( @pat ) {
+    my @temp_cols = map {$row->{$_}} @cols;
+    $IDB->execute($insert_sql, @temp_cols);
+  }
+
+  # formulate a sql query to be returned from this function
+  # include any sorting radio buttons selected, otherwise use default
+  my $sql_cmd = 'SELECT * FROM #temptable';
+  my $order_by;
+  foreach my $sort ( 'sort1', 'sort2', 'sort3' ) {
+    next if $INP{$sort} !~ /\S/;
+    my $type = $INP{$sort};
+    if ($INP{$sort} =~ /^ci_(.*)/) {
+      if ($1 >= 1 && $1 <= 255) {
+        $type = 'ci_' . $INP{'ci_'.$1};
+      }
+    }
+    $order_by .= $order_by ? ','.$type : $type;
+  }
+  $sql_cmd .= $order_by ? ' ORDER BY '.$order_by : ' ORDER BY lname,fname,mname,suffix';
+
+  return $sql_cmd;
+}
+
+sub add_presenting_problem_criteria {
+
+  # Only need to load presenting problems if the user is searching for them or
+  # displaying them in the results
+  if (($INP{'present_prob'} =~ /\S/ && $CP{'present_prob'} ne BLANK_SEARCH) ||
+      $RP{'present_prob'}) {
+    my $pp_sql = "SELECT problem_id,description FROM lynx_problem";
+    while (my $res = $IDB->select_rows($pp_sql)) {
+      $presenting_problems{ $res->{'problem_id'} } = $res->{'description'};
+    }
+  }
+
+  if ($INP{'present_prob'} =~ /\S/ && $CP{'present_prob'} ne BLANK_SEARCH) {
+    my $search = $INP{'present_prob'};
+    my $criteria;
+
+    if ($CP{'present_prob'} eq STARTS_SEARCH) {
+      $criteria = qr/^\Q$search/i;
+    } elsif ($CP{'present_prob'} eq ENDS_SEARCH) {
+      $criteria = qr/\Q$search\E$/i;
+    } elsif ($CP{'present_prob'} eq CONTAINS_SEARCH) {
+      $criteria = qr/\Q$search/i;
+    }
+
+    if ($criteria) {
+      my $matched_problem_ids = join(',', map { "'$_'" }
+                                       grep { $presenting_problems{$_} =~ $criteria }
+                                       keys %presenting_problems
+      );
+      my $append_sql = join(" OR ", map { "present_prob_$_ IN ($matched_problem_ids)" } (1 .. 5));
+      $sql .= "($append_sql) AND ";
+    }
+  } elsif ($CP{'present_prob'} eq BLANK_SEARCH) {
+    my $append_sql = join(" AND ", map { "(present_prob_$_<=' ' OR present_prob_$_ IS NULL)" } (1 .. 5));
+    $sql .= "($append_sql) AND ";
+  }
+
+  return;
+}
+
+sub add_result_to_printout {
+  my $patient_data = shift;
+
+  my $pat = IBEX::Patient->new('ibex' => $patient_data);
+
+  prt('gender',    $pat->get_gender());
+  prt('age',       $pat->get_age());
+  prt('acuity',    $patient_data->{'acuity'});
+  prt('complaint', $patient_data->{'complaint'});
+  prt('diagnosis', $patient_data->{'diagnosis'});
+  prt('dob',       IBEX::Time::date2str($patient_data->{'dob'}, 1));
+
+  if ($RP{'admitday'} || $RP{'ibex'}) {
+    $PRTARRY{'triage'} = IBEX::Time::abbrev_days($patient_data->{'admitday'}) . ' ';
+
+    my $triagetime = $RP{'ibex'} ? IBEX::Time::date2str($pat->ibex(), 1) : '';
+    $PRTARRY{'triage'} .= $triagetime;
+  }
+
+  $PRTARRY{'ibex'}        = $pat->ibex();
+  $PRTARRY{'patient'}     = $pat->get_name();
+  $PRTARRY{'exittype'}    = $patient_data->{'exittype'};
+  $PRTARRY{'disposition'} = length $patient_data->{'exitcode'} ? $patient_data->{'exitcode'} : '';
+
+  open PRINTFMT, '>>', $PRINTFILE;
+  if ($PTYPE eq 'P') {
+    $PST->add_row([ $PRTARRY{'patient'},  $PRTARRY{'gender'},      $PRTARRY{'age'},
+                    $PRTARRY{'acuity'},   $PRTARRY{'complaint'},   $PRTARRY{'triage'},
+                    $PRTARRY{'exittype'}, $PRTARRY{'disposition'}, $PRTARRY{'diagnosis'}
+                  ],
+                  0
+    );
+  } else {
+    write(PRINTFMT);
+  }
+  close(PRINTFMT);
+
+  if ($PRTARRY{'diagnosis'} =~ /\S/) {
+    open PRINTFMT1, '>>', $PRINTFILE;
+    if ($PTYPE ne 'P') {
+      print PRINTFMT1 $BOLD, 'Diagnosis: ', $NORM, $PRTARRY{'diagnosis'}, "\n", ' ', "\n";
+    }
+    close(PRINTFMT1);
+  }
+
+  return;
+}
+
+sub add_sort_criteria {
+  my $px;
+
+  $sql = substr($sql, 0, -5) . ' ORDER BY ';
+  $INP{'sort3'} = '' if $INP{'sort3'} eq $INP{'sort1'} || $INP{'sort3'} eq $INP{'sort2'};
+  $INP{'sort2'} = '' if $INP{'sort2'} eq $INP{'sort1'};
+  my %input = map {$_ => $INP{$_}} ('sort1', 'sort2', 'sort3');
+  foreach my $sort_num ('sort1', 'sort2', 'sort3') { ### BLOCK NEEDED? ###
+    next unless $DEMO_SORT_MAP{$sort_num};
+#	$input{$sort_num} = $INP{$sort_num} =~ /idx\si/ ? 'i.name' : ''; ### MAY NEED TO REVISIT - SORTING ON MULTIPLE DEMOGRAPHICS CASE
+  }
+
+  if ($input{'sort1'} ne '') {
+    $sql .= $input{'sort1'};
+    $px++;
+  }
+  if ($input{'sort2'} ne '') {
+    $sql .= $px ? ',' . $input{'sort2'} : $input{'sort2'};
+    $px++;
+  }
+  if ($input{'sort3'} ne '') {
+    $sql .= $px ? ',' . $input{'sort3'} : $input{'sort3'};
+    $px++;
+  }
+  $sql .= 'lname,fname,mname,suffix' unless $px;
+
+  return;
+}
+
+sub add_where_clause {
+  if ($INP{'depts'} =~ /\S/ || $INP{'areas'} =~ /\S/) {
+    my (@depts, @areas);
+    if ($INP{'depts'} =~ /\S/) {
+      $DEPTS = $INP{'depts'};
+      $DEPTS =~ s/\|/','/g;
+      push(@depts, "dept IN ('$DEPTS')");
+    }
+
+    if ($INP{'areas'} =~ /\S/) {
+      foreach (split(/\&/, $INP{'areas'})) {
+        my ($D, $A) = split(/\|/, $_);
+        push(@areas, "(dept='$D' AND ward='$A')");
+      }
+    }
+
+    $sql .= '(' . join(' OR ', @depts, @areas) . ') AND ';
+
+    delete $INP{'dept'};
+    delete $INP{'ward'};
+  } elsif ($INP{'ward'} =~ /\S/) {
+    my ($nam, $val) = split(/\|/, $INP{'ward'});
+    $INP{'ward'} = $val;
+    $INP{'dept'} = $nam unless $INP{'dept'};
+  }
+
+  klb('fname');
+  klb('lname');
+  if ($SOUNDEX =~ /\S/) {
+    $sql .= 'soundex';
+    som(STARTS_SEARCH, $SOUNDEX);
+  }
+
+  klb('complaint');
+  klb('diagnosis');
+  klb('zip');
+  klb('phone');
+  klb('ssn');
+  klb('medrec');
+  klb('person');
+  klb('custom_insurance_id');
+  klb('acctnum');
+  klb('ectasid', 'pi.patient_id');
+  klb('admitarea');
+  klb('admitroom');
+
+  if ($INP{'flag'} =~ /\S/ || $CP{'flag'} eq BLANK_SEARCH) {
+    $sql .= 'flag' if $CP{'flag'} ne BLANK_SEARCH;
+    som($CP{'flag'}, $INP{'flag'}, 'flag');
+  }
+
+  make_gender_sql();
+  ici('dept');
+  ici('ward');
+  ici('admitday');
+
+  ici('admitcode',  2);
+  ici('exittype',   2);
+  ici('exitcode',   2);
+  ici('eun',        2);
+  ici('feun',       2);
+  ici('race',       2);
+  ici('ethnicity',  2);
+  ici('language',   2);
+  ici('gender_identity', 2);
+  ici('sexual_orientation', 2);
+  ici('paycode',    2);
+  ici('bilstatus',  2);
+  ici('bilstatus2', 2);
+  ici('concode',    2);
+  ici('ttranscode', 2);
+  ici('dtranscode', 2);
+  ici('follow',     2);
+  ici('cbreason',   2);
+
+  ici('carebridge', 2);
+
+  $sql .= " ibex_dt IN ($bookmark_ibexes) AND " if $BOOKMARK;
+
+  # There is a difference between the way that rep04 (Management reports)
+  # calculates totals for these items, and the way the the Chart Archive
+  # searches for them, which can lead to differences in the number of
+  # results returned by each.  Management reports only search on the
+  # doctor/resident/extender column, while the Chart Archive searches on
+  # the column and it's "firstxxx" counterpart, ANDing them together.
+  # Management reports cannot easily be changed because they are using
+  # grouping and ordering on a single column to simplify post-SQL execution
+  # processing.  This code calls the ici subroutine in different ways based
+  # on whether the request is coming from management reports or elsewhere,
+  # and only uses the "firstxxx" column if it has been provided from the
+  # management reports.
+  foreach my $col qw(doctor resident drextender) {
+    my @ici_args = ($col);
+    if ((($INP{"first$col"} =~ /\S/ || $INP{$col} eq '0') && $MGMT_RPT) ||
+        !$MGMT_RPT) {
+      push(@ici_args, (1, "first$col"));
+    }
+    ici(@ici_args);
+  }
+
+  ici('primarynurse',  1);
+  ici('extender',      1);
+  ici('triagenurse',   1);
+  ici('chargenurse',   1);
+  ici('scribe',        1);
+  ici('care_coordinator',1);
+  ici('regperson',     1);
+  ici('facilitycoder', 1);
+  ici('profeecoder',   1);
+
+  klb('admdoc');
+  klb('attdoc');
+  klb('refdoc');
+  lhq('loshrs');
+  lhq('loshrs2');
+  rad('withdraw');
+  rad('patnotes');
+  rad('hstresult');
+
+  if (($INP{'dobmm'} =~ /\S/ && $INP{'dobdd'} =~ /\S/ && $INP{'dobyy'} =~ /\S/) || $CP{'dob'} eq 'blk') {
+    $sql .= 'dob';
+
+    my $dob_val = $INP{'dobyy'} . $INP{'dobmm'} . $INP{'dobdd'};
+    my $dob_match_type = $CP{'dob'};
+
+    if ($dob_match_type eq BLANK_SEARCH) {
+      $sql .= ' BETWEEN 1 AND ' . $dob_val;    # This eliminates the blank dob from showing up in the result.
+    } elsif ($dob_match_type eq CONTAINS_SEARCH) {
+      $sql .= '>' . $dob_val;
+    } elsif ($dob_match_type eq ENDS_SEARCH) {
+      $sql .= '=' . $dob_val;
+    } else {
+      $sql .= '=' . "' " . "'";
+    }
+    $sql .= ' AND ';
+  }
+
+  if ($INP{'age'} =~ /\S/) {
+    require 'lib20.ibx';
+    $sql .= IBEX::Age::agesql($INP{'age'}, $INP{'ageunits'}, $CP{'age'} eq ENDS_SEARCH ? '=' : $CP{'age'} eq CONTAINS_SEARCH ? '>' : '<');
+    $sql .= ' AND ';
+  }
+
+  if ($INP{'acuity'} =~ /\S/) {
+    my $acuity_val = ($INP{'acuity'} eq IBEX::Report::NO_VALUE()) ? '' : $INP{'acuity'};
+    my $acuity_match_type = $CP{'acuity'};
+    $sql .= 'acuity';
+    $sql .= ($acuity_match_type eq ENDS_SEARCH) ? '=' : ($acuity_match_type eq CONTAINS_SEARCH) ? '>' : '<';
+    $sql .= "'" . $acuity_val . "' AND ";
+  }
+
+  # Presenting problem criteria
+  add_presenting_problem_criteria() if ($GOTPP && !$DOGRID1);
+
+  my $YR = (localtime)[5] + 1900;
+
+  my $ZEROS = '000000000000';
+  my $NINES = '999999999999';
+  my $FROM  = $ZEROS;
+  my $THRU  = $NINES;
+  my ($fy, $fm, $fd, $fh, $fmin) = unpack("A4A2A2A2A2", $INP{'tdfrom_val'});
+  my ($ty, $tm, $td, $th, $tmin) = unpack("A4A2A2A2A2", $INP{'tdthru_val'});
+
+  substr($FROM, 0, 4, $fy) if $fy =~ /\S/;
+  substr($THRU, 0, 4, $ty) if $ty =~ /\S/;
+  substr($FROM, 4, 2, $fm) if $fm =~ /\S/;
+  substr($THRU, 4, 2, $tm) if $tm =~ /\S/;
+  substr($FROM, 6, 2, $fd) if $fd =~ /\S/;
+  substr($THRU, 6, 2, $td) if $td =~ /\S/;
+
+  if ($fh =~ /\S/) {
+    substr($FROM, 8,  2, $fh);
+    substr($FROM, 10, 2, $fmin);
+  }
+  if ($th =~ /\S/) {
+    substr($THRU, 8,  2, $th);
+    substr($THRU, 10, 2, $tmin);
+  }
+
+  $INP{'tdfromyy'} = $fy;
+  $INP{'tdfrommm'} = $fm;
+  $INP{'tdfromdd'} = $fd;
+  $INP{'tdfromhh'} = $fh;
+
+  $INP{'tdthruyy'} = $ty;
+  $INP{'tdthrumm'} = $tm;
+  $INP{'tdthrudd'} = $td;
+  $INP{'tdthruhh'} = $th;
+
+  substr($FROM, 0, 4, $YR) if $FROM ne $ZEROS && substr($FROM, 0, 4) eq '0000';
+  substr($THRU, 0, 4, $YR) if $THRU ne $NINES && substr($THRU, 0, 4) eq '9999';
+
+  my $FIELD = ($DISREPT) ? 'exitdate_sdt' : 'ibex_dt';
+  if ($INP{'addaily'}) {
+    my ( $start, $end ) = get_day_pair( $INP{'addaily'}, $INP{'adfrom_val'}, $INP{'adthru_val'} );
+    $sql .= "$FIELD >= '$start' AND $FIELD < '$end' AND ";
+  } elsif ($INP{'admonth'}) {
+    my ( $start, $end ) = get_month_pair( $INP{'admonth'}, $INP{'adfrom_val'}, $INP{'adthru_val'} );
+    $sql .= "$FIELD >= '$start' AND $FIELD < '$end' AND ";
+  } else {
+    if ($FROM ne $ZEROS) {
+      $sql .= "$FIELD BETWEEN '".IBEX::Time::sql_datetime($FROM . '00')."' AND '".IBEX::Time::sql_datetime($THRU . '59')."' AND ";
+      $THRU = $NINES;
+    }
+    if ($THRU ne $NINES) {
+      $sql .= "$FIELD BETWEEN '".IBEX::Time::sql_datetime($FROM . '00')."' AND '".IBEX::Time::sql_datetime($THRU . '59')."' AND ";
+    }
+  }
+
+  # Do not move this into the logic above.  Since it only returns a specific
+  # hour, the $FIELD BETWEEN '....' AND '....' parts of the clause need to be
+  # added to the SQL before this statement.
+  if ($INP{'adhour'}) {
+    $sql .= "Datepart(hour,$FIELD) = ".(int $INP{'adhour'})." AND ";
+  }
+  return;
+}
+
+sub btn {
+  my ($value, $name, $onclick) = @_;
+
+  print
+    '<input type="submit" value="', $value, '"',
+    ($name ? qq( name="$name") : ''),
+    ($onclick ? qq( onclick="$onclick") : ''),
+    ">\n";
+
+  return;
+}
+
+sub convert_to_title {
+	my $str = shift;
+
+	my @words = split /_/, $str;
+	my @new_words;
+	foreach my $word (@words) {
+		push @new_words, ucfirst($word);
+	}
+	return join ' ', @new_words;
+}
+
+sub display_columns {
+  @RP{@_} = ((1) x @_);
+
+  return;
+}
+
+# display_text_index_menu
+sub display_text_index_menu {
+  require 'lib19.ibx';
+  my $TRTD = '<TR CLASS="template_row"><TD COLSPAN=2 CLASS="template" ALIGN=CENTER>';
+
+  $MP->set_all_params('screen_name' => 'Chart Archive Search', 'calendar' => 1);
+  print $MP->get_display();
+  calJS();
+  print '<CENTER>';
+  open STAT, '<', $IDXROOT . $IBEX::DIR . 'textindex.dat';
+  my $last_run = <STAT>;
+  close STAT;
+  if ($last_run) {
+    print '<SPAN CLASS="moderate_info">Indexing last run:</SPAN> ', IBEX::Time::date2str(IBEX::Time::timestamp($last_run), 0, 1), "\n";
+  }
+  print
+    '<TABLE CLASS="TEMPLATE"><FORM NAME="form1" METHOD=POST ACTION="rep02.ibx" onSubmit="return subcheck();">',
+    "\n";
+  foreach (IBEX::Utils::parse_params($params)) {
+    my $nam = $_->{'name'};
+    my $val = $_->{'val'};
+    next if $nam eq 'textindexmenu';
+    print '<INPUT TYPE=HIDDEN NAME="', $nam, '" VALUE="', $val, '">', "\n";
+  }
+
+  print <<"JS_END";
+
+<SCRIPT LANGUAGE=JavaScript>
+function fill(v) {
+  document.forms["form1"].elements["ti-0"].value = "";
+  var text = v.value;
+  if ( text != "" ) {
+    document.forms["form1"].elements["ti-0"].value = text;
+  }
+}
+function subcheck() {
+  var errmsg = "";
+  var phrase = document.forms["form1"].elements["ti-0"].value;
+  // check if nothing entered
+  if ( phrase == "" ) {
+    errmsg = "No text entered for search Term/Phrase";
+  }
+  // else check if an invalid character entered
+  else if ( phrase.search(/[^a-z+-|"'\\s]|[0-9]/i) > -1 ) {
+    // had to add digits separately in search because they weren't found in not
+    // bracket section.
+    errmsg = "Illegal character(s) found in search Term/Phrase";
+  }
+  if ( errmsg != "" ) {
+    alert ( errmsg );
+    return ( false );
+  }
+  return ( true );
+}
+</SCRIPT>
+JS_END
+
+  print
+    '<TR CLASS="template_header"><TD CLASS="template_header" COLSPAN=2>Chart Search<BR>',
+    "\n",
+    "</TD></TR>\n\n";
+  rdt('Triage');
+  open USERTI, '<', $TIFILE;
+  my @ti = <USERTI>;
+  close(USERTI);
+  chomp @ti;
+
+  if (@ti) {
+    print $TRTD, "\n";
+    print
+      '<SELECT NAME="textindex_prev" ONCHANGE="javascript:fill(this);" CLASS="prev_search">',
+      "\n",
+      '<OPTION VALUE="" SELECTED>Previous Search Terms</OPTION>', "\n";
+    foreach (@ti) {
+      print '<OPTION VALUE="', $_, '">', $_, '</OPTION>', "\n";
+    }
+    print "</SELECT></TD></TR>\n";
+  }
+  print '<TR CLASS="template_row"><TD COLSPAN=2>', "\n";
+  print
+    '<TR CLASS="grid_header"><TH COLSPAN=2>Search Term/Phrase</TH>',
+    '</TR>', "\n";
+    print '<TR CLASS="data_row0"><TD COLSPAN=2 ALIGN=CENTER><INPUT TYPE=TEXT NAME="ti-0', '" SIZE=50></TD>', "\n";
+    print "</TR>\n";
+  print "</TD></TR>\n";
+  print $TRTD, "\n";
+
+  foreach (@TITYPE) {
+    print '<INPUT TYPE=CHECKBOX NAME="textindex_type" VALUE="', $_->[0], '" CHECKED>', $_->[1], " \n";
+  }
+  print "</TD></TR>\n";
+  print '<TR CLASS="template_footer"><TD CLASS="template_footer" COLSPAN=2>';
+  btn('Search');
+
+  #the following code will correct the display for button settings when the page is reached via a 'back' operation
+  print "</TD></TR>\n</FORM></TABLE>\n", '<SCRIPT LANGUAGE=JavaScript>', "\n",
+    'setTimeout("", 5);  //1000= 1 sec', "\n", '</SCRIPT>', "\n";
+  print $MP->get_bottom();
+  exit(0);
+}
+
+sub finish_printout {
+  if ($PTYPE eq 'P') {
+    open PRINTPS, '>>', $PRINTFILE;
+    while ($PST->render_next()) {
+      print PRINTPS $PST->get_row();
+      if ($PST->get_vertical() > 550) {
+        &new_page_ps;
+        $PST->set_vertical($PSSTART);
+      }
+    }
+    print PRINTPS "showpage\n";
+    close(PRINTPS);
+  }
+  require IBEX::Print;
+  IBEX::Print::make_print($PRN, $PRINTFILE, 1);
+
+  return;
+}
+
+# get_day_pair
+# This function validates an 8 digit (minimum) date string and returns a
+# pair of 8 digit strings for use in a "Between" sub-clause of an SQL query.
+# In this case, the range is for one day.
+sub get_day_pair {
+  my ($from, $adfrom, $adthru) = @_;
+
+  return ('','') unless $from =~ /^\d{8}/;
+  return ('','') unless IBEX::Time::is_sane_date( $from );
+
+  # If the from or thru datetimes are not the 'normal' values, the full
+  # format of datetime must be used.
+  my ( $fromStr, $thruStr );
+  if ( $from eq substr( $adfrom, 0, 8 ) and substr( $adfrom, 8, 6 ) ne '000000' ) {
+    $fromStr = IBEX::Time::sql_datetime( $adfrom );
+  }
+  if ( $from eq substr( $adthru, 0, 8 ) and substr( $adthru, 8, 6 ) ne '235959' ) {
+    $thruStr = IBEX::Time::sql_datetime( $adthru );
+  }
+
+  my $thruInt;
+  my $year = int substr( $from, 0, 4 );
+  my $month = int substr( $from, 4, 2 );
+  my $day = int substr( $from, 6, 2 );
+  my $fromInt = $year * 10000 + $month * 100 + $day;
+  my $dim = IBEX::Time::days_in_month( $month - 1, $year );
+  if ( $dim == $day ) {
+    my ( $fromdt, $thrudt ) = get_month_pair( $from, $adfrom, $adthru );
+    $thruInt = $thrudt;
+  } else {
+    $thruInt = $fromInt + 1;
+  }
+
+  return ( $fromStr ? $fromStr : $fromInt, $thruStr ? $thruStr : $thruInt );
+}
+
+# get_month_pair
+# This function validates an 6 digit (minimum) date string and returns a
+# pair of 8 digit strings for use in a "Between" sub-clause of an SQL query.
+# In this case, the range is for one month (starting from the 1st day til the
+# last day).
+sub get_month_pair {
+  my ($from, $adfrom, $adthru) = @_;
+
+  return ('','') unless $from =~ /^\d{6}/;
+
+  # If the from or thru datetimes are not the 'normal' values, the full
+  # format of datetime must be used.
+  my ( $fromStr, $thruStr );
+  if ( $from eq substr( $adfrom, 0, 6 ) and substr( $adfrom, 6, 8 ) ne '01000000' ) {
+    $fromStr = IBEX::Time::sql_datetime( $adfrom );
+  }
+  my $dim = IBEX::Time::days_in_month( substr( $from, 4, 2 ) - 1, substr( $from, 0, 4 ) );
+  $dim = sprintf( '%02d', $dim );
+  if ( $from eq substr( $adthru, 0, 6 ) and substr( $adthru, 6, 8 ) ne ( $dim . '235959' ) ) {
+    $thruStr = IBEX::Time::sql_datetime( $adthru );
+  }
+
+  my $thru;
+  my $year = int substr( $from, 0, 4 );
+  my $month = int substr( $from, 4, 2 );
+
+  return ('','') if ( $month < 1 or $month > 12  or $year < 1000 );
+
+  $from = $year * 10000 + $month * 100 + 1;
+
+  if ( $month == 12 ) {
+    $thru = ( $year + 1 ) * 10000 + 101;
+  } else {
+    $thru = $from + 100;
+  }
+
+  return ( $fromStr ? $fromStr : $from, $thruStr ? $thruStr : $thru );
+}
+
+sub get_patient_id_type_id {
+  my $type = shift;
+
+  # it is expected that there is at least one entry to be found
+  my $id = $IDB->select_row('SELECT TOP 1 patient_id_type_id FROM patient_id_type WHERE type=? ORDER BY status', $type)->{'patient_id_type_id'};
+
+  return $id;
+}
+
+sub ici {
+  my ($column_name, $quote_type, $match_column_name) = @_;
+
+  my $column_value = $INP{$column_name};
+  my $operator = '=';
+  my $match_type  = $CP{$column_name};
+
+  return if (($column_value !~ /\S/ && !$match_type) || ($match_type eq BLANK_SEARCH && (IBEX::Patient::DEMOGRAPHICS_LIST()->{$column_name} )));
+
+  my $quote = ($quote_type == 1) ? '' : "'";
+  if ($quote_type == 2 && $column_value eq IBEX::Report::NO_VALUE()) {
+    $column_value = ' ';
+    $operator  = '<=';
+  }
+  if ($match_type eq BLANK_SEARCH) {
+    som($match_type, $column_value, $column_name);
+  } elsif ($match_column_name) {
+    my $cnd = ($column_value == 0) ? ' AND ' : ' OR ';
+    $sql .= '(' . $column_name . $operator . $quote . $column_value . $cnd . $match_column_name . $operator . $quote . $column_value . $quote . ')' . ' AND ';
+  } elsif (!$NO_DEMO_CASE_LIST{$column_name} && !IBEX::Patient::DEMOGRAPHICS_LIST()->{$column_name}) {
+    $sql .= $column_name . $operator . $quote . $column_value . $quote . ' AND ';
+  }
+
+  return;
+}
+
+# Method:  join_demo
+# Purpose: Join in demographics table to be used for the main select sql for the report
+# Params:
+#          0: $sql_str (scalar)
+# Returns: $sql (scalar) - resulting sql string
+sub join_demo {
+  my $sql_str = shift;
+
+  my $sql = $sql_str;
+  my $ibex_field_str = "hst.ibex";
+
+  # There are three separate search conditions (demographic type dropdown selected, blank demographic type selected, and sort on demographic type selected).
+  # They can be used in combination (e.g., dropdown race selections of white, unknown, and other with a sort on the race). However, some combinations
+  # don't make sense (e.g., blank race with a sort on race) and will not be allowed. In these cases, the more common sense query will be constructed
+  # (blank race only search w/o sort). Also, it is easier to handle query construction by a single search condition rather than combine the multiple
+  # search conditions together. The following block is a reasonable attempt to accomplish this.
+
+  # First, check for demographic type dropdown selections
+  if ( keys %DEMOS ) {
+    my $join_str;
+    my $count = 0;
+    my (@null_str, @select_str);
+    foreach my $type (keys %DEMOGRAPHICS_REVERSE_MAP) {
+      next if !$DEMOS{$type} && !$NO_DEMO_CASE_LIST{$type} && !$DEMO_SORT_LIST{$type};
+      if ($DEMOS{$type}) {
+        ++$count;
+        $join_str .= " JOIN demographics d$count ON d$count.site=hst.site AND d$count.ibex=hst.ibex AND d$count.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' AND d$count.id='$DEMOS{$type}->[0]' ";
+        if ( @{$DEMOS{$type}} > 1 ) {
+          ++$count;
+          my $new_count;
+          foreach my $inner_count (1 .. $#{$DEMOS{$type}}) {
+            $new_count = $count + $inner_count - 1;
+            $join_str .= " JOIN demographics d$new_count ON d$new_count.site=hst.site AND d$new_count.ibex=hst.ibex AND d$new_count.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' AND d$new_count.id='$DEMOS{$type}->[$inner_count]' ";
+          }
+          $count = $new_count;
+        }
+      }
+      if ($NO_DEMO_CASE_LIST{$type} && !$DEMOS{$type} && !$DEMO_SORT_LIST{$type}) {
+        ++$count;
+        $join_str .= " LEFT JOIN demographics d$count ON d$count.site=hst.site AND d$count.ibex=hst.ibex AND d$count.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' ";
+        push @null_str, "(d$count.id IS NULL OR d$count.id='')";
+      }
+      ### Code to sort if sort is needed on non-no_demo_case
+      if ($DEMO_SORT_LIST{$type} && !$NO_DEMO_CASE_LIST{$type}) {
+        push @select_str, "STUFF((SELECT ',' + i.name FROM idx i JOIN demographics d ON i.site=d.site AND i.id=d.id AND i.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' JOIN hst h1 ON h1.ibex=d.ibex AND h1.site=d.site "
+	                    . "WHERE  d.type = '$DEMOGRAPHICS_REVERSE_MAP{$type}' AND hst.site=d.site AND d.ibex=hst.ibex ORDER BY i.name FOR XML PATH ('')),1,1,'') AS [$type]";
+      }
+    }
+    # Reporting on demographics
+    # In the event that a demographic is to be reported on and not included above, table joins need to be done
+    my %demo_rp = map {$_ => 1} grep {$RP{$_} =~ /\S/} keys %DEMOGRAPHICS_REVERSE_MAP;
+    my %rp_need_join = map {$_=>1} grep {!$DEMOS{$_} && !$NO_DEMO_CASE_LIST{$_} && !$DEMO_SORT_LIST{$_}} keys %demo_rp;
+    foreach my $rp_demo_type (keys %rp_need_join) {
+      ++$count;
+      $join_str .= " LEFT JOIN demographics d$count ON d$count.site=hst.site AND d$count.ibex=hst.ibex AND d$count.type='$DEMOGRAPHICS_REVERSE_MAP{$rp_demo_type}' "
+                 . " LEFT JOIN idx i$count ON i$count.site=d$count.site AND i$count.id=d$count.id AND i$count.type='$DEMOGRAPHICS_REVERSE_MAP{$rp_demo_type}' ";
+      push @select_str, "i$count.name AS $rp_demo_type";
+    }
+    my $null_str = (join 'AND ', @null_str) . (@null_str ? ' AND ' : '');
+    my $select_str = join ',', @select_str;
+    $sql =~ s/(?:\s+)WHERE(?:\s+)/${join_str} WHERE ${null_str}/i;
+    $ibex_field_str = $select_str ? "hst.ibex," . $select_str : "hst.ibex";
+  } elsif ( $NO_DEMO_CASE ) {
+    # Else no demographic type dropdown selections, check for the blank checkbox is checked for a demographic
+    my ($join_str, @null_str);
+    my $count = 0;
+    foreach my $type (keys %NO_DEMO_CASE_LIST) {
+      ++$count;
+      $join_str .= " LEFT JOIN demographics d$count ON d$count.site=hst.site AND d$count.ibex=hst.ibex AND d$count.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' ";
+      push @null_str, "(d$count.id IS NULL OR d$count.id='') ";
+    }
+    ### Code to sort if sort is needed on non-no_demo_case
+    my @select_str;
+    foreach my $type (keys %DEMO_SORT_LIST) {
+      next if $NO_DEMO_CASE_LIST{$type};
+      push @select_str, "STUFF((SELECT ',' + i.name FROM idx i JOIN demographics d ON i.site=d.site AND i.id=d.id AND i.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' JOIN hst h1 ON h1.ibex=d.ibex AND h1.site=d.site "
+	                  . "WHERE  d.type = '$DEMOGRAPHICS_REVERSE_MAP{$type}' AND hst.site=d.site AND d.ibex=hst.ibex ORDER BY i.name FOR XML PATH ('')),1,1,'') AS [$type]";
+    }
+    my $null_str = join 'AND ', @null_str;
+    $sql =~ s/(?:\s+)WHERE(?:\s+)/${join_str} WHERE ${null_str} AND /i;
+    my $select_str = join ',', @select_str;
+    $ibex_field_str = @select_str ? "hst.ibex,$select_str" : "hst.ibex";
+  } elsif ( $DEMO_SORT_NEEDED ) {
+    # Else no demographic type dropdown selections & no blank checkbox is checked for a demographic, check if a sort radio button is selected for a demographic
+    my @select_str;
+    foreach my $type (keys %DEMO_SORT_LIST) {
+      push @select_str, "STUFF((SELECT ',' + i.name FROM idx i JOIN demographics d ON i.site=d.site AND i.id=d.id AND i.type='$DEMOGRAPHICS_REVERSE_MAP{$type}' JOIN hst h1 ON h1.ibex=d.ibex AND h1.site=d.site "
+	                  . "WHERE  d.type = '$DEMOGRAPHICS_REVERSE_MAP{$type}' AND hst.site=d.site AND d.ibex=hst.ibex ORDER BY i.name FOR XML PATH ('')),1,1,'') AS [$type]";
+    }
+    my $select_str = join ',', @select_str;
+    $ibex_field_str = "hst.ibex,$select_str";
+  }
+  $sql =~ s/(?:\s+)ibex/ ${ibex_field_str}/;
+
+  return $sql;
+}
+
+# Method:  join_sql
+# Purpose: Join in another table to be used for the main select sql for the report
+#          Note: future enhancements could include adding column info to use for the
+#                join, choosing the criteria to determine whether or not to join,
+#                and handling multiple repeated calls of join_sql
+# Params:  0: $field_hash (hashref)
+#               keys: value
+#                     name
+#          1: $sql_str (scalar)
+#          2: $join_hash (hashref)
+#               keys: table_alias
+#                     table_name
+#                     col_name
+#                     extra_clause
+# Returns: $sql (scalar) - resulting sql string
+sub join_sql {
+  my $field_hash = shift;
+  my $sql_str = shift;
+  my $join_hash = shift;
+
+  my $sql = $sql_str;
+  if ( join_test($field_hash->{'name'}, $field_hash->{'value'}) ) {
+    $sql =~ s/(?:\s+)site/ hst\.site/g;
+    my $ibex_field_str = $RP{$field_hash->{'name'}} ? "hst.ibex,$join_hash->{'table_alias'}.$join_hash->{'col_name'} AS $field_hash->{'name'}" : 'ibex';
+    $sql =~ s/(?:\s+)ibex|(?:\s+)hst.ibex/ ${ibex_field_str}/;
+    my $join_str = " LEFT JOIN $join_hash->{'table_name'} $join_hash->{'table_alias'} ON hst.ibex=$join_hash->{'table_alias'}.ibex AND hst.site=$join_hash->{'table_alias'}.site AND $join_hash->{'extra_clause'} WHERE ";
+    $sql =~ s/(?:\s+)WHERE(?:\s+)/${join_str}/i;
+  }
+
+  return $sql;
+}
+
+sub join_test {
+  my $name = shift;
+  my $value = shift;
+
+  if ($value =~ /\S/ || $RP{$name} || $CP{$name} eq BLANK_SEARCH || grep {$INP{$_} eq $name} ('sort1','sort2','sort3')) {
+    return 1;
+  }
+
+  return 0;
+}
+
+sub klb {
+  my $column_name = shift;
+  my $alt_name = shift;
+
+  my $column_value = $INP{$column_name};
+  my $match_type = $CP{$column_name};
+
+  return if $column_value !~ /\S/ && $match_type ne BLANK_SEARCH;
+
+  $sql .= ($alt_name ? $alt_name : $column_name) if $match_type ne BLANK_SEARCH;
+  som($match_type, $column_value, $alt_name ? $alt_name : $column_name);
+
+  return;
+}
+
+sub lhq {
+  my $column_name = shift;
+
+  return if $INP{$column_name} !~ /\S/;
+
+  my $match_type = $CP{$column_name};
+
+  $sql .= $LOSSEL;
+  my $from_value = $INP{$column_name} * 60;
+  my $thru_value = $from_value + 60;
+
+  if ($match_type eq BLANK_SEARCH) {
+    $sql .= "<$from_value";
+  } elsif ($match_type eq CONTAINS_SEARCH) {
+    $sql .= ">$from_value";
+  } else {
+    $sql .= ">=$from_value AND $LOSSEL < $thru_value";
+  }
+  $sql .= ' AND ';
+
+  return;
+}
+
+sub make_gender_sql {
+  my $column_name   = IBEX::Patient::GENDER();
+  my $match_type    = $CP{$column_name};
+  my $system_column = IBEX::Patient::GENDER_SYSTEM();
+
+  my @gender_codes = grep {$_ =~ /\S/} @{$INP{$column_name}};
+  return if (!@gender_codes && $match_type ne BLANK_SEARCH);
+
+  if ($match_type eq BLANK_SEARCH()) {
+    som($match_type, '', $column_name);
+  } else {
+    $sql .= '(' . join(' OR ', map {my ($gender, $system) = @{IBEX::Patient::get_gender_map($_)}{'gender', 'system'};
+                                    my $hist_clause = '';
+                                    if ($system eq IBEX::SitePreferences::HISTORICAL_GENDER_SYSTEM()) {
+                                      $hist_clause = " OR $system_column IS NULL";
+                                    }
+                                    "($column_name = '$gender' AND ($system_column = '$system' $hist_clause))";
+                                  } @gender_codes) .') AND ';
+  }
+
+  return;
+}
+
+sub new_page_ps {
+  print PRINTPS "showpage\n";
+  ps_header();
+
+  return;
+}
+
+# process_text_index_inputs
+sub process_text_index_inputs {
+  my $textindex = $TEXTINDEX;
+  my $idxroot = $IDXROOT;
+  $idxroot =~ tr/\\/\//s;
+  $idxroot = '/' . $idxroot if $idxroot =~ /^\//;
+
+  require $IDXROOT . $IBEX::DIR . 'libtextindex.ibx';
+  $IDXROOT = $idxroot . '/' . $SITE . '/';
+  unless (@IDXTYPES) {
+    foreach (@TITYPE) {
+      push(@IDXTYPES, $_->[0]);
+    }
+  }
+  $INP{'tdfrom_val'} = $INP{'adfromyy'} . $INP{'adfrommm'} . $INP{'adfromdd'} . $INP{'adfromhh'};
+  $INP{'tdthru_val'} = $INP{'adthruyy'} . $INP{'adthrumm'} . $INP{'adthrudd'} . $INP{'adthruhh'};
+  my $time   = $INP{'tdfrom_val'} . $INP{'tdthru_val'};
+
+  $textindex =~ s/\'+/\'/g;    # eliminate extra single quotes
+  my $showti = '<!--TEXTINDEX PATTERN  ' . $textindex . '-->';
+  my $numres = prc('pattern'      => $textindex,
+                   'type'         => \@IDXTYPES,
+                   'res'          => \%TEXTINDEX,
+                   'site'         => $SITE,
+                   'daterange'    => $time
+  );
+  if ($numres < 0) {
+    $TEXTINDEXERROR = 'Bad Text Index search<BR>';
+  } elsif ($numres > 0) {
+    $USETEXTINDEX = 1;
+  } else {
+    $NOSQLRUN = 1;
+  }
+  $textindex =~ s/"+/&quot;/g;
+  $textindex =~ s/'+/&#39;/g;
+  my $tdis = 'Chart Search: ' . $textindex;
+  unless ($TEXTINDEXERROR) {
+    open my $ti_read, '<', $TIFILE;
+    my @ti = <$ti_read>;
+    close $ti_read;
+    chomp @ti;
+    open my $ti_write, '>', $TIFILE;
+    print $ti_write "$textindex\n";    # always place the most recent first
+    my $x = 0;
+    foreach (@ti) {
+      next if ( $_ eq $textindex );
+      print $ti_write "$_\n";
+      last if $x++ == 48;
+    }
+    close $ti_write;
+  }
+  $TEXTINDEXSEARCH = $TEXTINDEXERROR . $showti . $tdis . '<BR>';
+  $TEXTINDEXSEARCH .= ( $IDXTYPES[0] eq 'n' and $IDXTYPES[1] eq 'u' ) ?
+                      'Normal and Abnormal Findings' : ( $IDXTYPES[0] eq 'n' ) ?
+                      'Normal Findings' : 'Abnormal Findings' . '<BR>';
+
+  return;
+}
+
+sub prt {
+  my ($fld, $val) = @_;
+
+  return if $RP{$fld} !~ /\S/;
+
+  $PRTARRY{$fld} = $val;
+
+  return;
+}
+
+sub ps_header {
+  require IBEX::PostScript;
+
+  my $ps_obj = IBEX::PostScript->new();
+  my $font   = $ps_obj->ps_font(10);
+  my $line   = "50 335.25 moveto\n$font 90 rotate\n($CHTTL) show -90 rotate\n";
+  $line .= "61 335.25 moveto\n$font 90 rotate\n($CHSUB) show -90 rotate\n";
+  $line .= "72 335.25 moveto\n$font 90 rotate\n($SKP) show -90 rotate\n";
+  print PRINTSTART $ps_obj->ps_start();
+  print PRINTSTART $line, "\n";
+
+  return;
+}
+
+sub rad {
+  my $column_name = shift;
+
+  $sql .= "$column_name='Y' AND " if $INP{$column_name} =~ /\S/;
+
+  return;
+}
+
+# rdt
+# month/day/year/hour <time> selections:
+# generates the html for the calendar widget
+# If there is 'td' data, it is used to default the date from the previous page
+# Otherwise, it defaults to the last full month
+sub rdt {
+  my $label  = shift;
+
+  my ($from_widget, $thru_widget);
+
+  my ( $adfrommm, $adfromdd, $adfromyy, $adfromhh, $adthrumm, $adthrudd, $adthruyy, $adthruhh );
+  if ( $INP{'tdfrom_val'}  and $INP{'tdthru_val'} ) {
+    $adfrommm = $INP{'tdfrommm'};
+    $adfromdd = $INP{'tdfromdd'};
+    $adfromyy = $INP{'tdfromyy'};
+    $adfromhh = $INP{'tdfromhh'};
+    $adthrumm = $INP{'tdthrumm'};
+    $adthrudd = $INP{'tdthrudd'};
+    $adthruyy = $INP{'tdthruyy'};
+    $adthruhh = $INP{'tdthruhh'};
+  } else {
+    my $LY = $YY;
+    my $LM = $MM;
+    my $LD = $DD;
+    if ($LM == 1) {
+      $LM = 12;
+      $LY--;
+    } else {
+      $LM--;
+    }
+
+    $LM = sprintf("%02d", $LM);
+    $adfrommm = $LM;
+    $adfromdd = '01';
+    $adfromyy = $LY;
+    $adfromhh = '00';
+    $adthrumm = $LM;
+    $adthrudd = IBEX::Time::days_in_month($LM - 1, $LY);
+    $adthruyy = $LY;
+    $adthruhh = '24';
+  }
+
+  $from_widget =
+    IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adfrom',
+      'datetime' => "$adfromyy$adfrommm$adfromdd${adfromhh}0000",
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR
+    });
+
+  $thru_widget =
+    IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adthru',
+      'datetime' => "$adthruyy$adthrumm$adthrudd${adthruhh}5959",
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+  });
+
+  print
+    '<tr class="template_row">', "\n",
+    '<td class="rowlabel" colspan=1>', $label, "\n",
+    '<input type="button" name="b1q" value="<<" onClick="qq(1);">',"\n",
+    '<input type="button" name="bb1q" value="<" onClick="bbq(1);">', "\n",
+    '<input type="button" name="ff1q" value=">" onClick="bbq(2);">', "\n",
+    '<input type="button" name="f1q" value=">>" onClick="qq(2);">', "\n",
+    '</td><td colspan=1>', "\n", $from_widget, '&nbsp;<br>', $thru_widget, "\n",
+    '</td></tr>', "\n";
+
+  return;
+}
+
+sub read_bookmarks {
+  my $fil;
+  if ($INP{'proxy'} == 1) {
+    $fil = $ROOT . 'temp' . $IBEX::DIR . $USER . '.bk';
+  } else {
+    $fil = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.bk';
+  }
+
+  open my $FL, '<', $fil;
+  while (<$FL>) {
+    chomp;
+    $BOOKMARK{$_} = 1;
+  }
+  close $FL;
+
+  return;
+}
+
+sub som {
+  my ($match_type, $match_value, $blank_column) = @_;
+
+  if ($match_type eq STARTS_SEARCH) {
+    $sql .= ' LIKE ' . "'" . $match_value . '%' . "'";
+  } elsif ($match_type eq ENDS_SEARCH) {
+    $sql .= ' LIKE ' . "'" . '%' . $match_value . "'";
+  } elsif ($match_type eq CONTAINS_SEARCH) {
+    $sql .= ' LIKE ' . "'" . '%' . $match_value . '%' . "'";
+  } else {
+    $sql .= " ($blank_column='' OR $blank_column=' ' OR $blank_column IS NULL)";
+  }
+  $sql .= ' AND ';
+
+  return;
+}
+
+sub start_printout {
+  my $esc    = chr(27);
+  $BOLD   = $esc . '(s1B';
+  $NORM   = $esc . '(s0B';
+  my $hdpat  = 'Patient';
+  my $hdgen  = $gender_system_label;
+  my $hdage  = 'Age';
+  my $hdacc  = 'Acty';
+  my $hdcomp = 'Complaint';
+  my $hdtri  = 'Triage';
+  my $hddisp = 'Disposition';
+  $CHTTL  = $INP{'srepname'};
+
+  if ($CHTTL =~ /\S/) {
+    $CHTTL =~ tr/_/ /;
+  } else {
+    $CHTTL = 'Chart Archive';
+  }
+
+  $CHTTL .=
+    " Report from " . IBEX::Time::date2str($INP{'tdfrom_val'}) . ' to ' .
+    IBEX::Time::date2str($INP{'tdthru_val'});
+  $SKP   = ' ';
+  $CHSUB = "For " . $DRS->get_field('first') . ' ' . $DRS->get_field('last') . ' ' . IBEX::Time::short_date_time();
+
+  format PRINTSTART =
+@|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$CHTTL
+@|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$CHSUB
+@<<<
+$SKP
+@||||||||||||||| @||||||||||||||| @||| @|||| @||||||||||||||||||||||||||||| @|||||||||||||||||||| @<<<<<<<<<<<<<<<<<<<<<<<
+$hdpat, $hdgen, $hdage, $hdacc, $hdcomp, $hdtri, $hddisp
+.
+  $PRINTFILE = $ROOT . 'temp' . $IBEX::DIR . $SITE . $DRS->get_field('ibex') . time() . 'prt.txt';
+  if ($PTYPE ne 'P') {
+    open PRINTOUT, '>', $PRINTFILE;
+    print PRINTOUT $esc, '&l1O', $BOLD;
+    close(PRINTOUT);
+  }
+  open PRINTSTART, '>>', $PRINTFILE;
+  $PSSTART = 100;
+  if ($PTYPE eq 'P') {
+    require IBEX::PostScript::Grid;
+    ps_header();
+    $PST = IBEX::PostScript::Grid->new(
+      vertical   => $PSSTART,
+      horizontal => 50,
+      landscape  => 'true',
+      fontsize   => 7.5,
+    );
+    $PST->add_row([ 'Patient',          $gender_system_label,         'Age',
+                    'Acty',             'Complaint',   'Triage',
+                    'Disposition Type', 'Disposition', 'Diagnosis'
+                  ],
+                  1
+    );
+    $PST->add_row([ '', '', '', '', '', '', '', '' ], 0);
+  } else {
+    write(PRINTSTART);
+    print PRINTSTART $NORM;
+  }
+  close(PRINTSTART);
+  format PRINTFMT =
+@<<<<<<<<<<<<<<< @||||||||||||||| @||| @|||| @<<<<<<<<<<<<<<<<<<<<<<<<<<<<< @<<<<<<<<<<<<<<<<<<<< @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$PRTARRY{patient}, $PRTARRY{gender}, $PRTARRY{age}, $PRTARRY{acuity}, $PRTARRY{complaint}, $PRTARRY{triage}, $PRTARRY{disposition}
+.
+}

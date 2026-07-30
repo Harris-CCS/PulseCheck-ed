@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2013.1.4 (Build 801U)" ts="2015-08-31 13:56:29">
+<Class name="PICIS.EDPC.BPL.OutMedHL7SvcRtr">
+<ClassType>persistent</ClassType>
+<Super>Ens.BusinessProcess,PICIS.EDPC.BPL.Utilities</Super>
+<TimeChanged>63795,50189.532853</TimeChanged>
+<TimeCreated>63287,37218.424816</TimeCreated>
+
+<Property name="SendMessageTo">
+<Description>
+Select buisness process, router or operation to route message to</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutMedHl7SvcTCPOpr"</InitialExpression>
+</Property>
+
+<Property name="ToEDPCOperation">
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"ToEdpcOpr"</InitialExpression>
+</Property>
+
+<Parameter name="SETTINGS">
+<Type>%String</Type>
+<Default>SendMessageTo,ToEDPCOperation</Default>
+</Parameter>
+
+<Method name="OnRequest">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Trigger,*pResponse:Ens.Response</FormalSpec>
+<PublicList>context</PublicList>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	Set globalSite = 0	// for ease of maintenance
+
+	// keeping track of multiple status codes will allow us to catch
+	// errors and continue processing; that is, a problem with a single
+	// medication will not preclude sending the other medications	
+	Set consolidatedSC = $$$OK
+
+    Set tSite = pRequest.GetValueAt("Site")
+    Set tTriggerId = pRequest.GetValueAt("ID")
+    Set tInterfaceId = pRequest.InterfaceId
+    Set tIBEX = pRequest.GetValueAt("Patient.IBEX")
+    
+    Set tPatientInfoRequest = ##class(PICIS.EDPC.Messages.GetPatientInfoRequest).%New()
+	Set tPatientInfoRequest.IBEX = tIBEX
+	Set tPatientInfoRequest.RetrieveRegistrationMessage = 1
+   
+    #Dim tPatientInfo As PICIS.EDPC.Messages.GetPatientInfoResponse
+	Set tSC = ..SendRequestSync( "ToEdpcOpr", tPatientInfoRequest, .tPatientInfo )
+	// this is the exception to the comment above about one failure's not causing
+	// the whole method to fail; if retreiving the patient info is unsuccessful,
+	// return immediately
+	if $$$ISERR(tSC) Return tSC
+	
+    Set tPatientInfo.Trigger   = pRequest
+    Set tPatientInfo.TriggerID = pRequest.GetValueAt("ID")
+    Set tPatientInfo.InterfaceId = tInterfaceId
+
+    // Get count of Medications in Trigger
+    Set tMedicationCount = pRequest.GetValueAt("Data.medication_services.medication_service(*)")
+    
+    // NOTE: When a BPL is code only i.e. not created with the GUI
+    // (extends Ens.BusinessProcess rather than Ens.BusinessProcessBPL),
+    // must create context (to hold context variables) ourselves;
+    // any context variable must be defined as a property on the 
+    // Context class; see PICIS.EDPC.BPL.OutMedHL7SvcRtr.Context for examples;
+    // per InterSystems, the variable to which we instantiate
+    // the Context class MUST be called context
+	Set context = ##class(PICIS.EDPC.BPL.OutMedHL7SvcRtr.Context).%New()
+	Set context.PatientInfo = tPatientInfo
+          
+    // Iterate over Medications in Trigger file
+    For tIndex = 1:1:tMedicationCount
+	{
+		// NOTE: When a BPL is code only (i.e. not created with the GUI),
+		// must supply our own try/catch structure
+		try {	
+			// This is used in the DTL's to determine on which medication to operate
+			// since trigger contains all the medications
+			Set context.MedicationIndex = tIndex
+			Set context.ActionKey = 0
+
+			// Is this a custom order action? (determine this by checking the "custom" attribute of element "med_service")
+    		Set context.MedStatusCustom = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").med_status.custom")
+    		Set tMedStatus = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").med_status")
+    		
+    		If context.MedStatusCustom = "1" {
+	    		// NOTE: A PulseCheck user can set a custom order type to anything (hence the name "custom")
+    			Set tMedCodeInPulseCheck = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").med_status.code")
+ 
+				// match code with action details
+				Set tActionsCount = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").actions.count")
+
+    			For tKey = 1:1:tActionsCount
+    			{
+	    			Set tActionCode = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").actions.action("_tKey_").code")
+
+	    			If ( tActionCode = tMedCodeInPulseCheck)
+	    			{
+    					Set context.ActionKey = tKey
+    					Quit	// break out of loop - our work here is done
+	    			}
+    			}
+
+    			Set tMedCodeInHSF = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("CustomOrderControl"_tMedCodeInPulseCheck, tSite, tInterfaceId)
+    			Set tMsgType = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("MsgTypeForCustomOrder", globalSite, tInterfaceId)
+       		}
+    		Else {
+	    		// Standard order type: ENTERED, ACKNOWLEDGE, HOLD, UNHOLD, GIVEN, DELETED, CANCEL, COSIGN, DISCONTINUE ORDERED, DISCONTINUE
+    			Set tMedStatus = pRequest.GetValueAt("Data.medication_services.medication_service("_tIndex_").med_status")
+    			Set tMsgType = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("MsgTypeFor"_tMedStatus_"Order", globalSite, tInterfaceId)
+    		}
+    		    
+    		If tMsgType = "OMP" {
+	   			// call OMP DTL
+	   			Set tSC = ##class(PICIS.EDPC.DTL.OutboundMedSrv.XmlToOmpO09).Transform(tPatientInfo, .hl7message)
+    		}
+    		Elseif tMsgType = "RAS" {
+	   			// call RAS DTL
+	   			Set tSC = ##class(PICIS.EDPC.DTL.OutboundMedSrv.XmlToRasO17).Transform(tPatientInfo, .hl7message)
+    		}
+    		Elseif tMsgType = "RDE" {
+	   			// call RDE DTL
+	   			Set tSC = ##class(PICIS.EDPC.DTL.OutboundMedSrv.XmlToRdeO11).Transform(tPatientInfo, .hl7message)
+    		}
+    		Else {
+	   			// ERROR - unknown msg type
+	   			Throw ##class(%Exception.General).%New("Unknown med svc message type",999,,"Unknown med svc message type: '"_tMsgType_"'")
+    		}
+    		
+    		If $$$ISERR(tSC) {
+	    		Throw ##class(%Exception.StatusException).CreateFromStatus(tSC)
+    		}
+    	
+       		Set tSC = ..SendRequestSync( ..SendMessageTo, .hl7message )       
+	   		If $$$ISERR(tSC) Set consolidatedSC = ##class(%SYSTEM.Status).AppendStatus(consolidatedSC, tSC)
+	
+			// Send TPED Status message update to PulseCheck
+			set tStatus = ..SendTpedUpdate( tTriggerId, $SELECT($$$ISERR(tSC):1,$$$ISOK(tSC):0), ..ToEDPCOperation )  	
+		}
+		catch errStatus {
+			Set consolidatedSC = ##class(%SYSTEM.Status).AppendStatus(consolidatedSC, errStatus.AsStatus() )
+			$$$LOGINFO("For patient "_tIBEX_" with trigger ID "_tPatientInfo.TriggerID_": ERROR processing medication number "_tIndex_"; "_errStatus.Data_". Please investigate.")
+		}
+	}
+	Return consolidatedSC
+]]></Implementation>
+</Method>
+
+<Method name="OnResponse">
+<FormalSpec><![CDATA[request:%Library.Persistent,&response:%Library.Persistent,callrequest:%Library.Persistent,callresponse:%Library.Persistent,pCompletionKey:%String]]></FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	
+	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>OutMedHL7SvcRtrDefaultData</DefaultData>
+<Data name="OutMedHL7SvcRtrDefaultData">
+<Subscript>"OutMedHL7SvcRtr"</Subscript>
+<Value name="1">
+<Value>MangementPortalSSL</Value>
+</Value>
+<Value name="2">
+<Value>ToEDPCOperation</Value>
+</Value>
+<Value name="3">
+<Value>SendMessageTo</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

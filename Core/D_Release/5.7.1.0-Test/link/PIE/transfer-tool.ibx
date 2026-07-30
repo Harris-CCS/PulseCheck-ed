@@ -1,0 +1,493 @@
+#!/usr/bin/perl
+use strict;
+
+## Program: transfer-tool.ibx
+##
+## Purpose: Transfers PulseCheck trigger files to ensemble.  It can
+##          be ran as either a command line program or as a
+##          Window service.
+##
+## Usage:
+##    Options:
+##      -instance=n     Instance Number
+##      -service        Run program as Window Service
+##
+## Methods: create_admin_session
+##          get_options
+##          poll
+##          service_running
+##          service_start_pending
+##          service_stop_pending
+##          service_stopped
+##          state
+##         usage
+##          _start
+
+## Determine location of IBEX root.  Be default, it will use the
+## path define in the environment variable IBEX_LOCAL_ROOT.  If this
+## value is not set, it will attempt to determine the location of the
+## script by using its programs path.
+BEGIN {
+  use File::Spec;
+  use File::Basename;
+  use Cwd 'abs_path';
+
+  # Add scripts parent directory and
+  # "lib" directory to @INC
+  use lib dirname( abs_path( dirname($0) ) );
+
+  # Add IBEX/root directory to @INC. If environmental variable
+  # is not defined, attempt to locate the directory using the
+  # scripts path
+  if ( !defined $ENV{ 'IBEX_LOCAL_ROOT' } ) {
+
+    # If scripts parent folder is IBEX\link\pie, use its path to
+    # determine the location of IBEX
+    my $regex = sprintf( '^(.*\\\\IBEX)\\\\link\\\\pie\\\\%s', basename($0) );
+    if ( File::Spec->canonpath( abs_path($0) ) =~ /$regex/i ) {
+      $ENV{ 'IBEX_LOCAL_ROOT' } = $1;
+    }
+    else {
+      die "Unable to find local IBEX root directory. $0";
+    }
+
+  }
+
+  # Add IBEX\root to @INC
+  my $root = sprintf( '%s\root', $ENV{ 'IBEX_LOCAL_ROOT' } );
+  if ( !-d $root ) {
+    die "Unable to include IBEX root ($root).  Not a valid directory";
+  }
+  push @INC, $root;
+
+  # Add IBEX\link\pie to @INC
+  my $pie = sprintf( '%s\link\pie', $ENV{ 'IBEX_LOCAL_ROOT' } );
+  if ( !-d $pie ) {
+    die "Unable to include IBEX pie ($pie).  Not a valid directory";
+  }
+  push @INC, $pie;
+  
+  # Add IBEX\link\pie\modules to @INC
+  my $modules = sprintf( '%s\link\pie\modules', $ENV{ 'IBEX_LOCAL_ROOT' } );
+  if ( !-d $modules ) {
+    die "Unable to include pie modules ($modules).  Not a valid directory";
+  }
+  push @INC, $modules;
+
+}
+
+use POE;
+use Getopt::Long;
+use Win32::Daemon;
+use Sys::Hostname;
+
+use IBEX::DB;
+use IBEX::Utils;
+
+use TransferTool::Constants qw(:all);
+use TransferTool::POE::Component();
+
+use constant {
+  COMMAND_LINE_SESSION_ALIAS => 'commandline',
+  SERVICE_SESSION_ALIAS      => 'win32daemon',
+
+  # Number of seconds between checking
+  # the state of the service
+  POLL_INTERVAL => 1,
+
+  # Number of seconds between
+  # updating IBEX.pmt table of process status
+  UPDATE_PMT_INTERVAL => 60,
+
+  # Name used in IBEX.pmt table to identify process
+  PMT_PROCESS_NAME => 'TouchPoint Transfer Tool',
+
+};
+
+# Error messages
+use constant {
+  ERROR_UNABLE_SHUTDOWN_ADMIN_SESSION =>
+      'Unable to shutdown TransferTool::POE::Component::ADMIN_SESSION session: %s',
+};
+
+# Error messages
+use constant {
+  SUCCESS_INSTANCE_CONFIGURATION =>
+      'Instance configuration (%s) was successfully opened.',
+  INFO_RESTARTING_INTERFACE => 'Restarting interface %s.'
+};
+
+# Get command line arguments
+my $instance;
+my $service = 0;
+get_options() || usage();
+
+# If program is running as service, start POE session
+# to handle Win32::Daemon calls
+if ($service) {
+  POE::Session->create(
+    inline_states => {
+      _start                => \&_start,
+      poll                  => \&poll,
+      service_running       => \&service_running,
+      service_start_pending => \&service_start_pending,
+      service_stop_pending  => \&service_stop_pending,
+      service_stopped       => \&service_stopped,
+      stop_admin_session    => \&stop_admin_session,
+      update_pmt            => \&update_pmt,
+      'state'               => \&state,
+    }
+  );
+}
+
+# Program is ran from command line
+else {
+  POE::Session->create(
+    inline_states => {
+      _start             => \&commandline_start,
+      _stop              => \&commandline_stop,
+      stop_admin_session => \&stop_admin_session,
+      update_pmt         => \&update_pmt,
+    }
+  );
+}
+
+POE::Kernel->run();
+exit;
+
+# Method:  create_admin_session
+# Purpose: Create admin session
+#
+# Parameters: None
+# Returns:    None
+sub create_admin_session {
+  TransferTool::POE::Component->new(
+    db                 => IBEX::DB->create(),
+    instance           => $instance,
+    local_root         => $ENV{ 'IBEX_LOCAL_ROOT' },
+    root               => IBEX::Utils::get_root(),
+    configuration_file => sprintf(
+      '%s\link\pie\config\%d.xml',
+      IBEX::Utils::get_root(), $instance
+    ),
+  );
+}
+
+## Method:  commandline_start
+## Purpose: Start and initialize the commandline session
+##
+## Parameters: 0: POE Kernel
+##             1: POE Session HEAP
+## Returns:    None
+sub commandline_start {
+  my ( $kernel, $heap ) = @_[ KERNEL, HEAP ];
+
+  # Add die signal handler
+  $kernel->sig( INT => '_stop' );
+
+  # Set alias for service session
+  $kernel->alias_set( COMMAND_LINE_SESSION_ALIAS() );
+
+  # TransferTool::POE::Component::ADMIN_SESSION session
+  create_admin_session();
+
+  # Schedule the next update to IBEX.pmt
+  $kernel->yield('update_pmt');
+
+}
+
+## Method:  commandline_stop
+## Purpose: Stop commandline POE session
+##
+## Parameters: 0: POE Kernel
+##             1: POE Session HEAP
+##             2: POE Current Session
+## Returns:    None
+sub commandline_stop {
+  my ( $kernel, $heap, $session ) = @_[ KERNEL, HEAP, SESSION ];
+
+  $kernel->sig_handled();
+
+  # Remove alarms
+  my @removed_alarms = $kernel->alarm_remove_all();
+
+  my $result = $kernel->call( $session, 'stop_admin_session' );
+  if ($!) {
+    die sprintf( ERROR_UNABLE_SHUTDOWN_ADMIN_SESSION, $! );
+  }
+
+  # clear your alias
+  my $result = $kernel->alias_remove( COMMAND_LINE_SESSION_ALIAS() );
+
+  POE::Kernel->stop();
+
+}
+
+# Method: get_options
+# Purpose: Reads command line arguments and verifies values.
+#          If values are not present or invalid, method will
+#          return 0 indicating an error
+#
+# Parameters: None
+# Returns: boolean
+sub get_options {
+  return GetOptions( "instance=i" => \$instance, "service" => \$service )
+      && ( defined($instance) && ( $instance > 0 ) );
+}
+
+## Method:  poll
+## Purpose: Query current state of service and send
+##          the appropriate event to the POE session
+##
+## Parameters: None
+## Returns: None
+sub poll {
+  my ( $kernel, $heap ) = @_[ KERNEL, HEAP ];
+
+  # Query the current state of the service.
+  my $state = Win32::Daemon::State();
+
+  # SERVICE_STOPPED 0x00000001
+  # The service is not running.
+  if ( $state == SERVICE_STOPPED ) {
+    $kernel->yield( 'service_stopped', $state );
+  }
+
+  # SERVICE_START_PENDING 0x00000002
+  # The service is starting.
+  elsif ( $state == SERVICE_START_PENDING ) {
+    $kernel->yield( 'service_start_pending', $state );
+  }
+
+  # SERVICE_STOP_PENDING 0x00000003
+  # The service is stopping.
+  elsif ( $state == SERVICE_STOP_PENDING ) {
+    $kernel->yield( 'service_stop_pending', $state );
+  }
+
+  # SERVICE_RUNNING 0x00000004
+  # The service is running.
+  elsif ( $state == SERVICE_RUNNING ) {
+    $kernel->yield( 'service_running', $state );
+  }
+
+  # Check for any outstanding commands. Pass in a non zero value
+  # and it resets the Last Message to SERVICE_CONTROL_NONE.
+  if ( SERVICE_CONTROL_NONE
+    != ( my $message = Win32::Daemon::QueryLastMessage(1) ) )
+  {
+    if ( SERVICE_CONTROL_INTERROGATE == $message ) {
+
+      # Got here if the Service Control Manager is requesting
+      # the current state of the service. This can happen for
+      # a variety of reasons. Report the last state we set.
+      $kernel->yield( 'state', $heap->{ 'last_state' } );
+    }
+  }
+
+  # Schedule the next poll event
+  $kernel->delay( poll => POLL_INTERVAL() );
+
+}
+
+## Method:  service_running
+## Purpose: The service is currently running.
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub service_running {
+  my ( $kernel, $heap, $state ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  # Because all of the actual "running" of the service
+  # is handled by TransferTool::POE::Component, no additional
+  # code is needed and this method is left blank.
+
+}
+
+## Method:  service_start_pending
+## Purpose: The SERVICE_START_PENDING status indicates the
+##          service is starting.  Create the admin
+##          session (TransferTool::POE::Component) if
+##          does not already exist.
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub service_start_pending {
+  my ( $kernel, $heap, $state ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  # Create TransferTool::POE::Component session
+  unless (
+    defined $kernel->alias_resolve(
+      TransferTool::POE::Component::ADMIN_SESSION() ) )
+  {
+    create_admin_session();
+  }
+  
+  # Schedule the next update to IBEX.pmt
+  $kernel->yield('update_pmt');
+
+  # Change status to SERVICE_RUNNING
+  $kernel->yield( 'state', SERVICE_RUNNING );
+
+}
+
+## Method:  service_stop_pending
+## Purpose: The SERVICE_STOP_PENDING status indicates the
+##          service is stopping.  During this status
+##          the TransferTool::POE::Component should be shutdown
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub service_stop_pending {
+  my ( $kernel, $heap, $state ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  # Shutdown TransferTool::POE::Component::ADMIN_SESSION session
+  my $session =
+      $kernel->alias_resolve( TransferTool::POE::Component::ADMIN_SESSION() );
+  if ( defined $session ) {
+    my $result = $kernel->call( $session, '_stop' );
+    if ($!) {
+      die sprintf( ERROR_UNABLE_SHUTDOWN_ADMIN_SESSION, $! );
+    }
+  }
+
+  # Change state to SERVICE_STOPPED
+  $kernel->yield( 'service_stopped', $state );
+
+}
+
+## Method:  service_stopped
+## Purpose: The SERVICE_STOPPED status indicates the
+##          service no longer running.
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub service_stopped {
+  my ( $kernel, $heap, $state ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  # Remove alias and remove any outstanding alarms
+  $kernel->alias_remove( SERVICE_SESSION_ALIAS() );
+  $kernel->alarm_remove_all;
+
+  # Instruct the service to terminate.
+  Win32::Daemon::StopService();
+
+}
+
+## Method:  state
+## Purpose: Update the status of the service
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub state {
+  my ( $kernel, $heap, $state ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  Win32::Daemon::State($state);
+  if ( $state == SERVICE_RUNNING || $state == SERVICE_STOPPED ) {
+    $heap->{ 'last_state' } = $state;
+  }
+
+}
+
+## Method:  stop_admin_session
+## Purpose: Stop Transfer Tool admin session
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub stop_admin_session {
+  my ( $kernel, $heap ) = @_[ KERNEL, HEAP ];
+
+  # Shutdown TransferTool::POE::Component::ADMIN_SESSION session
+  my $session =
+      $kernel->alias_resolve( TransferTool::POE::Component::ADMIN_SESSION() );
+  if ( defined $session ) {
+    my $result = $kernel->call( $session, '_stop' );
+    if ($!) {
+      die sprintf( ERROR_UNABLE_SHUTDOWN_ADMIN_SESSION, $! );
+    }
+  }
+
+}
+
+## Method:  update_pmt
+## Purpose: Start and initialize the commandline session
+##
+## Parameters: 0: POE Kernel
+##             1: POE Session HEAP
+## Returns:    None
+sub update_pmt {
+  my ( $kernel, $heap, $status ) = @_[ KERNEL, HEAP, ARG0 ];
+
+  # Create IBEX::DB object
+  unless ( defined $heap->{ db } ) {
+    $heap->{ db } = IBEX::DB->create();
+  }
+
+  # Check for existing entry
+  my $row =
+      $heap->{ db }
+      ->select_row( 'SELECT pmt.process_name FROM pmt WHERE pmt.process_name = ?',
+    PMT_PROCESS_NAME() );
+  
+  # If row exists, update information
+  if ( $row->{ process_name } ) {
+    $heap->{ db }->execute(
+      'UPDATE pmt set pmt.pid = ?, pmt.server = ?, pmt.status = ? where pmt.process_name = ? ',
+      $$, hostname, 'A', PMT_PROCESS_NAME
+    );
+  }
+  # No row exists, create new entry
+  else {
+    $heap->{ db }->execute(
+      'INSERT INTO PMT (pmt.process_name, pmt.pid, pmt.server, pmt.status, pmt.retry) VALUES (?,?,?,?,?)',
+      PMT_PROCESS_NAME(), $$, hostname, 'A', 0
+    );
+
+  }
+
+  # Schedule the next poll event
+  $kernel->delay( 'update_pmt' => UPDATE_PMT_INTERVAL() );
+
+}
+
+# Method: usage
+# Purpose: Prints the usage message and exits program
+#          with an return code of 0
+#
+# Parameters: None
+# Returns: None
+sub usage {
+  print STDERR <<USAGE;
+Starts Transfer Tool that will send PulseCheck trigger files to
+Ensemble for further processing
+
+$0 [options]
+
+Options:
+    -instance=n     Instance Number
+    -service        Run as Service
+USAGE
+
+  exit 1;
+}
+
+## Method:  _start
+## Purpose: Start and initialize the service session
+##
+## Parameters: 0: Service state
+## Returns:    None
+sub _start {
+  my ( $kernel, $heap ) = @_[ KERNEL, HEAP ];
+
+  # Set alias for service session
+  $kernel->alias_set( SERVICE_SESSION_ALIAS() );
+
+  Win32::Daemon::AcceptedControls(SERVICE_ACCEPT_STOP);
+  Win32::Daemon::StartService();
+  $heap->{ 'last_state' } = SERVICE_START_PENDING;
+
+  # Schedule the next poll event
+  $kernel->yield('poll');
+
+}
+

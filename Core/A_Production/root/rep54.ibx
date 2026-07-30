@@ -1,0 +1,413 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB) = IBEX::AUTH::ibexinit('rep54');
+
+require 'lib12.ibx';
+require 'lib14.ibx';
+
+use Time::Local;
+
+use constant NCT_TO_NAME => {
+                              1   => 'Triage',
+                              2   => 'Review of Systems',
+                              3   => 'Past Medical History',
+                              5   => 'Chart View',
+                              4   => 'Physical Exam',
+                              6   => 'Digital Signature',
+                              7   => 'Chart Print',
+                              10  => 'Flowsheet Vital Sign',
+                              11  => 'Flowsheet',
+                              15  => 'Prescription',
+                              16  => 'Disposition',
+                              17  => 'Discharge Instruction',
+                              19  => 'Allergy',
+                              21  => 'Imaging',
+                              20  => 'Form',
+                              201 => 'EKG Interpretation',
+                              203 => 'Lab Interpretation',
+                              204 => 'Radiology Interpretation',
+                              206 => 'Order Entry',
+                              210 => 'Medication Service',
+                              211 => 'Call Back',
+                              212 => 'Attending Note',
+                              216 => 'Current Medication',
+                              218 => 'Medication Reconciliation',
+                              223 => 'Admission Request',
+                              241 => 'Care Coordinator Request',
+                            };
+
+
+use constant NCT_NAME_HAS_CHANGE => {
+                                      19  => 1,
+                                      206 => 1,
+                                      210 => 1,
+                                    };
+
+use constant NCT_NO_STATUS => { 206 => 1,
+                                210 => 1,
+                              };
+#5  NCT_CHART_VIEW  Chart View
+#10 NCT_FLOWSHEET_VS  Flowsheet
+
+my ($lookup_val, $lookup_type, $PAT);
+my $params = IBEX::Utils::get_params();
+$params = IBEX::Utils::grid_params($params);
+foreach ( IBEX::Utils::parse_params($params) ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'n') {
+    $lookup_val = $VAL;
+  } elsif ($NAM eq 'type') {
+    $lookup_type = $VAL;
+  } elsif ($NAM eq 'dogrid') {
+    $DOGRID = $VAL;
+  }
+}
+
+my $DRS = $IDB->select_row("SELECT site,shw,grid,tb,first,last,ip,sess,timeout,ibex,init,autoscroll FROM drs WHERE num=$USER");
+my $SITE = $DRS->{'site'};
+IBEX::Utils::wlr('U') unless $DRS->{'grid'};
+my $GRID = IBEX::Permission->new($DRS->{'grid'});
+
+IBEX::Utils::wlr('G') if $GRID->get_perm(IBEX::Permission::AUDIT_CHART_VIEWS()) eq IBEX::Permission::EXCLUDE_PERM();
+
+my $ORG = $IDB->select_row("SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,root,gottxt,site,nctcs,
+     residents,drextender,extender,gotord,gotrad,siteshare,scanroot,gotrx,gotmeds,penroot,maxdepts,
+     visitsvc,mdvisitsvc,orderssection,gotmail FROM org WHERE site=$SITE");
+$ROOT       = $ORG->{root};
+
+IBEX::HEADER::top($DRS, 'Security Audit Log', $ORG, undef,undef,undef,undef,undef, {'onload' => "sf('n')"});
+
+# Do the input display here and exit if the report should not run
+print<<"END";
+<CENTER>
+<form action="rep54.ibx" method="POST">
+  <br>
+  <BR>
+END
+make_select('type',  ##name
+            $lookup_type, ##selected
+            {'value' => 'acctnum', 'description' => 'Account Number:'},
+            {'value' => 'ibex', 'description' => 'ibex Number (p=):'},
+           );
+print<<"END";
+  &nbsp;
+  <input type="text" maxlength="14" size="14" name="n" value="$lookup_val">
+  <input type="submit" value="Search">
+  </form><br>
+END
+
+exit unless ($lookup_val =~ /\S/ && $lookup_type =~ /\S/);
+
+# Find the patient in hst or pat
+foreach('hst', 'pat') {
+  my $res = $IDB->select_row("SELECT * FROM $_ WHERE $lookup_type='$lookup_val' AND site=$SITE");
+  if ($res->{'ibex'} =~ /\S/) {
+    $PAT = $res;
+    $PAT->{'table'} = $_;
+    last;
+  }
+}
+
+# Spit out the report
+$GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep54.grid';
+$BASEURL = "rep54.ibx?dogrid=rep54&n=$lookup_val&type=$lookup_type";
+
+print '<TABLE class="grid highlightable"><FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>',"\n";
+print '<!--Output Start-->'."\n";
+
+$REPORT = IBEX::Report->new( $GRIDFILE );
+
+my %medsvc;
+if($DOGRID) {
+  $REPORT->extract( $params );
+
+} elsif ($PAT->{'ibex'}) {
+
+  # Caregiver initials
+  $DRSINI{''} = $DRSINI{0} = $DRSINI{1} = 'N/A';
+  my $sql = ("SELECT num,init FROM drs WHERE site=$SITE AND num > 1");
+  while (my $res = $IDB->select_rows($sql)) {
+    $DRSINI{$res->{'num'}} = $res->{'init'};
+  }
+
+  $sql = "select losecs,
+                 give_sysdate, give_usr,
+                 order_date, order_usr,
+                 ack_date as ack_sysdate, ack_usr,
+                 hold_sysdate, hold_usr,
+                 unhold_sysdate, unhold_usr,
+                 cancel_sysdate, cancel_usr,
+                 delete_date as delete_sysdate, delete_usr,
+				 discontinue_sysdate, discontinue_usr,
+				 discontinued_sysdate, discontinued_usr
+				 from med
+          where ibex='$PAT->{'ibex'}' and site = $SITE";
+  while (my $res = $IDB->select_rows($sql)) {
+    $medsvc{$res->{'losecs'}} = $res;
+  }
+
+  my @rows;
+
+  # Read the patient's chart
+  my $chart = IBEX::EMR->new($SITE, $PAT->{'ibex'});
+  my @rows;
+  foreach(@{$chart->get_emr_lines()}) {
+    push @rows, chart_entry($_);
+  }
+
+  #Get CareBridge runs
+  $sql = "select
+            usr,sysdate,name
+          from
+            trx
+          where
+            ibex = '$PAT->{'ibex'}' AND
+            site = $SITE AND
+            type = 'L'";
+  my @carebridge;
+  while (my $res = $IDB->select_rows($sql)) {
+    push @carebridge, $res;
+  }
+
+  foreach (@carebridge) {
+    push @rows, [$_->{'name'},
+                 utc_time($_->{'sysdate'}),
+                 $DRSINI{$_->{'usr'}},
+                 get_ip($_->{'usr'},
+                        $_->{'sysdate'})
+                ];
+  }
+
+  # Add orders information
+  my $svctype;
+  if ( $ORG->{ 'visitsvc' } || $ORG->{ 'mdvisitsvc' } ) {
+    $svctype = sprintf 'AND trx.svctype not in (%s)', join ',',
+      grep { $_ } ( $ORG->{ 'visitsvc' }, $ORG->{ 'mdvisitsvc' } );
+  }
+
+  $sql = "SELECT
+            service,cr,ord_info.status,trx.losecs,trx.face,usr,thrudate,sysdate
+          FROM
+            trx
+          LEFT JOIN ord_info ON trx.ibex = ord_info.ibex AND
+                                trx.losecs = ord_info.losecs AND
+                                trx.site = ord_info.site
+          WHERE
+            trx.ibex='$PAT->{ibex}' AND
+            trx.site=$SITE AND
+            trx.type='Q' AND
+            trx.service IN (210,230,220)
+            $svctype";
+
+  my %orders;
+  while (my $res = $IDB->select_rows($sql)) {
+    $orders{$res->{'losecs'}} = $res;
+  }
+
+  foreach my $order ( values %orders ) {
+    ##Other sections in the chart may need to know about the cpts, but orders should not display them
+    ##Org.oderssection is a string of the order departments which should display. Do not display if the department
+    ## (trx.face) is not in the string (or if there is no department and unknown departments should not display
+    ## (indicated with a _ in orderssections.))
+    next
+      if ( $order->{ 'service' } == 220 )
+      || ( index( $ORG->{'orderssection'}, '_' ) == -1
+           && $order->{ 'face' } !~ /\S/ )
+      || ( index( $ORG->{'orderssection'}, $order->{ 'face' } ) == -1 );
+
+    my $stat = 'Entered';
+    if ( $order->{'status'} eq IBEX::OE::SENT_ORDER() ) {
+      $stat = 'Sent';
+    } elsif ( $order->{'status'} eq IBEX::OE::RESULTED_ORDER() ) {
+      $stat = 'Done';
+    } elsif ( $order->{'status'} eq IBEX::OE::CANCELED_ORDER_1() || $order->{'status'} eq IBEX::OE::CANCELED_ORDER_2()) {
+      $stat = 'Canceled'
+    } elsif ( $order->{ 'cr' } eq 'Y' ) {
+      $stat = 'Credit';
+    }
+
+    push @rows, ['Order ' . $stat,
+                 utc_time($order->{'sysdate'}),
+                 $DRSINI{$order->{'usr'}},
+                 get_ip($order->{'usr'},
+                        $order->{'sysdate'})
+                ];
+  }
+
+
+  $REPORT->set_header(['Event', 'Time', 'User', 'IP']);
+
+  foreach (sort { $a->[1] cmp $b->[1] } @rows) {
+    $REPORT->add_row(@{$_});
+  }
+}
+
+$REPORT->html_render( $BASEURL );
+
+print '<!--Output Stop-->',"\n</FORM>\n";
+
+if ( $REPORT->row_count() > 0 && $GRID->get_perm(IBEX::Permission::REPORT_EXTRACT()) ne IBEX::Permission::EXCLUDE_PERM()) {
+  IBEX::Report::extract_form('rep54.ibx',undef,substr($ORG->{'opts'},58,1),'rep54');
+}
+print IBEX::HEADER::bottom();
+
+# The time of audit record is in the exact ISO 8601 format.
+# Example: "1994-11-05T08:15:30-05:00" corresponds to November 5, 1994, 8:15:30 am, US Eastern Standard Time.
+sub utc_time {
+  my $time_val = shift;
+
+  return '' unless ($time_val =~ /^\d{12,14}/);
+
+  my ($year, $month, $day, $hour, $minute, $second)= unpack('A4A2A2A2A2A2', $time_val);
+  my @times = ($second, $minute, $hour, $day, $month-1, $year);
+
+  my $timel = timelocal(@times);
+  my $timeg = timegm(@times);
+  my $offset = IBEX::Time::seconds_to_los(abs($timel - $timeg));
+  my $sign = ($timel > $timeg) ? '-' : ($timel == $timeg) ? ' ' : '+';
+  $offset = '0' . $offset while (length($offset) < 5);
+
+  return $year . '-' . $month . '-' . $day . 'T' . $hour . ':' . $minute . ':' . $second . $sign . $offset;
+}
+
+sub get_ip {
+  my ($user, $timestamp) = @_;
+
+  if ($user < 2) {
+    return 'Interface';
+  } else {
+    return $IDB->select_row("SELECT TOP 1 ip FROM logg WHERE usr=$user AND logdate<='$timestamp' AND status='A' AND ip LIKE '%.%' ORDER BY logdate DESC")->{'ip'};
+  }
+}
+
+sub make_select {
+  my ($name, $selected_val, @options) = @_;
+
+  print qq[<select name="$name">];
+  foreach my $opt (@options) {
+    my $selected = $opt->{'value'} eq $selected_val ? 'selected' : '';
+    print qq[<option value="$opt->{'value'}" $selected>$opt->{'description'}</option>];
+  }
+  print '</select>';
+  return;
+}
+
+sub chart_entry {
+  my $chart_line = shift;
+  my @chart_info_row;
+
+  my $ischange = exists NCT_NAME_HAS_CHANGE()->{$chart_line->{'nct'}};
+
+  my @results;
+  if ($chart_line->{'nct'} == 210) {
+    unless ($chart_line->{'chart_xref'}) {##if we don't have a losecs link, we're on a change to the med (hold, give, delete, etc)
+      my $med_entry = $medsvc{$chart_line->{'losecs'}};
+      unless($med_entry->{'done'}) {
+        push @results, ['Medication Ordered',
+                        utc_time($med_entry->{'order_date'}),
+                        $DRSINI{$med_entry->{'order_usr'}},
+                        get_ip($med_entry->{'order_usr'},
+                               $med_entry->{'order_date'})
+                       ];
+        if ($med_entry->{'give_sysdate'}) {
+          push @results, ['Medication Given',
+                          utc_time($med_entry->{'give_sysdate'}),
+                          $DRSINI{$med_entry->{'give_usr'}},
+                          get_ip($med_entry->{'give_usr'},
+                                 $med_entry->{'give_sysdate'})
+                         ];
+        }
+
+        foreach (qw(ack hold unhold cancel delete discontinue discontinued)) {
+          next unless $med_entry->{$_ . '_sysdate'} =~ /\S/;
+          push @results, [_make_procedure_name($chart_line, 0),
+                          utc_time($med_entry->{$_ . '_sysdate'}),
+                          $DRSINI{$med_entry->{$_ . '_usr'}},
+                          get_ip($med_entry->{$_ . '_usr'},
+                                 $med_entry->{$_ . '_sysdate'})
+                         ];
+        }
+        $medsvc{$chart_line->{'losecs'}}->{'done'} = 1;
+      }
+    }
+    else {
+      push @results, _normal_entry($chart_line);
+    }
+  }
+  elsif ($chart_line->{'sys_time'} || ($chart_line->{'nct'} != 15 && $chart_line->{'nct'} != 216)) {
+    push @results, _normal_entry($chart_line);
+  }
+  return @results;
+}
+
+sub _make_procedure_name {
+  my $chart_line = shift;
+  my $is_inactive = shift;
+
+  my $status = exists NCT_NAME_HAS_CHANGE()->{$chart_line->{'nct'}}
+             ? 'Change'
+             : exists NCT_NO_STATUS()->{$chart_line->{'nct'}}
+             ? ''
+             : $is_inactive
+             ? 'Inactivated'
+             : 'Entry';
+
+
+  my $chart_procedure_name;
+  if ($chart_line->{'nct'} == 5) {
+    my @data_segments = @{IBEX::EMR::Line->new($chart_line)->data()};
+    if (grep {$_->chart_writer() =~ /^d$/i && $_->value() =~ /^Results viewed$/} @data_segments) {
+      $chart_procedure_name = 'Results Viewed';
+    }
+    elsif (grep {$_->chart_writer() =~ /^d$/i && $_->value() =~ /^External Clinical Data viewed/} @data_segments) {
+      $chart_procedure_name = 'External Clinical Data Viewed';
+    }
+    else {
+      $chart_procedure_name = NCT_TO_NAME()->{$chart_line->{'nct'}};
+    }
+  }
+  elsif (exists NCT_TO_NAME()->{$chart_line->{'nct'}}) {
+    $chart_procedure_name = NCT_TO_NAME()->{$chart_line->{'nct'}};
+  }
+  else {
+    $chart_procedure_name = 'Documentation';
+  }
+
+  return $chart_procedure_name . ' ' . $status;
+}
+
+sub _normal_entry {
+  my $chart_line = shift;
+  my @results;
+
+  push @results, [_make_procedure_name($chart_line, 0),
+                  utc_time($chart_line->{'sys_time'}),
+                  $DRSINI{$chart_line->{'user'}},
+                  get_ip($chart_line->{'user'},
+                         $chart_line->{'sys_time'}
+                        ),
+                 ];
+
+
+  if ($chart_line->{'status'} eq 'I' && $chart_line->{'inactive_user'} =~ /\S/ && $chart_line->{'inactive_time'} =~ /\S/) {
+    push @results, [_make_procedure_name($chart_line, 1),
+                    utc_time($chart_line->{'inactive_time'}),
+                    $DRSINI{$chart_line->{'inactive_user'}},
+                    get_ip($chart_line->{'inactive_user'},
+                           $chart_line->{'inactive_time'})
+                   ];
+  }
+
+  return @results;
+}

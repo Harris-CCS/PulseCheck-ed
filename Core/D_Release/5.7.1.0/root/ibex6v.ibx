@@ -1,0 +1,1044 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::AdmissionRequest;
+use IBEX::Codes;
+use IBEX::DataItems;
+use IBEX::Disposition;
+use IBEX::Drug::Display;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::HTML::TEMPLATE;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use lib54;
+
+my ( $USER, $DB, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex6v' );
+
+use constant NONE_TEXT => IBEX::Codes::NONE_TEXT();
+
+my ( $IBEX, %params, $cancel_reason, $focus_field, @order_array, @vitals_array, $CONTINUE );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $name  = $_->{ 'name' };
+  my $value = $_->{ 'val' };
+  if ( $name eq 'p' ) {
+    $IBEX = $value;
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $name eq 'u' ) {
+    $params{ 'updating' }       = 1;
+    $params{ 'show_admission' } = 1;
+    if ( $value eq 'admitarea' || $value eq 'admitroom' ) {
+      $params{ 'admission_only' } = 1;
+      $focus_field = $value;
+    }
+    elsif ( $value ne 'all' ) {
+      IBEX::Utils::wlr( 'K' );
+    }
+  }
+  elsif ( $name eq 'c' ) {
+    $CONTINUE = $value;
+  }
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ site };
+
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude(IBEX::Permission::ADMISSION_REQUEST());
+
+$IBEX = $DRS->{ ibex } if ( $IBEX eq '' );
+IBEX::Utils::wlr( 'K' ) if ( $IBEX eq '' );
+
+our $datetime = IBEX::Time::timestamp();
+our ( $year, $mon, $dayu, $hour, $min, undef ) = unpack('A4A2A2A2A2A2', $datetime);
+
+# Throw screen into full update mode if this patient already has a pending
+# admission request and is currently on the tracking board, of it this
+# patient has an "Admitted" admission request and is currently in Archive.
+my $patient = $MP->pat($IBEX);
+IBEX::Utils::wlr( 'K' ) unless $patient->get_field('ibex');
+my $status = 'P';
+if ($patient->archived()) {
+   $status = 'A';
+};
+our $PAT = $patient->get_all_fields();
+
+my $current_request = $IDB->select_row('SELECT * FROM admission_request WHERE ibex=? AND site=? AND status=?', $IBEX, $SITE, $status);
+if ( $current_request->{ 'ibex' } =~ /\S/ ) {
+  $params{ 'id' }             = $current_request->{ 'id' };
+  $params{ 'updating' }       = 1;
+  $params{ 'show_admission' } = 1;
+
+# Do not allow a user to enter an update mode if this patient does not have a
+# pending request
+} else {
+  $params{ 'updating' }       = 0;
+  $params{ 'show_admission' } = 0;
+  $params{ 'admission_only' } = 0;
+}
+$params{ 'ibex' }       = $IBEX;
+$params{ 'blank_text' } = '(blank)';
+$params{ 'no_request' } = 1 if ($status eq 'A' && !$params{'id'});
+
+our $ORG = $MP->org()->get_all_fields();
+my $OPTS = $MP->org()->org_options();
+my $adm_setting = $OPTS->get_option(IBEX::OrgOptions::ADMISSION_REQ());
+IBEX::Utils::wlr( 'G' ) if ( $adm_setting !~ /[CI]/ );
+my $GOTORD     = $MP->org()->get_field('gotord');
+my $GOTRAD     = $MP->org()->get_field('gotrad');
+my $VSCS       = $MP->org()->get_field('vscs');
+my $ROOT       = $MP->org()->get_field('root');
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::ADMISSION_REQUEST()});
+my $data_items = $di_obj->get_hash();
+my $orders_req = $di_obj->get(IBEX::DataItems::ORDERS(), IBEX::DataItems::DISPOSITION());
+
+my $Codes = IBEX::Codes->new( $IDB, $PAT, $ORG, $data_items, $DRS );
+my $FD = IBEX::FinalDiagnosis->new('pat'=>$patient,'org'=>$MP->org(),'drs'=>$MP->drs());
+
+my %OPENNAMES = ();
+
+##if orders are not absent on Data Items, find the open meds and orders
+if ($orders_req ne 'A') {
+  my @losecs_array;
+  my $sql;
+  my $res;
+  $sql = "SELECT losecs FROM med WHERE site=$SITE AND ibex='$IBEX' AND type='M'";
+   print MYFILE "Open SQL is  = $sql\n";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    push @losecs_array, $res->{ 'losecs' };
+    print MYFILE "Open losecs is  = @losecs_array\n";
+  }
+
+  require IBEX::Medication;
+  foreach ( @losecs_array ) {
+    my $med_obj = IBEX::Medication->load_from_patient( $IDB, $USER, $IBEX, $SITE, $_ );
+    my $medname = $med_obj->get_full_name;
+    if (    $med_obj->is_active
+         && !$med_obj->is_given
+         && !$OPENNAMES{ $medname } )
+    {
+      push @order_array, { 'open_order' => $medname };
+      $OPENNAMES{ $medname } = 1;
+    }
+  }
+}
+
+my $sql = "SELECT qty,alienkey,svctype,lvlpts,status,service,
+          name,type,dispense,losecs,thrudate,face
+        FROM trx
+        WHERE ibex='$IBEX' AND
+          site=$SITE AND
+          (status = 'A' or
+           status = 'S')
+        ORDER BY
+          svctype,name,service";
+my $res;
+while ($res = $IDB->select_rows($sql)) {
+  if ($orders_req ne 'A' &&
+      ($res->{'type'} eq 'O' || $res->{'type'} eq 'Q') &&
+      $res->{ 'face' } ne 'S' && $res->{ 'face' } ne '' &&
+      $res->{ 'thrudate' } !~ /\S/) {
+    next if (($GOTORD ne 'S' || $GOTRAD ne 'S') && $res->{ 'type' } eq 'Q');
+    unless ($OPENNAMES{$res->{'name'}}) {
+      push @order_array, { 'open_order' => $res->{ 'name' } };
+      $OPENNAMES{ $res->{ 'name' } } = 1;
+    }
+  print MYFILE "Open Order = @order_array\n";
+  }
+}
+
+# Template creation/variable population
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex6v.tmpl' );
+
+if (@order_array) {
+  $tmpl->param(open_ord_txt => 'Open Orders',
+               orders_loop  => \@order_array);
+}
+
+###   Check for Vital Signs, Orders, and Rules   ###
+display_open_messages() unless $CONTINUE;
+
+if (($OPTS->is_ERX_ORDER(IBEX::OrgOptions::ERX) || $OPTS->is_ERX_BOTH(IBEX::OrgOptions::ERX)) &&
+    $IDB->select_row('select top 1 1 as has_erx from rx where ibex = ? and pharmacy is not null', $IBEX)->{'has_erx'}
+) {
+  require IBEX::WS::ERx::update_prescription_events;
+  my $erx = IBEX::WS::ERx::update_prescription_events->new($IDB, {'org' => $ORG, 'patient' => $patient});
+  if ( $erx->get_prescriptions() ) {
+    my $result = $erx->send_command('update_prescription_events', $IBEX);
+    if ($result) {
+      $erx->store($result);
+    }
+    else {
+      $tmpl->param('no_new_status' => 'Unable to retrieve current status' );
+    }
+  }
+
+  my @erx_status;
+
+  foreach ($erx->get_incomplete_erx()) {
+    my $status = $_->{'erx_status'};
+    $_->{'erx_event'} =~ s/\n/<BR>/g;
+    push @erx_status, {
+      'name'  => $_->{'name'},
+      'type'  => ( $erx->ERX_STATUS_MAP()->{$status} || 'Unknown' ),
+      'event' => ( $_->{'erx_event'} ),
+      'link' => ( $status eq 'E' ? "ibex07.ibx?p=$IBEX&change_tab=5" : ''),
+      'error_icon' => ($status eq 'E')
+    };
+  }
+  $tmpl->param('erx_status' => \@erx_status) if @erx_status;
+}
+
+# Allergies
+my $drug_display =
+  IBEX::Drug::Display->new(
+                            'template' => $tmpl,
+                            'style'    => 'table',
+                            'ibex'     => $IBEX,
+                            'org'      => $ORG,
+                            'drs'      => $DRS,
+                            'site'     => $SITE,
+                            'medrec'   => $PAT->{ 'medrec' },
+                          );
+$drug_display->alg_hist();
+
+our %display_name = %IBEX::AdmissionRequest::display_name;
+
+$params{ 'no_medrec' }  = ( $PAT->{ 'medrec' } !~ /\S/ );
+$params{ 'no_acctnum' } = ( $PAT->{ 'acctnum' } !~ /\S/ );
+$params{ 'readonly' } =
+  ( $GRID->get_perm( IBEX::Permission::ADMISSION_REQUEST() ) eq
+    IBEX::Permission::READ_PERM() );
+my @admreq_btn = ();
+push @admreq_btn, { 'btn_name' => 'enter', 'btn_text' => 'Enter' };
+unless ($GRID->is_exclude(IBEX::Permission::DISPOSITION())) {
+  push @admreq_btn, { 'btn_name' => 'enterd', 'btn_text' => 'Enter/Dispo' };
+}
+push @admreq_btn, { 'btn_name' => 'enterp', 'btn_text' => 'Enter/Pending' };
+
+if ( $OPTS->is_YES(IBEX::OrgOptions::CAREBRIDGE()) ) {
+
+  if ( $GRID->get_perm( IBEX::Permission::CAREBRIDGE() ) ne IBEX::Permission::EXCLUDE_PERM() &&
+       ($GRID->get_perm( IBEX::Permission::PHYSICIAN_CHART() ) ne IBEX::Permission::EXCLUDE_PERM() ||
+       $GRID->get_perm( IBEX::Permission::NURSE_CHART() ) ne IBEX::Permission::EXCLUDE_PERM()) ) {
+
+    push @admreq_btn, { 'btn_name' => 'entercb', 'btn_text' => 'Enter/CareBridge' };
+  }
+
+  if ( $data_items->{IBEX::DataItems::CAREBRIDGE()} eq 'P' ) {
+    require IBEX::CareBridge;
+    my $cb_obj = IBEX::CareBridge->new({ 'pat' => $PAT, 'org' => $ORG });
+    my $cb_last = $cb_obj->get_last();
+    my $cb = $cb_obj->get_status_html($cb_last);
+
+    $params{ 'cb_txt' } = 'CareBridge Status: ';
+    $params{ 'cb_status' } = $cb;
+
+    if ( $data_items->{IBEX::DataItems::CB_OVERRIDE()} eq 'P' && !$cb_obj->match_dispo_type($cb_last) ) {
+      my $reason_stamp;
+      my $override = $cb_obj->get_last_override();
+      my $reason = $cb_obj->get_override_reason();
+      $reason_stamp = $cb_obj->get_override_stamp() if ($reason);
+      $reason ||= '(blank)';
+
+      my $override_date = $override->{$cb_obj->SYSDATE};
+      my $status_date = $cb_last->{$cb_obj->SYSDATE};
+
+      $params{ 'cb_override_txt' } = 'Override Reason: ';
+      $params{ 'cb_reason' } = $reason;
+      $params{ 'cb_reason_timestamp' } = $reason_stamp;
+      $params{ 'cb_override_cond' } = ($override_date && $status_date > $override_date);
+      $params{ 'cb_override_tip' } = 'CareBridge has been run after this override reason was entered.';
+    }
+  }
+}
+
+$params{ 'admreq_btn' } = \@admreq_btn;
+$params{ 'dispo_write' } = $GRID->is_write(IBEX::Permission::DISPOSITION());
+
+# Do not show the Admission Request form if the patient is missing a medrec
+# or account number AND this site is using an interface with Admission Request
+$params{ 'do_not_show_form' } = (
+                 (
+                   ( $params{ 'no_medrec' } || $params{ 'no_acctnum' } )
+                     && $adm_setting eq 'I'
+                 )
+                   || $params{ 'no_request' }
+);
+
+# Disposition item
+if ( $data_items->{IBEX::DataItems::EXITCODE()} ne 'A' && !$params{ 'admission_only' } )
+{
+  $params{ 'show_exitcode' } = 1;
+  my $dispo = IBEX::Disposition->new($ORG,$DRS,{'pat'=>$PAT,'display'=>$data_items->{IBEX::DataItems::EXITCODE()}});
+  $params{'dispo_txt'} = $dispo->get_html;
+  required_check( 'exitcode', \%params );
+}
+$params{ 'disposition_num' } = $PAT->{ 'exitcode' };
+
+# Condition item
+if ( $data_items->{IBEX::DataItems::CONDITION()} ne 'A' && !$params{ 'admission_only' } ) {
+  $params{ 'show_condition' } = 1;
+  $params{ 'concode' } = $Codes->get_idx_codes( $PAT->{ 'concode' }, 'D', $ORG->{ concs } );
+  required_check( 'concode', \%params );
+}
+$params{ 'condition_num' } = $PAT->{ 'concode' };
+$params{ 'show_disposition' } = ( $params{ 'show_exitcode' } || $params{ 'show_condition' } );
+
+# Diagnosis row
+if ( $data_items->{IBEX::DataItems::DIAGNOSIS()} ne 'A' && !$params{ 'admission_only' } ) {
+  $params{ 'show_final_diag' } = 1;
+  my $fd_params = $FD->setup_fd_template();
+  @params{ keys %{$fd_params} } = values %{$fd_params};
+  if ( $data_items->{IBEX::DataItems::DIAGNOSIS()} eq 'R' ) {
+    set_required( 'diagnosis', \%params );
+    add_check_field( $FD->get_primary_ids(), 'Final Diagnosis', \%params );
+  }
+}
+
+# Do not let the user change or search for PCPs, or change the Admit Room/Admit
+# Area unless they have write permission to change patient.  This setting also
+# affects whether or not custom codes are editable, but that is handled by
+# IBEX::Codes.
+my $change_perm = $GRID->is_write(IBEX::Permission::CHANGE_PATIENT());
+$params{ 'change_perm' } = $change_perm;
+
+# PCP Row
+if (
+     (
+          $data_items->{IBEX::DataItems::ADMDOC()}
+       || $data_items->{IBEX::DataItems::ATTDOC()}
+       || $data_items->{IBEX::DataItems::REFDOC()}
+     )
+     && !$params{ 'admission_only' }
+   )
+{
+  my @pcps;
+  my @all_search_params = ( 'N', 'N', 'N' );
+  my %param_positions = ( 'adm' => 2, 'att' => 0, 'ref' => 1 );
+  foreach my $prefix qw(adm att ref) {
+    my $key = $prefix . 'doc';
+    next if ( $data_items->{ $key } eq 'A' );
+    my @current_search_params = ( 'N', 'N', 'N' );
+    $current_search_params[ $param_positions{ $prefix } ] = 'Y';
+    $all_search_params[ $param_positions{ $prefix } ]     = 'Y';
+
+    my $pcp_input;
+    my $pcp_input_val = IBEX::Escape::html_escape($PAT->{$key});
+    if ($change_perm) {
+      require IBEX::SuperSearch;
+      my $pcp_searcher = IBEX::SuperSearch->new({
+        'name' => $key,
+        'value' => $pcp_input_val,
+        'size' => 20,
+        'maxlength' => 30,
+        'value' => IBEX::Escape::html_escape($PAT->{$key}),
+        'hidden' => {$prefix . '_follow' => 'num', $prefix . '_id' => 'hospid'},
+        'display_additional' => {'address' => {}},
+        'search_url' => 'ibex1o.mpex?mode=fax',
+        'results_class' => 'pcp_search',
+      });
+      $pcp_input = $pcp_searcher->get_display();
+    }
+    else {
+      require IBEX::RenderObject::Element;
+      my $hidden_pcp = IBEX::RenderObject::Element->new('input', {
+        'name' => $key,
+        'type' => 'hidden',
+        'value' => $pcp_input_val,
+      });
+      $pcp_input = $hidden_pcp->get_html() . ($PAT->{ $key } =~ /\S/ ? $PAT->{ $key } : NONE_TEXT);
+    }
+    push @pcps, {
+      'search_params' => join( ',', map { "'$_'" } @current_search_params ),
+      'classname' => ( $data_items->{ $key } eq 'R' ? 'required_field title_info label' : 'title_info label' ),
+      'pcp_text' => $ORG->{ $key },
+      'prefix'   => $prefix,
+      'field_value' => IBEX::Escape::html_escape( $PAT->{ $key } ),
+      'id'          => $PAT->{ $prefix . 'id' },
+      'follow'      => $PAT->{ $prefix . 'follow' },
+      'change_perm' => $change_perm,
+      'pcp_input'   => $pcp_input,
+    };
+    $display_name{ $key } = $ORG->{ $key };
+    required_check( $key, \%params );
+  }
+  if ( @pcps > 1 ) {
+    $params{ 'search_params' } =
+      join( ',', map { "'$_'" } @all_search_params );
+  }
+  $params{ 'pcps' } = \@pcps;
+}
+
+# Custom codes
+unless ( $params{ 'admission_only' } ) {
+  my ( $codes_ref, $required_codes_ref ) =
+    $Codes->get_custom_codes( 1, 1 );
+  $params{ 'custom_codes' } = $codes_ref;
+  foreach ( @{ $required_codes_ref } ) {
+    $display_name{ $_->{'name'} } = $_->{'description'};
+    required_check( $_->{'name'}, \%params );
+  }
+}
+
+# Admit area/Admit room and other items that are only displayed during updates
+if ( $params{ 'updating' } ) {
+  $params{ 'admitroom' } = $params{ 'admitroom_display' } =
+    IBEX::Escape::html_escape( $PAT->{ 'admitroom' } );
+  $params{ 'admitarea' } = $params{ 'admitarea_display' } =
+    IBEX::Escape::html_escape( $PAT->{ 'admitarea' } );
+
+  $params{ 'admitroom_display' } ||= NONE_TEXT;
+  $params{ 'admitarea_display' } ||= NONE_TEXT;
+
+  my %drs;
+  my $sql = 'SELECT num,init FROM drs WHERE num IN(?,?)';
+  while(my $res = $IDB->select_rows($sql, @{$current_request}{'add_user', 'change_user'})) {
+    $drs{$res->{'num'}} = $res->{'init'}
+  }
+
+  # Add user/time
+  $params{ 'add_user' } = $drs{$current_request->{'add_user'}};
+  $params{ 'request_date_time' } =IBEX::Time::date2str( $current_request->{ 'request_date_time' } );
+
+  # Change user/time
+  $params{ 'change_user' } = $drs{$current_request->{'change_user'}};
+  $params{ 'change_timestamp' } = IBEX::Time::date2str( $current_request->{ 'change_timestamp' } );
+
+  # Chronological listing of other (bed status) changes
+  my @changes = sort {
+    $current_request->{ $a->{ 'key' } } <=>
+      $current_request->{ $b->{ 'key' } }
+    } (
+        { 'key' => 'assign_date_time', 'text' => 'Bed Assigned: %s' },
+        { 'key' => 'ready_date_time',  'text' => 'Bed Ready: %s' }
+      );
+  foreach ( @changes ) {
+    $_->{ 'text' } = sprintf(
+                              $_->{ 'text' },
+                              IBEX::Time::date2str(
+                                     $current_request->{ $_->{ 'key' } }
+                              ),
+                              $_->{ 'user' }
+                            );
+  }
+  $params{ 'changes' } = [
+    grep {
+      $current_request->{ $_->{ 'key' } } =~ /^\d+$/
+      } @changes
+  ];
+
+  # Bed status radios/checkboxes
+  $params{ 'bed_ready_checked' } =
+    ( $current_request->{ 'ready_date_time' } =~ /^\d+$/ );
+}
+
+# Custom queries...  Only displayed for entry/full update
+my $has_widget;
+unless ( $params{ 'admission_only' } ) {
+  my $AdmissionRequest =
+    IBEX::AdmissionRequest->new( $IDB, $PAT, $ORG );
+  my @queries =
+    $params{ 'updating' }
+    ? @{ $AdmissionRequest->get_update_queries() }
+    : @{ $AdmissionRequest->get_entry_queries() };
+  my @query_list;
+  my $saved_queries =
+    $AdmissionRequest->get_saved_queries( $params{ 'id' } );
+  foreach ( @queries ) {
+    $_ =
+      make_display_query( $_, $saved_queries->{ $_->{ 'mnemonic' } } );
+  }
+  $params{ 'queries' } = \@queries;
+}
+
+# Cancel reason
+unless ( $data_items->{IBEX::DataItems::CANCEL_REASON()} eq 'A' ) {
+  $params{ 'cancel_reason' } = "Reason for Cancellation";
+  required_check( 'cancel_reason', \%params );
+}
+else {
+  $params{ 'cancel_reason_absent' } = 1;
+}
+
+# Set up printers.  Not displayed on mini update screens
+unless ( $params{ 'admission_only' } || $ORG->{ 'admcopy' } == 0 ) {
+  my $status = $IDB->select_row('SELECT status FROM dvc WHERE site=? AND num=?', $SITE, $DRS->{'admprn'})->{'status'};
+  my $first_printer_num;
+  my %printers;
+  my $sql = "SELECT descrip,num FROM dvc WHERE type IN ('P','I','W','D') AND status='Y' AND pfunction='A' AND site=?";
+  while ( my $dvc_ref = $IDB->select_rows( $sql, $SITE ) ) {
+    $first_printer_num = $dvc_ref->{ 'num' } unless $first_printer_num;
+    $printers{ $dvc_ref->{ 'num' } } = $dvc_ref->{ 'descrip' };
+  }
+
+  if ( scalar( %printers ) ) {
+    my $MATCH =
+      ( $DRS->{ 'admprn' } eq ''
+        || !exists( $printers{ $DRS->{ 'admprn' } } ) )
+      ? $first_printer_num
+      : $DRS->{ 'admprn' };
+    $params{ 'printer_label' } = 'Printer';
+    $params{ 'printer_data' } = [
+                        map ( inp( 'prn', $_, $printers{ $_ }, $MATCH ),
+                              keys( %printers ) )
+    ];
+  }
+  else {
+    $params{ 'warning' } =
+      'Warning: No printers assigned for Admission Request'
+      if $status ne 'Y';
+  }
+
+  $params{ 'prt' } = 'Print';
+  $params{ 'prt_data' } =
+    [ inp( 'pt', 'yes', 'Yes', 'yes' ), inp( 'pt', 'no', 'No' ) ];
+}
+
+# Save the initial patient data fpr later comparison
+my $patinfo_obj = 0;
+if ( $status eq 'P' && $params{ 'show_exitcode' } ) {
+  my %patinfo;
+  foreach my $key (qw(exittype exitcode)) {
+    $patinfo{$key} = $PAT->{$key};
+  }
+  require JSON;
+  $patinfo_obj = JSON::to_json(\%patinfo);
+}
+$params{ 'patient_data' } = $patinfo_obj;
+
+$tmpl->param( %params );
+
+# Output the screen
+$MP->set_all_params(
+  'screen_name' => 'Admission Request',
+  'focus'       => $focus_field,
+  'calendar'    => $has_widget,
+  'javascript'  => {'/javascript/super_search.js' => 'load'},
+);
+print $MP->get_display(), $tmpl->output(), $MP->bottom();
+
+# Sets a field to required if %data_items says that it is required.  Creates
+# a template variable ${fieldname}_required that is a boolean that will be
+# true if the field is required.  This boolean can be used for turning labels
+# red.
+#
+# Parameters:
+#   0: $fieldname: The name of the field to check for required status.  Must
+#                  match a field name key in %data_items.
+#   1: $param_hash_ref: Reference to a hash of template parameters
+#
+# Returns: Nothing
+sub required_check {
+  my ( $fieldname, $param_hash_ref ) = @_;
+  set_required( @_ );
+  add_check_field( $fieldname, $display_name{ $fieldname },
+                   $param_hash_ref );
+}
+
+# Simple routine to set the ${fieldname}_required template parameter boolean
+# to true if the %data_items hash says that this field is required.
+#
+# Parameters:
+#   0: $fieldname: The name of the field to set as required.  Must match a
+#                  field name key in %data_items.
+#   1: $params_hash_ref: Reference to a hash of template parameters
+#
+# Returns: Nothing
+sub set_required {
+  my ( $fieldname, $param_hash_ref ) = @_;
+  if ( $data_items->{ $fieldname } eq 'R' ) {
+    $param_hash_ref->{ $fieldname . '_required' } = 1;
+  }
+}
+
+# Adds a field to the list of fields to check when validating the template's
+# required fields.  Takes either an array reference or a scalar for the
+# field name.
+#
+# Parameters:
+#   0: $fieldname: Array reference or scalar.  If array reference, contains
+#                  a list of fields that should be checked for a particular
+#                  form item.  When validating, if any of the included fields
+#                  is filled out/checked/selected, required checking validation
+#                  passes for that field.  If scalar, just checks a single
+#                  field.
+#   1: $display_name: The display name of the element being validated...
+#                     Something like "Final Diagnosis" or "Admitting Doctor."
+#                     This is the text that is displayed as part of the
+#                     "The following field(s) are required:" alert that pops
+#                     up when the user does not complete a required field.
+#   2: $params_hash_ref: Reference to a hash of template parameters
+#   3: $force: Normally a single field is only added to the list if its data
+#              item is set to 'R'.  If $force is provided, the field will
+#              always be added to the list.  This is used by the queries since
+#              they do not have data item values
+#   4: $for_other: If provided, this field does not go into the "required"
+#                  fields list.  Instead it goes into the others checks, which
+#                  checks for fields that should only have one input selected,
+#                  or must be numeric.
+#
+# Returns: Nothing
+sub add_check_field {
+  my ( $fieldname, $display_name, $param_hash_ref, $force, $for_other ) = @_;
+  my $param_name = ( $for_other ) ? 'other_check_fields' : 'required_fields';
+  if ( ref( $fieldname ) eq ref [] ) {
+    $fieldname = '[' . join( ',', map { "\"$_\"" } @{ $fieldname } ) . ']';
+    push( @{ $param_hash_ref->{ $param_name } }, { 'name' => $fieldname, 'display' => $display_name });
+  }
+  elsif ( $data_items->{ $fieldname } eq 'R' || $force ) {
+    push( @{ $param_hash_ref->{ $param_name } }, { 'name' => "\"$fieldname\"", 'display' => $display_name });
+  }
+}
+
+# Routine to determine the value to use when pre-populating a date/time query
+#
+# What is the value for the date/time dropdowns? It's easy!
+# If this is a new entry, it will use the current date/time
+# If this is an entry that is being updated, it will:
+# - Use the saved value (which possibly came from the entry screen),
+# - Or use the current date/time if the query is required (because
+#   here are no blank options in the dropdowns if a query is required
+#   so we must put in a value),
+# - Or blank out the dropdowns
+#
+# Parameters:
+#   0: Parameters hash reference
+#   1: Boolean flag for whether or not the query is required
+#   2: The saved value for the query
+#
+# Returns: Date/time scalar
+sub datetime_value {
+  my ($params, $req, $saved_value) = @_;
+
+  my $datetime_val = $datetime;
+  if ($params->{'updating'}) {
+    if ($saved_value) {
+      $datetime_val = $saved_value;
+    } elsif ($req) {
+      $datetime_val = $datetime;
+    } else {
+      $datetime_val = '';
+    }
+  }
+
+  return $datetime_val;
+}
+
+# Generic routine for setting names, values, and checked status of radio
+# buttons or checkboxes
+sub inp {
+  return {
+           name => $_[0],
+           val  => $_[1],
+           disp => $_[2],
+           sel  => ( $_[1] eq $_[3] ) ? ' CHECKED' : ''
+         };
+}
+
+# Given a query information hash ref and a patient's gender, return the
+# appropriate default value for the query.
+#
+# Parameters:
+#   0: $query: Query information hash ref.  Must contain:
+#              1: 'genderdefaults' - Y/N for whether or not the query uses
+#                                    gender-based defaults
+#              2: 'adreq_maledefault' - Default for male gender
+#              3: 'adreq_femaledefault' - Default for female gender
+#              4: 'adreq_default' - Default value for query
+#   1: $gender: Patient's gender
+#
+# Returns: Appropriate default value for query (scalar)
+sub get_default_value {
+  my $query  = shift;
+  my $gender = shift;
+  if ( $query->{ 'genderdefaults' } eq 'Y' ) {
+    if ( $gender eq 'M' && $query->{ 'adreq_maledefault' } =~ /\S/ ) {
+      return $query->{ 'adreq_maledefault' };
+    }
+    elsif (    $gender eq 'F'
+            && $query->{ 'adreq_femaledefault' } =~ /\S/ )
+    {
+      return $query->{ 'adreq_femaledefault' };
+    }
+  }
+  return $query->{ 'adreq_default' };
+}
+
+# Given a query information hash ref, create and return a hashref with the
+# information necessary to render the query in a template file.
+#
+# Parameters:
+#   0: $query: Query information hash ref.  Needs a lot of keys that I won't
+#              bother defining at this time
+#   1: $saved_query: Query information hash ref that contains saved query
+#                    information for this patient and query, previously
+#                    written to the database.  Used for repopulation.
+#
+# Returns: Hash ref of information for query rendering within the template file
+sub make_display_query {
+  my $query       = shift;
+  my $saved_query = shift;
+  my $field_name = 'query_' . $query->{ 'mnemonic' } . '|' . $query->{ 'displaytype' };
+  my $req = $query->{ 'req' } eq 'Y';
+  my $display_query = {
+                        'description' => $query->{ 'description' },
+                        'required'    => $req,
+                        'field_name'  => $field_name,
+                      };
+
+  my $saved_value = ( ref $saved_query eq ref {} ) ? $saved_query->{ 'value' } : get_default_value($query, $PAT->{'gender'});
+
+  if ( $req ) {
+    if ( $query->{ 'displaytype' } eq 'other' ) {
+      add_check_field( [ $field_name, "$field_name|2" ],
+                       $query->{ 'description' }, \%params );
+    }
+    elsif ( $query->{ 'displaytype' } eq 'timeonly' ) {
+      add_check_field( [ "$field_name|hours", "$field_name|minutes" ],
+                       $query->{ 'description' }, \%params );
+    }
+    elsif (    $query->{ 'displaytype' } eq 'time'
+            || $query->{ 'displaytype' } eq 'dateonly' )
+    {
+      add_check_field( [ $field_name . '_val' ],
+                       $query->{ 'description' }, \%params );
+    }
+    else {
+      add_check_field( $field_name, $query->{ 'description' },
+                       \%params, 1 );
+    }
+  }
+
+  if ( $query->{ 'displaytype' } eq 'number' ) {
+    add_check_field( $field_name, $query->{ 'description' },
+                     \%params, 1, 1 );
+  }
+
+  # Queries that include some type of text input
+  if (    $query->{ 'displaytype' } eq 'text'
+       || $query->{ 'displaytype' } eq 'other'
+       || $query->{ 'displaytype' } eq 'hidden'
+       || $query->{ 'displaytype' } eq 'email'
+       || $query->{ 'displaytype' } eq 'number' )
+  {
+
+    if (    $query->{ 'displaytype' } eq 'hidden'
+         || $query->{ 'displaytype' } eq 'email' )
+    {
+      $display_query->{ 'hidden' } = 1;
+    }
+    else {
+      $display_query->{ 'text_input' } = 1;
+    }
+
+    if ( $query->{ 'displaytype' } eq 'number' ) {
+      $display_query->{ 'maxlength' } = length( $query->{ 'maxlength' } ) + 3;
+      $display_query->{ 'maxval' } = $query->{ 'maxlength' };
+    }
+    else {
+      $display_query->{ 'maxlength' } = $query->{ 'maxlength' };
+    }
+
+    $display_query->{ 'size' } = $query->{ 'maxlength' };
+
+    $display_query->{'default'} = $saved_value;
+  }
+
+  # Drop down/Dropdown or other
+  if ( $query->{ 'displaytype' } eq 'code' || $query->{ 'displaytype' } eq 'other' ) {
+    $display_query->{ 'drop_down_input' } = 1;
+    $display_query->{ 'choices' } = get_codeset_choices( $query, $field_name, $saved_value );
+
+    # For drop down/other deselect the selected option and take its text value
+    # and put it into the text field next to the drop down.
+    if ( $query->{ 'displaytype' } eq 'other' ) {
+      $display_query->{ 'offset' } = "|2";
+      $display_query->{ 'other' }  = 1;
+      foreach ( @{ $display_query->{ 'choices' } } ) {
+        if ( $_->{ 'selected' } =~ /\S/ ) {
+          $display_query->{ 'default' } = $_->{ 'name' };
+          $_->{ 'selected' }            = undef;
+          last;
+        }
+      }
+    }
+  }
+  # Date and Time
+  elsif ( $query->{ 'displaytype' } eq 'time' ) {
+    $has_widget = 1;
+    $display_query->{'widget'} =
+      IBEX::LocalizedDateTimeEntry::long_widget({
+        'prefix'     => $field_name,
+        'datetime'   => datetime_value(\%params, $req, $saved_value),
+        'type'       => 'S',
+        'beg_year'   => $year - 1,
+        'end_year'   => $year + 1,
+        'split_time' => 1,
+        'no_blanks'  => $req,
+      });
+  }
+  # Instruction
+  elsif ( $query->{ 'displaytype' } eq 'instruction' ) {
+    $display_query->{ 'instruction' } = $query->{ 'instruction' };
+  }
+  # Date only
+  elsif ( $query->{ 'displaytype' } eq 'dateonly' ) {
+    $has_widget = 1;
+    my $datetime_val = datetime_value(\%params, $req, $saved_value);
+    # Remove hours, minutes, and seconds from these types of queries,
+    # since they only give the user year, month, and day.
+    if (length($datetime_val) == 14) {
+      substr($datetime_val, 8, 14, '000000');
+    }
+    $display_query->{'widget'} =
+      IBEX::LocalizedDateTimeEntry::short_widget({
+        'prefix'   => $field_name,
+        'datetime' => $datetime_val,
+        'type'     => 'S',
+        'beg_year' => $year - 1,
+        'end_year' => $year + 1,
+      });
+  }
+  # Time only
+  elsif ( $query->{ 'displaytype' } eq 'timeonly' ) {
+    my @hours   = map { { 'name' => sprintf '%02d', $_ } } ( 0 .. 23 );
+    my @minutes = map { { 'name' => sprintf '%02d', $_ } } ( 0 .. 59 );
+
+ # Only reselect a value in time only queries if a value already exists,
+ # OR the user is not updating.  This means that on an update screen,
+ # the field will be blank unless a value has been previously entered
+ # for this query.
+    if ( $saved_value || !$params{ 'updating' } ) {
+      ( $hour, $min ) = split( /\|/, $saved_value ) if ( $saved_value );
+      $hours[$hour]->{ 'selected' }  = ' selected';
+      $minutes[$min]->{ 'selected' } = ' selected';
+    }
+    unless ( $req ) {
+      unshift @hours,   { 'name' => '' };
+      unshift @minutes, { 'name' => '' };
+    }
+    $display_query->{ 'hours' }   = \@hours;
+    $display_query->{ 'minutes' } = \@minutes;
+
+    # Set of checkboxes
+  }
+  elsif ( $query->{ 'displaytype' } eq 'cbxset' ) {
+    $display_query->{ 'set_of_checkboxes' } = 1;
+    $display_query->{ 'choices' } = get_codeset_choices( $query, $field_name, $saved_value );
+  }
+
+  return $display_query;
+}
+
+# Given a query information hash ref, return a reference to the list of choices
+# for the query.  Generates for select boxes or check boxes by changing the
+# chosen attribute between 'selected' and 'checked'.
+#
+# Parameters:
+#   0: $query: Query information hash ref.  Needs the keys required by
+#              get_default_value (above) as well as:
+#              1: 'req': Whether or not this query is required
+#              2: 'codeset': Codeset for the query
+#              3: 'displaytype': Rendering type for query
+#   1: $field_name: Name of the field.  Used by checkboxes since the name is
+#                   needed inside of the loop
+#   2: $repopulate_value: If provided, used to reselect previously chosen
+#                         checkboxes/drop down options
+#
+# Returns: Reference to the list of option hash refs, designed for use in a
+#          template file
+sub get_codeset_choices {
+  my ( $query, $field_name, $repopulate_value ) = @_;
+  my $chosen_attribute =
+    ( $query->{ 'displaytype' } eq 'cbxset' )
+    ? ' checked'
+    : ' selected';
+
+  my @choices;
+
+# Push a blank choice as the first choice if this field is optional and not a
+# set of checkboxes, or if the field is required and is a "drop down or
+# other" query, or if the field is a drop down.
+  if (
+       (
+         $query->{ 'req' } eq 'N'
+         && ( $query->{ 'displaytype' } ne 'cbxset' )
+       )
+       || ( $query->{ 'req' } eq 'Y'
+            && ( $query->{ 'displaytype' } eq 'other' ) )
+       || ( $query->{ 'displaytype' } eq 'code' )
+     )
+  {
+    push( @choices, { 'name' => '', 'value' => '' } );
+  }
+
+  my @repopulate_values;
+  if ( $repopulate_value =~ /\S/ && $query->{ 'displaytype' } eq 'cbxset' ) {
+    @repopulate_values = split( /\|/, $repopulate_value );
+  }
+
+  my $type = $IDB->select_row(
+    "SELECT typeid FROM ord_code_set WHERE name=? AND site=$ORG->{'admcs'} AND status='A'",
+    $query->{ 'codeset' }
+  )->{ 'typeid' };
+  my $sql =
+    "SELECT name,id FROM ord_codes WHERE type=? AND status='A' AND site=$ORG->{'admcs'}";
+  while ( my $res = $IDB->select_rows( $sql, $type ) ) {
+    my $choice = {
+                   'field_name' => $field_name,
+                   'name'       => $res->{ 'name' },
+                   'value'      => $res->{ 'id' }
+                 };
+    if ( $repopulate_value =~ /\S/ ) {
+      if ( $query->{ 'displaytype' } eq 'cbxset' ) {
+        $choice->{ 'selected' } =
+          ( grep { $_ eq $res->{ 'id' } } @repopulate_values )
+          ? $chosen_attribute
+          : '';
+      }
+      elsif ( $query->{ 'displaytype' } eq 'code' ) {
+        $choice->{ 'selected' } =
+          ( $res->{ 'id' } eq $repopulate_value )
+          ? $chosen_attribute
+          : '';
+      }
+      elsif ( $query->{ 'displaytype' } eq 'other' ) {
+        $choice->{ 'selected' } =
+          ( $res->{ 'name' } eq $repopulate_value )
+          ? $chosen_attribute
+          : '';
+      }
+    }
+    elsif ( !$params{ 'updating' } ) {
+      $choice->{ 'selected' } =
+        ( get_default_value( $query, $PAT->{ 'gender' } ) eq
+          $res->{ 'id' } ) ? $chosen_attribute : '';
+    }
+    push( @choices, $choice );
+  }
+  return \@choices;
+}
+
+sub display_open_messages {
+  my $open_message_template = IBEX::HTML::TEMPLATE::create( 'ibex11_continue.tmpl' );
+  $open_message_template->param( continue => 'Continue' );
+
+  my $display_messages;
+
+  ###   Display Open Orders if they exist or if turned on via Data Items   ###
+  if ($orders_req eq 'R' && @order_array) {
+    $open_message_template->param(open_ord_txt => 'Open Orders', orders_loop  => \@order_array);
+    $display_messages = 1;
+  }
+
+  my %PATVS = (
+    'vspulse' => $patient->get_field('vspulse'),
+    'vsresp'  => $patient->get_field('vsresp'),
+    'vstemp'  => $patient->get_field('vstemp'),
+    'vspain'  => $patient->get_field('vspain'),
+    'vso21'   => $patient->get_field('vso2'),
+    'vsdia'   => $patient->get_field('vsdia'),
+    'vssys'   => $patient->get_field('vssys'),
+    'vsmap'   => $patient->get_field('vsmap'),
+    'vsendtidal' => $patient->get_field('vsendtidal')
+  );
+
+  my (%nranges, %vsflags);
+  ## Check for missing/out-of-range vitals, when risk is turned on
+  if ($OPTS->is_YES(IBEX::OrgOptions::ADV_ADM_RISK_CHART())) {##gotrisk
+    require 'lib04.ibx';
+
+    %vsflags = IBEX::VITALS::vscompare($patient->get_field('age'), $patient->get_field('ageunits'), \%PATVS, undef, \%nranges, $ROOT, $VSCS);
+
+    if (! grep { $_ =~ /\d/ } values %PATVS) {
+      $open_message_template->param( no_vitals_msg => 'No vital signs are documented for this patient' );
+      $display_messages = 1;
+    }
+    else {
+      ###   Vitals Signs Range   ###
+      if ( grep { $_ > 0 } values %vsflags ) {
+        # Localization issues abound!
+        my %words = (
+                      1 => q[<span class="title_info">is below</span> normal],
+                      2 => q[<span class="strong_info">is severely below</span> normal],
+                      3 => q[<span class="title_info">is above</span> normal],
+                      4 => q[<span class="strong_info">is severely above</span> normal],
+                      5 => 'is out of the normal range'
+                    );
+
+        my %signs = (
+                      'vspulse' => 'Pulse',
+                      'vsresp'  => 'Respiration',
+                      'vstemp'  => 'Temperature',
+                      'vspain'  => 'Pain',
+                      'vssys'   => 'Systolic',
+                      'vsdia'   => 'Diastolic',
+                      'vso21'   => 'O2 Sat',
+                      'vsmap'   => 'MAP',
+                      'vsendtidal' => 'End-Tidal CO2'
+                    );
+
+        $open_message_template->param(
+          problem_txt    => 'Problem',
+          normal_rng_txt => 'Normal Range',
+          patient_txt    => ' for this patient ',
+        );
+
+        foreach my $avs ( keys %vsflags ) {
+
+
+          if ( $vsflags{ $avs } && exists $signs{ $avs } ) {
+            my $display_red = 'Y' if ( $vsflags{ $avs } == 2 || $vsflags{ $avs } == 4 );
+            my $vitals_first = 'The '
+              . $signs{ $avs } . ' ('
+              . $PATVS{ $avs } . ') '
+              . $words{ $vsflags{ $avs } };
+            push @vitals_array,
+              {
+                patient_txt  => ' for Patient',
+                display_red  => $display_red,
+                vitals_first => $vitals_first,
+                normal_rng   => $nranges{ $avs }
+              };
+          }
+        }
+        $open_message_template->param( vitals_loop => \@vitals_array );
+        $display_messages = 1;
+      }
+    }
+  }
+
+  ##Check for active rules
+  require IBEX::Rules;
+  my $rules = IBEX::Rules->new( $IDB, $ORG );
+  my $rules_table = $rules->get_rule_table( $SITE, $IBEX, 'exitflag', $USER, $DRS, 1 );
+  if ($rules_table) {
+    $open_message_template->param(
+      'rules_title' => 'Insight Rules',
+      'rules_loop'  => $rules_table,
+    );
+    $display_messages = 1;
+  }
+
+  if ($display_messages) {
+    my $continue_val = (grep { $_ == 2 || $_ == 4 } values %vsflags) ? 'P' : 'Y';
+    $open_message_template->param(ibex_num => $IBEX, continue_val => $continue_val);
+    $MP->body_content($open_message_template->output());
+    print $MP->get_display();
+    exit 0;
+  }
+
+  return;
+}
+

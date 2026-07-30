@@ -1,0 +1,213 @@
+#This is a 2.x specific program and should not be modified without the permission
+#of the director of application development
+
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use lib40;
+&lib40_ibexinit( 'rep20' );
+
+require 'lib14.ibx';
+$params = '';
+read( STDIN, $params, $ENV{ 'CONTENT_LENGTH' } );
+$params = $ENV{ 'QUERY_STRING' } if ( $params eq '' );
+$params =~ tr/+/ /;
+@PRS = split( /&/, $params );
+foreach my $pair ( @PRS ) {
+  $pair =~ s/%([a-fA-F0-9][a-fA-F0-9])/pack("C",hex($1))/eg;
+  $pair =~ tr/\cM/\n/;
+  $NAM = substr( $pair, 0, index( $pair, '=' ) );
+  $VAL = substr( $pair, index( $pair, '=' ) + 1 );
+  if ( $NAM eq 'r' ) { $RTYPE = $VAL }
+  if ( $NAM eq 'f' ) { $FILE  = $VAL }
+  if ( $NAM eq 't' ) { $TITLE = $VAL }
+  if ( $NAM eq 'x' ) { $DEB   = 1 }
+}
+
+wlr( 'K' ) if ( !$FILE || !$TITLE );
+$RTYPE = 'r' if ( $RTYPE ne 'y' );
+$TITLE .= ' Chart' if ( substr( $TITLE, -6 ) ne ' Chart' );
+%TYPESD = (
+            'S' => 'SVC',
+            'C' => 'CPT',
+            'I' => 'ICD9',
+            'P' => 'ICD9',
+            'X' => 'Group'
+          );
+
+$DB->Sql(
+  "SELECT site,shw,grid,tb,first,last,timeout,init FROM drs WHERE num=$USER"
+);
+$DB->FetchRow();
+$GRID = $DB->Data( 'grid' );
+wlr( 'U' ) if ( $GRID eq '' );
+wlr( 'G' )
+  if (    ( substr( $GRID, 16, 1 ) ne 'W' )
+       && ( substr( $GRID, 16, 1 ) ne 'R' ) );
+%USERDATA = $DB->DataHash;
+$SITE     = $DB->Data( 'site' );
+
+$DB->Sql(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,root,mdtplsite,rntplsite FROM org WHERE site=$SITE"
+);
+$DB->FetchRow();
+%SITEORG   = $DB->DataHash;
+$ROOT      = $DB->Data( 'root' );
+$MDTPLSITE = $DB->Data( 'mdtplsite' );
+$RNTPLSITE = $DB->Data( 'rntplsite' );
+
+&lib14top( \%USERDATA, 'Chart Billing', \%SITEORG );
+print q[
+<SCRIPT LANGUAGE=JavaScript>
+function ow(num) {
+  var urltxt = 'ibex1e.ibx?t=G&w=w&n=' + num;
+  newWindow=window.open(urltxt, 'billing', 'toolbar=0,location=0,status=0,menubar=yes,scrollbars=yes,resizable=yes,height=500,width=500,alwaysRaised=yes');
+}
+</SCRIPT>
+];
+
+print "<CENTER><P>$TITLE</P>\n";
+
+if ( $RTYPE eq 'y' || $RTYPE eq 't' ) {
+  $OLDF = $ROOT . 'rn' . $IBEX::DIR . $RNTPLSITE . $IBEX::DIR . $FILE;
+}
+else {
+  $OLDF =
+    $ROOT . 'htdocs' . $IBEX::DIR . $MDTPLSITE . $IBEX::DIR . $FILE;
+}
+$LINE = 0;
+open( OLDFILE, $OLDF );
+while ( <OLDFILE> ) {
+  $LINE++;
+  next if ( /value( )?==/ || /elements\[/ );
+  if ( /\<SELECT NAME/i ) {
+    if ( /NAME=\^S(.+)\"/i ) {
+      my $sn = $1;
+      ( $SELECT ) = split /\^/, $sn;
+    }
+    else {
+      $SELECT = '';
+    }
+  }
+  if ( $SELECT eq '' && /\" \"\>(.+)\<\/OPTION\>/i ) { $SELECT = $1 }
+  if ( /\<INPUT(.+)VALUE\s?=\s?\"([^"]+)\"/i ) { $SELECT = $2 }
+  my $mloop = 0;
+  while ( m/\^Q([X|S|C|I|P][^"]+)\"/g ) {
+    next if ( index( $1, "'" ) != -1 );
+    my $optionvalue;
+    my ( $codetype, $code ) = ( substr( $1, 0, 1 ), substr( $1, 1 ) );
+    $code =~ s/\^//g;
+    my $posstop  = rindex( $_, '^', pos() );
+    my $posstart = rindex( $_, '"', $posstop );
+    if ( /OPTION VALUE/i ) {
+      $optionvalue = substr( $_, $posstart, $posstart - $posstop );
+      $optionvalue =~ s/[\"|=]//g;
+      ( $optionvalue ) = split /\^/, $optionvalue;
+    }
+    $codetype = 'I' if ( $codetype eq 'P' );
+    $POSSCODES{ $codetype }{ $code } = 1;
+    push @Q,
+        $LINE . '|'
+      . $codetype . '|'
+      . $code . '|'
+      . $SELECT . '|'
+      . $optionvalue;
+  }
+}
+close( OLDFILE );
+
+foreach ( 'I', 'C', 'S', 'X' ) {
+  next if ( scalar keys %{ $POSSCODES{ $_ } } == 0 );
+  my $SQLCODES = join( "', '", keys %{ $POSSCODES{ $_ } } );
+  my ( $table, $lookup );
+  my $select_columns = '';
+  $lookup = ' code ';
+  if ( $_ eq 'I' ) {
+    $table          = 'icd';
+    $select_columns = 'name, code'
+  }
+  elsif ( $_ eq 'C' ) {
+    $table          = 'cpt';
+    $select_columns = 'name, code';
+  }
+  elsif ( $_ eq 'S' ) {
+    $table          = 'svc';
+    $select_columns = 'name, code'
+  }
+  elsif ( $_ eq 'X' ) {
+    $table          = 'cde';
+    $lookup         = "type='G' AND altcode ";
+    $select_columns = 'name, altcode, num';
+  }
+  $SQLCODES = "'" . $SQLCODES . "'";
+  $DB->Sql(
+    "SELECT $select_columns FROM $table WHERE $lookup IN ($SQLCODES)" );
+  while ( $DB->FetchRow() ) {
+    if ( $DB->Data( 'num' ) ) {
+      $POSSX{ $DB->Data( 'num' ) } = 1;
+    }
+    my $key = ( $_ eq 'X' ) ? 'altcode' : 'code';
+    $POSSCODES{ $_ }{ $DB->Data( $key ) } =
+      $DB->Data( 'num' ) . '|' . $DB->Data( 'name' );
+  }
+}
+if ( scalar keys %POSSX > 0 ) {
+  my $possx = join ", ", keys %POSSX;
+  undef %POSSX;
+  $DB->Sql(
+    "SELECT code,name, num FROM grp WHERE type IN ('S','I','P','C') AND num IN ($possx)"
+  );
+  while ( $DB->FetchRow ) {
+    push @{ $POSSX{ $DB->Data( 'num' ) } },
+      $DB->Data( 'name' ) . ' (' . $DB->Data( 'code' ) . ')';
+  }
+}
+$DB->Close();
+
+print qq(<TABLE CLASS="grid highlightable">\n<TR CLASS="grid_header">\n);
+print
+  "<TH>Control name</TH><TH>Drop-down box value</TH><TH>Type</TH><TH>Group name</TH><TH>Code(s)</TH></TR>\n";
+$LINE = 0;
+foreach ( @Q ) {
+  my @F     = split /\|/, $_;
+  my $NUM   = 0;
+  my $name1 = '&nbsp;';
+  my $name2;
+  $LINE++ if ( $F[3] ne $LASTSELECT );
+  if ( $F[1] eq 'X' ) {
+    ( $NUM, $name ) = split /\|/, $POSSCODES{ 'X' }{ $F[2] };
+    if ( $name =~ /\S/ && $NUM =~ /\S/ ) {
+      $name =
+          '<A HREF="javascript:ow('
+        . $NUM . ');">'
+        . $name
+        . '</A> ('
+        . $F[2] . ')';
+    }
+    else {
+      $name = $F[2];
+    }
+  }
+  if ( $F[1] eq 'X' ) {
+    $name2 = ( join ', ', @{ $POSSX{ $NUM } } ) || 'None';
+  }
+  else {
+    my ( $num, $name2 ) = split /\|/, $POSSCODES{ $F[1] }{ $F[2] };
+    $name2 = ( $name2 =~ /\S/ ) ? "$name2 ($F[2])" : 'N/A';
+  }
+  print '<TR class="data_row', ( $LINE % 2 ), '">', "\n",
+    '<TD CLASS="grid">', ( $DEB ) ? $F[0] . ' ' : '',
+    ( $F[3] eq $LASTSELECT ) ? '&nbsp;' : $F[3], '</TD>', "\n",
+    '<TD CLASS="grid">', ( $F[4] ) ? $F[4] : '&nbsp;', '</TD>', "\n",
+    '<TD CLASS="grid">', $TYPESD{ $F[1] }, '</TD>', "\n",
+    '<TD CLASS="grid">', $name1, '</TD>',      "\n",
+    '<TD>CLASS="grid">', $name2, '</TD></TR>', "\n";
+  $LASTSELECT = $F[3];
+}
+print '</TABLE><P>', "\n",
+  '<FORM METHOD=POST ACTION=ibex37.mpex>', "\n",
+  '<INPUT TYPE=BUTTON VALUE=" Back " ONCLICK=window.history.go(-1)>',
+  "\n",
+  '<INPUT TYPE=SUBMIT VALUE=" Reports " NAME=reports>', "\n",
+  '</FORM><A NAME=end></A></BODY></HTML>';

@@ -1,0 +1,1735 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::AlgMed;
+use IBEX::Bed;
+use IBEX::CareCoordinator;
+use IBEX::CodeSystem;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Demographics;
+use IBEX::Department;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::Pharmacy;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Ward;
+use IBEX::Settings::Site;
+
+our ( $USER, undef, $IDB, $mp ) = IBEX::AUTH::ibexinit('ibex36');
+
+my $drs   = $mp->drs();
+our $org  = $mp->org->get_all_fields();
+our $ROOT = $org->{'root'};
+our $SITE = $org->{'site'};
+
+IBEX::Utils::wlr('U') unless $drs->get_field('grid');
+IBEX::Utils::wlr('G') unless $drs->permissions->is_write(IBEX::Permission::TRIAGE());
+
+###############################  G L O B A L S  ################################
+my ( $step_1, $step_2, $IBEX, %INP, $MST, @params );
+my ( $DEPT, $WARD, $BED, $ICD, $RISKRED, $RISKGREEN, $POST, @POSTS, $ambu_note,
+     @merge_list, $greet_note, $call_note, $errors, $ADMITDATE, $VSUSER,
+     $results, %VSF, %VS, $AMB_DATE, @fax, $amb_time, %demos, %other_text,
+     $free_text_checked );
+my ( $TRXFACE, $TRXAPC, @CHG, $TRXNAME, $TRXKEY, $TRXLVL, $TRXRVU, $ALIENKEY,
+     @chart_entry, $SYSDATE, @section_entry, $TRXAMT, $TRXTID, $LSX );
+our ( $DOB, $AGE, $AGEUNITS, $days_old );
+################################################################################
+
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $nam = $_->{'name'};
+  my $val = $_->{'val'};
+  if ( $nam eq 'p' ) {
+    $IBEX = $val;
+  }
+  elsif ( $nam eq 'ms') {
+    $step_1 = 1 if ( $val == 1 );
+    $step_2 = 1 if ( $val == 2 );
+    $MST = '10';
+  }
+  $val = IBEX::Patient::triage_edt( $val, $nam );
+  push @params, {$nam=>$val};
+}
+
+if ( !$step_2 ) {
+  handle_params_step1_full(\@params);
+} else {
+  $errors = handle_params_step2(\@params);
+}
+
+my $PATIENT = IBEX::Patient->new({'idb'=>$IDB,'user'=>$drs,'site'=>$mp->org(),'ibex'=>($IBEX ? $IBEX : undef)});
+our $old_pat_data = $step_2 ? { %{$PATIENT->get_all_fields()} } : {}; ## do this so updating $PATIENT won't change the 'old' fields
+                                                                      ## only used for step 2
+
+# create data items hash for step 2
+my ($data_items);
+if ( $step_2 ) {
+  my $page = $step_1 ? IBEX::DataItems::TRIAGE_STEP_1() : $step_2 ? IBEX::DataItems::TRIAGE_STEP_2() : IBEX::DataItems::TRIAGE();
+  my $di_obj = IBEX::DataItems->new({'site'=>$org->{'site'}, 'db'=>$IDB, 'page'=>$page});
+  $data_items = $di_obj->get_hash();
+}
+
+# create custom indicators hash for step 2
+my ($ci_obj, $ci_vals, $ci_hash) = (undef, {}, {});
+if ($step_2 || (grep {substr($_,0,3) eq 'ci_' && $INP{$_} =~ /\S/} keys %INP || grep {substr($_,0,3) eq 'ci_' && $data_items->{$_} eq 'R'} keys %{$data_items})) {
+  $ci_obj = IBEX::CustomIndicators->new($IDB, $org->{'site'});
+  $ci_vals = $ci_obj->get_all_active_ci();
+  foreach my $type (keys %{$ci_vals}) {
+    my $uc_type = $INP{'ci_'.$type} =~ /\S/ ? $type : uc($type);
+    $ci_hash->{$type} = $INP{'ci_'.$uc_type} if $INP{'ci_'.$uc_type} =~ /\S/;
+  }
+}
+
+ambulance_processing(\%INP);
+
+# handle john doe patients
+my $is_john_doe = john_doe_patient(\%INP);
+
+#  throw editcheck errors if needed
+unless ( $is_john_doe ) {
+  top($errors) if ref $errors eq ref [] && @{$errors};
+}
+
+chart_entry_amb_greet_callin(\%INP, \@chart_entry);
+
+unless ($step_2) {
+  # quick step 1 or full
+  my $data = {'chart_entry'=>\@chart_entry, 'posts'=>\@POSTS, 'merge_list'=>\@merge_list, 'amb_date'=>$AMB_DATE,
+              'amb_time'=>$amb_time, 'ambu_note'=>$ambu_note, 'greet_note'=>$greet_note, 'call_note'=>$call_note};
+  my ($ret, $msgs) = $PATIENT->triage(\%INP, $data);
+  $IBEX = $PATIENT->ibex();
+  top($msgs) if $ret;
+} else {
+  # quick step 2
+  $SYSDATE   = IBEX::Time::timestamp();
+  $ADMITDATE = substr($SYSDATE, 0, 12);
+  $VSUSER    = 0;
+
+  vitals_step2(\%INP);
+  pre_write_step2(\%INP);
+  my $emr = db_write_step2(\%INP);
+  finish_step2(\%INP, $emr);
+}
+
+# If the system has 'gotrx' set and the user has permissions for 'Allergies'
+# ('tralg' exists), there is an automatic redirect to the Allergy entry page
+# where the user can select to print the triage record manually.  If this is
+# not the case and the system has 'gotmeds' set and the user has permission for
+# 'Change Patient' ('trcm' exists), there is an automated redirect to the
+# Current Medications entry page.
+if ( $INP{'tralg'} ) {
+  IBEX::Utils::loc('ibex1s.ibx?aorm=A&p=' . $IBEX . '&tr=1');
+} elsif ( $INP{'trcm'} ) {
+  IBEX::Utils::loc('ibex1s.ibx?aorm=M&p=' . $IBEX . '&tr=1');
+}
+
+# If this is a 'Quick' triage, the t1copy value determines whether the auto printout is done, and the 'q'
+# value must be passed to ibex4h so that it will identify the printout as being for a 'Quick' Triage.
+my $trcopy = $org->{'trcopy'};
+my $step1_addon;
+if ($step_1 || $step_2) {
+  $trcopy = $org->{'t1copy'};
+  $step1_addon = '&q=1';
+}
+
+IBEX::Utils::loc( ( $trcopy > 0 ) ? "ibex4h.mpex?w=B&n=2&p=$IBEX$step1_addon" :
+                    $drs->get_field('home') );
+
+
+################################################################################
+############################ S U B R O U T I N E S #############################
+################################################################################
+
+
+# Method:  data_change
+# Purpose: compare the current patient data with the input data for differences
+# Params:  0: inputhash
+#          1: array of columns/(input params) to compare
+# Returns: 0: no change, 1: change found
+sub data_change {
+  my $inputhash = shift;
+  my @data = @_;
+
+  foreach my $col (@data) {
+    my $field = ($col eq 'cmt1') ? 'comment' : $col;
+    if ( exists $inputhash->{$field} && $inputhash->{$field} ne $old_pat_data->{$col} ) {
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+# Method:  demographics_change
+# Purpose: compare the current patient demographic data with the input demographic data for differences
+# Params:  0: arrayref of input demographic data
+#          1: hashref of existing demographic data
+#
+# Returns: 0: no change, 1: change found
+sub demographics_change {
+  my $new_demographics = shift;
+  my $old_demographics = shift;
+
+  foreach my $new (@{$new_demographics}) {
+    unless ( $old_demographics->{$new} ) {
+      return 1;
+    }
+  }
+  if ( @{$new_demographics} != keys %{$old_demographics} ) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+
+sub top {
+  my $ED_MESSAGES = shift;
+
+  $mp->editchecks($ED_MESSAGES);
+  print $mp->get_display();
+  exit 0;
+}
+
+### REMOVE ? ###
+# Not fully sure of the necessity of this function but am keeping it just in case!
+# It does the part of trx() that isn't included in IBEX::AdmissionRequest::provider_fax()
+sub trx_doc {
+  my $LOSECS = shift;
+
+  $INP{'bed'}  = $BED;
+  $INP{'dept'} = $DEPT;
+  $INP{'ward'} = $WARD;
+
+  $RISKRED = $RISKGREEN = $TRXFACE = $ALIENKEY = $TRXAPC = $TRXTID = '';
+  $TRXAMT = $TRXLVL = $TRXRVU = 0;
+  $LSX .= $LOSECS . '&';
+
+  return;
+}
+
+# Method:  trx_not_exist
+# Purpose: Determine if a trx entry doesn't exist for the patient
+# Params:  type - the type
+#          service - the service
+# Returns: 1 - trx entry doesn't exist, 0 - trx entry exists
+sub trx_not_exist {
+  my $type = shift;
+  my $service = shift;
+
+  my $sql = 'SELECT name FROM trx WHERE site=? AND ibex=? AND type=? AND service=?';
+  my $name = $IDB->select_row($sql, $org->{'site'} , $IBEX, $type, $service)->{'name'};
+
+  return ($name =~ /\S/ ? 0 : 1);
+}
+
+sub get_vital_sign_attributes {
+  my @attributesList = @_;
+
+  my @attributes;
+
+  for my $attribute (@attributesList) {
+    my $value = '';
+    my $counter = 0;
+    if ($INP{$attribute} =~ /\S/) {
+      $value .= $INP{$attribute};
+      $counter++;
+    }
+
+    if ($INP{$attribute . '_1'} =~ /\S/) {
+      if ($counter) {
+        $value .= ', ';
+      }
+      $value .= $INP{$attribute . '_1'};
+    }
+
+    ## Because of the idiotic way things are done in the chart, we need to add an empty
+    ## value so we get an extra ^, this is so any additional attributes we add
+    ## Will render properly on the charting page and flowsheet page
+    if ($attribute eq 'time') {
+      push @attributes, '';
+      next;
+    }
+
+    push @attributes, IBEX::Escape::chart_escape($value);
+  }
+
+  return @attributes;
+}
+
+sub get_age_data {
+  my $inputhash = shift;
+  my $msgs = shift;
+
+  if (exists $inputhash->{'dob_val'}) {
+    require 'lib20.ibx';
+    $DOB = substr($inputhash->{'dob_val'}, 0, 8);
+    $inputhash->{'dob'} = $DOB;
+    ($AGE, $AGEUNITS) = IBEX::Age::dob( $DOB );
+    $days_old = IBEX::Age::daysold($AGE, $AGEUNITS);
+    $inputhash->{'age'} = $AGE;
+    $inputhash->{'ageunits'} = $AGEUNITS;
+    if (!$step_2) {
+      push(@{$msgs}, IBEX::Age::check_dob($DOB));
+    }
+  }
+  return;
+}
+
+sub john_doe_patient {
+  my $inputhash = shift;
+
+  my $johndoe = 0;
+  if ( $inputhash->{'fname'} !~ /\S/ ) {
+    $johndoe++;
+    $inputhash->{'fname'} = ( IBEX::Patient::is_female($inputhash->{'gender'})) ? 'Jane' : 'John';
+  }
+  if ( $inputhash->{'lname'} !~ /\S/ ) {
+    $johndoe++;
+    $inputhash->{'lname'} = 'Doe';
+  }
+  if ( $johndoe == 2 ) {
+    my $jd_count = $org->{'johndoe'};
+    $jd_count = 0 if ( ( $jd_count < 0 ) || ( $jd_count > 25 ) );
+    $inputhash->{'mname'} = substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', $jd_count, 1 );
+    $jd_count = 0 if ( ++$jd_count > 25 );
+    my $jd_id = $org->{'johndoeid'};
+
+    if ( $jd_id > 0 ) {
+      $inputhash->{'lname'} .= " $jd_id";
+      $jd_id++;
+    }
+
+    $IDB->execute( "UPDATE org SET johndoe=?, johndoeid=? WHERE site=?", $jd_count, $jd_id, $org->{'site'} );
+  }
+
+  return $johndoe;
+}
+
+sub handle_params_step1_full {
+  my $params = shift;
+
+  my ($nct_num, $tname, $amb_tname, $amb_nct_num, $hname);
+  foreach my $ref ( @{$params} ) {
+    my ($name) = map {$_} keys %{$ref};
+    my $value = $ref->{$name};
+
+    if ( $name eq '^D^hrnotify^^187') {
+      $INP{'risknotify'} = $value; # used anywhere?
+      $RISKGREEN  = '186,187';
+    }
+    elsif ( $name eq 'mst2n') {
+      ( $nct_num, $tname ) =  split(/\|/, $value);
+    }
+    elsif ($name eq 'race_select') {
+      push @{$demos{'race'}}, $value;
+      $INP{$name} = \@{$demos{'race'}};
+      next;
+    }
+	elsif ($name eq 'ethnicity' || $name eq 'ethnicity_inp') {
+      next unless $value =~ /\S/;
+      push @{$demos{'ethnicity'}}, $value;
+      $INP{'ethnicity'} = \@{$demos{'ethnicity'}};
+      next;
+    }
+	elsif ($name eq 'gender_identity' || $name eq 'gender_identity_inp') {
+      next unless $value =~ /\S/;
+      if ($name eq 'gender_identity_inp' && $value eq 'on') {
+        $INP{$name} = $value;
+        next;
+      }
+      push @{$demos{'gender_identity'}}, $value;
+      $INP{'gender_identity'} = \@{$demos{'gender_identity'}};
+      next;
+    }
+    elsif ($name eq 'gender_identity_free_inp') {
+      next unless $value =~ /\S/;
+      $INP{$name} = $value;
+      next;
+    }    
+	elsif ($name eq 'sexual_orientation') {
+      push @{$demos{'sexual_orientation'}}, $value;
+      $INP{$name} = \@{$demos{'sexual_orientation'}};
+      next;
+    }
+	elsif ($name eq 'sexual_orientation_inp') {
+      $INP{$name} = $value;
+      next;
+    }
+	elsif ($name eq 'sexual_orientation_free_inp') {
+      $INP{$name} = $value;
+      next;
+    }
+    if ( substr( $name, 0, 1 ) eq '^') {
+      if ( $value =~ /\S/ ) {
+        my( $postadd, $nte );
+        if ( substr( $name, 1, 1 ) eq 'H') {
+          if ( $POST =~ /\S/ ) {
+            chop $POST;
+            push( @POSTS, $POST );
+          }
+          $value =~ tr/a-z/A-Z/;
+          $value =~ s/\s+$//;
+          if ( $value =~ /^(AMBULANCE)\^(\d+)$/ ) {
+            $amb_tname   = $1;
+            $amb_nct_num = $2;
+          }
+          elsif ( $value =~ /^AMBULANCE END$/ ) {
+            $amb_tname   = '';
+            $amb_nct_num = '';
+          }
+          $POST = "$value|";
+          $hname = $value;
+        }
+        elsif ( substr( $name, 1, 1 ) eq 'C') {
+          if ( substr( $name, 2, 3 ) eq 'amb') {
+            ( $ambu_note, $nte, undef, $INP{'ambsvc'} ) = split( /\|/, $value );
+            push @merge_list, 'Ambulance ';
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          elsif ( substr( $name, 2, 3 ) eq 'grt') {
+            # A greet patient must also process a 'call-in' merge if the 'cig'
+            # flag is set to 'Y'. 'call-in/greeted' patients use the same id
+            # for the 'grt' table entry and chart file key.
+            ($greet_note, $nte, $INP{'greeted'}, $INP{'cig'}) = split /\|/, $value;
+            push @merge_list, 'Greet ' . IBEX::Time::datetime_str($INP{'greeted'});
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          elsif ( substr( $name, 2, 3 ) eq 'cll') {
+            # A call-in must be handled separately from the 'call-in/greeted'
+            # patient since the call in and greet may have been entered separately,
+            # and both must be merged during Triage. If the call-in and greet were
+            # done separately, the ID will be different for the call-in info and
+            # the greet info.
+            ( $call_note, $nte, $INP{'callintime'}, $INP{'cig'} ) = split( /\|/, $value );
+            push @merge_list, 'Call In ' . IBEX::Time::datetime_str( $INP{'callintime'} );
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          else {
+            $postadd = $name . '=' . IBEX::Escape::chart_escape($value);
+          }
+          $POST .= $postadd . '&';
+        }
+        else {
+          if ( substr( $name, 2 ) eq 'HEIGHT/LENGTH:') {
+            $INP{'height'} = $value;
+            next;
+          }
+          $postadd = $name . '=';
+          # Only chart escape values for text fields
+          if (substr($name, 1, 1) =~ /[uc]/i) {
+            $postadd .= IBEX::Escape::chart_escape($value);
+          }
+          else {
+            $postadd .= $value;
+          }
+          $POST .= $postadd . '&';
+        }
+
+      }
+      next;
+    }
+
+    $INP{$name} = $value;
+  }
+  get_age_data(\%INP, []);
+
+  return;
+}
+
+sub handle_params_step2 {
+  my $params = shift;
+
+  my ($nct_num, $tname, $amb_tname, $amb_nct_num, $hname, @ED_MESSAGES);
+  foreach my $ref ( @{$params} ) {
+    my ($name) = map {$_} keys %{$ref};
+    my $value = $ref->{$name};
+
+    if ( ($name eq 'palert')   || ($name eq 'reg_ready') ||
+         ($name eq 'nalert')   || ($name eq 'tmail')     ||
+         ($name eq 'didphist') || ($name eq 'withdraw')  ||
+         ($name eq 'tpage')    || ($name eq 'hidename')  ||
+         ($name eq 'tralg')    || ($name eq 'trcm')      ||
+         ($name eq 'erx_med_hst_consent') ) {
+      $value = 'Y';
+    }
+    elsif ( $name eq 'suffix') {
+      $value =~ tr/&//d;
+    }
+    elsif ( $name eq 'bed' || substr( $name, 0, 4 ) eq 'bed-') {
+      ( $DEPT, $WARD, $BED ) = split( /\|/, $value ) if ( $value );
+    }
+    # Complaint input from the High Risk drop down or the hidden field
+    # associated with a super search result option
+    elsif ( $name eq 'complainthr' || $name eq 'complaint_disp') {
+      my $CLR;
+      ( $value, $ICD, $CLR ) = split /\|/, $value;
+      if ($value =~ /\S/) {
+        $RISKRED = '186';
+        if ($CLR eq 'Z') {
+          $RISKRED   = '186,187';
+          $RISKGREEN = '186';
+        }
+        $INP{'complaint'} = IBEX::Patient::triage_edt($value, 'complaint') unless exists $INP{'complaint'};
+        next;
+      }
+    }
+    # Freetext complaint input without picking an option from the super
+    # search results
+    elsif ( $name eq 'complaint') {
+      $INP{'complaint'} = IBEX::Patient::triage_edt($value, $name) unless exists $INP{'complaint'};
+      next;
+    }
+    elsif ( $name eq '^D^hrnotify^^187') {
+      $INP{'risknotify'} = $value;  # used anywhere?
+      $RISKGREEN  = '186,187';
+    }
+    elsif ( $name eq 'mst2n') {
+      ( $nct_num, $tname ) =  split(/\|/, $value);
+    }
+    elsif ($name eq 'pharm_val') {##pharmacy selection
+      $INP{'pharmacy'} = $value;
+      next;
+    }
+    elsif ($name eq 'race_select') {
+      next unless $value =~ /\S/;
+      push @{$demos{'race'}}, $value;
+    }
+	elsif ($name eq 'ethnicity') {
+      next unless $value =~ /\S/;
+      push @{$demos{'ethnicity'}}, $value;
+    }
+	elsif ($name eq 'gender_identity' || $name eq 'gender_identity_inp') {
+      next unless $value =~ /\S/;
+      if ($name eq 'gender_identity_inp' && $value eq 'on') {
+        $free_text_checked = 1;
+        next;
+      }
+      push @{$demos{'gender_identity'}}, $value;
+    }
+    elsif ($name eq 'gender_identity_free_inp') {
+      next unless $value =~ /\S/;
+      $other_text{'gender_identity'} = $value;
+    }
+	elsif ($name eq 'sexual_orientation') {
+      next unless $value =~ /\S/;
+      push @{$demos{'sexual_orientation'}}, $value;
+    }
+    elsif ($name eq 'sexual_orientation_inp') {
+      next;
+    }
+	elsif ($name eq 'sexual_orientation_free_inp') {
+      next;
+    }
+	
+    if ( substr( $name, 0, 1 ) eq '^') {
+      if ( $value =~ /\S/ ) {
+        my( $postadd, $nte );
+        if ( substr( $name, 1, 1 ) eq 'H') {
+          if ( $POST =~ /\S/ ) {
+            chop $POST;
+            push( @POSTS, $POST );
+          }
+          $value =~ tr/a-z/A-Z/;
+          $value =~ s/\s+$//;
+          if ( $value =~ /^(AMBULANCE)\^(\d+)$/ ) {
+            $amb_tname   = $1;
+            $amb_nct_num = $2;
+          }
+          elsif ( $value =~ /^AMBULANCE END$/ ) {
+            $amb_tname   = '';
+            $amb_nct_num = '';
+          }
+          $POST = "$value|";
+          $hname = $value;
+        }
+        elsif ( substr( $name, 1, 1 ) eq 'C') {
+          if ( substr( $name, 2, 3 ) eq 'amb') {
+            ( $ambu_note, $nte, undef, $INP{'ambsvc'} ) = split( /\|/, $value );
+            push @merge_list, 'Ambulance ';
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          elsif ( substr( $name, 2, 3 ) eq 'grt') {
+            # A greet patient must also process a 'call-in' merge if the 'cig'
+            # flag is set to 'Y'. 'call-in/greeted' patients use the same id
+            # for the 'grt' table entry and chart file key.
+            ($greet_note, $nte, $INP{'greeted'}, $INP{'cig'}) = split /\|/, $value;
+            push @merge_list, 'Greet ' . IBEX::Time::datetime_str($INP{'greeted'});
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          elsif ( substr( $name, 2, 3 ) eq 'cll') {
+            # A call-in must be handled separately from the 'call-in/greeted'
+            # patient since the call in and greet may have been entered separately,
+            # and both must be merged during Triage. If the call-in and greet were
+            # done separately, the ID will be different for the call-in info and
+            # the greet info.
+            ( $call_note, $nte, $INP{'callintime'}, $INP{'cig'} ) = split( /\|/, $value );
+            push @merge_list, 'Call In ' . IBEX::Time::datetime_str( $INP{'callintime'} );
+            $postadd = '^C=' . IBEX::Escape::chart_escape($nte);
+          }
+          else {
+            $postadd = $name . '=' . IBEX::Escape::chart_escape($value);
+          }
+          $POST .= $postadd . '&';
+        }
+        else {
+          if ( substr( $name, 2 ) eq 'HEIGHT/LENGTH:') {
+            $INP{'height'} = $value;
+            next;
+          }
+          $postadd = $name . '=';
+          # Only chart escape values for text fields
+          if (substr($name, 1, 1) =~ /[uc]/i) {
+            $postadd .= IBEX::Escape::chart_escape($value);
+          }
+          else {
+            $postadd .= $value;
+          }
+          $POST .= $postadd . '&';
+        }
+
+      }
+      next;
+    }
+
+    if ( substr( $name, 0, 3 ) eq 'VVE') {
+      $value = IBEX::Patient::triage_edt( $value );
+      $name = substr( $name, 3 );
+
+      if ( $name eq 'BPD') {
+        $value =~ tr/pd/PD/;
+        if ( $INP{'BPS'} =~ /\S/ || $value =~ /\S/ ) {
+          $INP{'BP'} = $INP{'BPS'} . '/' . $value;
+        }
+      }
+
+      if ( $name eq 'Time_val' && $value =~ /\S/ ) {
+        $INP{'Time_val_orig'} = $value;
+        $INP{'Time_val'}      = IBEX::Time::short_date_time( $value );
+        next;
+      }
+    }
+
+    $INP{$name} = $value;
+  }
+
+  foreach my $height_weight_field (qw(wtamt wtdec lbamt lbdec mtamt ftamt ftdec)) {
+    next unless exists $INP{$height_weight_field};
+    $INP{$height_weight_field} =~ tr/0-9//dc;
+  }
+  $INP{'fname'} =~ s/(\w+)/\u\L$1/g;
+  $INP{'mname'} =~ s/(\w+)/\u\L$1/g;
+  $INP{'lname'} =~ s/(\w+)/\u\L$1/g;
+
+  if ( substr( $INP{'lname'}, 0, 2 ) eq 'Mc') {
+    substr( $INP{'lname'}, 2, 1 ) =~ tr/a-z/A-Z/;
+  }
+
+  $MST += 2 if ( $INP{'reg_ready'} );
+
+  my $ABSWEIGHT;
+  if (exists $INP{'wtamt'} || exists $INP{'wtdec'} || exists $INP{'lbamt'} || exists $INP{'lbdec'}) {
+    if ( ( $INP{'wtamt'} > 0 || $INP{'wtdec'} > 0 ) &&
+         ( $INP{'lbamt'} > 0 || $INP{'lbdec'} > 0 ) ) {
+      push @ED_MESSAGES, 'Enter only one type of weight';
+    }
+    if ( $INP{'wtamt'} > 0 || $INP{'wtdec'} > 0 ) {
+      $INP{'weight'} = $INP{'wtamt'} . '.' . ($INP{'wtdec'} || 0);
+    }
+    elsif ( $INP{'lbamt'} > 0 || $INP{'lbdec'} > 0 ) {
+      $INP{'weight'} = sprintf( '%.2f', ( $INP{'lbamt'} . '.' . $INP{'lbdec'} ) * 0.45359237 );
+    }
+    else {
+      $INP{'weight'} = 0;
+    }
+
+    $ABSWEIGHT = $INP{'weight'};
+    if ( $INP{'weight'} eq '.') {
+      $INP{'weight'} = $ABSWEIGHT = 0;
+    }
+    elsif ( $INP{'wtest'} eq 'Y') {
+      $INP{'weight'} = -$INP{'weight'};
+    }
+  }
+
+  if (exists $INP{'mtamt'} || exists $INP{'ftamt'} || exists $INP{'ftdec'}) {
+    if ( $INP{'mtamt'} > 0 && ( $INP{'ftamt'} > 0 || $INP{'ftdec'} > 0 ) ) {
+      push @ED_MESSAGES, 'Enter only one type of height';
+    }
+    if ( $INP{'ftdec'} >= 12 && $INP{'ftamt'} > 0 ) {
+      push @ED_MESSAGES,
+        'In height/length, the number of inches should be less than 12';
+    }
+    if ( $INP{'mtamt'} > 0 || $INP{'mtdec'} > 0 ) {
+      $INP{'height'} = $INP{'mtamt'} . '.' . $INP{'mtdec'};
+    }
+    elsif ( $INP{'ftamt'} > 0 || $INP{'ftdec'} > 0 ) {
+      $INP{'height'} = sprintf( "%.2f", ( ( $INP{'ftamt'} * 12 ) + $INP{'ftdec'} ) * 2.54 );
+    }
+    else {
+      $INP{'height'} = 0;
+    }
+  }
+
+  get_age_data(\%INP, \@ED_MESSAGES);
+
+  if ( $mp->org->org_options->is_YES(IBEX::OrgOptions::BROSELOW()) && $ABSWEIGHT > 2.4 &&
+       $ABSWEIGHT < 36.1 && exists $INP{'weight'}) {
+    my @BRS = ( 3.5, 4.5, 5.5, 7.5, 9.5, 11.5, 14.5, 18.5, 23.5, 29.5, 36.1 );
+    foreach my $pos ( 0 .. $#BRS ) {
+      if ( $ABSWEIGHT < $BRS[$pos] ) {
+        $INP{'broselow'} = sprintf( "%02d", ( $pos + 1 ) );
+        last;
+      }
+    }
+  }
+
+  return \@ED_MESSAGES;
+}
+
+sub ambulance_processing {
+  my $inputhash = shift;
+
+  if ( $POST =~ /\S/ ) {
+    chop $POST;
+    push( @POSTS, $POST );
+  }
+  # Get bed, ward, and dept from grt table in case it was changed for ambulance recs
+  if ($inputhash->{'amb'} || $ambu_note) {
+    my $amb_id  = $inputhash->{'amb'} || $ambu_note;
+    my $amb_rec = $IDB->select_row('SELECT bed,ward,dept FROM grt WHERE site=? and grt=?', $SITE, $amb_id);
+    if ($amb_rec->{'ward'} =~ /\S/ || $amb_rec->{'bed'} =~ /\S/) {
+      ($DEPT, $WARD, $BED) = @{$amb_rec}{'dept','ward','bed'};
+    }
+  }
+
+  # If the radio button was clicked to merge in ambulance info, instead of the ambulance patient link being clicked,
+  # we still want to pull in the notes from the ambulance file (which may contain Q codes that need to fire).
+  if ( $ambu_note ) {
+    ## have to convert the date that is in the .amb file so we can use it to make the
+    ## entry in the TRX table. It also needs to be converted so we can added to the ADMIN
+    ## section of the chart.
+    my $date_str;
+    push @POSTS, 'AMBULANCE START|';
+    open my $ambulance_file, '<', $ROOT . 'temp' . $IBEX::DIR . $SITE . '-' . $ambu_note . '.amb';
+    while (<$ambulance_file>) {
+      unless ( /^(.+?):\d+:?\|215\|AMBULANCE\|(.*)$/ ) {
+        next;
+      }
+      $AMB_DATE ||= $1;
+      my $line = $2;
+      # Yes, $amb_time is globally scoped.
+      # Yes, it will be used again much further down (to store Ambulance times in the trx table).  (This one is my fault, this time-massaging code used to be further down too.)
+      # Yes, there is a different but similarly named $ambtime (for ambulance link rather than radio button being clicked).
+      if ( $line =~ /^AMBULANCE\|\^.Ambulance:=(\d+)/ ) {
+        $amb_time = $1;
+        $date_str = IBEX::Time::date2str($amb_time);
+        $line =~ s/^(AMBULANCE\|\^.Ambulance:=)$amb_time/$1$date_str/;
+      }
+
+      push @POSTS, $line;
+    }
+    close $ambulance_file;
+    push @POSTS, 'AMBULANCE END|';
+
+    foreach my $item (@merge_list) {
+      $item .= $date_str if $item eq 'Ambulance ';
+    }
+  }
+  return;
+}
+
+sub vitals_step2 {
+  my $inputhash = shift;
+
+  %VS = (
+    'vspulse' => $inputhash->{'Pulse'},
+    'vsresp'  => $inputhash->{'Resp'},
+    'vstemp'  => $inputhash->{'Temp'},
+    'vspain'  => $inputhash->{'Pain'},
+    'vso21'   => $inputhash->{'O21'},
+    'vsdia'   => $inputhash->{'BPD'},
+    'vssys'   => $inputhash->{'BPS'},
+    'vsmap'   => $inputhash->{'MAP'},
+    'vsendtidal' => $inputhash->{'EndTidal'},
+  );
+
+  if ($inputhash->{'O21'} =~ /\S/) {
+    my $o2_sat_attribute = '';
+
+    if ($inputhash->{'AO21'} =~ /\S/) {
+      $o2_sat_attribute .= $inputhash->{'AO21'};
+    }
+
+    if ($inputhash->{'AO21_1'} =~ /\S/) {
+      if ($o2_sat_attribute =~ /\S/) {
+        $o2_sat_attribute .= ', ';
+      }
+      $o2_sat_attribute .= $inputhash->{'AO21_1'};
+    }
+
+    $o2_sat_attribute =~ s/^\s*on:? //i;
+    if ($o2_sat_attribute =~ /\S/) {
+      $VS{'vso22'} = $o2_sat_attribute;
+    }
+  }
+  require 'lib04.ibx';
+
+  if ( ( grep { /\d/ } values %VS ) ) {
+    $inputhash->{'vsdate'} = $ADMITDATE;
+    $VSUSER = $USER;
+
+    my @vs_keys = grep { substr( $_, 0, 2 ) eq 'vs'} keys %{$old_pat_data};
+    my %old_vs = map { $_ => $old_pat_data->{$_} } @vs_keys;
+    $old_vs{'vso21'} = $old_vs{'vso2'};
+    if ($old_pat_data->{'age'}) {
+      $AGE = $old_pat_data->{'age'};
+      $AGEUNITS = $old_pat_data->{'ageunits'};
+    }
+    %VSF = IBEX::VITALS::vscompare($AGE, $AGEUNITS, \%VS, \%old_vs, undef, $ROOT, $org->{'vscs'});
+  }
+  return;
+}
+
+sub chart_entry_amb_greet_callin {
+  my $inputhash = shift;
+  my $chart_entry = shift;
+
+  my $firstgreet;
+  if ( $inputhash->{'greettime'} || $inputhash->{'adt'} ) {
+    $firstgreet = IBEX::Time::datetime_str( $inputhash->{'greettime'} );
+  }
+
+  if ( ( !grep { /Ambulance/ } @merge_list ) && $inputhash->{'amb'} ) {
+    $inputhash->{'ambulance_time_display'} = $firstgreet;
+    my $amb_entry = IBEX::EMR::Line::DataSegment->new({
+         'chart_writer'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+         'label' => 'Ambulance:',
+         'value' => $firstgreet,
+       });
+    push(@{$chart_entry}, IBEX::EMR::Line->new({
+           'sys_time' => IBEX::Time::timestamp( $inputhash->{'greettime'} ),
+           'user'     => $inputhash->{'greetuser'},
+           'nct'      => IBEX::EMR::NCT_AMBULANCE(),
+           'section'  => IBEX::EMR::SECT_AMBULANCE(),
+           'part'     => IBEX::EMR::SECT_AMBULANCE(),
+           'data'     => $amb_entry,
+         })
+        );
+  }
+
+  if (
+       ( $inputhash->{'greettime'} || $inputhash->{'adt'} ) &&
+       !$inputhash->{'amb'} &&
+       ( !$inputhash->{'callintime'} ||
+         ( $inputhash->{'callintime'} && (grep { /Call In/ } @merge_list) ) )
+    ) {
+    $inputhash->{'greet_time_display'} = $firstgreet;
+    my $grt_entry = IBEX::EMR::Line::DataSegment->new({
+         'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+         'label' => 'Greet:',
+         'value' => $firstgreet,
+       });
+    push(@{$chart_entry}, IBEX::EMR::Line->new({
+           'sys_time' => IBEX::Time::timestamp( $inputhash->{'greettime'} ),
+           'user'     => $inputhash->{'greetuser'},
+           'nct'      => IBEX::EMR::NCT_GREET(),
+           'section'  => IBEX::EMR::SECT_GREET(),
+           'part'     => IBEX::EMR::SECT_GREET(),
+           'data'     => $grt_entry,
+         })
+        ) unless $inputhash->{'adt'};
+  }
+
+  if ( ( !grep { /Call In/ } @merge_list ) && $inputhash->{'callintime'} ) {
+    my $firstcall = IBEX::Time::datetime_str( $inputhash->{'callintime'} );
+    $inputhash->{'call_in_time_display'} = $firstcall;
+    my $callin_entry = IBEX::EMR::Line::DataSegment->new({
+         'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+         'label' => 'Call In:',
+         'value' => $firstcall,
+       });
+    push(@{$chart_entry}, IBEX::EMR::Line->new({
+           'sys_time' => IBEX::Time::timestamp( $inputhash->{'greettime'} ),
+           'user'     => $inputhash->{'greetuser'},
+           'nct'      => IBEX::EMR::NCT_CALLIN(),
+           'section'  => IBEX::EMR::SECT_CALLIN(),
+           'part'     => IBEX::EMR::SECT_CALLIN(),
+           'data'     => $callin_entry,
+         })
+        );
+  }
+  return;
+}
+
+sub pre_write_step2 {
+  my $inputhash = shift;
+
+  $inputhash->{'site'} = $SITE;
+
+  # If there was no 'withdraw' parameter and the data item is
+  # not absent, set the %INP hash key for withdraw consent to 'N'.
+  $inputhash->{'withdraw'} = 'N' if ( !exists $inputhash->{'withdraw'} && $data_items->{IBEX::DataItems::NO_CONSENT()} ne 'A');
+
+  # Calculate Body Mass Index
+  if (exists $inputhash->{'height'} && exists $inputhash->{'weight'}) {
+    $inputhash->{'bmi'} = IBEX::Patient::get_bmi(@{$inputhash}{'height','weight'});
+  }
+
+  # may need to update gender identity vars accordingly
+  # do this before %INP is updated for demographics
+  if ($free_text_checked && $other_text{'gender_identity'}) {
+    # if the free text checkbox is checked for gender identity, add it to the array ref of $demos{'gender_identity'}
+    push @{$demos{'gender_identity'}}, $other_text{'gender_identity'};
+  } elsif ($other_text{'gender_identity'}) {
+    # if the free text checkbox is not checked, remove it from the %other_text hash
+    $other_text{'gender_identity'} = undef;
+  }
+
+  foreach my $demo (keys %{IBEX::Patient::DEMOGRAPHICS_LIST()}) {
+    if ( exists $demos{$demo} ) {
+      @{$demos{$demo}} = sort @{$demos{$demo}};
+      $inputhash->{$demo} = \@{$demos{$demo}};
+    } else {
+      $INP{$demo} = [];
+    }
+    # If there is any current demographic data, get it and make it into a comma
+    # separated string for use in $old_pat_data and on_data_change().
+    my $temp = $PATIENT->get_demo($demo);
+    next unless ( keys %{$temp} );
+    $old_pat_data->{$demo} = join ',', sort keys %{$temp};
+  }
+
+  my $pat_indicators = IBEX::PatientIndicators::get_customindicators({'ibex' => $IBEX, 'site' => $SITE});
+  if (keys %{$pat_indicators}) {
+    foreach my $indicators (values %{$pat_indicators}) {
+      $old_pat_data->{'ci_' . $indicators->{'type'}} = $indicators->{'code'}; ## save the current custom indicators for the patient in old_pat_data
+      $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} if $data_items->{'ci_'.$indicators->{'type'}} eq 'A' ## set ci_hash for absent step 2
+                                                                || !$ci_vals->{$indicators->{'type'}};               ## set ci_hash for non current step 2 codes
+    }
+  }
+
+  # In the event that fields with values from step 1 are absent in step 2, set the
+  # %INP hash values from the DB so that function LIB06::on_data_change() can be
+  # properly used. Otherwise, it will assume the fields were removed.
+  foreach my $field (keys %{$old_pat_data}) {
+    my $input_field = ($field eq 'cmt1' ? 'comment' : $field);
+    $inputhash->{$input_field} = $old_pat_data->{$field} unless exists $inputhash->{$input_field};
+  }
+
+  require 'lib06.ibx';
+  $results = IBEX::LIB06::on_data_change($old_pat_data, $inputhash, $USER, undef, undef, undef, undef, 2);
+
+  my @section_entry = ();
+  IBEX::Patient::triage_add_part({'section_part'=>'PATIENT', 'chart_entry'=>\@chart_entry, 'sysdate'=>$SYSDATE, 'user'=>$USER, 'section_entry'=>\@section_entry});
+
+  my( $RNTIMERSET, $URGENCYCOLOR, $RNTIMER );
+  my %occupied_beds = %{IBEX::Bed::get_occupied_beds_areas({'site' => $SITE, 'dept' => $DEPT, 'ward' => $WARD, 'bed' => $BED})};
+  if ( data_change($inputhash, 'eun', 'admitcode', 'ttranscode') ) {
+    $RNTIMERSET = 0;
+
+    if ( $inputhash->{'eun'} =~ /\S/ ) {
+      my $res = $IDB->select_row(
+        'SELECT id,name,misc,misc2 FROM idx WHERE type=? AND id=? AND site=?', 'Z', $inputhash->{'eun'}, $org->{'urgcs'}
+      );
+      $inputhash->{'ord42'} = $URGENCYCOLOR = substr( $res->{'misc'}, 0, 1 );
+      ( $RNTIMER ) = split( /\|/, $res->{'misc2'} );
+      $RNTIMERSET = $RNTIMER if ( $RNTIMER > 0 );
+      IBEX::Patient::triage_put( \@section_entry, uc( $org->{'urglabel'} ), $res->{'name'}, 6 );
+    }
+
+    $PATIENT->triage_cde({'type'=>'A','id'=>'admitcode','heading'=>'ADMISSION SOURCE','codeshare'=>'admitcs','position'=>4,'input'=>$inputhash,'section_entry'=>\@section_entry});
+    IBEX::Patient::triage_put( \@section_entry, 'AMBULANCE', $inputhash->{'ambsvc'} );
+    $PATIENT->triage_cde({'type'=>6,'id'=>'ttranscode','heading'=>'TRANSPORT','codeshare'=>'ttrancs','position'=>5,'input'=>$inputhash,'section_entry'=>\@section_entry});
+    IBEX::Patient::triage_put( \@section_entry, 'DEPT', '', 10 ) if ( $org->{'maxdepts'} > 1 );
+
+    # Use '( $inputhash->{'amb'} || $ambu_note )' to differentiate merged ambulance
+    # patient and other triage patient. The merged ambulance patient can be put
+    # in bed with status 'C' (reserved for ambulance). Other triage patient cannot
+    # be put in bed with status 'C'. Put in holding area if bed not available.
+    if ($BED =~ /\S/) {
+      if (exists $occupied_beds{$DEPT . '|' . $WARD . '|' . $BED}) {
+        ## Get list of active holding areas in the department
+        my %hold_area_info = %{IBEX::Ward::get_ward({'site' => $SITE, 'dept' => $DEPT, 'type' => IBEX::Ward::HOLDING_AREA(), 'status' => IBEX::Ward::ACTIVE()})};
+
+        ## Grab the first one you come to
+        foreach my $dept_ward (keys %hold_area_info) {
+          $BED  = '';
+          $WARD = $hold_area_info{$dept_ward}->{'ward'};
+          last;
+        }
+      }
+    }
+
+    my $wardbed = $WARD . ' ' . $BED;
+    $wardbed =~ s/\s+$//;
+    IBEX::Patient::triage_put(\@section_entry, 'BED', $wardbed, 11);
+    IBEX::Patient::triage_add_part({'section_part'=>'ADMISSION', 'chart_entry'=>\@chart_entry, 'sysdate'=>$SYSDATE, 'user'=>$USER, 'section_entry'=>\@section_entry});
+  }
+
+  IBEX::Patient::triage_add_part({'section_part'=>'COMPLAINT', 'chart_entry'=>\@chart_entry, 'sysdate'=>$SYSDATE, 'user'=>$USER, 'section_entry'=>\@section_entry});
+
+  my $PUTNL = 'Y';
+  if ( data_change($inputhash, 'cmt1') ) {
+    IBEX::Patient::triage_put(\@section_entry, 'COMMENT', $inputhash->{'comment'}, '', 1);
+    IBEX::Patient::triage_add_part({'section_part'=>'COMMENT', 'chart_entry'=>\@chart_entry, 'sysdate'=>$SYSDATE, 'user'=>$USER, 'section_entry'=>\@section_entry});
+  }
+
+  # If ADT unit update comes after loading data to triage screen but before
+  # patient is in ibex
+  if ( defined $inputhash->{'adt'} ) {
+    my $adt_ref = $IDB->select_row('SELECT unit, ccd_confirmation FROM adt WHERE acctnum=? AND site=?', $inputhash->{'adt'}, $SITE);
+    $inputhash->{'unit'} = $adt_ref->{'unit'};
+    $inputhash->{'ccd_confirmation'} = $adt_ref->{'ccd_confirmation'};
+  }
+
+  foreach my $pcd_type ('adm','att','ref') {
+    my ($col, $val);
+
+    # If there is no 'doc' value, then it means there is no related PCP
+    if ( $inputhash->{$pcd_type.'follow'} =~ /\S/ && $inputhash->{$pcd_type.'doc'} =~ /\S/ ) {
+      $col = 'num';
+      $val = $inputhash->{$pcd_type.'follow'};
+    }
+    elsif ( $inputhash->{$pcd_type.'drid'} =~ /\S/ &&  $inputhash->{$pcd_type.'doc'} =~ /\S/ ) {
+      $col = 'hospid';
+      $val = $inputhash->{$pcd_type.'drid'};
+    }
+    elsif ( $inputhash->{$pcd_type.'doc'} =~ /\S/ ) {
+      # skip any pcd which has a 'doc' but no 'drid' or 'follow'
+      # This means there is an entry that did not change
+      next;
+    }
+    else {
+      # clear out the 'drid' since the 'doc' is empty
+      $inputhash->{$pcd_type.'drid'} = '';
+      push @fax, {
+        'num'  => '',
+        'name' => '',
+        'tid'  => $pcd_type,
+      };
+      next;
+    }
+
+    my $res = $IDB->select_row("SELECT num,last+', '+first as name,addr1,hospid FROM fax WHERE status=? AND $col=? AND site=?", 'A', $val, $org->{'faxsite'});
+    if (exists $res->{'num'}) {
+      $inputhash->{$pcd_type.'drid'} = $res->{'hospid'};
+      my $name = ( $res->{'name'} =~ /\w/ ) ?  $res->{'name'} :  $res->{'addr1'};
+      $name =~ tr/\'//d;
+      push @fax, {
+        'num'  => $res->{'num'},
+        'name' => $name,
+        'tid'  => $pcd_type,
+      };
+    }
+  }
+
+  my %pat_inds;
+  foreach my $type (keys %{$ci_vals}) {
+    my $tmpl_data = $ci_obj->get_template_data($type);
+    foreach my $sub_inds (@{$tmpl_data}) {
+      $pat_inds{$type}{$sub_inds->{'code'}} = 1;
+    }
+  }
+  return;
+}
+
+sub db_write_step2 {
+  my $inputhash = shift;
+
+  $IDB->execute('BEGIN TRANSACTION');
+  # update the pat record with the changed input values
+  # where appropriate, checks are being done to filter out fields which are absent on the triage page
+  my %info;
+  foreach my $fld (
+    qw(dob complaint weight height vsdate broselow gender medrec person
+       acctnum paycode admitcode zip phone ssn language eun
+       ttranscode resident drextender doctor primarynurse
+       extender triagenurse chargenurse unit attdoc refdoc admdoc
+       ccd_confirmation ptrack age ageunits cmt1 bmi pharmacy scribe ord42
+       care_coordinator custom_insurance_id) ) {
+
+    my $field = ($fld eq 'cmt1') ? 'comment' : $fld;
+    if ( data_change($inputhash, $field) ) {
+      # create a pat table column to data item map
+      my %map = ('vsdate'=>IBEX::DataItems::VITALS(), 'person'=>IBEX::DataItems::PERSON_ID(), 'paycode'=>IBEX::DataItems::PAYMENT(),
+                 'admitcode'=>IBEX::DataItems::SOURCE(), 'eun'=>IBEX::DataItems::URGENCY(), 'ttranscode'=>IBEX::DataItems::TRIAGE_TRANSPORT(),
+                 'broselow'=>IBEX::DataItems::WEIGHT(), 'drextender'=>IBEX::DataItems::EXTENDER(), 'extender'=>IBEX::DataItems::NURSE_EXTEND(),
+                 'age'=>IBEX::DataItems::DOB(), 'ageunits'=>IBEX::DataItems::DOB(), 'ord42'=>IBEX::DataItems::URGENCY(),
+                 'care_coordinator'=>IBEX::DataItems::CARE_COORD());
+      my $mapped_field = $map{$fld} ? $map{$fld} : $field;
+      # the fields unit, ccd_confirmation, ptrack, & pharmacy have no associated data items and will just be assigned
+      # bmi is a special case and is based upon two fields: height and weight.
+      if ( $field ne 'bmi' ) {
+        $info{$fld} = $inputhash->{$field} if $data_items->{$mapped_field} ne 'A';
+      } else {
+        $info{'bmi'} = $inputhash->{'bmi'} if $data_items->{IBEX::DataItems::HEIGHT()} ne 'A' && $data_items->{IBEX::DataItems::WEIGHT()} ne 'A';
+      };
+    }
+  }
+
+  # If there is a withdraw key value in %INP, use it for $WITHDRAW, otherwise use 'N'
+  my $WITHDRAW = $inputhash->{'withdraw'} ? $inputhash->{'withdraw'} : 'N';
+  if ( $WITHDRAW =~ /\S/ && $data_items->{IBEX::DataItems::NO_CONSENT()} ne 'A') {
+    $info{'withdraw'} = $WITHDRAW;
+  }
+
+  if ( exists $inputhash->{'nalert'} && $data_items->{IBEX::DataItems::NAME_ALERT()} ne 'A' ) {
+    $info{'naalert'} = $inputhash->{'nalert'};
+  }
+
+  if ( $data_items->{IBEX::DataItems::VITALS()} ne 'A' ) {
+    foreach my $fld ( qw(vssys vsdia vspulse vsresp vstemp vspain vsmap vsendtidal) ) {
+      $info{$fld} = $VS{$fld} if ( $VS{ $fld } =~ /\S/ );
+    }
+
+    if ( $VS{'vsO2'} =~ /\S/ ) {
+      $info{'vso2'} = $VS{'vsO2'};
+    }
+
+    if ( $VSUSER > 0 ) {
+      $info{'vsuser'} = $VSUSER;
+    }
+
+    if (keys %VSF) {
+      foreach my $vs ( keys %{IBEX::Patient::VS_LEVELS()} ) {
+        my $vs_level = $vs eq IBEX::Patient::VSO2() ? IBEX::VITALS::VS_O21() : $vs;
+        $info{IBEX::Patient::VS_LEVELS()->{$vs}} = $VSF{$vs_level};
+      }
+    }
+  }
+
+  foreach my $fld ( qw(adm att ref) ) {
+    my %map = ('adm'=>IBEX::DataItems::ADMDOC(),'att'=>IBEX::DataItems::ATTDOC(),'ref'=>IBEX::DataItems::REFDOC());
+    next if ($data_items->{ $map{$fld} } eq 'A');
+    if ( $inputhash->{ $fld . 'drid'} =~ /\S/ || $inputhash->{ $fld . 'doc' } =~ /\S/) {
+      $info{$fld . 'id'} = $inputhash->{$fld . 'drid'};
+    }
+  }
+
+  if ( $inputhash->{'hidename'} =~ /\S/ ) {
+    $info{'ord31'} = $inputhash->{'hidename'};
+  }
+
+  if ( $inputhash->{'palert'} =~ /\S/ && $data_items->{IBEX::DataItems::PAT_ALERT()} ne 'A' ) {
+    $info{'ord21'} = $inputhash->{'palert'};
+  }
+
+  # Add tstatus value and name
+  $info{'tstatus'} = $old_pat_data->{'tstatus'} + 10;
+
+  if ( $data_items->{IBEX::DataItems::RACE()} ne 'A' ) {
+    my $old_races = $PATIENT->get_demo(IBEX::Patient::RACE());
+    my %new_races = map { $_ => 1 } @{$demos{'race'}};
+    $PATIENT->set_demo(\%new_races,IBEX::Patient::RACE()) if demographics_change(\@{$demos{'race'}},$old_races);
+  }
+
+  if ( $data_items->{IBEX::DataItems::ETHNICITY()} ne 'A' ) {
+    my $old_ethnicities = $PATIENT->get_demo(IBEX::Patient::ETHNICITY());
+    my %new_ethnicities = map { $_ => 1 } @{$demos{'ethnicity'}};
+    $PATIENT->set_demo(\%new_ethnicities,IBEX::Patient::ETHNICITY()) if demographics_change(\@{$demos{'ethnicity'}},$old_ethnicities);
+  }
+  
+  if ( $data_items->{IBEX::DataItems::GENDER_IDENTITY()} ne 'A' ) {
+    my $old_gi = $PATIENT->get_demo(IBEX::Patient::GENDER_IDENTITY());
+    my %new_gi = map { $_ => 1 } @{$demos{IBEX::Patient::GENDER_IDENTITY()}};
+    if (demographics_change(\@{$demos{IBEX::Patient::GENDER_IDENTITY()}},$old_gi)) {
+      $PATIENT->set_demo(\%new_gi,IBEX::Patient::GENDER_IDENTITY(), ($free_text_checked && $other_text{'gender_identity'} ? $other_text{'gender_identity'} : undef));
+    }
+  }
+
+  if ( $data_items->{IBEX::DataItems::SEXUAL_ORIENTATION()} ne 'A' ) {
+    my $old_sx = $PATIENT->get_demo(IBEX::Patient::SEXUAL_ORIENTATION());
+    my %new_sx = map { $_ => 1 } @{$demos{IBEX::Patient::SEXUAL_ORIENTATION()}};
+    if (demographics_change(\@{$demos{IBEX::Patient::SEXUAL_ORIENTATION()}},$old_sx)) {
+      my $use_other = IBEX::Patient::is_other_text(IBEX::Patient::SEXUAL_ORIENTATION(), $demos{IBEX::Patient::SEXUAL_ORIENTATION()}->[0], $SITE, $IDB) if ($other_text{IBEX::Patient::SEXUAL_ORIENTATION()} && @{$demos{IBEX::Patient::SEXUAL_ORIENTATION()}} == 1);
+      $PATIENT->set_demo((!$use_other ? \%new_sx : {}),IBEX::Patient::SEXUAL_ORIENTATION(), ($use_other ? $demos{IBEX::Patient::SEXUAL_ORIENTATION()}->[0] : undef));
+    }
+  }
+  
+  # hashes for transaction entries
+  my $fixed_hash = {'idb'=>$IDB, 'site'=>$SITE, 'ibex'=>$IBEX, 'user'=>$USER};
+  my (%trxhash, %refhash);
+  @refhash{'alienkey','amt',   'face',   'riskred','riskgreen','apc',   'lvlpts','rvu',   'tid',   'lsx'} =
+          (\$ALIENKEY,\$TRXAMT,\$TRXFACE,\$RISKRED,\$RISKGREEN,\$TRXAPC,\$TRXLVL,\$TRXRVU,\$TRXTID,\$LSX);
+  if ( $inputhash->{'comment'} =~ /\S/ && data_change($inputhash, 'cmt1') ) {
+    @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('N',10,$inputhash->{'comment'},0,undef,undef,1);
+    IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+  }
+
+  if ($inputhash->{'care_coordinator'} && $data_items->{IBEX::DataItems::CARE_COORD()} ne 'A') {
+    my $status = $PATIENT->get_field('care_coordinator_status');
+    if ($status ne IBEX::CareCoordinator::ENTERED() && $status ne IBEX::CareCoordinator::DONE()) {
+      $info{'care_coordinator_status'} = 'A';
+    }
+  }
+
+  # If there's no pharmacy selected, get the last pharmacy for this patient from the previous visit that had a pharmacy assigned.
+  unless ($info{'pharmacy'} =~ /\S/) {
+    my $pharmacy = new IBEX::Pharmacy('db' => $IDB, 'org' => $mp->org);
+    my $last_pharmacy = $pharmacy->get_last('medrec' => $info{'medrec'}, 'person' => $info{'person'});
+    if ($last_pharmacy->{'RcopiaID'} =~ /\S/) {
+      $info{'pharmacy'} = $last_pharmacy->{'RcopiaID'};
+    }
+  }
+
+  $PATIENT->set_fields(\%info);
+
+  # update 'Time to Step 2 Triage'
+  my $res = $IDB->select_row('SELECT trxdate,losecs FROM trx WHERE ibex=? AND site=? AND type=? AND service=?', $IBEX, $SITE, 'S', 5);
+  if ($res->{'losecs'}) {
+    $IDB->execute('UPDATE trx SET thrudate = ?, mins = ?, usr = ? WHERE ibex=? AND site=? AND losecs=?',
+                  $ADMITDATE, IBEX::Time::diff_minutes($res->{'trxdate'}, $ADMITDATE), $USER,
+                  $IBEX, $SITE, $res->{'losecs'});
+  }
+
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB},{'type'=>$ci_hash});
+
+  $IDB->execute('UPDATE drs SET ibex=? WHERE num=?', $IBEX, $USER);
+
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB, 'for_writing' => 1});
+
+  if (!$EMR) {
+    $IDB->execute('ROLLBACK');
+    IBEX::Utils::dtfl('', IBEX::EMR::get_last_error(), $ROOT, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+  else {
+    $IDB->execute('COMMIT');
+  }
+  return $EMR;
+}
+
+sub finish_step2 {
+  my $inputhash = shift;
+  my $EMR = shift;
+
+  my $section_num = IBEX::EMR::NCT_TRIAGE();
+  my $section_name = IBEX::EMR::SECT_TRIAGE();
+  my $HDR = $SYSDATE . ':' . $USER;
+  # Prep for Writing to Chart File
+  my ($CHART_FILE, $wrote_to_chart);
+
+  my @inactives = (
+    @{$results->{IBEX::LIB06::LINES_INACTIVATED_IN_CHART()}->{IBEX::LIB06::COMPLAINT_IDENTIFIER()}},
+    @{$results->{IBEX::LIB06::LINES_INACTIVATED_IN_CHART()}->{IBEX::LIB06::PATIENT_IDENTIFIER()}},
+  );
+  my @replace_lines = (
+    @{$results->{IBEX::LIB06::LINES_REPLACED_IN_CHART()}->{IBEX::LIB06::COMPLAINT_IDENTIFIER()}},
+    @{$results->{IBEX::LIB06::LINES_REPLACED_IN_CHART()}->{IBEX::LIB06::PATIENT_IDENTIFIER()}},
+  );
+  my @add_lines = (
+    @{$results->{IBEX::LIB06::LINES_ADDED_TO_CHART()}->{IBEX::LIB06::COMPLAINT_IDENTIFIER()}},
+    @{$results->{IBEX::LIB06::LINES_ADDED_TO_CHART()}->{IBEX::LIB06::PATIENT_IDENTIFIER()}},
+  );
+  my @data_changes = (
+    @{$results->{IBEX::LIB06::DATA_CHANGES()}->{IBEX::LIB06::COMPLAINT_IDENTIFIER()}},
+    @{$results->{IBEX::LIB06::DATA_CHANGES()}->{IBEX::LIB06::PATIENT_IDENTIFIER()}},
+  );
+  my @data_entry;
+  if (@data_changes) {
+    my $entry = IBEX::EMR::Line->new({
+                  'sys_time' => $SYSDATE,
+                  'user'     => $USER,
+                  'nct'      => 9,
+                  'section'  => IBEX::EMR::SECT_ADMIN(),
+                  'part'     => 'PATIENT DATA CHANGE',
+                  'data'     => \@data_changes,
+                });
+    push @data_entry, $entry;
+  }
+
+  $EMR->write_lines(reverse(@inactives), @replace_lines, @add_lines, @data_entry);
+
+  my (@grtdone, $LSX);
+  # hashes for transaction entries
+  my $fixed_hash = {'idb'=>$IDB, 'site'=>$SITE, 'ibex'=>$IBEX, 'user'=>$USER};
+  my (%trxhash, %refhash);
+  @refhash{'alienkey','amt',   'face',   'riskred','riskgreen','apc',   'lvlpts','rvu',   'tid',   'lsx'} =
+          (\$ALIENKEY,\$TRXAMT,\$TRXFACE,\$RISKRED,\$RISKGREEN,\$TRXAPC,\$TRXLVL,\$TRXRVU,\$TRXTID,\$LSX);
+
+  my $THIS_DATE = $SYSDATE;
+  foreach my $POST_PART ( @POSTS ) {
+    $LSX = '';
+    my ( $PART, $POST ) = split( /\|/, $POST_PART );
+    $PART =~ tr/a-z/A-Z/;
+
+    if ( index( $POST, '^Q') > -1 ) {
+      foreach my $ac ( split /\&/, $POST ) {
+        my $equal = index( $ac, '=');
+        next if ( $equal == -1 );
+        my ( $nam, $val ) =
+          ( substr( $ac, 0, $equal ), substr( $ac, $equal ) );
+        if (    ( substr( $nam, 0, 2 ) eq '^Q' && $val )
+             && ( length( $nam ) > 3 ) )
+        {
+          $PATIENT->triage_svc( substr( $nam, 2, 1 ), substr( $nam, 3 ), \@CHG );
+        }
+
+        my @nflds = split /\^/, $nam;
+        my @vflds = split /\^/, $val;
+        foreach ( $nflds[3], $vflds[1] ) {
+          if ( substr( $_, 0, 1 ) eq 'Q') {
+            $PATIENT->triage_svc( substr( $_, 1, 1 ), substr( $_, 2 ), \@CHG );
+          }
+        }
+      }
+      $PATIENT->triage_chg($inputhash, \%refhash, \@CHG);
+    }
+
+    if ( $PART eq 'PATIENT HISTORY') {
+      $section_num = IBEX::EMR::NCT_PAST_MEDICAL_HISTORY();
+      $section_name = IBEX::EMR::SECT_PAST_MEDICAL_HISTORY();
+      next;
+    }
+    elsif ( $PART eq 'GREET START') {
+      $section_num = IBEX::EMR::NCT_GREET();
+      $section_name = IBEX::EMR::SECT_GREET();
+      next;
+    }
+    elsif ( $PART eq 'CALL IN START') {
+      $section_num = IBEX::EMR::NCT_CALLIN();
+      $section_name = IBEX::EMR::SECT_CALLIN();
+      next;
+    }
+    elsif ( $PART eq 'AMBULANCE START') {
+      $section_num = IBEX::EMR::NCT_AMBULANCE();
+      $section_name = IBEX::EMR::SECT_AMBULANCE();
+      if ($ambu_note) {
+        $THIS_DATE = $AMB_DATE;
+      }
+      next;
+    }
+    elsif ( $PART eq 'END PATIENT HISTORY' ||
+            $PART eq 'GREET END' ||
+            $PART eq 'CALL IN END' ||
+            $PART eq 'AMBULANCE END') {
+      $section_num = IBEX::EMR::NCT_TRIAGE();
+      $section_name = IBEX::EMR::SECT_TRIAGE();
+      if ($ambu_note) {
+        $THIS_DATE = $SYSDATE;
+      }
+      next;
+    }
+
+    # Chart ID is added to delineate Greet and Call In parts
+    if ($section_num eq IBEX::EMR::NCT_GREET() || $section_num eq IBEX::EMR::NCT_CALLIN()) {
+      push @grtdone, $section_num . '|' . $section_name . '|' . $PART;
+    }
+    chop($LSX) if $LSX =~ /&$/; # don't chop if it's not an ampersand; that shouldn't happen unless there be bugs
+
+    # Write to chart section if data exists
+    if ( $POST =~ /\S/ ) {
+      push(@chart_entry, IBEX::EMR::Line->new({
+             'sys_time' => $THIS_DATE,
+             'user'     => $USER,
+             'losecs'   => $LSX,
+             'nct'      => $section_num,
+             'section'  => $section_name,
+             'part'     => $PART,
+             'data'     => $POST,
+            })
+          );
+    }
+  }
+
+  my $temp_file_path = $ROOT . 'temp' . $IBEX::DIR . $SITE . '-';
+  if ( @merge_list ) {
+    # If merging, write to the Admin section of the chart
+    my $merge_list = join ", ", @merge_list;
+    my $merge_data =  IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX(),
+      'value' => $merge_list,
+    });
+    push(@chart_entry, IBEX::EMR::Line->new({
+           'sys_time' => $SYSDATE,
+           'user'     => $USER,
+           'nct'      => IBEX::EMR::NCT_CHART_VIEW(),
+           'section'  => IBEX::EMR::SECT_ADMIN(),
+           'part'     => 'MERGE',
+           'data'     => $merge_data,
+          })
+        );
+  }
+
+  my $VX = IBEX::Patient::triage_add_vital_signs_value('BP', 'BP', 12, $inputhash->{'BP'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('BP_ATTRIBUTE', 'ABP', 19, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('Pulse', 'Pulse', 13, $inputhash->{'Pulse'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('Pulse_ATTRIBUTE', 'APulse', 20, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('Resp', 'Resp', 14, $inputhash->{'Resp'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('Resp_ATTRIBUTE', 'AResp', 21, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('Temp', 'Temp', 15, $inputhash->{'Temp'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('Temp_ATTRIBUTE', 'ATemp', 22, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('Pain', 'Pain', 16, $inputhash->{'Pain'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('Pain_ATTRIBUTE', 'APain', 23, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('O21', 'O21', 17, $inputhash->{'O21'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('AO21_ATTRIBUTE', 'AO21', 24, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('Time_val', 'Time', 18, $inputhash->{'Time_val'}, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('MAP', 'MAP', 25, $inputhash->{'MAP'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('MAP_ATTRIBUTE', 'AMAP', 26, $inputhash, \@section_entry);
+
+  $VX += IBEX::Patient::triage_add_vital_signs_value('EndTidal', 'EndTidal', 27, $inputhash->{'EndTidal'}, \@section_entry);
+  IBEX::Patient::triage_add_vital_signs_attrs('AEndTidal_ATTRIBUTE', 'AEndTidal', 28, $inputhash, \@section_entry);
+
+  my $flow_format = $HDR . '|10|FLOWSHEET|';
+  if ( open my $EXTRAFLOW, '<', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'flow_format.txt') {
+    while (<$EXTRAFLOW>) {
+      chomp;
+      next if ( index( $_, '|') == -1 );
+      push @chart_entry, $flow_format . $_;
+      $wrote_to_chart = 1;
+    }
+    close $EXTRAFLOW;
+  }
+
+  if ( $VX > 0 ) {
+    my $losecs = IBEX::Time::diff_seconds( $IBEX, $SYSDATE );
+    my $vitals_id = IBEX::Utils::crand(4);
+
+    my @vs_data;
+    my @vs_attributes;
+    my $vs_do_chart;
+    for ( 'BP','Pulse','Resp','Temp','Pain','O21','Time_val', 'MAP', 'EndTidal' ) {
+      if ( $inputhash->{$_} =~ /\S/ ) {
+        $vs_do_chart = 1;
+        push @vs_data, $inputhash->{$_};
+        push @vs_attributes, get_vital_sign_attributes('A'.$_);
+      }
+      else {
+        push @vs_data, '';
+        push @vs_attributes, '';
+      }
+    }
+    push(@chart_entry, IBEX::EMR::Line->new({
+           'sys_time' => $SYSDATE,
+           'user'     => $USER,
+           'doc_id'   => $vitals_id,
+           'chart_xref' => $losecs,
+           'user_time'  => $inputhash->{'Time_val_orig'},
+           'nct'      => IBEX::EMR::NCT_FLOWSHEET(),
+           'section'  => IBEX::EMR::SECT_FLOWSHEET(),
+           'data'     => \@vs_data,
+          })
+        );
+    push(@chart_entry, IBEX::EMR::Line->new({
+           'sys_time' => $SYSDATE,
+           'user'     => $USER,
+           'doc_id'   => $vitals_id,
+           'chart_xref' => $losecs,
+           'user_time'  => $inputhash->{'Time_val_orig'},
+           'nct'      => IBEX::EMR::NCT_FLOWSHEET(),
+           'section'  => IBEX::EMR::SECT_FLOWSHEET_ATTRIB(),
+           'data'     => \@vs_attributes,
+          })
+        );
+
+    push(@chart_entry, IBEX::EMR::Line->new({
+           'sys_time' => $SYSDATE,
+           'user'     => $USER,
+           'doc_id'   => $vitals_id,
+           'chart_xref' => $losecs,
+           'user_time'  => $inputhash->{'Time_val_orig'},
+           'nct'      => IBEX::EMR::NCT_TRIAGE(),
+           'section'  => IBEX::EMR::SECT_TRIAGE(),
+           'part'     => IBEX::EMR::SECT_VITAL_SIGNS(),
+           'data'     => \@section_entry,
+          })
+        );
+  }
+
+  # If the trigger vitals all option is set or the time for this entry is more
+  # recent than the most recent vitals date, we may need to write out trigger
+  # files. Using >= because vsdate does not hold seconds.
+  my $VSDATE = $old_pat_data->{'vsdate'};
+  if ($VSUSER && ($mp->org->org_options->is_TRIGGER_VITALS_ALL(IBEX::OrgOptions::PRIOR_VITALS_TRIGGERS()) || substr($inputhash->{'Time_val_orig'}, 0, 12) >= $VSDATE)) {
+    my %vitals;
+    foreach my $type (@{IBEX::VITALS::VS_INPUT_LIST()}) {
+      my $val = $inputhash->{$type};
+      if ($type eq 'O2') {
+        $val = ($inputhash->{'O21'} =~ /\S/ ? $inputhash->{'O21'} : $inputhash->{'O22'});
+      }
+      next unless $val =~ /\S/;
+      my $attr = $inputhash->{'A' . $type};
+      if ($type eq 'O2') {
+        $attr = $inputhash->{'AO21'};
+      }
+      $vitals{uc $type} = {'attr' => $attr, 'value' => $val, 'time' => $inputhash->{'Time_val_orig'}};
+    }
+    if (%vitals) {
+      $old_pat_data->{'ibex'} ||= $IBEX;
+      IBEX::VITALS::vs_triggers(\%vitals, $old_pat_data, $org, $drs);
+    }
+  }
+
+  # Pull in notes from parts that have not already been written to the chart based on the radio button selections
+  # Ambulance notes no longer handled here, since the ambulance file is explicitly pulled in now.
+  my @extra_files;
+  push @extra_files, $call_note . '.call' if $call_note;
+  my $greet_id = $inputhash->{'greet'} || $greet_note;
+  push @extra_files, $greet_id . '.call' if $inputhash->{'cig'};    # store the call-in info when flagged as arrived to greet.
+  push @extra_files, $greet_id . '.grt' if $greet_note;
+
+  foreach ( @extra_files ) {
+    if (open my $NOTE, '<', $temp_file_path . $_) {
+     foreach my $line ( <$NOTE> ) {
+        my $skip;
+        foreach my $part ( @grtdone ) {
+          if ( index( $line, $part ) > -1 ) {
+            $skip = 1;
+            last;
+          }
+        }
+
+        if ( $line =~ /^.+\|219\|CALL ?IN\|CALL ?IN\|\^.Call In:=(\d+)/ ) {
+          my $call_in_time = $1;
+          my $date_str = IBEX::Time::date2str( $call_in_time );
+          $line =~  s/^(.+\|219\|CALL ?IN\|CALL ?IN\|\^.Call In:=)$call_in_time/$1$date_str/;
+        }
+
+        if ( !$skip ) {
+          $EMR->write_lines($line);
+        }
+      }
+      close $NOTE;
+    }
+  }
+
+  if (@chart_entry) {
+    $wrote_to_chart = 1 if $EMR->write_lines(@chart_entry);
+  }
+
+  $TRXLVL = $TRXAMT = $TRXRVU = 0;
+
+  # Call on_chart_write() if chart has been written to.
+  if ( $wrote_to_chart ) {
+    require 'lib34.ibx';
+    IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $org );
+  }
+
+  # Call on_id_change() if no identifiers have been set.
+  # Once an identifier has been set, no further changes
+  # to identifiers are allowed in step 2.
+  if ( !( $old_pat_data->{'medrec'} || $old_pat_data->{'acctnum'} || $old_pat_data->{'person'} || $old_pat_data->{'unit'} ) )
+  {
+    IBEX::LIB06::on_id_change( $USER, $SITE, $IBEX, '', $inputhash->{'medrec'}, '', $inputhash->{'acctnum'}, '', $inputhash->{'person'} );
+  }
+
+  if ($mp->org->org_options->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR())) {
+    require 'lib58.pm';
+    my $obj = IBEX::LYNX::PROBLEM->new($IDB,
+      {'days_old' => $days_old, 'gender' => $inputhash->{'gender'}, 'ibex' => $IBEX},
+    );
+
+    $obj->save_problems({
+      'write_to_chart' => 1,
+      'problems'       => [
+        $inputhash->{'present_prob_1'}, $inputhash->{'present_prob_2'}, $inputhash->{'present_prob_3'},
+        $inputhash->{'present_prob_4'}, $inputhash->{'present_prob_5'},
+      ],
+    });
+  }
+
+  if ( $inputhash->{'ptrack'} =~ /\S/ ) {
+    $IDB->execute(
+      "UPDATE idx SET misc=? WHERE type=? AND id=? AND site=? AND status=?",
+      $IBEX, 'Q', $inputhash->{'ptrack'}, $SITE, 'P'
+    );
+  }
+
+  my $site_settings = IBEX::Settings::Site->new({
+    'site' => $SITE,
+    'db' => $IDB
+  });
+  my $ALIENKEY;
+  my $COMPLAINT = exists $inputhash->{'complaint'} ? $inputhash->{'complaint'} : undef;
+  my $chief_complaint_fdx = $mp->org->org_options->get_option(IBEX::OrgOptions::CHIEF_CMPL_FINAL_DX());
+  if ( $chief_complaint_fdx ne IBEX::OrgOptions::NO() && (trx_not_exist('Q', 200))) {
+    my $trxval = undef;
+
+    my @code_systems = $PATIENT->triage_get_code_systems($site_settings);
+
+    # Patient complaint is present
+    if ($COMPLAINT =~ /\S/) {
+      # Get the icd names associated with the complaint diagnosis codes
+      my $sql = "SELECT icd.name, icd.code, icd.code_system
+                FROM complaints
+                LEFT JOIN complaint_codes ON complaint_codes.complaint_id = complaints.id
+                INNER JOIN icd ON icd.code = complaint_codes.code
+                WHERE complaints.site = ?
+                  AND complaints.name = ?
+                  AND icd.code_system IN (";
+
+      my @code_system_ids;
+      for my $code_system (@code_systems) {
+        $sql .= '?, ';
+        push @code_system_ids, $code_system->get_id();
+      }
+
+      $sql =~ s/, $//;
+      $sql .= ')';
+
+      # If complaint as diagnosis is enabled, insert the diagnosis codes for this complaint into trx
+      if ($chief_complaint_fdx eq IBEX::OrgOptions::YES()) {
+        my @codes;
+        # Double loop because of db handler limit - only 1 query can happen
+        while (my $code = $IDB->select_rows($sql, $org->{'complaintcs'}, $COMPLAINT, @code_system_ids)) {
+            push @codes, $code;
+        }
+
+        for my $code (@codes) {
+          $ALIENKEY = $code->{'code'};
+          $RISKGREEN =  $PATIENT->triage_get_code_system($code->{'code_system'}, $site_settings, @code_systems)->get_oid();
+          @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('Q',200,$code->{'name'},0,undef,undef,1);
+          IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash)
+        }
+      }
+    }
+    elsif ($ICD =~ /\S/) {
+      my $icdName = $IDB->select_row('SELECT name FROM icd WHERE code = ?', $ICD)->{'name'};
+      if ($icdName =~ /\S/) {
+        $trxval = $icdName;
+        $ALIENKEY = $ICD;
+      }
+    }
+
+   if (defined $trxval && $chief_complaint_fdx eq IBEX::OrgOptions::YES()) {
+    # Complaint was not sent so we are defaulting to using the ICD
+      require IBEX::CodeSystem::Searcher;
+      my $code_searcher = IBEX::CodeSystem::Searcher->new();
+      $RISKGREEN = $code_searcher->find_by_diagnosis({'code' => $ALIENKEY, 'description' => $trxval})->get_oid();
+      @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('Q',200,$trxval,0,undef,undef,1);
+      IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+    }
+  }
+
+  if ( $inputhash->{'comment'} =~ /\S/ && ( data_change($inputhash, 'cmt1') ) ) {
+    @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('N',10,$inputhash->{'comment'},0,undef,undef,1);
+    IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+  }
+
+  my $TRXTID;
+  if ( data_change($inputhash, 'admdoc', 'attdoc', 'refdoc') ) {
+    require IBEX::AdmissionRequest;
+    foreach my $fax (@fax) {
+      $ALIENKEY = $fax->{'num'};
+      $TRXTID   = $fax->{'tid'};
+      my $losecs = IBEX::AdmissionRequest::provider_fax($org, $IBEX, $inputhash,
+        { 'type' => $TRXTID,
+          'num'  => $ALIENKEY,
+          'name' => $fax->{'name'},
+          'prev' => $old_pat_data->{$TRXTID.'doc'},
+        }
+      );
+      trx_doc($losecs);
+    }
+  }
+
+  if ( $inputhash->{'palert'} eq 'Y' && ( $old_pat_data->{'ord21'} ne 'Y') ) {
+    @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('S',40,'Patient Indicator',0,$SYSDATE,undef,1);
+    IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+  }
+  if ( $inputhash->{'nalert'} eq 'Y' && ( $old_pat_data->{'naalert'} ne 'Y') ) {
+    @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('S',41,'Name Indicator',0,$SYSDATE,undef,1);
+    IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+  }
+
+  ##create a hash of information for the auto timers, with the name and service for the trx insert
+  my %trxservice = (
+    'doctor'           => {'name' => 'Doctor',           'service' => 20 },
+    'drextender'       => {'name' => 'Doctor Extender',  'service' => 21 },
+    'resident'         => {'name' => 'Resident',         'service' => 22 },
+    'extender'         => {'name' => 'Extender',         'service' => 23 },
+    'primarynurse'     => {'name' => 'Nurse',            'service' => 24 },
+    'care_coordinator' => {'name' => 'Care Coordinator', 'service' => 25 },
+  );
+
+  foreach my $role (qw/doctor resident drextender primarynurse extender care_coordinator/) {
+    if ( $inputhash->{ $role } && ( data_change($inputhash, $role) ) ) {
+      ## Give a value of 1 minute for the "Time to" timers
+      @trxhash{'type','service','name','mins','trxdate','thrudate','qty'} = ('S',$trxservice{$role}->{'service'},'Time to '.$trxservice{$role}->{'name'},1,$IBEX,$SYSDATE,1);
+      IBEX::Patient::triage_trx($fixed_hash, $inputhash, \%trxhash, \%refhash);
+    }
+  }
+
+  if ( data_change($inputhash, 'acctnum') ) {
+    IBEX::AlgMed::algmed_file( $IDB, $SYSDATE, $SITE, $inputhash->{'acctnum'}, $IBEX,  $org );
+  }
+
+  $PATIENT->triage_chg($inputhash, \%refhash, \@CHG);
+
+  if ($org->{'triagealert'} > 0) {
+    if ($inputhash->{'tmail'} eq 'Y') {
+      ### TODO - Replace two lines below with more efficient code when available ###
+      my $patient = IBEX::Patient->new({'ibex' => $inputhash});
+      my $patname = $patient->get_name();
+
+      require IBEX::Mail::Internal;
+      my $mail_obj = IBEX::Mail::Internal->new({
+        'db'       => $IDB,
+        'site'     => $SITE,
+        'mailroot' => $org->{'mailroot'},
+      });
+      $mail_obj->send_message({
+        'to'      => $org->{'triagealert'},
+        'subject' => "Triage: $inputhash->{medrec}",
+        'message' => "Medical record: $inputhash->{medrec}\n<A HREF=ibex70.mpex?f=d&p=$IBEX>$patname</A>",
+        'from'    => $USER,
+      });
+    }
+
+    if ($inputhash->{'tpage'} eq 'Y' && $org->{'smtpserver'} =~ /\S/ && $org->{'smtpport'} =~ /\S/) {
+      my $sql = 'SELECT apager FROM drs WHERE num=? AND status=?';
+      my $apager = $IDB->select_row($sql, $org->{'triagealert'}, 'A')->{'apager'};
+      if ( $apager =~ /\S/ ) {
+        require IBEX::Mail::External;
+        my $mail_obj = IBEX::Mail::External->new({
+          'db'         => $IDB,
+          'site'       => $SITE,
+          'smtpserver' => $org->{'smtpserver'},
+          'smtpport'   => $org->{'smtpport'},
+        });
+        $mail_obj->send_message({
+          'to'      => $apager,
+          'from'    => $apager,
+          'subject' => "Triage: $inputhash->{medrec}",
+          'message' => "Medical record: $inputhash->{medrec}",
+        });
+      }
+    }
+  }
+
+  unlink $ROOT . 'hist' . $IBEX::DIR . $SITE . $IBEX::DIR . $inputhash->{'medrec'} if $inputhash->{'didphist'};
+
+  # Throw copy version of triage order sheet to printer
+  if ( $mp->org->org_options->is_YES(IBEX::OrgOptions::PRINT_TRIAGE_ORD()) ) {
+    my $file =
+      $ROOT . 'htdocs' . $IBEX::DIR . $org->{'mdtplsite'} . $IBEX::DIR . 'copys' . $IBEX::DIR . 'triage';
+
+    if ( -e $file ) {
+      require IBEX::Print;
+      IBEX::Print::make_print( $drs->get_field('prn'), $file, 1, 'C');
+    }
+  }
+  return;
+}

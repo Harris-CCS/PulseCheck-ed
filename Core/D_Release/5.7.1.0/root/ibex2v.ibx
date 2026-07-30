@@ -1,0 +1,584 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Escape;
+use IBEX::Patient;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex2v' );
+
+my (%INP, @races, @ethnicities, @chartinfo, @ED_MESSAGES, $SQL);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'trg' ) {
+    $VAL = 1;
+  }
+  elsif ( substr( $NAM, 0, 1 ) eq '^' ) {
+    push @chartinfo, $NAM . '|' . $VAL;
+  }
+  elsif ($NAM eq 'deptward') {
+    ($INP{'dept'}, $INP{'ward'}) = split /\|/, $VAL, 2;
+  }
+  elsif ($NAM eq 'race_select') {
+    push @races, $VAL;
+    next;
+  }
+  elsif ($NAM eq 'ethnicity' || $NAM eq 'ethnicity_inp') {
+    next unless $VAL =~ /\S/;
+    push @ethnicities, $VAL;
+    next;
+  }
+
+  $VAL =~ tr/ / /s;
+  $VAL =~ s/\s+$//;
+  $VAL =~ s/^\s+//;
+  $INP{ $NAM } = $VAL;
+}
+
+$INP{'lname'} =~ s/(\w+)/\u\L$1/g;
+if ( substr( $INP{'lname'}, 0, 2 ) eq 'Mc' ) {
+  substr( $INP{'lname'}, 2, 1 ) =~ tr/a-z/A-Z/;
+}
+$INP{'fname'}  =~ s/(\w+)/\u\L$1/g;
+$INP{'mname'}  =~ s/(\w+)/\u\L$1/g;
+$INP{'wtamt'}  =~ tr/0-9//dc;
+$INP{'wtdec'}  =~ tr/0-9//dc;
+$INP{'lbamt'}  =~ tr/0-9//dc;
+$INP{'lbdec'}  =~ tr/0-9//dc;
+$INP{'height'} =~ tr/0-9//dc;
+$INP{'htdec'}  =~ tr/0-9//dc;
+$INP{'ftamt'}  =~ tr/0-9//dc;
+$INP{'ftdec'}  =~ tr/0-9//dc;
+if ( $INP{'ignoretime'} ne 'Y' ) { $INP{'ignoretime'} = 'N'; }
+if ( $INP{'admfollow'} !~ /\S/ ) { $INP{'admfollow'} = 0; }
+if ( $INP{'attfollow'} !~ /\S/ ) { $INP{'attfollow'} = 0; }
+if ( $INP{'reffollow'} !~ /\S/ ) { $INP{'reffollow'} = 0; }
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+IBEX::Utils::wlr( 'U' ) if ( $DRS->{'grid'} eq '' );
+my $GRID = IBEX::Permission->new( $DRS->{'grid'} );
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+###   When a Call In patient has Arrived, reset the LOS   ###
+my $file_ext     = 'grt';
+my $chart_num    = 214;
+my $screen_name  = 'GREET';
+my $screen_label = 'Greet';
+my $chart_text   = 'Greet';
+my $NOW          = time();
+$INP{'t'} = $INP{'curr_los'};
+if ( $INP{'type'} eq 'C' ) {    ###   Processing Call In screen   ###
+  if (!$GRID->is_write(IBEX::Permission::CALL_IN())) {
+    IBEX::Utils::wlr('G');
+  }
+  $INP{'cip'}   = 'Y';
+  $INP{'cit'}   = '0';
+  $file_ext     = 'call';
+  $chart_num    = 219;
+  $screen_name  = 'CALL IN';
+  $screen_label = 'Call In';
+  $chart_text   = 'Call In';
+}
+else {
+  if (!$GRID->is_write(IBEX::Permission::GREET())) {
+    IBEX::Utils::wlr('G');
+  }
+  ###   A Call In Patient is being Greeted   ###
+  if ( $INP{'cip'} eq 'Y' && !$INP{'cit'} ) {
+    $INP{'t'} = $NOW;    ###   Resetting the LOS   ###
+    $INP{'cit'} = '100'; ###   Set CIT to indicate an arriving Call In patient   ###
+  }
+}
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{'root'};
+my $OPTS = IBEX::OrgOptions->new($ORG->{'opts'});
+
+my $CUSTOM_INSURANCE_ID_LABEL = $ORG->{'custom_insurance_id_label'};
+my $CANADIAN = $CUSTOM_INSURANCE_ID_LABEL && $OPTS->is_YES(IBEX::OrgOptions::CANADIAN());
+
+my $page = $INP{'type'} eq 'C' ? IBEX::DataItems::CALL_IN() : IBEX::DataItems::GREET();
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>$page});
+my $data_items = $di_obj->get_hash();
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+
+my $sysdate = IBEX::Time::timestamp();
+if ( exists $INP{'mrg'} ) {
+  my $greet_res = $IDB->select_row('SELECT cit FROM grt WHERE site=? and grt=?', $SITE, $INP{'g'});
+  my %merge_type;
+  if ( $INP{'type'} eq 'G' && !$greet_res->{'cit'} ) {
+    $merge_type{'214'} = 'Greet';
+  }
+  elsif ( $INP{'type'} eq 'C' ) {
+    $merge_type{'219'} = 'Call In';
+  }
+  elsif ( $greet_res->{'cit'} == 100 ) {
+    $merge_type{'214'} = 'Greet';
+    $merge_type{'219'} = 'Call In';
+  }
+
+  require 'lib48.ibx';
+
+  # Set up for access to the chart file
+  my $IBEX = $INP{'p'};
+
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+  my $EMR = IBEX::EMR->new($SITE, $IBEX);
+
+  # Read the current chart file and search for a matching chart id to be merged
+  foreach(@{$EMR->get_emr_lines(keys %merge_type)}) {
+    top($merge_type{$_->{'nct'}} . ' merge has been previously performed');
+  }
+
+  my $UFILE =
+      $ROOT . 'temp'
+    . $IBEX::DIR
+    . $SITE . '-'
+    . $INP{'g'}
+    . ".$file_ext";
+
+  my $greet_call_in;
+  open $greet_call_in, '<', $UFILE;
+  my @greet_call_in_file = <$greet_call_in>;
+  close $greet_call_in;
+
+  my $greet_date_str;
+  my $call_in_date_str;
+  if ( $file_ext eq 'grt'
+     && ( $greet_res->{'cit'} == 100 || $greet_res->{'cit'} == 0 ) )
+  {
+    foreach my $line ( @greet_call_in_file ) {
+      if ( $line =~ /^.+\|214\|GREET\|GREET\|\^.Greet:=([^^]+)/ ) {
+        chomp( $greet_date_str = $1 );
+      }
+    }
+  }
+  elsif ( $file_ext eq 'call' ) {
+    my $call_in_time;
+    open my $call_in, '>', $UFILE;
+    foreach my $line ( @greet_call_in_file ) {
+      if ( $line =~ /^.+\|219\|CALL IN\|CALL IN\|\^.Call In:=(\d+)/ ) {
+        $call_in_time     = $1;
+        $call_in_date_str = IBEX::Time::date2str( $call_in_time );
+        $line =~
+          s/^(.+\|219\|CALL IN\|CALL IN\|\^.Call In:=)$call_in_time/$1$call_in_date_str/;
+      }
+      print $call_in $line;
+    }
+    close $call_in;
+  }
+
+  ###   Write .grt temp file notes to the chart   ###
+  my $msg = lib48_nct_merge( $IDB,   $USER,     $chart_text, $INP{'g'},
+                          $UFILE, $INP{'p'},
+                          $SITE,  $ORG );
+  top($msg) if $msg;
+
+  ###   If patient was an arriving Call In, write .call temp file notes to the chart   ###
+  if ( $greet_res->{'cit'} eq '100' ) {
+    $UFILE = $ROOT . 'temp' . $IBEX::DIR . $SITE . '-' . $INP{'g'} . '.call';
+
+    open my $call_in_arrived, '<', $UFILE;
+    my @call_in_file = <$call_in_arrived>;
+    close $call_in_arrived;
+
+    my $call_in_time;
+    open my $call_in, '>', $UFILE;
+    foreach my $line ( @call_in_file ) {
+      if ( $line =~ /^.+\|219\|CALL IN\|CALL IN\|\^.Call In:=(\d+)/ ) {
+        $call_in_time     = $1;
+        $call_in_date_str = IBEX::Time::date2str( $call_in_time );
+        $line =~
+          s/^(.+\|219\|CALL IN\|CALL IN\|\^.Call In:=)$call_in_time/$1$call_in_date_str/;
+      }
+      print $call_in $line;
+    }
+    close $call_in;
+
+    $chart_text = 'Call In';
+    $msg = lib48_nct_merge(
+                            $IDB,      $USER,  $chart_text,
+                            $INP{'g'}, $UFILE, $INP{'p'},
+                            $SITE,     $ORG,   $call_in_time
+                          );
+    top($msg) if $msg;
+    unlink $UFILE;
+  }
+
+  # Set up for writing Merge audit trail to Chart
+  my @new_entries;
+  foreach ( keys %merge_type ) {
+    my $value = $_ == 214 ? $greet_date_str : $call_in_date_str;
+    my $data = IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX(),
+      'value' => "$merge_type{$_} $value",
+    });
+    push(@new_entries, IBEX::EMR::Line->new({
+      'sys_time' => $sysdate,
+      'user'     => $USER,
+      'nct'      => 13,
+      'section'  => IBEX::EMR::SECT_ADMIN(),
+      'part'     => 'MERGE',
+      'data'     => $data,
+    }));
+  }
+
+  my $sql;
+  unless($EMR->write_lines(@new_entries)) {
+    $sql = 'Can not open chart for patient ' . $IBEX . ' for writing';
+    IBEX::Utils::dtfl( $sql, '', $ROOT, $SITE );
+    IBEX::Utils::wlr( 'F' );
+  }
+
+  $sql = 'DELETE FROM grt WHERE grt=? AND site=? AND type<>?';
+  unless ( $IDB->execute( $sql, $INP{'g'}, $SITE, 'A' ) ) {
+    my $ERR = $IDB->error();
+    if ( $ERR->num() > 0 ) {
+      IBEX::Utils::dtfl( $sql, $ERR->text(), $ROOT, $SITE );
+      IBEX::Utils::wlr( 'F' );
+    }
+  }
+  # update patient custom indicators
+  # my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$INP{'g'},'site'=>$SITE,'user'=>$USER,'triaged'=>'N'},{'delete'=>1});
+  $sql = 'DELETE FROM pat_indicators WHERE ibex=? AND site=? AND triaged=?';
+  $IDB->execute($sql, $INP{'g'}, $SITE, 'N');
+  IBEX::Utils::loc( 'ibex2c.ibx?mrg=1' );
+}
+
+if ( $INP{'reset'} ) {
+  end('UPDATE grt SET t=? WHERE grt=? AND site=?', [$NOW, $INP{'grt'}, $SITE]);
+}
+
+my $LOC;
+if ( $INP{'del'} ) {
+  $IDB->execute('DELETE FROM grt WHERE grt=? AND site=? AND type<>?', $INP{'del'}, $SITE, 'A');
+  # update patient custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$INP{'del'},'site'=>$SITE,'user'=>$USER,'triaged'=>'N'},{'delete'=>1});
+  unlink $ROOT . 'temp'
+    . $IBEX::DIR
+    . $SITE . '-'
+    . $INP{'del'}
+    . ".$file_ext";
+  if ( $INP{'trg'} == 1 ) {
+    $LOC = 'ibex35.ibx';
+  }
+  else {
+    $LOC = 'ibex2c.ibx' . ( ( $INP{'ci'} == 1 ) ? '?ci=1' : '' );
+  }
+  IBEX::Utils::loc( $LOC );
+}
+
+require 'lib20.ibx';
+my $DOB = substr($INP{'dob_val'}, 0, 8);
+push(@ED_MESSAGES, IBEX::Age::check_dob($DOB));
+
+add_editcheck('Last Name')  unless $INP{'lname'} =~ /\S/;
+add_editcheck('First Name') unless $INP{'fname'} =~ /\S/;
+
+if ( $data_items->{IBEX::DataItems::DOB()} eq 'R' && $DOB !~ /\S/ ) {
+  add_editcheck('Date of Birth');
+}
+edt( $data_items->{IBEX::DataItems::ADMDOC()},   'admdoc',   'Admitting Doctor');
+edt( $data_items->{IBEX::DataItems::ATTDOC()},   'attdoc',   'Attending Doctor');
+edt( $data_items->{IBEX::DataItems::REFDOC()},   'refdoc',   'Referring Doctor');
+edt( $data_items->{IBEX::DataItems::GENDER()},   'gender',   $GENDER_SYSTEM_LABEL );
+edt( $data_items->{IBEX::DataItems::LANGUAGE()}, 'language', 'Preferred Language' );
+edt( $data_items->{IBEX::DataItems::RACE()},     'race',     'Race' );
+edt( $data_items->{IBEX::DataItems::ZIP()},      'zip',      $ORG->{'ziplabel'} );
+edt( $data_items->{IBEX::DataItems::SSN()},      'ssn',      $ORG->{'ssnlabel'} );
+
+# Treat weight as required if it's required for peds patients and this is a peds patient
+my $weight_check = 'Weight';
+if ($data_items->{IBEX::DataItems::WEIGHT()} eq 'C' && $data_items->{IBEX::DataItems::DOB()} ne 'A' &&
+    (IBEX::Age::daysold($ORG->{'pedage'}) > IBEX::Age::daysold(IBEX::Age::dob($DOB)))) {
+      $data_items->{IBEX::DataItems::WEIGHT()} = 'R';
+      $weight_check .= ' (for pediatric patients)';
+}
+if ( $data_items->{IBEX::DataItems::WEIGHT()} eq 'R' ) {
+  if ( $INP{'wtamt'} !~ /\S/ && $INP{'lbamt'} !~ /\S/ ) {
+    add_editcheck($weight_check);
+  }
+}
+if ( $data_items->{IBEX::DataItems::HEIGHT()} eq 'R' ) {
+  if (    $INP{'height'} !~ /\S/
+       && $INP{'htdec'} !~ /\S/
+       && $INP{'ftamt'} !~ /\S/
+       && $INP{'ftdec'} !~ /\S/ )
+  {
+    add_editcheck('Height/Length');
+  }
+}
+edt( $data_items->{IBEX::DataItems::SOURCE()},      'admitcode', 'Source' );
+edt( $data_items->{IBEX::DataItems::PAYMENT()},     'paycode',   'Payment' );
+edt( $data_items->{IBEX::DataItems::PHONE()},       'phone',     'Phone' );
+edt( $data_items->{IBEX::DataItems::COMPLAINT()},   'complaint', 'Complaint' );
+edt( $data_items->{IBEX::DataItems::COMMENT()},     'cmt',       'Comment' );
+edt( $data_items->{IBEX::DataItems::MEDREC()},      'medrec',    'Medical Record' );
+edt( $data_items->{IBEX::DataItems::ACCT_NUMBER()}, 'acctnum',   'Account Number' );
+edt( $data_items->{IBEX::DataItems::ETHNICITY()},   'ethnicity', 'Ethnicity' );
+edt( $data_items->{IBEX::DataItems::CUST_INSURANCE_ID()}, 'custom_insurance_id',  $CUSTOM_INSURANCE_ID_LABEL) if $CANADIAN;
+
+foreach my $ind (sort {$ci_vals->{$a}->{'position'} <=> $ci_vals->{$b}->{'position'}} keys %{$ci_vals}) {
+  edt( $data_items->{'ci_'.$ind}, 'ci_'.$ind, $ci_vals->{$ind}->{'description'} );
+}
+
+my $wtamt = 0 unless ( $INP{'wtamt'} =~ /\S/ && $INP{'lbamt'} =~ /\S/ );
+my $wtdec = 0 unless ( $INP{'wtdec'} =~ /\S/ && $INP{'lbdec'} =~ /\S/ );
+
+if ( $INP{'wtamt'} > 0 || $INP{'wtdec'} > 0 ) {
+  $wtamt = $INP{'wtamt'};
+  $wtdec = $INP{'wtdec'};
+}
+elsif ( $INP{'lbamt'} > 0 || $INP{'lbdec'} > 0 ) {
+  $INP{'lbamt'} = ( $INP{'lbamt'} . '.' . $INP{'lbdec'} ) * 0.45359237;
+  $INP{'lbamt'} = sprintf "%.2f", $INP{'lbamt'};
+  if ( $INP{'lbamt'} =~ /^(\d+)\.(\d*)$/ ) { $wtamt = $1; $wtdec = $2; }
+}
+
+if (    ( $INP{'wtamt'} > 0 || $INP{'wtdec'} > 0 )
+     && ( $INP{'lbamt'} > 0 || $INP{'lbdec'} > 0 ) )
+{
+  push( @ED_MESSAGES, 'Enter only one type of weight' );
+}
+
+my $htamt = 0 unless ($INP{'height'} =~ /\S/ && $INP{'ftamt'}  =~ /\S/ && $INP{'ftdec'}  =~ /\S/);
+my $htdec = 0 unless $INP{'htdec'} =~ /\S/;
+
+if ( $INP{'height'} > 0 || $INP{'htdec'} > 0 ) {
+  $htamt = $INP{'height'} . '.' . $INP{'htdec'};
+}
+elsif ( $INP{'ftamt'} > 0 || $INP{'ftdec'} > 0 ) {
+  my $ftinches = ( $INP{'ftamt'} * 12 ) + $INP{'ftdec'};
+  $htamt = sprintf( "%.2f", ( $ftinches ) * 2.54 );
+}
+
+if ( ( $INP{'height'} > 0 || $INP{'htdec'} )&& ( $INP{'ftamt'} > 0 || $INP{'ftdec'} > 0 ) ) {
+  push( @ED_MESSAGES, 'Enter only one type of height/length' );
+}
+if ( $INP{'ftamt'} > 0 && $INP{'ftdec'} >= 12 ) {
+  push( @ED_MESSAGES, 'In height/length, the number of inches should be less than 12' );
+}
+
+top(\@ED_MESSAGES) if ( @ED_MESSAGES > 0 );
+
+# Calculate Body Mass Index
+my $ABSWEIGHT = $wtamt . '.' .$wtdec;
+my $BMI = IBEX::Patient::get_bmi($htamt, $ABSWEIGHT);
+
+if ( $INP{'wtest'} eq 'Y' ) { $wtamt = -$wtamt; }
+
+$INP{'admfollow'} =  '0' if $INP{'admdoc'} !~ /\S/;
+$INP{'attfollow'} =  '0' if $INP{'attdoc'} !~ /\S/;
+$INP{'reffollow'} =  '0' if $INP{'refdoc'} !~ /\S/;
+
+# Build the SQL command to be processed
+my ($COMPLAINTICD, $complaintcolor);
+if ($INP{'complaint'} =~ /\S/) {
+  my $sql = 'SELECT svc FROM cde WHERE type=? AND site=? AND status<>? AND name=?';
+  $COMPLAINTICD = $IDB->select_row($sql, 'P', $ORG->{'complaintcs'}, 'I', $INP{'complaint'})->{'svc'};
+  my @complaint_color = $INP{'complaint_disp'} =~ /\S/ ? (split /\|/, $INP{'complaint_disp'}) : ();
+  $complaintcolor = @complaint_color > 2 ? $complaint_color[2] : '';
+}
+
+# Build the comma separated race list
+my $RACE = join ',', @races;
+
+# Build the comma separated ethnicity list
+my $ETHNICITY = join ',', @ethnicities;
+
+# "$gender_system" should be redundant here, since the value in %INP is coming from the gender dropdown.
+$INP{IBEX::Patient::GENDER()} = IBEX::Patient::get_gender_map($INP{IBEX::Patient::GENDER()}, $gender_system)->{'gender'};
+
+my %myrow;
+if ( $INP{'grt'} ) {
+  $INP{'cit'} = 0 unless $INP{'cit'};
+  @INP{'dob','height','bmi','complaintcolor','complainticd','race','wtamt','wtdec','ethnicity'} =
+      ($DOB,$htamt,$BMI,$complaintcolor,$COMPLAINTICD,$RACE,$wtamt,$wtdec,$ETHNICITY);
+
+  # Update the grt record with the changed input values.
+  # Where appropriate, checks are being done to filter out fields which are absent.
+  foreach my $fld (
+    qw(dob complaint height gender medrec acctnum paycode
+       admitcode zip phone ssn language ethnicity notes race
+       attdoc refdoc admdoc cmt bmi custom_insurance_id
+       t lname fname mname suffix cit wtamt wtdec
+       ignoretime dept ward admfollow attfollow reffollow
+       type complaintcolor complainticd) ) {
+    my $field = ($fld eq 'cmt') ? 'comment' : $fld;
+    # create a grt table column to data item map
+    my %map = ('paycode'=>IBEX::DataItems::PAYMENT(), 'admitcode'=>IBEX::DataItems::SOURCE());
+    my $mapped_field = $map{$fld} ? $map{$fld} : $field;
+    # the fields: t,lname,fname,mname,suffix,cit,wtamt,wtdec,ignoretime,dept,ward,admfollow,
+    #             attfollow,reffollow,type,complaintcolor,complainticd - have no associated data items and will just be assigned
+    # bmi is a special case and is based upon two fields: height and weight.
+    if ( $fld ne 'bmi' ) {
+      $myrow{$fld} = $INP{$fld} if $data_items->{$mapped_field} ne 'A';
+    } else {
+      $myrow{'bmi'} = $INP{'bmi'} if $data_items->{IBEX::DataItems::HEIGHT()} ne 'A' && $data_items->{IBEX::DataItems::WEIGHT()} ne 'A';
+    };
+  }
+
+  $SQL = 'UPDATE grt SET ' . join('=?,', keys %myrow) . "=? WHERE grt='$INP{'grt'}' AND site=$SITE";
+}
+else {
+  # create a new 'grt' key and make sure it doesn't collide with an existing key
+  my ($newkey, $grt_res);
+  do {
+    $newkey = IBEX::Utils::crand(4);
+    $grt_res = $IDB->select_row('SELECT grt FROM grt WHERE grt=?', $newkey)->{'grt'};
+  } while ( $grt_res gt '' );
+  $INP{'grt'} = $newkey;
+
+  if ( $INP{'medrec'} =~ /\S/ ) {
+    my $res = $IDB->select_row('SELECT grt,lname,fname,mname,suffix FROM grt WHERE site=? AND medrec=?', $SITE, $INP{'medrec'});
+    if ( $res->{'grt'} ) {
+      my $pat = IBEX::Patient->new({'ibex' => $res});
+      top("Medical record number ($INP{'medrec'}) is already assigned to (" . $pat->get_name(). ')');
+    }
+  }
+
+  @INP{'site','t','usradd','dob','height','bmi','complaintcolor','complainticd','race','wtamt','wtdec','cit','bed','ethnicity'} =
+      ($SITE,$NOW,$USER,$DOB,$htamt,$BMI,$complaintcolor,$COMPLAINTICD,$RACE,$wtamt,$wtdec,0,'',$ETHNICITY);
+
+  # Update the grt record with the input values.
+  foreach my $fld (
+    qw(grt dob complaint height gender medrec acctnum paycode
+       admitcode zip phone ssn language ethnicity notes race
+       attdoc refdoc admdoc cmt bmi custom_insurance_id
+       lname fname mname suffix cit wtamt wtdec
+       ignoretime dept ward admfollow attfollow reffollow
+       type complaintcolor complainticd cip deptward
+       t bed site usradd) ) {
+    $myrow{$fld} = $INP{$fld};
+  }
+
+  $SQL = 'INSERT INTO grt (' . join(',', keys %myrow) . ') VALUES (' . join(',', (('?') x keys %myrow)) . ')';
+}
+
+# set up custom indicator hash for update/insert
+my $ci_hash = {};
+foreach my $type (keys %{$ci_vals}) {
+  $ci_hash->{$type} = $INP{'ci_'.$type} if $INP{'ci_'.$type} =~ /\S/;
+}
+my $pat_indicators = IBEX::PatientIndicators::get_customindicators({'ibex' => $INP{'grt'}, 'site' => $SITE, 'triaged' => 'N'});
+if (keys %{$pat_indicators}) {
+  foreach my $indicators (values %{$pat_indicators}) {
+    $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} if $data_items->{'ci_'.$indicators->{'type'}} eq 'A' ## absent
+                                                              || !$ci_vals->{$indicators->{'type'}};               ## non current codes
+  }
+}
+# update patient custom indicators
+my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$INP{'grt'},'site'=>$SITE,'user'=>$USER,'db'=>$IDB,'triaged'=>'N'},{'type'=>$ci_hash,'triaged'=>'N'});
+if ( $ret > 0 ) {
+  IBEX::Utils::dtfl( 'IBEX::PatientIndicators::set_customindicators ', $IDB->error()->text() . ".  Parameters: '" . "$INP{'grt'}, $SITE, $USER" . "'", $ROOT, $SITE );
+  IBEX::Utils::wlr('F');
+}
+
+splice(
+        @chartinfo,
+        1, 0,
+        "^H|$screen_name",
+        "^s$screen_label:|"
+          . (
+              $screen_label eq 'Call In'
+              ? IBEX::Time::timestamp_no_seconds( $NOW )
+              : IBEX::Time::datetime_str( $NOW )
+            ),
+        '^sComment:|' . IBEX::Escape::chart_escape($INP{'cmt'})
+      );
+
+$file_ext = 'grt' if ( $INP{'cit'} eq '100' );
+
+require 'lib48.ibx';
+if (
+     !lib48_template_store(
+                            $USER,
+                            $chart_num,
+                            $screen_name,
+                            'NOTES',
+                            $ROOT . 'temp'
+                              . $IBEX::DIR
+                              . $SITE . '-'
+                              . $INP{'grt'}
+                              . ".$file_ext",
+                            \@chartinfo
+                          )
+   )
+{
+  IBEX::Utils::wlr('F');
+}
+
+end($SQL, \%myrow);
+
+sub add_editcheck {
+  my $input_name = shift;
+
+  push(@ED_MESSAGES, $input_name . ' is required');
+
+  return;
+}
+
+sub edt {
+  my ($data_item, $input_field, $input_name) = @_;
+
+  if ($data_item eq 'R' && $INP{$input_field} !~ /\S/) {
+    add_editcheck($input_name);
+  }
+
+  return;
+}
+
+sub end {
+  my $sql = shift;
+  my $row = shift;
+
+  my @values;
+  if (ref($row) eq 'ARRAY') {
+    @values = @$row;
+  }
+  elsif (ref($row) eq 'HASH') {
+    foreach my $mykey ( keys %$row ) {
+      if (!defined $row->{$mykey} && $mykey ne 'bmi') {  #when bmi is undef, take it as is
+        $row->{ $mykey } = '';
+      }
+      push(@values, $row->{$mykey});
+    }
+  }
+
+  unless ( $IDB->execute( $sql, @values ) ) {
+    my $ERR = $IDB->error();
+    if ( $ERR->num() > 0 ) {
+      IBEX::Utils::dtfl( $sql, $ERR->text(), $ROOT, $SITE );
+      IBEX::Utils::wlr( 'F' );
+    }
+  }
+  IBEX::Utils::loc(
+                'ibex2c.ibx' . ( $INP{'type'} eq 'C' ? '?ci=1' : '' ) );
+}
+
+sub top {
+  my $messages = shift;
+
+  $MP->editchecks($messages);
+  $MP->screen_name($screen_label);
+  print $MP->get_display(), $MP->bottom();
+  exit 0;
+}

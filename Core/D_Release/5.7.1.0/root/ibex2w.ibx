@@ -1,0 +1,858 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use DBI;
+use IBEX::die_handler;
+use IBEX::AlgMed;
+use IBEX::AUTH;
+use IBEX::DrugDB;
+use IBEX::Drug::Display;
+use IBEX::Escape;
+use IBEX::Formulary;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use constant {
+  # QL Manager type identifiers
+  ALLERGIES     => 'A',
+  CURRENT_MEDS  => 'C',
+  MED_SVC       => 'M',
+  PRESCRIPTIONS => 'P',
+
+  ALPHA         => 'A',
+  CATEGORY      => 'C',
+
+  OTHER_CATEGORY => '000',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex2w');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+require 'lib23.ibx';
+
+my ( $SITE, $USR, $TYPE, $RXL, $THISCAT, $NEWCAT, $NUM, $WHO, $WHONAME, $CCD, $CHANGE, $DELETE );
+my ( $GROUP, $SHARE, $COPYSITE,$GRID, $TTL, $FORMU, $NAME, $COLOR, $AorC );
+my ( @COPY, @OLDNUM, @PRT, @PRTNUM );
+my ( %SITEHASH, %LISTCAT );
+
+# rxl columns/input values used to set values for a QL entry when it is changed
+my %entry_info = (
+  'dispense' => '',
+  'dispense_unit' => '',
+  'unit'     => '',
+  'qty'      => '',
+  'schedule' => '',
+  'route'    => '',
+  'strength' => '',
+  'repeat'   => '',
+  'reaction' => '',
+  'severity' => '',
+  'source'   => '',
+  'listcat'  => '',
+  'notes'    => '',
+);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ($NAM eq 'c') {
+    $THISCAT = substr($VAL, 0, 4);
+  } elsif ($NAM eq 'cc') {
+    $CCD = $VAL;
+  } elsif ($NAM eq 'n') {
+    $VAL =~ tr/0-9//dc;
+    $NUM = $VAL;
+  } elsif ($NAM eq 'w') {
+    $VAL =~ tr/0-9//dc;
+    $WHO = $VAL;
+  } elsif ($NAM eq 'y') {
+    $VAL =~ tr/0-9//dc;
+    push(@COPY, $VAL) if $VAL;
+  } elsif ($NAM eq 't') {
+    $TYPE = uc(substr($VAL, 0, 1));
+    $AorC = uc(substr($VAL, 1, 1)) if length $VAL > 1;
+  } elsif (exists $entry_info{$NAM}) {
+    if ($NAM eq 'listcat' && $VAL !~ /\S/) {
+      $VAL = OTHER_CATEGORY;
+    } elsif ($NAM eq 'notes') {
+      $VAL =~ s/\n\n+/\n\n/g;
+    }
+    $entry_info{$NAM} = $VAL;
+  } elsif ($NAM eq 'old') {
+    $VAL =~ tr/0-9//dc;
+    push(@OLDNUM, $VAL) if $VAL;
+  } elsif ($NAM eq 'new') {
+    $NEWCAT = $VAL;
+  } elsif ($NAM eq 'chg') {
+    $CHANGE = 1;
+  } elsif ($NAM eq 'del') {
+    $DELETE = 1;
+  } elsif ($NAM eq 'g') {
+    $GROUP = 1;
+  } elsif ($NAM eq 's') {
+    $SHARE = 1;
+  } elsif ($NAM eq 'ss') {
+    $VAL =~ tr/0-9//dc;
+    $COPYSITE = $VAL;
+  }
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+$SITE = $DRS->{'site'};
+IBEX::Utils::wlr('U') unless $DRS->{'grid'} =~ /\S/;
+$GRID = IBEX::Permission->new($DRS->{'grid'});
+
+$WHONAME = $DRS->{'last'} . ' ' . $DRS->{'first'};
+
+my $mp_org = $MP->org();
+
+our $ORG = $mp_org->get_all_fields();
+our $OPTS = $mp_org->org_options();
+
+my $drugdb  = IBEX::DrugDB->new( $mp_org, $IDB );
+
+# Access requirements for individual QL types
+my $GOTMEDS = ($ORG->{'gotmeds'} eq 'Y');
+my $GOTRX   = ($ORG->{'gotrx'}   eq 'Y');
+my %access = (
+  ALLERGIES()     => ($GRID->is_write(IBEX::Permission::ALLERGIES())      && ($GOTMEDS || $GOTRX)),
+  CURRENT_MEDS()  => ($GRID->is_write(IBEX::Permission::CHANGE_PATIENT()) && $GOTMEDS),
+  MED_SVC()       => ($GRID->is_write(IBEX::Permission::MEDICATION_SVC()) && $GOTMEDS),
+  PRESCRIPTIONS() => ($GRID->is_write(IBEX::Permission::PRESCRIPTIONS())  && $GOTRX),
+);
+
+# Descriptions for QL types
+my %ql_types = (
+  ALLERGIES()     => 'Allergies',
+  CURRENT_MEDS()  => 'Current Medications',
+  MED_SVC()       => 'Medication Services',
+  PRESCRIPTIONS() => 'Prescriptions',
+);
+
+# Determine which QL types this user has access to
+my %accessible_types = map { $_ => 1 } grep { $access{$_} } keys %access;
+
+# Default to Rx if no valid type is specified (Display and Rx screens do this)
+$TYPE = PRESCRIPTIONS unless ($TYPE =~ /\S/ && exists $ql_types{$TYPE});
+
+# Default to alphabetical sorting
+$AorC = ALPHA unless ($AorC eq ALPHA || $AorC eq CATEGORY);
+
+# If the user does not have access to the type specified, try to put them into
+# the first available other type we can find
+unless($access{$TYPE}) {
+  $TYPE = (sort { lc $a cmp lc $b } keys %accessible_types)[0];
+}
+$TTL = $ql_types{$TYPE};
+
+# We should now have a valid type that the user can access. If not, bunny error.
+IBEX::Utils::wlr('G') unless $TYPE;
+
+$FORMU = IBEX::Formulary->new($ORG->{'frmcs'}, $IDB);
+
+our $DO_RX_ALPHA     = ($TYPE eq PRESCRIPTIONS && $AorC eq ALPHA);
+our $DO_RX_CATEGORY  = ($TYPE eq PRESCRIPTIONS && $AorC eq CATEGORY);
+our $DO_MED_ALPHA    = ($TYPE eq MED_SVC && $AorC eq ALPHA);
+our $DO_MED_CATEGORY = ($TYPE eq MED_SVC && $AorC eq CATEGORY);
+our $DO_ALG          = ($TYPE eq ALLERGIES);
+our $DO_CM           = ($TYPE eq CURRENT_MEDS);
+our $DO_MED          = $DO_MED_ALPHA || $DO_MED_CATEGORY;
+our $DO_RX           = $DO_RX_ALPHA  || $DO_RX_CATEGORY;
+
+if ($CHANGE) {
+  my %change_cols = (
+    PRESCRIPTIONS() => ['dispense', 'dispense_unit', 'unit', 'qty', 'schedule', 'listcat', 'notes'],
+    MED_SVC()       => ['route', 'strength', 'unit', 'repeat', 'listcat', 'notes'],
+    ALLERGIES()     => ['reaction', 'severity', 'source', 'listcat'],
+    CURRENT_MEDS()  => ['qty', 'unit', 'route', 'schedule'],
+  );
+  my @columns = @{$change_cols{$TYPE}};
+  my $sql = 'UPDATE rxl SET ' . join(',', map { "$_=?" } @columns) . ' WHERE num=? AND usr=?';
+
+  $IDB->execute($sql, @entry_info{@columns}, $NUM, $USER);
+  $NUM = '';
+} elsif (@OLDNUM) {
+  if ($CCD eq 'c' && $NEWCAT =~ /\S/) {
+    $IDB->execute("UPDATE rxl SET listcat=? WHERE num IN (" . join(',', @OLDNUM) . ") AND usr=?", $NEWCAT, $USER);
+    $WHO = 0;
+  } elsif ($CCD eq 'y' && $NEWCAT =~ /\S/) {
+    cpy($USER, $NEWCAT, @OLDNUM);
+    $WHO = 0;
+  } elsif ($DELETE) {
+    $IDB->execute("DELETE rxl WHERE num IN (" . join(',', @OLDNUM) . ") AND usr=?", $USER);
+    check_rxl_delete();
+    $SHARE = $WHO = 0;
+  }
+  $GROUP = 1;
+} elsif (@COPY) {
+  cpy($WHO, '', @COPY);
+  $WHO = 0;
+} elsif ($DELETE) {
+  $IDB->execute("DELETE rxl WHERE num=? AND usr=?", $NUM, $USER);
+  check_rxl_delete();
+  $NUM = '';
+}
+
+if ($NUM && !$IDB->select_row("SELECT num FROM rxl WHERE num=? AND usr=? AND site=?", $NUM, $USER, $SITE)->{'num'}) {
+  $MP->editchecks('This Quick List entry is not in the database.');
+}
+
+my $NBSP = '&nbsp;' x 4;
+my $TDTR = "</td></tr>\n";
+
+$MP->screen_name("Quick List Manager $TTL");
+print $MP->get_display(),'<CENTER>';
+
+print <<EOS;
+<script type="text/javascript">
+  function checkCategory(btn, cbxName) {
+    var catDD = document.getElementById('new');
+    var missingSels = [];
+    if (catDD && catDD.selectedIndex < 1) {
+      missingSels.push('a category');
+    }
+    if (!checkSelections(cbxName)) {
+      missingSels.push('at least one entry');
+    }
+    if (missingSels.length > 0) {
+      alert('Select ' + missingSels.join(' and '));
+      return false;
+    }
+    return true;
+  }
+
+  function checkSelections(cbxName) {
+    var selBoxes = document.getElementsByName(cbxName);
+    if (selBoxes) {
+      for(var i=0; i<selBoxes.length; i++) {
+        if (selBoxes[i].checked && /\\d/.test(selBoxes[i].value)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function checkSubmit(cbxName) {
+    var catDD = document.getElementById('new');
+    if (catDD) {
+      catDD.selectedIndex = 0;
+    }
+    if(checkSelections(cbxName)) {
+      return true;
+    } else {
+      alert('Select at least one entry');
+      return false;
+    }
+  }
+
+  function get_reason(ndc, site, formu) {
+    var reason_url = "ibex6z.ibx?mode=formu_reason&ndc=" + ndc + "&site=" + site + "&formu=" + formu;
+    sendRequest(reason_url, _reasonResponseHandler);
+  }
+
+  function selectAll(cbx, cbxName, cat) {
+    var selBoxes = document.getElementsByName(cbxName);
+    if(selBoxes) {
+      for(var i=0; i<selBoxes.length; i++) {
+        if (selBoxes[i].getAttribute('cat') == cat || cat == undefined) {
+          selBoxes[i].checked = cbx.checked;
+        }
+      }
+      var ttl = cbx.title;
+      cbx.title = cbx.checked ? ttl.replace(/^Select/, 'Clear') : ttl.replace(/^Clear/, 'Select');
+    }
+  }
+
+  function _reasonResponseHandler(reasonResponse) {
+    alert(reasonResponse.responseText);
+  }
+</script>
+<style>
+  #fixed_content A:link, A:visited {
+    color: #0066CC;
+    text-decoration: none;
+    cursor:pointer;
+  }
+</style>
+EOS
+
+foreach my $type (sort { lc $a cmp lc $b } keys %accessible_types) {
+  my $text = uc($ql_types{$type});
+  if ($type eq $TYPE) {
+    print '<b>', $text, '</b>';
+  } else {
+    print '<a href="ibex2w.ibx?t=', $type, $AorC, '">', $text, '</a>';
+  }
+  print $NBSP;
+}
+print '---', $NBSP, '<a href=ibex2w.ibx?s=s&t=', $TYPE, $AorC, '>IMPORT</a>';
+if ( $TYPE eq MED_SVC() || $TYPE eq PRESCRIPTIONS() ) {
+  print $NBSP, '---', $NBSP, '<a href="ibex2w.ibx?t=', $TYPE, ( $AorC eq ALPHA ? CATEGORY . '">CATEGORY</a>' : ALPHA . '">ALPHA</a>' );
+}
+print "<BR>\n";
+
+if ($SHARE || $WHO) {
+  my $drug_vendor = $OPTS->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+  ## get the actives sites that are using the same vendor
+  my $sql = 'SELECT site,name FROM org WHERE status=? and substring(opts,' . (IBEX::OrgOptions::DRUG_DB_VENDOR() + 1) . ',1) = ?';
+
+  while (my $res = $IDB->select_rows($sql, 'A', $drug_vendor)) {
+    $SITEHASH{ $res->{'site'} } = $res->{'name'};
+  }
+  if (%SITEHASH > 1) {
+    print join($NBSP, map { '<a href=ibex2w.ibx?s=s&t=' . $TYPE . $AorC . '&ss=' . $_ . '>' . $SITEHASH{$_} . '</a>' }
+                 sort { $SITEHASH{$a} cmp $SITEHASH{$b} } keys(%SITEHASH));
+  }
+  $COPYSITE ||= $SITE;
+  print '<table class="grid">', "\n",;
+  if (%SITEHASH > 1) {
+    print '<tr class="grid_header"><th colspan=6>', IBEX::Escape::html_escape($SITEHASH{$COPYSITE}), '</th></tr>', "\n";
+  }
+
+  $sql = "SELECT last + ' ' + first as username,num FROM drs WHERE num IN (
+        SELECT DISTINCT usr FROM rxl WHERE site=? AND type=? AND usr<>?
+      ) AND status=? ORDER BY last,first";
+  while (my $res = $IDB->select_rows($sql, $COPYSITE, $TYPE, $USER, 'A')) {
+    $USR = $res->{'username'};
+    if ($res->{'num'} == $WHO) {
+      $WHONAME = $USR;
+      $USR     = "<B>$USR</B>";
+    }
+    push(@PRT,    $USR);
+    push(@PRTNUM, $res->{'num'});
+  }
+  prt();
+  print "</table>\n";
+  bye() unless ($WHO);
+}
+
+my $drug_display = IBEX::Drug::Display->new(
+  'template'          => {},
+  'style'             => 'table',
+  'ibex'              => $DRS->{'ibex'},
+  'org'               => $ORG,
+  'drs'               => $DRS,
+  'site'              => $SITE,
+  'rx_hold_check'     => 0,
+  'medrec_check_only' => 1,
+);
+
+our (@category_options, %ndc_cache, %pick_list) = ();
+my $SQL = "SELECT id,name FROM idx WHERE type=? AND site=? AND status<>? ORDER BY misc";
+while (my $res = $IDB->select_rows($SQL, 'BC', $ORG->{'rxcatcs'}, 'I')) {
+  $LISTCAT{ $res->{'id'} } = $res->{'name'};
+  push(@category_options, $res);
+}
+
+# Editing a QL entry
+# pick list sql additions are also used in general query ot the quick list info
+my ($pl_parms, $pl_join, @ql_params);
+if ($DO_ALG && !$OPTS->is_OFF(IBEX::OrgOptions::ALG_PICK_LIST())) {
+  $pl_parms    = ', pl.alg_name AS pl_name, pl.alt_name AS a_name';
+  $pl_join     = 'LEFT JOIN alg_picklist AS pl ON pl.site=? AND rxl.brand=pl.alg_name';
+  push @ql_params, $ORG->{'algpicklistcs'};
+} elsif ($DO_CM && !$OPTS->is_OFF(IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST())) {
+  $pl_parms    = ', pl.brand AS pl_name, pl.alt_name AS a_name';
+  $pl_join     = 'LEFT JOIN med_picklist AS pl ON pl.site=? AND rxl.ndc=pl.ndc';
+  push @ql_params, $ORG->{'currentmedspicklistcs'};
+}
+
+if ($NUM) {
+  push @ql_params, $NUM, $USER, $SITE;
+  $RXL = $IDB->select_row("SELECT rxl.* $pl_parms FROM rxl $pl_join WHERE rxl.num=? AND rxl.usr=? AND rxl.site=?", @ql_params);
+  if ($DO_RX) {
+    $NAME = set_name($RXL, 'no_doseform' => 0, 'no_route' => 0);
+  } else {
+    $NAME = set_name($RXL, 'no_doseform' => 0, 'no_route' => 1);
+  }
+
+  print
+    qq(<table class="template"><form action="ibex2w.ibx" method="post">),
+    '<tr class="grid_header"><th colspan=2>',
+    ( $RXL->{'ndc'} eq IBEX::AlgMed::FREE_TEXT() ? '*' : '' ),
+    IBEX::Escape::html_escape($NAME),
+    IBEX::Escape::html_escape( $RXL->{'a_name'} =~ /\S/ ? " ($RXL->{'a_name'})" : '' ),
+    "&nbsp;", icons($RXL), "</th></tr>";
+
+  hid('t', $TYPE . $AorC);
+  hid('n', $NUM);
+
+  if ($DO_RX) {
+    if ($RXL->{'ndc'}) {##don't show these for free text entries
+      gry('Quantity');
+      txt('qty', $RXL->{'qty'}, 10, 10, ' per dose');
+      gry('Unit');
+      print '<select name="unit">',"\n";
+      print $drug_display->build_list_str([IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)], $RXL->{'unit'}, { 'name' => '', 'id' => '' });
+      print "</select>\n";
+      gry('Schedule');
+      print '<select name="schedule">',"\n";
+      print $drug_display->build_list_str([IBEX::AlgMed::get_prescription_schedule_options($SITE, $IDB)], $RXL->{'schedule'}, { 'name' => '', 'id' => '' });
+      print "</select>\n";
+      gry('Dispense');
+      txt('dispense', $RXL->{'dispense'}, 10, 10, ' total');
+      gry('Dispense Unit');
+      print '<select name="dispense_unit">',"\n";
+      print $drug_display->build_list_str([IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)], $RXL->{'dispense_unit'}, { 'name' => '', 'id' => '' });
+      print "</select>";
+    }
+  } elsif ($DO_MED) {
+    gry('Route');
+    print '<select name="route">';
+    print $drug_display->build_list_str([IBEX::AlgMed::get_medication_route_options($SITE, $IDB)], $RXL->{'route'}, { 'name' => '', 'id' => '' });
+    print '</select>',"\n";
+
+    if ($RXL->{'ndc'} ne IBEX::AlgMed::FREE_TEXT()) {
+      gry('Dosage');
+      txt('strength', $RXL->{'strength'}, 20, 40, '', 1);
+      print '<select name="unit">';
+      print $drug_display->build_list_str([IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)], $RXL->{'unit'}, { 'name' => '', 'id' => '' });
+      print '</select>', "\n";
+      gry('Repeat');
+      txt('repeat', $RXL->{'repeat'}, 40, 40);
+    }
+  } elsif ($DO_ALG) {
+    gry('Reaction');
+    print '<select name="reaction">',"\n";
+    print $drug_display->build_list_str([IBEX::AlgMed::get_allergy_reaction_options($SITE, $IDB)], $RXL->{'reaction'}, { 'name' => '', 'id' => '' });
+    print "</select>\n";
+    gry('Severity');
+    print '<select name="severity">',"\n";
+    print $drug_display->build_list_str([IBEX::AlgMed::get_allergy_severity_options($SITE, $IDB)], $RXL->{'severity'}, { 'name' => '', 'id' => '' });
+    print "</select>\n";
+    gry('Source');
+    print '<select name="source">',"\n";
+    print $drug_display->build_list_str([IBEX::AlgMed::get_allergy_source_options($SITE, $IDB)], $RXL->{'source'}, { 'name' => '', 'id' => '' });
+    print "</select>\n";
+  } elsif ($DO_CM) {
+    gry('Dose');
+    txt('qty', $RXL->{'qty'}, 10, 10);
+    gry('Unit');
+    print '<select name="unit">',"\n";
+    print $drug_display->build_list_str([IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)], $RXL->{'unit'}, { 'name' => '', 'id' => '' });
+    print "</select>\n";
+    gry('Route');
+    print '<select name="route">';
+    print $drug_display->build_list_str([IBEX::AlgMed::get_medication_route_options($SITE, $IDB)], $RXL->{'route'}, { 'name' => '', 'id' => '' });
+    print '</select>',"\n";
+    gry('Schedule');
+    print '<select name="schedule">',"\n";
+    print $drug_display->build_list_str([IBEX::AlgMed::get_prescription_schedule_options($SITE, $IDB)], $RXL->{'schedule'}, { 'name' => '', 'id' => '' });
+    print "</select>\n";
+  }
+  print $TDTR;
+  if ($DO_MED || $DO_RX) {
+    if (!$DO_RX || $RXL->{'ndc'}) {
+      gry('Category');
+      category_dropdown($RXL, 'listcat');
+    }
+    else {
+      print
+    }
+    gry('Notes');
+    print '<textarea name="notes" rows="5" cols="51" wrap="physical">', IBEX::Escape::html_escape($RXL->{'notes'}), "</textarea>$TDTR";
+  };
+
+  print '<tr class="template_footer"><td class="template_footer" colspan="2">',
+        '<input type="submit" value="Change" name="chg"> <input type="submit" value="Delete" name="del">',$TDTR,
+        "</form></table>\n";
+
+  bye();
+}
+
+my %inactive_cats;
+if ( ($DO_MED || $DO_RX) && ! $WHO) {
+  my $SQL = "SELECT DISTINCT listcat FROM rxl WHERE usr=? AND type=? AND listcat>? AND site=?";
+  my @drug_cats;
+  while (my $res = $IDB->select_rows($SQL, $USER, $TYPE, ' ', $SITE)) {
+    if (exists $LISTCAT{ $res->{'listcat'} }) {
+      push @drug_cats, $res;
+    } else {
+      # User has a drug in an inactive category - save for later
+      $inactive_cats{ $res->{'listcat'} }++;
+    }
+  }
+  foreach my $cat (sort { lc $LISTCAT{$a->{'listcat'}} cmp lc $LISTCAT{$b->{'listcat'}} } @drug_cats) {
+    my $cat_link = ' <a href=ibex2w.ibx?c=' . IBEX::Escape::url_escape($cat->{'listcat'}) . '&t=' . $TYPE . $AorC . '>' . IBEX::Escape::html_escape($LISTCAT{$cat->{'listcat'}}) . '</a>';
+    if ($cat->{'listcat'} eq $THISCAT) {
+      $cat_link = '<b>' . $cat_link . '</b>';
+    }
+    print $cat_link;
+  }
+}
+
+my $ql_site = $SITE;
+my $BY = $USER;
+print '<a name="PK"></a>';
+if ($WHO) {
+  $BY      = $WHO;
+  $ql_site = $COPYSITE;
+}
+
+my $head;
+if ($DO_MED) {
+  $head = '<th class="top">Form</th><th class="top" colspan=2>Dosage</th><th class="top">Route</th>';
+} elsif ($DO_RX) {
+  $head = '<th class="top">Quantity<BR>(per dose)</th><th class="top">Unit</th><th class="top">Schedule</th><th class="top">Dispense<BR>(total)</th><th class="top">Dispense<BR>Unit</th>';
+} elsif ($DO_ALG) {
+  $head = '<th class="top">Reaction</th><th class="top">Severity</th><th class="top">Source</th>';
+} elsif ($DO_CM) {
+  $head = '<th class="top">Dose</th><th class="top">Unit</th><th class="top">Route</th><th class="top">Schedule</th>';
+}
+if ($DO_MED_ALPHA || $DO_RX_ALPHA) {
+  $head .= '<th class="top">Category</th>';
+}
+unless ($DO_ALG || $DO_CM) {
+  $head .= '<th class="top">Notes</th>';
+}
+
+my @params;
+if ($THISCAT eq OTHER_CATEGORY) {
+  # Category is other
+  # Since users can have drugs in inactive categories, must list these drugs under 'Other' category
+  $inactive_cats{$THISCAT}++;
+
+  @params = keys(%inactive_cats);
+  my $cats = join ',', (('?') x @params);
+  $THISCAT = "AND rxl.listcat in ($cats)";
+} elsif ($THISCAT) {
+  @params = ($THISCAT);
+  $THISCAT = "AND rxl.listcat=?";
+}
+push @ql_params, $BY, $TYPE, $ql_site, @params;
+
+my (%drugs_by_category, @drugs_by_alpha, %seen);
+my $sql = "SELECT rxl.* $pl_parms FROM rxl $pl_join WHERE rxl.usr=? AND rxl.type=? AND rxl.site=? $THISCAT ORDER BY rxl.listcat,rxl.brand,rxl.doseform,rxl.strength";
+while (my $h = $IDB->select_rows($sql, @ql_params)) {
+  next if $seen{$h->{'num'}}++;
+  my $cat = $inactive_cats{ $h->{'listcat'} } || $LISTCAT{$h->{'listcat'}} !~ /\S/ ? OTHER_CATEGORY : $h->{'listcat'};
+  push @{$drugs_by_category{$cat}}, $h;
+  push @drugs_by_alpha, $h;
+}
+
+print '<table class="grid"><form action="ibex2w.ibx" method="post">', "\n";
+hid('t', $TYPE . $AorC);
+
+my $cbx_name = $WHO ? 'y' : 'old';
+our $TX;
+my $header_text = $WHO ? 'Copy from ' . IBEX::Escape::html_escape($WHONAME) : 'Select All';
+if ($DO_MED_CATEGORY || $DO_RX_CATEGORY ) {
+  if (%drugs_by_category) {
+    print '<tr class="grid_header"><th colspan=7>';
+    # Don't need the global select/clear all checkbox when only viewing one category
+    if (keys %drugs_by_category > 1) {
+      print '<span style="float:left"><input type="checkbox" title="Select All Entries" name="', $cbx_name, '" onclick="selectAll(this, \'', $cbx_name, '\')">', $header_text, '</span>';
+    }
+    print  ' </th></tr>', "\n";
+    hid('w', $BY);
+
+    for my $drug_cat (sort { lc $LISTCAT{$a} cmp lc $LISTCAT{$b} } keys %drugs_by_category) {
+      my $cat = IBEX::Escape::html_escape($LISTCAT{$drug_cat});
+      my $cat_title = ($cat =~ /\S/ ? "'$cat'" : '');
+      print '<tr class="grid_header"><th align="left"><input type="checkbox" title="Select All ', $cat_title, '" name="', $cbx_name, '" onclick="selectAll(this, \'', $cbx_name, '\', \'', $drug_cat, '\')">&nbsp;', $cat, '</th>', $head, '</tr>';
+      for $RXL (sort { lc $a->{'brand'} cmp lc $b->{'brand'} } @{ $drugs_by_category{$drug_cat} }) {
+        output_row ( $RXL, $drug_cat );
+      }
+    }
+  } else {
+    print '<tr class="grid_header"><th align="left"><input type="checkbox" name="', $cbx_name, '">&nbsp;</th>', $head, '</tr>';
+  }
+
+} else {
+  print '<tr class="grid_header"><th colspan=7>';
+  print '<tr class="grid_header"><th align="left"><input type="checkbox" title="Select All Drugs" name="', $cbx_name, '" onclick="selectAll(this, \'', $cbx_name, '\', \'', 'Drug', '\')">&nbsp;Drug</th>', $head, '</tr>';
+  print '</th></tr>', "\n";
+  hid('w', $BY);
+  for $RXL (sort { lc $a->{'brand'} cmp lc $b->{'brand'} } @drugs_by_alpha) {
+    output_row( $RXL, 'Drug');
+  }
+}
+
+print '<tr class="template_footer">';
+if (%drugs_by_category) {
+  if ($WHO) {
+    print
+      '<td class="template_footer" colspan="10" align="center">',
+      '<input type="submit" value="Import" onclick="return checkSubmit(\'', $cbx_name, '\');">';
+  } else {
+    print
+      '<td class="template_footer" style="text-align:left;white-space:nowrap">',
+      $NBSP, '<input type="submit" name="del" value="Delete" onclick="return checkSubmit(\'', $cbx_name, '\');">',
+      '</td>';
+    print '<td class="template_footer" style="text-align:right;white-space:nowrap" colspan="9">';
+    unless ($DO_ALG || $DO_CM) {
+      print
+          '<input type="radio" name="cc" value="c" checked>Move', $NBSP,
+          '<input type="radio" name="cc" value="y">Copy',         $NBSP,
+          " Category: \n";
+      category_dropdown($RXL, 'new');
+      print '<input type="submit" value="Enter" name="e" onclick="return checkCategory(this, \'', $cbx_name, '\')">', $NBSP, "\n";
+    }
+  }
+}
+
+print '</td></tr></form></table>';
+
+bye();
+
+sub output_row {
+  my $RXL = shift;
+  my $checkbox_title = shift;
+
+  if ($DO_MED) {
+    $NAME = set_name($RXL, 'no_doseform' => 1, 'no_route' => 1);
+  } else {
+    $NAME = set_name($RXL, 'no_doseform' => 0, 'no_route' => 0);
+  }
+  $COLOR = 'data_row' . ($TX++ % 2);
+  my $obsolete;
+  if ($RXL->{'ndc'} =~ /\S/ && $RXL->{'ndc'} ne IBEX::AlgMed::FREE_TEXT() && ($DO_MED_ALPHA ||$DO_MED_CATEGORY) ) {
+    $obsolete = $drugdb->load_quick_list_obsolete_info($RXL);
+  }
+  print qq(<tr class="$COLOR"><td class="grid">);
+  print '<input type="checkbox" name="', $cbx_name, '" cat="', $checkbox_title, '" value="', $RXL->{'num'}, '">' unless $WHO && $obsolete;
+  print '<a title="Change or Delete" href=ibex2w.ibx?n=', $RXL->{'num'}, '&t=', $TYPE, $AorC, '>' unless $WHO;
+  print '***' if $RXL->{'ndc'} eq IBEX::AlgMed::FREE_TEXT();
+  print IBEX::Escape::html_escape($NAME);
+  print '</a>' unless $WHO;
+  print IBEX::Escape::html_escape(" ($RXL->{'a_name'})") if $RXL->{'a_name'};
+  print '&nbsp;', ($obsolete ? " - $obsolete" : icons($RXL)), '</td>';
+
+  $RXL->{'route'} =~ s/\s+$//;
+  if ($DO_MED) {
+    fts($RXL->{'doseform'});
+    fts($RXL->{'strength'});
+    fts(IBEX::AlgMed::get_medication_unit_name($RXL->{'unit'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_medication_route_name($RXL->{'route'}, $SITE, $IDB));
+  } elsif ($DO_RX) {
+    fts($RXL->{'qty'});
+    fts(IBEX::AlgMed::get_medication_unit_name($RXL->{'unit'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_prescription_schedule_name($RXL->{'schedule'}, $SITE, $IDB));
+    fts($RXL->{'dispense'});
+    fts(IBEX::AlgMed::get_medication_unit_name($RXL->{'dispense_unit'}, $SITE, $IDB));
+  } elsif ($DO_ALG) {
+    fts(IBEX::AlgMed::get_allergy_reaction_name($RXL->{'reaction'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_allergy_severity_name($RXL->{'severity'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_allergy_source_name($RXL->{'source'}, $SITE, $IDB));
+  } elsif ($DO_CM) {
+    fts($RXL->{'qty'});
+    fts(IBEX::AlgMed::get_medication_unit_name($RXL->{'unit'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_medication_route_name($RXL->{'route'}, $SITE, $IDB));
+    fts(IBEX::AlgMed::get_prescription_schedule_name($RXL->{'schedule'}, $SITE, $IDB));
+  }
+
+  if ($DO_MED_ALPHA || $DO_RX_ALPHA) {
+    fts($LISTCAT{$RXL->{'listcat'}});
+  }
+
+  if ($DO_MED || $DO_RX) {
+    my $notes = IBEX::Escape::html_escape($RXL->{'notes'});
+    print '<td class="grid centered"><span class="', ($notes =~ /\S/ ? 'note-full' : 'note-blank') , '" title="', $notes,'"></span></td>';
+  }
+
+  print "</tr>\n";
+}
+
+sub bye {
+  print $MP->bottom();
+  exit 0;
+}
+
+sub category_dropdown {
+  my ($RXL, $name) = @_;
+
+  print qq[<select name="$name" id="$name">];
+  print '<option value=" "> </option>', "\n";
+  foreach(map {$_->[1]} sort {$a->[0] cmp $b->[0]} map {[uc($_->{'name'}), $_]} @category_options) {
+    print '<option value="', IBEX::Escape::html_escape($_->{'id'}), '"';
+    $RXL->{$name} =~ s/\s+$//;
+    print ' selected' if $RXL->{$name} eq $_->{'id'};
+    print '>', IBEX::Escape::html_escape($_->{'name'}), '</option>', "\n";
+  }
+  print '</select>';
+
+  return;
+}
+
+sub cpy {
+  my ($user, $list_cat, @nums) = @_;
+
+  my $prev_rxl_count;
+  if ($DO_RX) {
+    $prev_rxl_count = get_rxl_count();
+  }
+
+  # Collect the ndc nums to be passed to IBEX::Formulary's update_rxl method
+  my %update_rxl;
+  my $sql = "SELECT DISTINCT ndc FROM rxl WHERE usr=? AND num IN(" . join(',', @nums) . ')';
+  while (my $res = $IDB->select_rows($sql, $user)) {
+    $update_rxl{$res->{'ndc'}} = 1;
+  }
+
+  # Determine columns currently present in the rxl table
+  my %data = %{$IDB->select_row('SELECT TOP 1 * FROM rxl')};
+  delete @data{'num','usage','site','usr'};
+  my $select_columns = join(',', keys %data);
+  my $insert_columns = $select_columns;
+
+  my @params = ($SITE, $USER);
+  if ($list_cat) {
+    $select_columns =~ s/listcat/? AS listcat/i;
+    push(@params, $list_cat);
+  }
+  push(@params, $user);
+
+  my $ret = $IDB->execute_sp('pc_quick_list_copy', [
+    { 'name' => 'site', 'value' => $SITE, 'type' => DBI::SQL_TINYINT } ,
+    { 'name' => 'usr', 'value' => $USER, 'type' => DBI::SQL_INTEGER },
+    { 'name' => 'nums', 'value' => join(',',@nums), 'type' => DBI::SQL_VARCHAR }
+  ]);
+
+  #$sql = "INSERT INTO rxl (site,usr,$insert_columns) OUTPUT inserted.num, product_id, procedure_id INTO rxl_qcpr(rxl_num, product_id, procedure_id) SELECT ? AS site,? AS usr,
+  #product_id, procedure_id,$select_columns FROM rxl WHERE usr=? AND num IN(" . join(',',@nums) . ');';
+  #my $ret = $IDB->execute($sql, @params);
+
+  $FORMU->update_formulary_match({'type' => 'ndc', 'ndcs' => \%update_rxl});
+
+  # Pharmacy type, no previous rx ql entries, and at least 1 ql entry copied?
+  if ($DO_RX && !$prev_rxl_count && $ret) {
+    # Rebuild My Patients links
+    IBEX::PREBUILD::links($IDB, $USER);
+  }
+
+  return;
+}
+
+sub fts {
+  my $value = shift;
+
+  $value =~ s/\s+$//;
+  $value = IBEX::Escape::html_escape($value);
+  $value = '&nbsp;' unless $value =~ /\S/;
+  print '<td class="grid">', $value, '</td>';
+
+  return;
+}
+
+sub get_pick_list_icon {
+  my $entry = shift;
+
+  if ($entry->{'pl_name'} =~ /\S/ ) {
+    return '<img class="icon" src="/rmi/images/pick_list.gif" title="This drug is on the Pick List">';
+  }
+
+  return '';
+}
+
+sub get_rxl_count {
+  my $sql = 'SELECT count(*) AS cnt FROM rxl WHERE usr=? AND site=? AND type=?';
+
+  return $IDB->select_row($sql, $USER, $SITE, $TYPE)->{'cnt'};
+}
+
+sub gry {
+  my $cell_text = shift;
+
+  print '<tr class="template_row"><td class="rowlabel">', IBEX::Escape::html_escape($cell_text), '</td><td class="template">', "\n";
+
+  return;
+}
+
+sub hid {
+  my ($name, $value) = @_;
+  print '<input type="hidden" name="', IBEX::Escape::html_escape($name), '" value="', IBEX::Escape::html_escape($value), '">', "\n";
+
+  return;
+}
+
+sub icons {
+  my $RXL = shift;
+
+  return ($DO_RX || $DO_MED) ? $FORMU->get_icon_formulary($RXL->{'ndc'}) : get_pick_list_icon($RXL);
+}
+
+sub prt {
+  my $CX = int(@PRT / 6);
+  $CX++ if (@PRT % 6 != 0);
+  for (my $IX = 0; $IX < $CX; $IX++) {
+    print '<tr class="data_row0">';
+    my $MX = $IX;
+    for (my $AX = $IX; $AX < ($IX + 6); $AX++) {
+      if ($PRT[$MX] =~ /\S/) {
+        print
+          '<td class="grid"><a title="Copy From" href="ibex2w.ibx?w=',
+          $PRTNUM[$MX], '&ss=', $COPYSITE, '&t=', $TYPE, $AorC, '#PK">',
+          $PRT[$MX], '</a></td>';
+      } else {
+        print '<td class="grid">&nbsp;</td>';
+      }
+      $MX += $CX;
+    }
+    print "</tr>\n";
+  }
+
+  return;
+}
+
+sub txt {
+  my ($name, $value, $size, $maxlength, $text, $newline) = @_;
+
+  print '<input name="', IBEX::Escape::html_escape($name), '" value="', IBEX::Escape::html_escape($value), '" ', qq(size="$size" maxlength="$maxlength">$text), ($newline ? "\n" : $TDTR);
+
+  return;
+}
+
+sub set_name {
+  my ($RXL, %h) = @_;
+
+  my $name = $RXL->{'brand'};
+  return $name . $RXL->{'doseform'} if $DO_CM;
+
+  my $strength = $RXL->{'strength'};
+  if ($DO_MED) {
+    if (exists $ndc_cache{ $RXL->{'ndc'} }) {
+      $strength = $ndc_cache{ $RXL->{'ndc'} };
+    } else {
+      $strength = $ndc_cache{ $RXL->{'ndc'} } = $drugdb->get_drug_strength_by_ndc( $RXL->{'ndc'} );
+    }
+  }
+
+  # Formatting the display drug name, per requirement, stength, doseform, and route could be on and off.
+  # 1. Strength will be displayed with the medication name in the list of medication on quick list (Dose
+  #    Form, Dose and Route are not duplicated.
+  # 2. When editing the details of the item, the read-only drug name will display Multum provided info in
+  #    the following format: Drug Name : Strength Dose Form. This is not switch determined.
+  $name .= ' : ' if ($strength or ($RXL->{'doseform'} and not $h{'no_doseform'}) or ($RXL->{'route'} and not $h{'no_route'}));
+  $name .= $strength;
+
+  $name .= ' ' if ($strength and ($RXL->{'doseform'} and not $h{'no_doseform'}));
+  $name .= $RXL->{'doseform'} unless ($h{'no_doseform'});
+  $name .= ' : ' if (($strength or ($RXL->{'doseform'} and not $h{'no_doseform'})) and ($RXL->{'route'} and not $h{'no_route'}));
+
+  my $route = ($DO_MED) ? IBEX::AlgMed::get_medication_route_name($RXL->{'route'}) : $RXL->{'route'};
+  $name .= $route unless ($h{'no_route'});
+
+  return $name;
+}
+
+sub check_rxl_delete {
+  if ($DO_RX) {
+    my $rxl_count = get_rxl_count();
+    if (!$rxl_count) {
+      # Normally, the toolbar files would be deleted to cause links() to rebuild
+      # them. In this case, only the my patients files are affected by a change
+      # in rxl_count and since it currently rebuilds these files in all cases, no
+      # deletion is done.
+      IBEX::PREBUILD::links($IDB, $USER);
+    }
+  }
+
+  return;
+}

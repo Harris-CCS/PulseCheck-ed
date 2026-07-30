@@ -1,0 +1,1549 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use feature 'state';
+
+use IBEX::die_handler;
+
+use IBEX::AlgMed;
+use IBEX::AlgMed::CurrentMeds;
+use IBEX::AUTH;
+use IBEX::DataItems;
+use IBEX::Drug::Display;
+use IBEX::DrugDB;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Printout::Procedures;
+use IBEX::Results;
+use IBEX::Settings::Site;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib26.ibx';
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex93');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5()); # enable html5/utf8
+binmode(STDOUT, ":utf8"); # actually write out utf8 from print statements
+$MP->javascript({'client04.js' => 'load', '/javascript/dci.js' => 'load'});
+
+# The content for these DCI vendors are in PostScript
+my %FILEVENDOR = ('C' => 1, 'D' => 1, 'J' => 1, 'K' => 1, 'M' => 1);
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+
+IBEX::Utils::wlr('U') unless $DRS->{'grid'};
+my $GRID     = IBEX::Permission->new( $DRS->{'grid'} );
+
+my $ins_perm = $GRID->get_perm( IBEX::Permission::INSTRUCTIONS() );
+IBEX::Utils::wlr('G') if $ins_perm eq IBEX::Permission::EXCLUDE_PERM();
+
+my $ORG = $MP->org()->get_all_fields();
+my $opts = IBEX::OrgOptions->new( $ORG->{'opts'} );
+
+our $ROOT       = $ORG->{'root'};
+our $VENDOR     = $opts->get_option( IBEX::OrgOptions::DCI_VENDOR );
+our $PHARM_INST = ( $opts->get_option( IBEX::OrgOptions::RX_INSTRUCTIONS ) eq 'Y' );
+our (
+      $FINALUSR, $FINALDTE, %INP,      %prescriptions,
+      %SIGNS,    %AUDIT,    %AUDITORS, %PREVMULT,
+      %PREVINST, @PREVINST, %PREVFAX,  @FUW
+    ) = ();
+my ( $IBEX, $PATSIGNED, $patient, $fin, @adds, %printers,
+     $first_printer_num, $BADPRINTER );
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::INSTRUCTIONS()});
+our $CONTACTREQ = ( $di_obj->get(IBEX::DataItems::FOLLOWUP()) eq 'R' );
+
+my $MAX_DIS_LENGTH = 80;
+
+my $params = IBEX::Utils::get_params();
+my $info_button_url = $ORG->{'info_button_url'};
+
+if ( $params eq '' ) {
+  open my $TX, '<', $ROOT . 'temp' . $IBEX::DIR . 'ibex93$' . $USER . '.txt';
+  $params = join( '', ( <$TX> ) );
+  close $TX;
+  chomp $params;
+  chomp $params;
+}
+ my ($ndc_oid, $curr_meds) ;
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  if ( $NAM eq 'f' ) { $VAL = 'Y' }
+  $INP{ $NAM } = $VAL;
+}
+
+our $TTL = 'Discharge Instructions';
+$IBEX        = $DRS->{'ibex'} unless $IBEX;
+$INP{'f'}    = "Y"            unless $IBEX;
+
+my $select_single_error_formt = 'Please select a single %s instruction.';
+
+my %param_hash = (
+         pat_num       => $IBEX,
+         contact_req   => $CONTACTREQ,
+         contact_alert => 'Please select one of the followup contacts',
+         sel_discharge_insts => sprintf($select_single_error_formt, 'Discharge'),
+         sel_pharmacy_insts  => sprintf($select_single_error_formt, 'Pharmacy'),
+);
+
+if ( length( $INP{'d'} ) > 0 ) {
+  $MP->set_all_params({
+    'screen_name' => $TTL,
+    'no_fixed_header' => 1,
+  });
+  print $MP->get_display();
+  my $startbold = chr( 27 ) . '\(s1B';
+  my $endbold   = chr( 27 ) . '\(s0B';
+	my $drugdb = IBEX::DrugDB->new( $SITE, $IDB );
+  for ( $drugdb->get_leaflet ( $INP{'d'}. $INP{'lang'} ) ) {
+    s/$startbold/<SPAN CLASS="title_info">/g;
+    s/$endbold/<\/SPAN>/g;
+    push @leaf, { 'curr_line' => $_ };
+  }
+  $param_hash{'leaflet_data'} = \@leaf;
+  $param_hash{'leaflets'}     = 1;
+  $param_hash{'close_label'}  = 'Close';
+  html_output( \%param_hash );
+  exit 0;
+}
+
+my $res = $IDB->select_row( 'SELECT status,ptype FROM dvc WHERE site=? AND num=?', $SITE, $DRS->{'disprn'} );
+my $PTYPE   = $res->{'ptype'};
+my $PSTATUS = $res->{'status'};
+
+# Freetext patient input (one site uses this)
+if ( $INP{'f'} eq 'Y' ) {
+  $MP->screen_name($TTL);
+  print $MP->get_display();
+  IBEX::AJAX::ibex_super_search( 0 );
+  $param_hash{'pat_f'}        = 1;
+  $param_hash{'pat_lbl'}      = 'Patient';
+  $param_hash{'pat_name'}     = $INP{'name'};
+  $param_hash{'pat_age'}      = $INP{'age'};
+  $param_hash{'name_label'}   = 'Name';
+  $param_hash{'age_label'}    = 'Age';
+  $param_hash{'gender_label'} = 'Gender';
+  $param_hash{'gender_data'} =
+    [ gen('male'), gen('female'), gen('other'),
+      gen('unknown') ];
+
+  # Standard usage
+}
+else {
+  my $pat = $MP->pat($IBEX);
+  $patient = $pat->get_all_fields();
+  $MP->set_all_params(
+    'screen_name' => $TTL,
+    'calendar'    => 1,
+  );
+  print $MP->get_display();
+  IBEX::AJAX::ibex_super_search( 0 );
+
+  # Recall routine. This routine finds patients in the past that match the
+  # complaint and/or diagnosis of the current patient
+  if ( substr( $ORG->{'opts'}, 218, 1 ) eq 'Y' ) {
+    my (
+         $DSQL, $CSQL,  $PREV,     $KENCOUNT, %KENSCORE,
+         $SQL,  $LABEL, %KENLABEL, %KENDITTO, @ROWS,
+         @diagnosis_complaint,
+       );
+
+    if ( $patient->{'diagnosis'} ) {
+      $DSQL = 'hst.diagnosis=?';
+      push @diagnosis_complaint, $patient->{'diagnosis'};
+    }
+
+    if ( $patient->{'complaint'} ) {
+      $CSQL = 'hst.complaint=?';
+      push @diagnosis_complaint, $patient->{'complaint'};
+    }
+
+    if ( $DSQL || $CSQL ) {
+      if ( $DSQL && $CSQL ) {
+        $SQL = "($DSQL OR $CSQL)";
+      }
+      elsif ( $DSQL ) {
+        $SQL = $DSQL;
+      }
+      elsif ( $CSQL ) {
+        $SQL = $CSQL;
+      }
+
+      my $STARTDATE = IBEX::Time::subtract_days( $ORG->{'recall_days'} );
+      if ( $DRS->{'dateadd'} gt substr( $STARTDATE, 0, 12 ) ) {
+        $STARTDATE = $DRS->{'dateadd'} . '00';
+      }
+
+      my $sql = "SELECT hst.ibex,gender,age,ageunits,
+                diagnosis,complaint,trx.name FROM hst,trx WHERE hst.ibex>=?
+                AND hst.site=? AND trx.ibex>=? AND trx.site=?
+                AND $SQL AND trx.usr=? AND trx.type=? AND trx.status=?
+                AND hst.ibex=trx.ibex ORDER BY trx.ibex,trx.losecs";
+      while ( my $res = $IDB->select_rows( $sql, $STARTDATE, $SITE, $STARTDATE, $SITE, @diagnosis_complaint, $USER, 'A', 'A' ) ) {
+        next if ( $IBEX eq $res->{'ibex'} );
+        last if ( $KENCOUNT > 8 );
+        if ( $res->{'ibex'} ne $PREV ) {
+          $KENLABEL{ $PREV } = $LABEL if ( $PREV );
+          my ( $SCORE, $LABEL );
+          if (    $patient->{'diagnosis'}
+               && $patient->{'diagnosis'} eq $res->{'diagnosis'} )
+          {
+            $SCORE += 20;
+          }
+          if (    $patient->{'complaint'}
+               && $patient->{'complaint'} eq $res->{'complaint'} )
+          {
+            $SCORE += 10;
+          }
+          if (    $patient->{'gender'}
+               && $patient->{'gender'} eq $res->{'gender'} )
+          {
+            $SCORE += 5;
+          }
+          my $YEARS = $patient->{'age'};
+          my $UNITS = $patient->{'ageunits'};
+          if ( $UNITS eq 'D' || $UNITS eq 'M' ) {
+            $YEARS = 0;
+            $UNITS = 'Y';
+          }
+          if ( $UNITS eq 'Y' ) {
+            $SCORE = $SCORE - ( abs( $YEARS - $res->{'age'} ) / 10 );
+          }
+          $PREV = $res->{'ibex'};
+          $KENSCORE{ $PREV } = sprintf( "%02d", $SCORE );
+          $KENCOUNT++;
+        }
+        $LABEL .= $res->{'name'};
+        push @ROWS, $res;
+      }
+      $KENLABEL{ $PREV } = $LABEL if ( $PREV );
+      $KENCOUNT = 0;
+      my @ken;
+      foreach my $NEXT (
+                         sort { $KENSCORE{ $b } cmp $KENSCORE{ $a } }
+                         keys %KENSCORE
+                       )
+      {
+        next if $KENDITTO{ $KENLABEL{ $NEXT } }++;
+        my @row;
+        foreach my $ROW ( @ROWS ) {
+          next if ( $NEXT ne $ROW->{'ibex'} );
+          require IBEX::Patient;
+          my $row_pat = IBEX::Patient->new({'ibex' => $ROW});
+          push @row,
+            {
+              pat_num   => $ROW->{'ibex'},
+              gen_age   => $row_pat->get_gender_age(),
+              comp_diag => $ROW->{'diagnosis'} . ' / ' . $ROW->{'complaint'},
+              diag_name => $ROW->{'name'},
+              ibex_curr => ( $INP{'o'} eq $IBEX ) ? 1 : 0
+            };
+        }
+
+        push @ken, { 'row_data' => \@row };
+        $KENCOUNT++;
+        last if ( $KENCOUNT > 5 );
+      }
+
+      # User picked a recall
+      if ( $INP{'o'} ) {
+        $param_hash{'norecall_lbl'} = "No Recall";
+        my $sql = 'SELECT service,alienkey FROM trx WHERE site=? AND ibex=? AND type=? AND status=?';
+        while ( my $res = $IDB->select_rows( $sql, $SITE, $INP{'o'}, 'A', 'A' ) ) {
+          if ( $res->{'service'} == 0 ) {
+            $PREVMULT{ $res->{'alienkey'} } = 1;
+          }
+          else {
+            $PREVINST{ $res->{'service'} } = 1;
+          }
+        }
+      }
+      $param_hash{'recall_data'} = \@ken;
+    }
+  }
+
+  # Allergies, Meds, and Rx tables
+  if ( $ORG->{'gotrx'} eq 'Y' || $ORG->{'gotmeds'} eq 'Y' ) {
+    $param_hash{'got_medstrx'} = 1;
+    my $drug_display =
+      IBEX::Drug::Display->new(
+                                'style'      => 'table',
+                                'ibex'       => $IBEX,
+                                'org'        => $ORG,
+                                'drs'        => $DRS,
+                                'pat'        => $patient,
+                                'site'       => $SITE,
+                                'medrec'     => $patient->{'medrec'},
+                                'show_given' => 1,
+                                'table_width' => 4,
+                                'target'     => 'R'
+                              );
+
+    $param_hash{'ccd_confirm'}   = $drug_display->hie_confirmation();
+    $param_hash{'alg_hist'}      = $drug_display->alg_hist();
+    $param_hash{'curr_drug'}     = $drug_display->curr_drug();
+    $param_hash{'curr_med_serv'} = $drug_display->curr_med_serv();
+    $param_hash{'curr_rx'}       = $drug_display->curr_rx();
+  }
+
+  my $AGE = $pat->get_age();
+
+  $param_hash{'pat_name'} = $pat->get_name();
+  $param_hash{'pat_age'}  = $AGE;
+  $param_hash{'pat_gender'} = $pat->get_gender(1);
+  $param_hash{'att_doc'}  = $INP{'attending'};
+  $param_hash{'prim_doc'} = $INP{'primary'};
+
+  my $sql = 'SELECT type,name,service,alienkey,doctor,riskred FROM trx WHERE ibex=? AND site=? AND type IN (?,?,?,?) AND status=? ORDER BY name';
+  while ( my $res = $IDB->select_rows( $sql, $IBEX, $SITE, 'A', 'D', 'F', 'Q', 'A' ) ) {
+    if ( $res->{'type'} eq 'F' && $res->{'riskred'} eq 'FUD' ) {
+      $PREVFAX{ $res->{'alienkey'} } = $res->{'name'};
+    }
+    elsif ( $res->{'type'} eq 'A' ) {
+      if ( $res->{'service'} == 0 ) {
+        $PREVMULT{ $res->{'alienkey'} } = 1;
+      }
+      else {
+        $PREVINST{ $res->{'service'} } = 1;
+      }
+    }
+    elsif ( $res->{'type'} eq 'D' && $res->{'service'} == 0 ) {
+      $PATSIGNED = 1;
+    }
+    elsif ( $res->{'type'} eq 'Q' ) {
+      if ( $res->{'service'} == 201 ) {
+        $fin = $res->{'name'};
+      }
+      elsif ( $res->{'service'} == 200 ) {
+        push @adds, $res->{'name'};
+      }
+    }
+  }
+  my $sql = 'SELECT name, drug_id, ndc FROM rx WHERE ibex=? AND site=? AND status=? ORDER BY name';
+  while (my $res = $IDB->select_rows($sql, $IBEX, $SITE, 'A')) {
+    $prescriptions{$res->{'name'}} = lc($res->{'drug_id'}) . ",$res->{'ndc'}";
+  }
+}
+
+if ( $fin || @adds ) {
+  my @add = map { 'add_diag' => IBEX::Escape::html_escape($_) }, @adds;
+  $param_hash{'diag_data'} = \@add;
+  $param_hash{'diag_txt'}  = 'Diagnosis';
+  $param_hash{'fin_diag'}  = IBEX::Escape::html_escape($fin);
+  $param_hash{'fin_txt'}   = 'FINAL:';
+}
+
+# Get edited DCIs for this patient
+opendir( DR, $ROOT . 'temp' );
+my $file_name = 'ibex82.' . $IBEX;
+our %EDITS = map { ( split( /\./ ) )[2] => 1 } grep /^$file_name/, readdir DR;
+closedir DR;
+
+# There is always some data to get from the actual Patients chart (the print select state for Medication Reconciliation output)
+my $emr = IBEX::EMR->new( $SITE, $IBEX, {'idb' => $IDB} );
+my @UCHART = @{$emr->get_emr_lines()};
+
+# Load the chart information where the default DCI information is loaded from.
+my $emr_o;
+if ( $INP{'o'} ) {
+   $emr_o = IBEX::EMR->new( $SITE, $INP{'o'}, {'idb' => $IDB} );
+}
+
+my @CHART = $INP{'o'} ? @{$emr_o->get_emr_lines()} : @UCHART;
+
+my @inst_data = (  );
+push @inst_data, DischargeInstructions();
+push @inst_data, PharmacyInstructions() if ( $PHARM_INST );
+
+unless ($MP->org()->org_options()->is_OFF(IBEX::OrgOptions::ERX)) {
+  my $pat = $MP->pat($IBEX);
+  require IBEX::WS::ERx::Helper;
+  IBEX::WS::ERx::Helper::eligibility_check($MP);
+  unless ($MP->org()->org_options()->is_ERX_HX(IBEX::OrgOptions::ERX)) {
+    push @inst_data, { 'pharm_search' => IBEX::WS::ERx::Helper::search_pharmacy($MP, $pat->get_field('pharmacy'))->get_html() };
+  }
+}
+push @inst_data, ( SpecialInstructions(), AdmittingStaff(), FollowupContacts() );
+$param_hash{'inst_data'} = \@inst_data;
+
+FollowupWith( \%param_hash );
+
+# Who has entered DCIs for this patient
+if ( !$INP{'o'} && %AUDIT ) {
+  my %WHO;
+  my $auditor_list = join( ',', keys %AUDITORS );
+  my $sql =
+    "SELECT num,last,first FROM drs WHERE num IN ($auditor_list)";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $WHO{ $res->{'num'} } =
+      $res->{'last'} . ' ' . $res->{'first'};
+  }
+  my @audit = map {
+    'aud_time'   => IBEX::Time::date2str( $_ ),
+      'aud_name' => $WHO{ $AUDIT{ $_ } }
+  }, ( sort keys %AUDIT );
+  $param_hash{'entry'}      = 'Entry';
+  $param_hash{'audit_data'} = \@audit;
+}
+
+# Set up printer options
+my $clause = ( exists $FILEVENDOR{ $VENDOR } ) ? " AND ptype='P'" : '';
+my $sql = "SELECT descrip,num FROM dvc WHERE type IN (?,?,?,?) AND status=? AND pfunction=? AND site=? $clause";
+while ( my $res = $IDB->select_rows( $sql, 'P', 'I', 'W', 'D', 'Y', 'D', $SITE ) ) {
+  $first_printer_num = $res->{'num'} unless $first_printer_num;
+  $printers{ $res->{'num'} } = $res->{'descrip'};
+}
+
+if ( scalar( %printers ) < 1 ) {
+  $param_hash{'no_printer'} = 1;
+  $param_hash{'prn_val'}    = $DRS->{'prn'};
+  if ( exists $FILEVENDOR{ $VENDOR } ) {
+    unless ( $PSTATUS eq 'Y' && $PTYPE eq 'P' ) {
+      $BADPRINTER = 1;
+    }
+  }
+  elsif ( $PSTATUS ne 'Y' ) {
+    $BADPRINTER = 2;
+  }
+}
+else {
+  my $MATCH =
+    ( $DRS->{'disprn'} eq ''
+      || !exists( $printers{ $DRS->{'disprn'} } ) )
+    ? $first_printer_num
+    : $DRS->{'disprn'};
+  my @prn =
+    map ( inp( 'prn', $_, $printers{ $_ }, $MATCH ),
+          keys( %printers ) );
+  $param_hash{'prn_lbl'}   = 'Printer';
+  $param_hash{'prn_data'}  = \@prn;
+  $param_hash{'print_lbl'} = 'Print';
+}
+
+if ( $ins_perm eq 'W' && !$BADPRINTER ) {
+  $param_hash{'final_disp'} = 'All Diagnoses';
+  if ( $fin || @adds ) {
+    $param_hash{'final'}      = IBEX::Escape::html_escape($fin);
+    $param_hash{'adds'}       = IBEX::Escape::html_escape(join('|', @adds));
+    $param_hash{'final_sel'}  = ( $opts->get_option(IBEX::OrgOptions::FINAL_DX_WITH_DCI) eq 'Y' ) ? ' CHECKED' : '';
+  } else {
+    $param_hash{'final_state'} = 'DISABLED';
+  }
+  if ( $ORG->{'gotmeds'} eq 'Y'
+    && $GRID->get_perm( IBEX::Permission::MED_RECONCILIATION() ) ne IBEX::Permission::EXCLUDE_PERM() ) {
+    my $STATE = ' DISABLED';
+    foreach ( reverse @UCHART ) {
+      if ( $_->{'nct'} == IBEX::EMR::NCT_MED_REC() ) {
+        $STATE = ' CHECKED';
+        last;
+      }
+    }
+    $param_hash{'med_state'} = $STATE;
+    $param_hash{'med_disp'}  = 'Medication Reconciliation';
+  }
+
+  $param_hash{'proctest_disp'} = 'Procedures and Tests';
+  if ($IBEX) {
+    my $proctest_obj = IBEX::Printout::Procedures->new({
+      'site' => $SITE,
+      'ibex' => $IBEX,
+      'org'  => $ORG,
+      'drs'  => $DRS,
+      'pat'  => $patient,
+      'type' => 'P',
+      'IDB'  => $IDB,
+    });
+
+    $param_hash{'proctest_state'} = 'CHECKED' if $proctest_obj->get_print_status();
+  } else {
+    $param_hash{'proctest_state'} = 'DISABLED';
+  }
+
+  $param_hash{'flowsheet_disp'} = 'Flowsheet';
+  if (@{$emr->get_active_emr_lines(IBEX::EMR::NCT_FLOWSHEET)}) {
+    my $site_settings = IBEX::Settings::Site->new({
+                                                   'db'   => $IDB,
+                                                   'site' => $SITE,
+                                                  });
+    my $include_flowsheet = $site_settings->get('include_flowsheet_in_dci_print');
+    if ($include_flowsheet eq 'Y') {
+      $param_hash{'flowsheet_state'} = 'CHECKED';
+    }
+  } else {
+    $param_hash{'flowsheet_state'} = 'DISABLED';
+  }
+
+  # Set up DCI language options
+  set_DCI_language(\%param_hash, \%INP);
+
+  $param_hash{'enter'}    = 'Enter';
+  $param_hash{'prt'}      = 'Print';
+  $param_hash{'prt_data'} = [ inp( 'pt', 'yes', 'Yes', 'yes' ), inp( 'pt', 'no', 'No' ) ];
+
+  # Possible "Forms" submit button
+  if ( ( $GRID->get_perm( IBEX::Permission::PHYSICIAN_CHART() ) ne IBEX::Permission::EXCLUDE_PERM() ||
+         $GRID->get_perm( IBEX::Permission::NURSE_CHART() )     ne IBEX::Permission::EXCLUDE_PERM()) &&
+         $GRID->get_perm( IBEX::Permission::FORMS() )           eq IBEX::Permission::WRITE_PERM() ) {
+    $param_hash{'forms'} = 'Forms';
+  }
+
+  # Possible "Delete" submit button
+  if ( !$INP{'o'} && $FINALDTE > $SIGNS{ $FINALUSR } && !$PATSIGNED ) {
+    $param_hash{'delete'} = 'Delete';
+  }
+}
+
+if ( $BADPRINTER == 1 ) {
+  $param_hash{'warning'} = 'Warning: Post Script printing required for this Discharge Instruction Vendor.';
+}
+elsif ( $BADPRINTER == 2 ) {
+  $param_hash{'warning'} = 'Warning: No printers assigned for Discharge Instructions.';
+}
+
+html_output( \%param_hash );
+print $MP->bottom();
+
+# Set up gender choice options for freetext patient entry
+sub gen {
+  return { 'opt_val' => ucfirst( $_[0] ), 'opt_sel' => $INP{'gender'} eq $_[0] };
+}
+
+# Generic routine for setting names, values, and checked status of radio
+# buttons or checkboxes
+sub inp {
+  return { name => $_[0], val  => $_[1], disp => $_[2], sel  => ( $_[1] eq $_[3] ) ? ' CHECKED' : '' };
+}
+
+# Generate the parameters string for super search inputs
+sub ss_init {
+  my ( $prefix, $ajax, $use_dd ) = @_;
+  my $str = "text_search_init('forma','";
+  $str .= join(
+                "','",
+                map { $prefix . '_' . $_ } (
+                                     'search_table',   'search_text',
+                                     'search_list',    'collect_list',
+                                     'collect_string', 'search_index',
+                                     'result_count',   'search_anywhere'
+                                           )
+              ) . "'";
+  $str .= ",'$ajax'"   if $ajax;
+  $str .= ",'$use_dd'" if $use_dd;
+  $str .= ')';
+  return $str;
+}
+
+# Retrieve DCIs for super search
+sub dis {
+  @PREVINST = ();
+  my $str;
+  my $sql = 'SELECT title,num FROM dis WHERE type=? AND status=? AND ((vendor IN(?, ?) AND site=?) OR (vendor=? AND site=?)) ORDER BY title';
+  while ( my $res = $IDB->select_rows( $sql, $_[0], 'A', $VENDOR, '1', 0, '1', $SITE ) ) {
+    my $exittitle = IBEX::AJAX::escape_super_search( $res->{'title'} );
+    if (length($exittitle) > $MAX_DIS_LENGTH) {
+      $exittitle =~ s/^(.{$MAX_DIS_LENGTH,}?)\s.*$/$1.../;
+    }
+    $str .= $exittitle . '^' . $res->{'num'} . '|';
+
+    if ( $PREVINST{ $res->{'num'} } ) {
+      push @PREVINST, $exittitle . '|' . $res->{'num'};
+    }
+  }
+  return $str;
+}
+
+sub est {
+  my ( $h, $val, $ttl, $url_txt, $use_dd ) = @_;
+  $h->{'url_txt'} = $url_txt;
+  $h->{'ttl'}     = $ttl;
+  $h->{'val'}     = $val;
+
+  if ( $val eq 'inst' || $val eq 'drug' ) {
+    $h->{'edit'} = exists $FILEVENDOR{ $VENDOR } ? '' : '/edit';
+    $h->{'preview'} = 'Preview';
+    $h->{'onclick'} = 'OnClick="deslectOtherList(this)"';
+  }
+
+  $h->{'focus'} = 'ONFOCUS="' . ss_init( $val, $url_txt, $use_dd ) . '"';
+  return set_common_params( $h );
+}
+
+sub wst {
+  return unless @PREVINST;
+
+  my $hh = $_[3];
+  $hh->{'search_tab'}  = $_[1];
+  $hh->{'collect_tab'} = $_[2];
+
+  my @prev;
+  foreach ( @PREVINST ) {
+    my ( $NAM, $VAL ) = split( /\|/, $_ );
+    push @prev,
+      {
+        opt_name => $NAM,
+        opt_val  => $NAM . '^' . $VAL,
+        opt_sel  => ( ( $_[0] ne 'fc' ) && $EDITS{ $VAL } )
+      };
+  }
+  $hh->{'previnst_data'} = \@prev;
+  $hh->{'collect_str'} = join( '|', map { $_->{'opt_val'} } @prev );
+
+  return;
+}
+
+# Create the "Discharge Instructions" row
+sub DischargeInstructions {
+  my $discg = { 'inst_str' => dis('I'), 'search_res' => 1 };
+  my $drug = {};
+  est( $discg, 'inst', $TTL );
+  wst( 'inst', 2, 3, $discg );
+  if ( $PHARM_INST ) {
+    $drug = { 'inst_str' => dis('P'), 'search_res' => 1 };
+    est( $drug, 'drug', 'Pharmacy Instructions' );
+    wst( 'drug', 20, 30, $drug );
+  }
+  return ( $discg, $drug );
+}
+
+# Create the "Pharmacy Instructions" row
+sub PharmacyInstructions {
+  my $hh = { 'mult_pharm' => 'Prescription Instructions' };
+  if ( $ORG->{'gotrx'} eq 'Y' ) {
+    my $RDIR = $ROOT . 'exit' . $IBEX::DIR . 'leaflets' . $IBEX::DIR;
+    my @mult;
+    foreach my $DNAM ( keys %prescriptions ) {
+      my $IDNDC = $prescriptions{ $DNAM };
+      my ($DNUM, $NDC ) = split (/,/,$IDNDC);
+      $DNAM =~ s/:.*$//;
+      if ( -e $RDIR . $DNUM . 'a1.txt' ) {
+        my $val = $DNUM . '|' . $DNAM;
+        $DNAM =~ s/\s+$//;
+        push @mult, {
+          'val'  => $val,
+          'name' => $DNAM,
+          'num'  => $DNUM,
+          'lang' => $INP{'lang'},
+          'sel'  => !$INP{'o'} && $PREVMULT{$DNUM} ? ' CHECKED' : '',
+          'ndc'  => $NDC,
+        };
+      }
+    }
+    $hh->{'multpharm_data'} = \@mult if ( @mult );
+  }
+  set_common_params( $hh );
+  return $hh;
+}
+
+# Create the "Special Instructions" row
+sub SpecialInstructions {
+  my $h = {
+            'pat_num'     => $IBEX,
+            'spec_inst'   => 'Special Instructions',
+            'clear_label' => 'Clear',
+            'load_label'  => 'Load',
+            'store_label' => 'Store'
+          };
+
+  foreach ( @CHART ) {
+    if ( $_->{'nct'} eq IBEX::EMR::NCT_DIG_SIG() ) {
+      $SIGNS{ $_->{'user'} } = $_->{'sys_time'};
+    }
+
+    next if ( $_->{'nct'} ne IBEX::EMR::NCT_INSTRUCTION() );
+
+    $AUDIT{ $_->{'sys_time'} } = $_->{'user'};
+    $AUDITORS{ $_->{'user'} }  = 1;
+
+    if ( $_->{'status'} eq IBEX::EMR::INACTIVE() ) {
+      $FINALDTE = $FINALUSR = $INP{'dcinst'} = '';
+      next;
+    }
+
+    $FINALDTE = $_->{'sys_time'};
+    $FINALUSR = $_->{'user'};
+
+    if ( $_->{'part'} eq 'SPECIAL' ) {
+      my $SPECIAL = IBEX::EMR::Line->new($_)->data()->[0]->value();
+      $SPECIAL =~ s/^\s+//g;      # strip leading whitespace
+      $SPECIAL =~ s/\s+$//g;      # strip trailing whitespace
+      $h->{'spec'} = $SPECIAL;
+    }
+  }
+
+  # Add user instructions to common instructions
+  my @inst;
+  open my $uinst, $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.inst';
+  while ( <$uinst> ) {
+    chomp $_;
+    push @inst, $_ if /\S/;
+  }
+  close $uinst;
+
+  $h->{'com_inst'} = 'Common Instructions';
+  {
+    use locale;
+    my @com = map { { 'com_val' => $_ } } sort { uc( $a ) cmp uc( $b ) } @inst;
+    
+    my $sql = 'SELECT name from cde where type=? AND status=? AND site=? ORDER BY altcode';
+    while ( my $res = $IDB->select_rows( $sql, 'D', 'A', $ORG->{'dischargecs'} ) ) {
+      push @com, { 'com_val' => $res->{'name'} };
+    }
+    $h->{'cominst_data'} = \@com;
+  }
+  return $h;
+}
+
+# Create the "Follow up Contacts" row
+sub FollowupContacts {
+  my $follup = {
+      'search_opts' => [
+                         { 'text' => 'Last Name',  'value' => 'last' },
+                         { 'text' => 'First Name', 'value' => 'first' },
+                         { 'text' => 'Address',    'value' => 'addr1' },
+                         { 'text' => 'Type',       'value' => 'faxtype' },
+                         { 'text' => 'All fields', 'value' => '' }
+                       ],
+      'inst_str'       => '',
+      'search_res'     => 1,
+      'search_on_text' => 'Search on',
+      'required'       => $CONTACTREQ
+  };
+  est( $follup, 'fc', 'Follow up Contacts', '/ibex1o.mpex?mode=fax&followup=1&search=', 'col' );
+
+  @PREVINST = map { $PREVFAX{ $_ } . '|' . $_ } keys( %PREVFAX );
+
+  wst( 'fc', 50, 60, $follup );
+
+  return $follup;
+}
+
+# Create the "Follow up With" row
+sub FollowupWith {
+  my ( $param_hash ) = @_;
+  my @followup_with_vals = ( "", "" );
+  foreach $line ( reverse @CHART ) {
+    if ( $line->{'status'}  ne IBEX::EMR::INACTIVE() &&
+         $line->{'nct'}     eq IBEX::EMR::NCT_INSTRUCTION() &&
+         $line->{'section'} eq IBEX::EMR::SECT_INSTRUCTION() &&
+         $line->{'part'}    eq 'FOLLOWUP' ) {
+      my @followups = grep {$_->chart_writer =~ /^S/i} @{IBEX::EMR::Line->new($line)->data()};
+
+      foreach ( @followups ) {
+        next unless $_->javascript =~ /^fuv(\d)/;
+        my $fuv_pos = $1;
+        my $result  = $_->value();
+        $result =~ s/(\.)?(\s+)?$//;
+        $followup_with_vals[$fuv_pos] = $result;
+      }
+
+      last;
+    }
+  }
+
+  my $sql = 'SELECT id,name FROM idx WHERE type=? AND site=? AND status=? ORDER BY name';
+  while ( my $res = $IDB->select_rows( $sql, 'AZ', $ORG->{'fuwcs'}, 'A' ) ) {
+    push( @FUW, $res->{'name'} );
+  }
+
+  $param_hash->{'pcp_lbl'}     = 'Primary Care Physician:';
+  $param_hash->{'pcp_data'}    = fu_opt( $followup_with_vals[0] );
+  $param_hash->{'spec_lbl'}    = 'Specialist:';
+  $param_hash->{'spec_data'}   = fu_opt( $followup_with_vals[1] );
+  $param_hash->{'follup_with'} = 'Follow up With';
+}
+
+# Populates the "Follow Up With" PCP and Specialist drop downs
+sub fu_opt {
+  return [ map { 'opt_val' => $_, 'opt_sel' => ( $_ eq $_[0] ) ? " SELECTED" : '' }, @FUW ];
+}
+
+# Create the "Staff" row
+sub AdmittingStaff {
+  my $h = { 'pat_num' => $IBEX, 'admit_staff' => 'Staff' };
+
+  if ( $patient->{'admdoc'} || $patient->{'attdoc'} || $patient->{'refdoc'} ) {
+    $h->{'doc_data'} = [ grep { $_->{'doc_name'} =~ /\S/ } ( adm('admdoc'), adm('attdoc'), adm('refdoc') ) ];
+  }
+
+  sub adm {
+    my $col = $_[0];
+    if ( $patient->{ $col } ) {
+      return { 'doc_name' => $ORG->{ $col }, 'doc_val'  => $patient->{ $col } };
+    }
+  }
+  return $h;
+}
+
+# Modify hash reference to add common parameters used by most items
+sub set_common_params {
+  my $params = $_[0];
+  $params->{'pat_num'}                = $IBEX;
+  $params->{'enter_search_label'}     = 'Enter Search';
+  $params->{'search_results_label'}   = 'Search Results';
+  $params->{'selected_results_label'} = 'Selected Results';
+  $params->{'all_txt'}                = 'ALL';
+}
+
+# Start Template
+sub html_output {
+  my $param_hash = shift;
+
+  print '<script type="text/javascript">';
+
+  if ($param_hash{'lang_data'}) {
+    print 'setVendorLanguages([' . (join ',', map { "'$_->{'val'}'" } @{$param_hash{'lang_data'}}) . ']);';
+  }
+
+  print '</script>', "\n";
+
+  if ( $param_hash->{'leaflets'} ) {
+    print $_->{'curr_line'}, '<BR>', "\n"
+      foreach ( @{ $param_hash->{'leaflet_data'} } );
+    print '<center>', "\n",
+      '<form method="post" action="ibex94.ibx">', "\n",
+      '<input type="button" value="', $param_hash->{'close_label'},
+      '" onclick="window.close()">',  "\n",
+      '</form>',                      "\n",
+      '<a name="end"></a>',           "\n",
+      '</body>',                      "\n",
+      '</html>',                      "\n";
+  }
+  else {
+    if ( $param_hash->{'pat_f'} ) {
+      print '<CENTER>', "\n",
+        '<TABLE CLASS="template">', "\n",
+        '<FORM METHOD="POST" ACTION="ibex94.ibx" NAME="forma" onSubmit="return notClicked();" accept-charset="UTF-8">',
+        "\n",
+        '<INPUT TYPE=HIDDEN NAME="f" VALUE="f">', "\n",
+        '<TR CLASS="template_row"><TD CLASS="rowlabel">',
+        $param_hash->{'pat_lbl'}, '</TD>', "\n",
+        '<TD CLASS="template">', "\n",
+        $param_hash->{'name_label'},
+        ': <INPUT SIZE=40 MAXLENGTH=40 NAME=name VALUE="',
+        $param_hash->{'pat_name'}, '"><BR>', "\n",
+        $param_hash->{'age_label'},
+        ': <INPUT SIZE=4 MAXLENGTH=4 NAME=age VALUE="',
+        $param_hash->{'pat_age'}, '">', "\n",
+        $param_hash->{'gender_label'}, ': <SELECT Name=gender>', "\n",
+        '<OPTION VALUE=" "> </OPTION>', "\n";
+      print '<OPTION VALUE=', $_->{'opt_val'},
+        ( ( $_->{'opt_sel'} ) ? ' SELECTED' : '' ), '>',
+        $_->{'opt_val'}, '</OPTION>', "\n"
+        foreach ( @{ $param_hash->{'gender_data'} } );
+      print '</SELECT>', "\n";
+    }
+    else {
+      print '<CENTER>', "\n";
+      if ( $param_hash->{'got_medstrx'} ) {
+        print '<TABLE>', "\n",
+        	$param_hash->{'ccd_confirm'},
+        	'<TR VALIGN=TOP>', "\n",
+          $param_hash->{'alg_hist'},      "\n",
+          $param_hash->{'curr_drug'},     "\n",
+          $param_hash->{'curr_med_serv'}, "\n",
+          $param_hash->{'curr_rx'},       "\n",
+          '</TR></TABLE><BR>', "\n";
+      }
+      print '</CENTER>',"\n";
+
+      if ( $param_hash->{'recall_data'} ) {
+        print '<table><tr>', "\n";
+        foreach my $recall ( @{ $param_hash->{'recall_data'} } ) {
+          my $cnt = 0;
+          foreach my $row ( @{ $recall->{'row_data'} } ) {
+            if ( $cnt == 0 ) {
+              print '<td valign="top">', "\n";
+              print '<span class="moderate_info">'
+                if ( $row->{'ibex_curr'} );
+              print '<a href="ibex93.ibx?o=', $row->{'pat_num'}, '">';
+              print '<span class="moderate_info">'
+                if ( $row->{'ibex_curr'} );
+              print $row->{'gen_age'}, "\n";
+              print $row->{'comp_diag'};
+              print '</span>' if ( $row->{'ibex_curr'} );
+              print '</a>&nbsp;', "\n";
+            }
+            print '<br>', $row->{'diag_name'}, "\n";
+            $cnt++;
+          }
+          print '</td>', "\n";
+        }
+        if ( $param_hash->{'norecall_lbl'} ) {
+          print '<td valign="top">', "\n",
+            '<a href="ibex93.ibx?p=', $param_hash->{'pat_num'}, '">',
+            $param_hash->{'norecall_lbl'}, '</a>', "\n",
+            '</td>', "\n";
+        }
+        print '</tr></table>', "\n", '<br>', "\n";
+      }
+
+      print '<TABLE CLASS="template">', "\n",
+        '<FORM METHOD=POST ACTION=ibex94.ibx NAME=forma onSubmit="return notClicked()">',
+        "\n",
+        '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $param_hash->{'pat_num'},
+        '">',
+        '<INPUT TYPE=HIDDEN NAME="name" VALUE="',
+        $param_hash->{'pat_name'}, '">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="age" VALUE="',
+        $param_hash->{'pat_age'}, '">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="gender" VALUE="',
+        $param_hash->{'pat_gender'}, '">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="attending" VALUE="',
+        $param_hash->{'att_doc'}, '">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="primary" VALUE="',
+        $param_hash->{'prim_doc'}, '">', "\n";
+    }
+
+    # To create a Infobutton row if infobutton URL is present
+    if ($info_button_url) {
+      my $inst = infobutton_information();
+
+      my $base_url = "ibex0h.ibx?$inst->{'base_params'}";
+
+      my @info_url = ($base_url);
+      my @cell_content;
+      foreach my $data (@{$inst->{'infobutton_list'}}) {
+        my ($additional_params, @new_content) = add_hyperlinks($base_url, $data);
+        push @info_url, $additional_params;
+        push @row_content, @new_content;
+      }
+
+      print '<tr class="template_row"><td class="rowlabel centered">';
+      if ($inst->{'no_infobutton'}) {
+        print '<img alt="',$inst->{'info_alt'},'" border=0 src="rmi\images\infobutton_inactive.gif" align="middle"></a>';
+      }
+      else {
+        print ' <a href="',join('&', @info_url, 'criteria=' . IBEX::Escape::url_escape('All Conditions')),'" target=new>';
+        print '<img alt="',$inst->{'info_alt'},'" border=0 src="rmi\images\infobutton_active.gif" align="middle"></a>';
+      }
+
+      print '</td>',
+        '<td class="template" style="padding-left:0px">',
+        '<table width="100%"><tr><td><div style="height: 55px; overflow: auto;">',
+        @row_content,
+        '</div>',
+        '</td>',
+        '</tr>',
+        '</table>',
+        '</td>',
+        '</tr>';
+    }
+
+    if ( $param_hash->{'diag_txt'} ) {
+      print '<tr class="template_row">',
+        '<td class="rowlabel">', $param_hash->{'diag_txt'}, '</td>',
+        '<td class="template">';
+      print '<b>', $param_hash->{'fin_txt'}, '</b> ',
+        $param_hash->{'fin_diag'}, '<br>',
+        if ( $param_hash->{'fin_diag'} );
+      print $_->{'add_diag'}, '<br>',
+        foreach ( @{ $param_hash->{'diag_data'} } );
+      print '</td></tr>',;
+    }
+
+
+    foreach my $inst ( @{ $param_hash->{'inst_data'} } ) {
+      if ( $inst->{'search_res'} ) {
+        print '<tr class="template_row">', "\n",
+          '<td class="rowlabel">', "\n";
+        print '<span class="required_field">'
+          if ( $inst->{'required'} );
+        print $inst->{'ttl'};
+        print '</span>', "\n" if ( $inst->{'required'} );
+        if ($inst->{'preview'}) {
+          print '<p align="center"><a href="javascript:INSpreview(', "'",
+            $inst->{'val'}, "','", $inst->{'pat_num'}, "'", ')">',
+            $inst->{'preview'}, $inst->{'edit'}, '</a>', "\n";
+        }
+        my $make_search = q[text_search_handle('','forma',true);];
+        print '</td>', "\n",
+          '<td class="grid" style="padding-left:0px">',
+          '<table><tr><td colspan="3">',
+          qq[<input type="text" size="25" tabindex="1" value="--$inst->{'enter_search_label'}--" id="$inst->{'val'}_search_text" name="$inst->{'val'}_search_text" onpaste="$make_search" onkeypress="$make_search" onkeydown="key_down_handle();" $inst->{'focus'}>], "\n",
+          qq[<input type="hidden" name="$inst->{'val'}_search_anywhere" value="1">],
+          qq[<input type="text" size="13" name="$inst->{'val'}_result_count" tabindex="0" readonly="true">];
+
+        unless ($inst->{'url_txt'}) {
+          print qq[<input type="button" name="$inst->{'val'}_all" value="$inst->{'all_txt'}" onclick="load_all_table('forma','$inst->{'val'}_search_table', '$inst->{'val'}_search_list','for $inst->{'ttl'}');">];
+        }
+        if ( $inst->{'search_opts'} ) {
+          print $inst->{'search_on_text'},
+            ':&nbsp;<select name="col" onchange="text_search_handle(',
+            "'','forma',true", ');">', "\n";
+          print '<option value="', $_->{'value'}, '">', $_->{'text'},
+            '</option>', "\n"
+            foreach ( @{ $inst->{'search_opts'} } );
+          print '</select>', "\n";
+        }
+        print<<"HTML";
+          </td></tr><tr><td>
+              <input type="hidden" name="$inst->{'val'}_search_table" value="$inst->{'inst_str'}">
+              <select multiple id="$inst->{'val'}_search_list" name="$inst->{'val'}_search_list" $inst->{'focus'} $inst->{'onclick'} tabindex="$inst->{'search_tab'}"
+               size="6">
+                <option value="">--$inst->{'search_results_label'}--</option>
+              </select>
+              </td><td class="grid" valign="middle">
+                <input type="button" name="add" value="Add -&gt;" id="$inst->{'val'}_add_btn" style="width:100px;"><br><br>
+                <input type="button" name="remove" value="&lt- Remove" id="$inst->{'val'}_remove_btn" style="width:100px;" >
+              </td><td>
+              <select multiple name="$inst->{'val'}_collect_list" id="$inst->{'val'}_collect_list" $inst->{'focus'} $inst->{'onclick'} tabindex="$inst->{'collect_tab'}" size="6">
+              <script type="text/javascript">
+              jQuery('#$inst->{'val'}_search_list').bind({
+                dblclick : function() { addInstruction('$inst->{'val'}'); },
+                keydown  : function(event) { if (event.which == 39) { addInstruction('$inst->{'val'}'); } }
+              });
+              jQuery('#$inst->{'val'}_add_btn').click(function() { addInstruction('$inst->{'val'}') });
+              jQuery('#$inst->{'val'}_collect_list').bind({
+                dblclick : function() { removeInstruction('$inst->{'val'}'); },
+                keydown  : function(event) { if (event.which == 37) { removeInstruction('$inst->{'val'}'); } }
+              });
+              jQuery('#$inst->{'val'}_remove_btn').click(function() { removeInstruction('$inst->{'val'}'); });
+              </script>
+HTML
+        if ( $inst->{'previnst_data'} ) {
+          print '<option value="', $_->{'opt_val'}, '">',
+            $_->{'opt_name'}, ( $_{'opt_sel'} ? '*' : '' ),
+            '</option>', "\n"
+            foreach ( @{ $inst->{'previnst_data'} } );
+        }
+        else {
+          print '<option value="">--',
+            $inst->{'selected_results_label'}, '--</option>', "\n";
+        }
+        print '</select>', "\n",
+          qq[<input type="hidden" id="$inst->{'val'}_collect_string" name="$inst->{'val'}_collect_string" value="$inst->{'collect_str'}">],
+          '</td>',    "\n",
+          '</tr>',    "\n",
+          '</table>', "\n",
+          '</td>',    "\n",
+          '</tr>',    "\n";
+      }
+
+      if ( $inst->{'multpharm_data'} ) {
+        print '<tr class="template_row">', "\n",
+          '<td class="rowlabel">', $inst->{'mult_pharm'}, '</td>', "\n",
+          '<td class="template" style="padding-left:0px">', "\n";
+        my $cnt = 0;
+        foreach ( @{ $inst->{'multpharm_data'} } ) {
+          print 
+						qq[<input type="checkbox" name="leaflet" value="$_->{'ndc'}|$_->{'name'}"$_->{'sel'}>],
+						qq[<a href="javascript:vow('$_->{'ndc'}','$_->{'lang'}')">$_->{'name'}</a>];
+          print '&nbsp;&nbsp;', "\n"
+            if ( $cnt < scalar( @{ $inst->{'multpharm_data'} } ) );
+          $cnt++;
+        }
+        print '</td>', "\n", '</tr>', "\n";
+      }
+      if ($inst->{'pharm_search'}) {
+        print '<tr class="template_row">', "\n",
+              '<td class="rowlabel">Pharmacy</td>', "\n",
+              '<td class="template" style="padding-left:0px">', "\n",
+              '&nbsp;&nbsp;', $inst->{'pharm_search'},
+              '</td>', "\n", '</tr>', "\n";
+      }
+      print '</td>', "\n", '</tr>', "\n";
+
+      if ( $inst->{'spec_inst'} ) {
+        print '<tr class="template_row">', "\n",
+          '<td class="rowlabel">', $inst->{'spec_inst'}, '</td>', "\n",
+          '<td class="template">', "\n",
+          '<textarea name="dcinst" id="dcinst" rows="6" cols="50" wrap="virtual">',
+          $inst->{'spec'}, '</textarea>', "\n",
+          '<center>', "\n",
+          '<input type="button" name="SCLR" value="',
+          $inst->{'clear_label'}, '" onclick="ClearSpecial(', "'forma'",
+          ');">',                         "\n",
+          '<input type="button" value="', $inst->{'load_label'},
+          '" onclick="openLibrary(',      "'dcinst'", ')">', "\n",
+          '<input type="button" value="', $inst->{'store_label'},
+          '" onclick="storeToLibrary(',   "'dcinst'", ')">', "\n",
+          '</center>',                    "\n",
+          '<br>',                         "\n",
+          '<select name="dcinstw" size="6" onchange="special(value)">',
+          "\n",
+          '<option value="">', $inst->{'com_inst'}, '</option>', "\n";
+        print '<option value="', $_->{'com_val'}, '">', $_->{'com_val'},
+          '</option>', "\n"
+          foreach ( @{ $inst->{'cominst_data'} } );
+        print '</select>', "\n",
+          '<span id="dcinst_library"></span>',
+          "\n",
+          '</td>', "\n",
+          '</tr>', "\n";
+      }
+
+      if ( $inst->{'doc_data'} ) {
+        print '<tr class="template_row">', "\n",
+          '<td class="rowlabel">', $inst->{'admit_staff'}, '</td>',
+          "\n",
+          '<td class="template">', "\n";
+        my $cnt = 0;
+        foreach ( @{ $inst->{'doc_data'} } ) {
+          print $_->{'doc_name'}, ':&nbsp;', $_->{'doc_val'};
+          print '<br>', "\n"
+            if ( $cnt < scalar( @{ $inst->{'doc_data'} } ) );
+          $cnt++;
+        }
+        print '</td>', "\n", '</tr>', "\n";
+      }
+    }
+
+    if ( $param_hash->{'follup_with'} ) {
+      print '<tr class="template_row">', "\n",
+        '<td class="rowlabel">', $param_hash->{'follup_with'}, '</td>',
+        "\n",
+        '<td class="template">', "\n",
+        $param_hash->{'pcp_lbl'}, "\n",
+        '<select name="fuwpcp">',      "\n",
+        '<option value=" "></option>', "\n";
+      print '<option value="', $_->{'opt_val'}, '"', $_->{'opt_sel'},
+        '>', $_->{'opt_val'}, '</option>', "\n"
+        foreach ( @{ $param_hash->{'pcp_data'} } );
+      print '</select>&nbsp;&nbsp;', $param_hash->{'spec_lbl'}, "\n",
+        '<select name="fuwspc">',      "\n",
+        '<option value=" "></option>', "\n";
+      print '<option value="', $_->{'opt_val'}, '"', $_->{'opt_sel'},
+        '>', $_->{'opt_val'}, '</option>', "\n"
+        foreach ( @{ $param_hash->{'spec_data'} } );
+      print '</select>', "\n", '</td>', "\n", '</tr>', "\n";
+    }
+
+    if ( $param_hash->{'entry'} ) {
+      print '<tr class="template_row">', "\n",
+        '<td class="rowlabel">', $param_hash->{'entry'}, '</td>', "\n",
+        '<td class="template">', "\n";
+      print $_->{'aud_time'}, ' ', $_->{'aud_name'}, '<BR>', "\n"
+        foreach ( @{ $param_hash->{'audit_data'} } );
+      print '</td>', "\n", '</tr>', "\n";
+    }
+
+    if ( $param_hash->{'no_printer'} ) {
+      print '<input type="hidden" name="prn" value="',
+        $param_hash->{'prn_val'}, '">', "\n"
+        unless ( $param_hash->{'warning'} );
+    }
+    else {
+      print '<tr class="template_row">', "\n",
+        '<td class="rowlabel">', $param_hash->{'prn_lbl'}, '</td>',
+        "\n",
+        '<td class="template">', "\n";
+      print '<input type="radio" name="', $_->{'name'}, '" value="',
+        $_->{'val'}, '"', $_->{'sel'}, '>', $_->{'disp'},
+        '&nbsp;&nbsp;', "\n"
+        foreach ( @{ $param_hash->{'prn_data'} } );
+      print '</td>', "\n", '</tr>', "\n";
+
+      ## print section
+      print '<tr class="template_row">', "\n",
+        '<td class="rowlabel">', $param_hash->{'print_lbl'}, '</td>',
+        "\n";
+
+      print '<td class="template">
+              <table width="100%">
+              <tbody>
+                <tr>
+                  <td valign="top">
+                    <b>Include</b>
+                    <br />';
+      final_diag_display(\%param_hash);
+      med_display(\%param_hash);
+      proctests_display(\%param_hash);
+      flowsheet_display(\%param_hash);
+      print     '</td>';
+      print '<td valign="top">
+            <b>Language</b>
+            <br>';
+      language_display(\%param_hash, keys %PREVINST, keys %PREVMULT);
+      print '</td>', "\n", '</tr>', "\n";
+
+
+      print '</tbody>
+            </table>
+            </td>
+            </tr>';
+    }
+
+    if ( $param_hash->{'prt'} ) {
+      print '<tr class="template_footer">', "\n",
+        '<td class="template_footer" colspan="2">', "\n",
+        $param_hash->{'prt'}, "\n";
+      print '<input type="radio" name="', $_->{'name'}, '" value="',
+        $_->{'val'}, '"', $_->{'sel'}, '>', $_->{'disp'}, "\n"
+        foreach ( @{ $param_hash->{'prt_data'} } );
+
+      print '<br>', "\n",
+        '<input type="submit" value="', $param_hash->{'enter'}, '"',
+        (
+          ( $param_hash->{'contact_req'} )
+          ? ' onclick="return checkContact()"'
+          : ''
+        ),
+        '>', "\n";
+      print '&nbsp;&nbsp;<input type="submit" value="',
+        $param_hash->{'forms'}, '" name="forms">', "\n"
+        if ( $param_hash->{'forms'} );
+      print '&nbsp;&nbsp;<input type="submit" value="',
+        $param_hash->{'delete'}, '" name="delete">', "\n"
+        if ( $param_hash->{'delete'} );
+      print '</td>', "\n", '</tr>', "\n";
+    }
+    print '</FORM></TABLE>', "\n", $param_hash->{'warning'}, "\n";
+  }
+}
+
+# set DCI print language options
+sub set_DCI_language {
+  my $phash = shift;
+  my $pinput = shift;
+
+  my $lang_sql = 'select type, description from dis_languages where vendor = ?';
+  my @languages;
+  while (my $res = $IDB->select_rows($lang_sql, $VENDOR)) {
+    push @languages, $res;
+    if (!$pinput->{'lang'} && lc $res->{'description'} eq 'english') {
+      $pinput->{'lang'} = $res->{'type'};
+    }
+  }
+
+  ## If we only have one language available, make that the default
+  if (scalar @languages == 1) {
+    $pinput->{'lang'} = $languages[0]->{'type'};
+  }
+
+  my @lng;
+  foreach my $language (sort sort_DCI_language @languages) {
+    push @lng, inp('lang', $language->{'type'}, $language->{'description'}, $pinput->{'lang'});
+  }
+  $phash->{'lang_data'} = \@lng;
+  return;
+}
+
+## Method: sort_DCI_language
+## Purpose: sort the list of DCI languages, with English and Spanish first
+## Params: None, but should be used in a sort so $a and $b can be set
+## Returns: 1, 0, -1 (for sorting)
+sub sort_DCI_language {
+  my $sort_val;
+  if (lc $a->{'description'} eq 'english') {
+    $sort_val = -1;
+  }
+  elsif (lc $b->{'description'} eq 'english') {
+    $sort_val = 1;
+  }
+  elsif (lc $a->{'description'} eq 'spanish') {
+    $sort_val = -1;
+  }
+  elsif (lc $b->{'description'} eq 'spanish') {
+    $sort_val = 1;
+  }
+  else {
+    $sort_val = $a->{'description'} cmp $b->{'description'};
+  }
+  return $sort_val;
+}
+
+# display language checkbox
+sub language_display {
+  my $phash = shift;
+  my @existing_instructions = @_;
+
+  ## find the languages that exist for already-selected instructions
+  print '<script type="text/javascript">';
+  my %used_languages;
+    if (@existing_instructions) {
+    my @language_cols = map { "isnull(datalength($_->{'val'}),0) as $_->{'val'}" } @{$phash->{'lang_data'}};
+    my $sql = 'select title, num, ' . join(',', @language_cols) . ' from dis where num in (' . join(',', ('?') x @existing_instructions) . ')';
+
+
+    while (my $res = $IDB->select_rows($sql, @existing_instructions)) {
+      foreach my $language_col (keys %{$res}) {
+        next if $language_col eq 'title' || $language_col eq 'num';
+        if ($res->{$language_col} > 0) {
+          push @{$used_languages{$language_col}}, $res->{'title'};
+          print "addInstructionLanguage('$language_col', $res->{'num'});setInstructionName($res->{'num'}, '$res->{'title'}');";
+        }
+      }
+    }
+  }
+  print "setDefaultLanguage('$INP{'lang'}');</script>";
+
+  foreach my $language (@{$phash->{'lang_data'}}) {
+    my ($disabled, $title);
+    if (exists $used_languages{$language->{'val'}}) {
+      $title = join "\n", sort @{$used_languages{$language->{'val'}}};
+    }
+    else {
+      $disabled = 'disabled';
+    }
+    print qq[<input type="checkbox" title="$title" id="lang_$language->{'val'}" value="$language->{'val'}" name="lang" $disabled $language->{'sel'} />],
+      $language->{'disp'}, '<br />';
+  }
+
+  return;
+}
+
+# display Procedures/Tests checkbox
+sub proctests_display {
+  my $phash = shift;
+
+  if ( $phash->{'proctest_disp'} && $opts->is_ON(IBEX::OrgOptions::PROCEDURES_AND_TESTS()) ) {
+    print '<input type="checkbox" name="prt_proctest" value="Y" ', $phash->{'proctest_state'}, ' />', $phash->{'proctest_disp'}, '<br />', "\n";
+  }
+}
+
+sub flowsheet_display {
+  my $phash = shift;
+
+  if ($phash->{'flowsheet_disp'} ) {
+    print qq[<input type="checkbox" name="prt_flowsheet" value="Y" $phash->{'flowsheet_state'} />$phash->{'flowsheet_disp'} <br>];
+  }
+}
+
+sub med_display {
+  my $phash = shift;
+  if ($phash->{'med_disp'} ) {
+    print qq[<input type="checkbox" name="prt_medrec" value="Y" $phash->{'med_state'} />$phash->{'med_disp'} <br />];
+  }
+}
+
+sub final_diag_display {
+  my $phash = shift;
+
+  if ( $phash->{'final_disp'} ) {
+    print '<input type="checkbox" name="final" value="Y"',
+          $phash->{'final_state'}, ' ', $phash->{'final_sel'}, '>', $phash->{'final_disp'},
+          "\n";
+    print '<input type="hidden" name="fin" value="',
+          $phash->{'final'}, '">', "\n"
+          if ( $phash->{'final'} );
+    print '<input type="hidden" name="adds" value="',
+          $phash->{'adds'}, '">', "\n"
+          if ( $phash->{'adds'} );
+    print '<br />';
+  }
+}
+
+
+#Add hyperlinks
+sub add_hyperlinks {
+  my $base_url = shift;
+  my $param = shift;
+
+  my $search_label_fmt = 'Search Infobutton on %s of %s';
+  my $code_label_fmt = ', %s';
+
+  my $title = sprintf $search_label_fmt, $param->{'name_label'}, $param->{'name'};
+  my $search_params = 'criteria=' . IBEX::Escape::url_escape($param->{'name'}) . '&';
+  if ($param->{'code'}) {
+    $search_params .= "mainSearchCriteria.v.c=$param->{'code'}&mainSearchCriteria.v.cs=$param->{'oid'}";
+    $title .= sprintf $code_label_fmt, $param->{'code'};
+  }
+  else {
+    $search_params .= "mainSearchCriteria.v.dn=" . IBEX::Escape::url_escape($param->{'name'});
+  }
+
+  my @link_content = (qq[<a class="toolbar_all_links" href="$base_url&$search_params" target=new title="] . IBEX::Escape::js_html_escape($title), q[">]);
+
+  my $value = $param->{'name'};
+  if (($title =~ /prescription/ || $title =~ /medication/) && $ORG->{'gotrx'} eq 'Y') {
+    my $drug_search = q[text_search_init('forma','drug_search_table','drug_search_text','drug_search_list','drug_collect_list','drug_collect_string','drug_search_index','drug_result_count','drug_search_anywhere')];
+    my $drug_make_search = q[text_search_handle('','forma',true);];
+    my $drug_element_id = qq[document.getElementById('drug_search_text').value='$value'];
+
+    push @link_content, qq[<span onClick="$drug_search;$drug_element_id;$drug_make_search">$value</span></a>];
+  }
+  else {
+    my $init_search = q[text_search_init('forma','inst_search_table','inst_search_text','inst_search_list','inst_collect_list','inst_collect_string','inst_search_index','inst_result_count','inst_search_anywhere')];
+    my $make_search = q[text_search_handle('','forma',true);];
+    my $element_id = qq[document.getElementById('inst_search_text').value='$value'];
+    push @link_content, qq[<span onClick="$init_search;$element_id;$make_search">$value</span></a>];
+  }
+
+  return ($search_params, @link_content);
+}
+
+# Create Infobutton row
+sub infobutton_information {
+  my $hash = {};
+
+  my $sql = 'SELECT oid from code_systems where name=?';
+  while (my $res = $IDB->select_rows($sql,'National Drug Codes System')) {
+    $ndc_oid = $res->{'oid'};
+  }
+
+  my %args = (
+    'ibex'          => $IBEX,
+    'org'           => $ORG,
+    'drs'           => $DRS,
+    'pat'           => $patient,
+    'db'            => $IDB,
+    'site'          => $SITE,
+  );
+  $args{'mode'} = IBEX::AlgMed::CurrentMeds::ACTIVE_STATUS();
+
+  my $AlgMed = IBEX::AlgMed::CurrentMeds->new(\%args);
+  $curr_meds = $AlgMed->get_patient_meds();
+
+  my ($info_img_alt, $infoparam, $complaintparam, $probparam, $presparam);
+  my $agparam = "p=$IBEX&performer=PROV";
+  if ($patient->{'gender'} &&  ( $patient->{'gender'} ne "U" ) && ( $patient->{'gender'} ne "O" )) {
+    $agparam= "$agparam&patientPerson.administrativeGenderCode.c=$patient->{'gender'}";
+  }
+
+  if ( $patient->{'age'}) {
+    $agparam = "$agparam&age.v.v=$patient->{'age'}&age.v.u=a";
+  }
+  $agparam ="$agparam&performer.languageCode.c=en&informationRecipient.languageCode.c=en";
+
+  my $results_obj = IBEX::Results->new({'ibex' => $IBEX, 'account_number' => $patient->{'acctnum'}, 'site' => $SITE});
+  my @results = @{$results_obj->get_results(1)};
+
+  my (@infobutton_list, %used_diags);
+  if ($patient->{'diagnosis'}) {
+    my ( $diag_code, $diag_code_system,$diag_desc);
+
+    my $diagsql = qq[SELECT alienkey, riskgreen, name from trx WHERE service = 201 AND type = ? AND ibex=? AND site=? AND status = ?];
+    my $res = $IDB->select_row($diagsql, 'Q', $IBEX, $SITE, 'A');
+    $diag_code = $res->{'alienkey'};
+    $diag_code_system = $res->{'riskgreen'};
+    $diag_desc = $res->{'name'};
+
+    push @infobutton_list, {
+      'name' => $diag_desc,
+      'code' => $diag_code,
+      'oid' => $diag_code_system,
+      'name_label' => 'primary diagnosis',
+    };
+    $used_diags{$diag_desc} = 1;
+  }
+
+  my $secdiagsql = qq[SELECT alienkey, riskgreen, name from trx WHERE service in (200, 203) AND type = ? AND ibex=? AND site=? AND status = ? order by name ];
+  while (my $res = $IDB->select_rows($secdiagsql,'Q', $IBEX, $SITE, 'A')) {
+    if ( $res->{'name'} ) {
+      my $sec_diag_code = $res->{'alienkey'};
+      my $sec_diag_code_system = $res->{'riskgreen'};
+      my $sec_diag = $res->{'name'};
+
+      push @infobutton_list, {
+        'name' => $sec_diag,
+        'code' => $sec_diag_code,
+        'oid' => $sec_diag_code_system,
+        'name_label' => 'secondary diagnosis',
+      };
+      $used_diags{$sec_diag} = 1;
+    }
+  }
+
+  if ($patient->{'complaint'}) {
+    push @infobutton_list, {
+      'name' => $patient->{'complaint'},
+      'name_label' => 'complaint',
+    }
+  }
+
+  foreach my $result (@results) {
+    if (my $loinc = $result->get_loinc_code()) {
+      state $loinc_oid;
+      unless ($loinc_oid) {
+        require IBEX::CodeSystem;
+        $loinc_oid = IBEX::CodeSystem->new(IBEX::CodeSystem::LOINC())->get_oid();
+      }
+      push @infobutton_list, {
+        'name' => $result->get_name(),
+        'code' => $loinc,
+        'oid' => $loinc_oid,
+      };
+    }
+  }
+
+  ## Get the Med Svc entries, but ignore the combo meds
+  my %uniq_med_svc;
+  my $med_svc_sql = q[select case when med.name <> '' then med.name else med_details.brand_name end as med_name ]
+                  . 'from med '
+                  . 'left join med_details on med.ibex=med_details.ibex and med.losecs = med_details.losecs '
+                  . q[where med.ibex = ? and med.give_date > '' ]
+                  . 'group by name, brand_name '
+                  . 'having count(med_details.losecs) < 2';
+  while (my $res = $IDB->select_rows($med_svc_sql, $IBEX))  {
+    my $med_svc_name = $res->{'med_name'};
+
+    next if exists $uniq_med_svc{$med_svc_name};
+    $uniq_med_svc{$med_svc_name} = 1;
+
+    push @infobutton_list, {
+      'name' => $med_svc_name,
+      'name_label' => 'medication',
+    };
+  }
+
+  foreach my $rx (keys %prescriptions) {
+    if (exists $prescriptions{$rx} ) {
+      my $rx_name = (split /:/, $rx)[0];
+
+      push @infobutton_list, {
+        'name' => $rx_name,
+        'name_label' => 'prescription',
+      };
+    }
+  }
+
+  my %unique_meds;
+  foreach my $med (@{$curr_meds}) {
+    if ($med->{'type'} eq IBEX::AlgMed::CURRENT_MEDICATIONS()) {
+      my $med_name = $med->{'name'};
+      next if $med->{'status'} ne 'A' || exists $unique_meds{$med_name};
+
+      $unique_meds{$med_name} = 1;
+
+      push @infobutton_list, {
+        'name' => $med_name,
+        'name_label' => 'current medication',
+      };
+    }
+  }
+
+  foreach my $prb (sort { $a cmp $b } $MP->pat->get_problem_list()) {
+    if ($prb) {
+      my $prb_name = $prb->get_name();
+      my $prb_code = $prb->get_code();
+      my $prb_code_sys_oid = $prb->get_code_system();
+
+      next if exists $used_diags{$prb_name};
+      $used_diags{$prob_name} = 1;
+
+      push @infobutton_list, {
+        'code' => $prb_code,
+        'name' => $prb_name,
+        'oid' => $prb_code_sys_oid,
+        'name_label' => 'problem',
+      };
+    }
+  }
+
+  $hash->{'infobutton_list'} = \@infobutton_list;
+
+  if (@infobutton_list) {
+    $info_img_alt = "Search infobutton for All Conditions";
+  }
+  else {
+    $info_img_alt = "No Conditions to search";
+    $hash->{'no_infobutton'} = 1;
+  }
+  $hash->{'info_alt'} = $info_img_alt;
+
+
+  $hash->{'base_params'} = $agparam;
+
+  return $hash;
+}

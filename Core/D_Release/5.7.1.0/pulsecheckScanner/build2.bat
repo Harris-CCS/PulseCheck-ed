@@ -1,0 +1,1 @@
+"C:\Program Files (x86)\Java\jdk1.8.0_144\bin\jar" cvfm pulsecheckscanner-5.4.jar manifest.txt dialogs\*.class eventListeners\*.class exceptions\*.class io\*.class net\*.class presentation\*.class resources\dlls\*.dll scanning\*.class JTwainLicense.class PulseCheckScannerApplet.class

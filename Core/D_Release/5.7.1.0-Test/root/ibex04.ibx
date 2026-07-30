@@ -1,0 +1,493 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::AlgMed;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::PatientIndicators;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex04' );
+require 'lib34.ibx';
+use Fcntl qw(:DEFAULT :flock);
+use Time::Local;
+
+my ($IBEX, $ADMDOC, $ATTDOC, $REFDOC, $REG, $UNREG, $FILTER, $ADT);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+    IBEX::Utils::loc( substr( $NAM, 4 ) );
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'admdoc' ) {
+    $ADMDOC = $VAL;
+    $ADMDOC =~ tr/'//d;
+  }
+  elsif ( $NAM eq 'attdoc' ) {
+    $ATTDOC = $VAL;
+    $ATTDOC =~ tr/'//d;
+  }
+  elsif ( $NAM eq 'refdoc' ) {
+    $REFDOC = $VAL;
+    $REFDOC =~ tr/'//d;
+  }
+  elsif ( $NAM eq 'reg' ) {
+    $REG = substr( $VAL, 0, 14 );
+  }
+  elsif ( $NAM eq 'unreg' ) {
+    $UNREG = substr( $VAL, 0, 14 );
+  }
+  elsif ( $NAM eq 'filter' ) {
+    $FILTER = $VAL;
+    $FILTER =~ s/\<amp\>/\&/g;
+  }
+  elsif ( $NAM eq 'a' ) {
+    $ADT = $VAL;
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') unless $DRS->permissions()->is_write( IBEX::Permission::ADT_MATCH() );
+
+my $SITE = $MP->site();
+my $ORG = $MP->org->get_all_fields();
+
+my $USERNAME  = $DRS->{ 'first' } . ' ' . $DRS->{ 'last' };
+my $ROOT      = $ORG->{ 'root' };
+my $GOTTRIADT = $ORG->{ 'gottriadt' };
+my $FAXSITE   = $ORG->{ 'faxsite' };
+
+my $old_patient_info;
+
+my $TRXDATE = IBEX::Time::timestamp_no_seconds();
+my $SYSDATE = IBEX::Time::timestamp();
+
+if ( $REG || $UNREG ) {
+  $IBEX = $REG || $UNREG;
+  my $where = "  WHERE ibex = '$IBEX' AND site=$SITE";
+  if ( $REG ) {
+    $old_patient_info = pat_trans();
+    my $res = $IDB->select_row( "SELECT regperson, ord43 FROM pat $where" );
+    if ( $res->{ 'regperson' } ) {
+      close_early();
+    }
+
+    $IDB->execute( $IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION' );
+
+    if ( $res->{ 'ord43' } ne 'D' ) {
+      $IDB->execute( "UPDATE pat SET regperson = $USER, ord43='Y' $where" );
+    }
+    trx(
+         {
+           'service' => 7,
+           'type'    => 'S',
+           'name'    => 'Patient being registered',
+           'trxdate' => $TRXDATE,
+         }
+       );
+    $IDB->execute( 'COMMIT' );
+  }
+  else {
+    $IDB->execute( "UPDATE pat SET ord43='D' $where" );
+    my $res = $IDB->select_row(
+      "SELECT trxdate,losecs,ibex FROM trx $where AND type='S' AND service=7 AND thrudate <= ' '"
+    );
+    my $los = $res->{ 'losecs' };
+    close_early() unless $res->{ 'ibex' };
+    my $datatrx = $res->{ 'trxdate' };
+    my $mins    = IBEX::Time::diff_minutes( $datatrx );
+    $IDB->execute(
+      "UPDATE trx SET mins=$mins, thrudate = '$TRXDATE' $where AND losecs = $los"
+    );
+  }
+  close_early();
+}
+
+my @ED_MESSAGES;
+push( @ED_MESSAGES, 'ADT patient is required' )  if ( $ADT !~ /\S/ );
+push( @ED_MESSAGES, 'Ibex patient is required' ) if ( $IBEX !~ /\S/ );
+
+err () if ( @ED_MESSAGES );
+
+my ($old_inds, $new_inds);
+$old_patient_info = pat_trans();
+my $new_patient_info = $IDB->select_row(
+  "SELECT site,msgid,medrec,unit,person,first as fname,last as lname,init as mname,suffix,
+     gender,zip,homephone,workphone,language, ethnic,
+     acctnum,ssn,paycode,dob,a04time,
+     admdrid,admdrlast,admdrfirst,
+     attdrid,attdrlast,attdrfirst,
+     refdrid,refdrlast,refdrfirst,
+     withdraw,ttranscode,anotes,history,historytitle,
+     ccd_confirmation,custom_insurance_id
+      FROM adt WHERE msgid='$ADT' AND site=$SITE");
+
+if ( $new_patient_info->{ 'msgid' } eq '' ) {
+  push @ED_MESSAGES, 'This patient not now in ADT';
+  err();
+}
+
+$new_patient_info->{'medrec'} =~ s/\s+$//;
+push @ED_MESSAGES, 'Medical record number is required' unless $new_patient_info->{'medrec'} =~ /\S/;
+
+$new_patient_info->{'fname'} =~ s/\s+$//;
+push @ED_MESSAGES, 'First name is required' unless $new_patient_info->{'fname'} =~ /\S/;
+
+$new_patient_info->{'lname'} =~ s/\s+$//;
+push @ED_MESSAGES, 'Last name is required' unless $new_patient_info->{'lname'} =~ /\S/;
+
+my $gends = 'FMOU';
+push @ED_MESSAGES, 'Not a known gender' if index($gends, $new_patient_info->{'gender'}) < 0;
+
+my $PHONE = $new_patient_info->{ 'homephone' };
+$PHONE = $new_patient_info->{ 'workphone' } if $PHONE eq '';
+$new_patient_info->{ 'phone' } = $PHONE;
+
+$new_patient_info->{'language'} = substr($new_patient_info->{'language'}, 0, 4);
+
+my %demos;
+foreach my $demo_type (keys %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+  my $demo_val = IBEX::Patient::DEMOGRAPHICS_MAP()->{$demo_type};
+  my $demo_str;
+  while ( my $res = $IDB->select_rows('SELECT id FROM demographics WHERE ibex=? AND type=? AND site=? AND triaged=? ORDER BY id',
+                                      $ADT, $demo_type, $SITE, 'N') ) {
+    $demo_str = ($demo_str ? ($demo_str . ',') : '') . $res->{'id'};
+    push @{$demos{$demo_val}}, $res->{'id'};
+  }
+  $new_patient_info->{$demo_val} = $demo_str;
+}
+
+my $pat_indicators = IBEX::PatientIndicators::get_customindicators('ibex'=>$ADT,'site'=>$SITE,'db'=>$IDB,'triaged'=>'N');
+foreach my $type ( sort keys %{$pat_indicators} ) {
+  $new_patient_info->{'ci_'.$type} = $pat_indicators->{$type}->{'code'};
+  $new_inds .= $type . '|' . $pat_indicators->{$type}->{'code'} . '|';
+}
+
+$new_patient_info->{'zip'}      = substr($new_patient_info->{'zip'}, 0, 10);
+$new_patient_info->{'ssn'}      = substr($new_patient_info->{'ssn'}, 0, 9);
+$new_patient_info->{'paycode'}  = substr($new_patient_info->{'paycode'}, 0, 4);
+
+$new_patient_info->{ 'acctnum' } =~ s/\s+$//;
+push @ED_MESSAGES, 'Account number is required' if $new_patient_info->{ 'acctnum' } !~ /\S/;
+
+if ( $new_patient_info->{ 'admdrlast' } =~ /\S/ || $new_patient_info->{ 'admdrfirst' } =~ /\S/ ) {
+  $ADMDOC = $new_patient_info->{ 'admdrlast' } . ' ' . $new_patient_info->{ 'admdrfirst' };
+}
+if ( $new_patient_info->{ 'attdrlast' } =~ /\S/ || $new_patient_info->{ 'attdrfirst' } =~ /\S/ ) {
+  $ATTDOC = $new_patient_info->{ 'attdrlast' } . ' ' . $new_patient_info->{ 'attdrfirst' };
+}
+if ( $new_patient_info->{ 'refdrlast' } =~ /\S/ || $new_patient_info->{ 'refdrfirst' } =~ /\S/ ) {
+  $REFDOC = $new_patient_info->{ 'refdrlast' } . ' ' . $new_patient_info->{ 'refdrfirst' };
+}
+
+my $REFDRID = $new_patient_info->{ 'refdrid' };
+my $ATTDRID = $new_patient_info->{ 'attdrid' };
+my $ADMDRID = $new_patient_info->{ 'admdrid' };
+$new_patient_info->{ 'admdoc' } = $ADMDOC;
+$new_patient_info->{ 'attdoc' } = $ATTDOC;
+$new_patient_info->{ 'refdoc' } = $REFDOC;
+
+foreach (qw(withdraw ttranscode gender unit
+            person zip language phone ssn paycode)) {
+  $new_patient_info->{$_} =~ s/\s+$//;
+  $new_patient_info->{$_} = $old_patient_info->{$_} unless $new_patient_info->{$_} =~ /\S/;
+}
+
+my $ANOTES       = $new_patient_info->{ 'anotes' };
+my $HISTORY      = $new_patient_info->{ 'history' };
+my $HISTORYTITLE = $new_patient_info->{ 'historytitle' };
+
+require 'lib20.ibx';
+if ($new_patient_info->{'dob'} =~ /\d/) {
+  push(@ED_MESSAGES, IBEX::Age::check_dob($new_patient_info->{'dob'}, {'max_date' => $IBEX, 'adt' => 1}));
+} else {
+  $new_patient_info->{'dob'} = $old_patient_info->{'dob'};
+}
+
+err() if (@ED_MESSAGES);
+
+($new_patient_info->{'age'}, $new_patient_info->{'ageunits'}) = IBEX::Age::dob($new_patient_info->{'dob'});
+
+$IDB->execute( $IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION' );
+my (@fields, @values);
+@{$new_patient_info}{qw(admid attid refid)} = @{$new_patient_info}{qw(admdrid attdrid refdrid)};
+
+my $sql = 'UPDATE pat SET ';
+foreach my $field (qw(medrec age ageunits gender lname fname mname suffix dob
+                      paycode zip language ssn acctnum phone unit admdoc attdoc refdoc
+                      admid attid refid person withdraw ttranscode ccd_confirmation
+                      custom_insurance_id)) {
+    # skip unchanged fields
+    # age, ageunits, admid, attid, refid, ccd_confirmation, and ethnicity are not defined in $old_patient_info
+    next unless is_non_empty($new_patient_info->{$field}) && $new_patient_info->{$field} ne $old_patient_info->{$field};
+    push @fields, $field.'=?';
+    push @values, $new_patient_info->{$field};
+}
+$sql .= (@fields ? join(', ',@fields).', ' : '')."carebridge_doc_change='Y' WHERE ibex=? AND site=?";
+$IDB->execute($sql, @values, $IBEX, $SITE);
+
+foreach my $demo_type (keys %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+  my $demo_val = IBEX::Patient::DEMOGRAPHICS_MAP()->{$demo_type};
+
+  if ($new_patient_info->{$demo_val} ne $old_patient_info->{$demo_val}) {
+    if ($old_patient_info->{$demo_val} =~ /\S/) {
+      $IDB->execute('DELETE FROM demographics WHERE ibex=? AND type=? AND site=? AND triaged=?',
+                   $IBEX, $demo_type, $SITE, 'Y');
+    }
+    if ($new_patient_info->{$demo_val} =~ /\S/) {
+      $IDB->execute('UPDATE demographics set ibex=?, triaged=? WHERE ibex=? AND type=? AND site=? AND triaged=?',
+                   $IBEX, 'Y', $ADT, $demo_type, $SITE, 'N');
+      $new_patient_info->{$demo_val} = \@{$demos{$demo_val}};
+    }
+  } else {
+    $IDB->execute('DELETE FROM demographics WHERE ibex=? AND type=? AND site=? AND triaged=?',
+                   $ADT, $demo_type, $SITE, 'N');
+  }
+}
+
+# update custom indicators if changed
+if ( $old_inds ne $new_inds ) {
+  require IBEX::CustomIndicators;
+  my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+  my $ci_vals = $ci_obj->get_all_active_ci();
+  my $ci_hash = {};
+  foreach my $type (keys %{$ci_vals}) {
+    $ci_hash->{$type} = $new_patient_info->{'ci_'.$type} if $new_patient_info->{'ci_'.$type} =~ /\S/;
+  }
+  if (keys %{$pat_indicators}) {
+    foreach my $indicators (values %{$pat_indicators}) {
+      $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} unless $ci_vals->{$indicators->{'type'}}; ## set ci_hash for non current codes
+      $new_patient_info->{'ci_'.$indicators->{'type'}} = $indicators->{'code'};                           ## don't forget to set this for lib06
+    }
+  }
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$ADT,'site'=>$SITE,'user'=>$USER,'db'=>$IDB,'triaged'=>'N'},{'ibex'=>$IBEX,'triaged'=>'Y','type'=>$ci_hash});
+}
+
+$IDB->execute( "DELETE FROM adt WHERE msgid='$ADT' AND site=$SITE" );
+$IDB->execute( 'COMMIT' );
+
+if ( length( $HISTORY ) ) {
+  require 'lib39.ibx';
+  ibex_stub::post_to_chart( $IBEX, 3, $HISTORYTITLE, $HISTORY, 'Y' );
+}
+
+require 'lib06.ibx';
+my $COMMENT;
+IBEX::LIB06::comments( $IBEX, $SITE, 0, $COMMENT, 1, $IDB ) if $COMMENT =~ /\S/;
+IBEX::LIB06::hist_med( $SITE, $IBEX, $new_patient_info->{'medrec'}, $ROOT );
+
+$new_patient_info->{ 'ibex' } = $IBEX;
+$new_patient_info->{ 'site' } = $SITE;
+
+my $ADT_timestamp = IBEX::Time::datetime_str( $new_patient_info->{'a04time'} );
+IBEX::LIB06::on_data_change( $old_patient_info, $new_patient_info, $USER, $USERNAME, $new_patient_info->{ 'msgid' }, $ADT_timestamp );
+
+# The algmed_file call MUST BE done after the on_data_change, or else allergies
+# may be removed from the patient even though they should remain.
+IBEX::AlgMed::algmed_file( $IDB, $TRXDATE, $SITE, $new_patient_info->{ 'acctnum' }, $IBEX, $ORG );
+
+my @FAXDR;
+if ( $REFDRID =~ /\S/ ) {
+  $REFDRID =~ tr/'//d;
+  push @FAXDR, $REFDRID;
+}
+if ( $ATTDRID =~ /\S/ ) {
+  $ATTDRID =~ tr/'//d;
+  push @FAXDR, $ATTDRID;
+}
+if ( $ADMDRID =~ /\S/ ) {
+  $ADMDRID =~ tr/'//d;
+  push @FAXDR, $ADMDRID;
+}
+
+trx(
+     {
+       'service'  => 3,
+       'type'     => 'S',
+       'name'     => 'Time to ADT Match',
+       'mins'     => IBEX::Time::diff_minutes( $IBEX, $TRXDATE ),
+       'trxdate'  => $IBEX,
+       'thrudate' => $TRXDATE
+     }
+   );
+
+my (%FAXHASH, %num_type_map);
+if ( @FAXDR  ) {
+  my $sql = 'SELECT num,last,first,hospid FROM fax WHERE hospid IN (' . (join ',', ('?') x @FAXDR) . ') AND site=? and status=?';
+  while ( my $res = $IDB->select_rows( $sql, @FAXDR, $FAXSITE, 'A') ) {
+    $FAXHASH{ $res->{ 'num' } } = $res->{ 'last' } . ', ' . $res->{ 'first' };
+    $num_type_map{ $res->{ 'num' } } = ( $res->{ 'hospid' } eq $REFDRID ? 'ref' : ( $res->{ 'hospid' } eq $ATTDRID ? 'att' : 'adm' ) );
+  }
+
+  my (%trx_info, %types, %remove_check);
+  my $sql = 'SELECT name,alienkey,tid FROM trx WHERE site=? AND service=? AND type=? AND ibex=?';
+  while ( my $res = $IDB->select_rows( $sql, $SITE, '0', 'F', $IBEX ) ) {
+    $trx_info{ $res->{ 'alienkey' } } = $res->{ 'name' };
+    if ( $res->{ 'tid' } ) {
+      $types{ $res->{ 'tid' } } = $res->{ 'alienkey' };
+      $remove_check{ $res->{ 'tid' } } = 1;
+    }
+  }
+
+  foreach my $afax ( keys %FAXHASH ) {
+    my $tid = $num_type_map{$afax};
+    $remove_check{ $tid } = 0;
+    if ($trx_info{$afax}) {
+      $IDB->execute('UPDATE trx SET riskred=?,tid=?,name=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND alienkey=?',
+                   'FUD',$tid,$FAXHASH{$afax},$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$afax);
+      next;
+    }
+    trx(
+         {
+           'service'  => 0,
+           'type'     => 'F',
+           'name'     => $FAXHASH{ $afax },
+           'alienkey' => $afax,
+           'riskred'  => 'FUD',
+           'tid'      => $tid,
+         }
+       );
+    # remove any old pcps which were replaced by new ones
+    if ( $types{ $tid } ) {
+      $IDB->execute('UPDATE trx SET riskred=?,tid=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND tid=? AND alienkey=?',
+                    '','',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$tid,$types{$tid});
+    }
+  }
+
+  # remove any existing pcps that were blank in the ADT message
+  foreach my $type (keys %remove_check) {
+    next unless $remove_check{ $type };
+      $IDB->execute('UPDATE trx SET riskred=?,tid=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND tid=? AND alienkey=?',
+                    '','',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$type,$types{$type});
+  }
+} else {
+    # there are no pcps in adt so clear the riskred and tid columns in all fax trx entries
+    $IDB->execute('UPDATE trx SET riskred=?,tid=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=?',
+                    '','',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE);
+}
+
+my $a04ts = IBEX::Time::timestamp( $new_patient_info->{'a04time'} );
+if ( $new_patient_info->{'a04time'} && $a04ts lt $IBEX )
+{    #only if adt record happens before triage
+  my $res = $IDB->select_row(
+    "SELECT losecs FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='S' AND service=1 AND status='A'"
+  );
+  if ( !$res->{ 'losecs' } ) {
+    trx(
+         {
+           'service'  => 1,
+           'type'     => 'S',
+           'name'     => 'Time of Greet',
+           'mins'     => IBEX::Time::diff_minutes( $a04ts, $IBEX ),
+           'trxdate'  => $a04ts,
+           'thrudate' => $IBEX
+         }
+       );
+    $IDB->execute(   "update pat set greet_time = '"
+                   . substr( $a04ts, 0, 12 )
+                   . "' where site = $SITE and ibex = '$IBEX'" );
+  }
+}
+
+if ( $GOTTRIADT eq 'Y' ) {
+  # send one file, a patient update - interface expects a prepended '45_' to the ibex number
+  my $a08file = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . '45_' . $IBEX;
+  open my $TX, '>', $a08file;
+  print $TX $USER;
+  close $TX;
+}
+
+if ( $ANOTES =~ /\S/ ) {
+  my $CR = chr( 13 );
+  $ANOTES =~ s/$CR/<LF>/g;
+  $ANOTES =~ s/\<LF>$//;     ## lose the last <LF>
+}
+
+if ( $ANOTES =~ /\S/ ) {
+  my @adt_entry;
+  my $entry = IBEX::EMR::Line->new({
+	      'sys_time' => $SYSDATE,
+	      'user'     => $USER,
+	      'nct'      => IBEX::EMR::NCT_TRIAGE(),
+	      'section'  => IBEX::EMR::SECT_TRIAGE(),
+	      'part'     => 'PRE-TRIAGE NOTES:',
+	      'data'     => IBEX::EMR::Line::DataSegment->new({
+			                  'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+			                  'value' => $ANOTES,
+					            }),
+	    });
+	push(@adt_entry, $entry);
+
+	my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+	$EMR->write_lines(@adt_entry);
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+}
+
+IBEX::Utils::loc( 'ibex03.ibx' );
+
+sub trx {
+  my $trxhash = $_[0];
+
+  IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $old_patient_info, $trxhash );
+  return;
+}
+
+sub err {
+  $MP->editchecks(\@ED_MESSAGES);
+  print $MP->get_display();
+  exit 0;
+}
+
+sub close_early {
+  IBEX::Utils::loc( 'ibex03.ibx?' . $FILTER );
+}
+
+sub is_non_empty {
+  my $val = shift;
+
+  return defined($val) && $val ne '';
+}
+
+sub pat_trans {
+  my $old_patient_info = $IDB->select_row(
+    "SELECT ibex,site,medrec,gender,lname,fname,mname,suffix,bed,resident,drextender,extender,doctor,
+     dob,primarynurse,admitday,paycode,zip,language,ssn,acctnum,phone,admdoc,attdoc,refdoc,
+     unit,person,ward,dept,withdraw,ttranscode,custom_insurance_id
+     FROM pat WHERE ibex='$IBEX' AND site=$SITE"
+                         );
+  if ( $old_patient_info->{ 'ibex' } eq '' ) {
+    push @ED_MESSAGES, 'This patient has been discharged';
+    err ();
+  }
+
+  foreach my $demo_type (keys %{IBEX::Patient::DEMOGRAPHICS_MAP()}) {
+    my $demo_val = IBEX::Patient::DEMOGRAPHICS_MAP()->{$demo_type};
+    my $demo_str;
+    while ( my $res = $IDB->select_rows('SELECT id FROM demographics WHERE ibex=? AND type=? AND site=? AND triaged=? ORDER BY id',
+                                        $IBEX, $demo_type, $SITE, 'Y') ) {
+      $demo_str = ($demo_str ? ($demo_str . ',') : '') . $res->{'id'};
+    }
+    $old_patient_info->{$demo_val} = $demo_str;
+  }
+
+  my $res = IBEX::PatientIndicators::get_customindicators('ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB);
+  foreach my $type ( sort keys %{$res} ) {
+    $old_patient_info->{'ci_'.$type} = $res->{$type}->{'code'};
+    $old_inds .= $type . '|' . $res->{$type}->{'code'} . '|';
+  }
+
+  return $old_patient_info;
+}

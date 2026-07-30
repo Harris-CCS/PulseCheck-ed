@@ -1,0 +1,157 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+my ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit('ibex1b');
+
+my ( $COMMENT, $COMMENT213, $NUM, $IBEX, $HIDE );
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'c' ) {
+    $COMMENT = $VAL;
+    $COMMENT =~ tr/'"//d;
+    $COMMENT =~ s/\s+/ /g;
+    $COMMENT =~ s/\s+$//;
+  }
+  elsif ( $NAM eq '213' ) {
+    $VAL =~ tr/|//d;
+    $VAL =~ s/\&/and/g;
+    $COMMENT213 = $VAL;
+  }
+  elsif ( $NAM eq 'n' ) { $NUM  = $VAL; }
+  elsif ( $NAM eq 'p' ) { $IBEX = $VAL; }
+  elsif ( $NAM eq 'h' ) { $HIDE = $VAL; }
+}
+
+my $TRXDATE = IBEX::Time::timestamp_no_seconds();
+my $SYSDATE = IBEX::Time::timestamp();
+
+my $DRS = $IDB->select_row("SELECT grid,site,home,ip,sess FROM drs WHERE num=$USER");
+my $GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'U' ) unless ( $GRID );
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 49, 1 ) ne 'W' );
+
+my $SITE = $DRS->{ 'site' };
+my $HOME = "index.mpex";
+
+my $ORG = $IDB->select_row(
+   "SELECT root,commentcs,generic,opts,gottxt FROM org WHERE site=$SITE"
+);
+
+if ( $COMMENT213 ) {
+  require 'lib34.ibx';
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+
+  my $EMR = IBEX::EMR->new( $SITE, $IBEX, {'idb' => $IDB} );
+  my @inactive = map { $_->{ 'line_number' } } @{$EMR->get_emr_lines( IBEX::EMR::NCT_PATIENT_NOTES() )};
+
+  my $line = IBEX::EMR::Line->new({
+               'sys_time' => $SYSDATE,
+               'user'     => $USER,
+               'nct'      => IBEX::EMR::NCT_PATIENT_NOTES(),
+               'section'  => IBEX::EMR::SECT_ADMIN(),
+               'part'     => 'PATIENT_NOTE',
+               'data'     => [
+                               IBEX::EMR::Line::DataSegment->new({
+                                 'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                                 'value' => $COMMENT213,
+                               }),
+                             ],
+             });
+   
+  $EMR->write_lines( $line );
+  $EMR->inactive( @inactive );
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+  $IDB->execute("UPDATE pat SET ord45='Y' WHERE ibex='$IBEX' AND site=$SITE");
+
+  IBEX::Utils::loc( $HOME );
+}
+
+my $PAT = $IDB->select_row(
+  "SELECT ibex,bed,resident,extender,doctor,drextender,primarynurse,ward,dept,cmt1,cmt2,cmt3,cmt_class_1,cmt_class_2,cmt_class_3
+          FROM pat WHERE ibex='$IBEX' AND site=$SITE" );
+
+
+if ($PAT->{'ibex'}) {
+  # Hide all comments from tracking board
+  if ($HIDE eq 'all'){
+    $IDB->execute(
+      "UPDATE pat SET cmt1='',cmt2='',cmt3='',cmt_class_1='',cmt_class_2='',cmt_class_3='' WHERE ibex='$IBEX' AND site=$SITE"
+    );
+  }
+  else {
+    if ($HIDE =~ /\S/) {
+      $PAT->{'cmt_class_' . $HIDE} = $PAT->{'cmt' . $HIDE} = '';
+    }
+
+    # Get the comment name from the database if a preset comment was selected    
+    my $color_sql = "SELECT 
+                       num,name,status 
+                     FROM 
+                       cde 
+                     WHERE 
+                       type='C' AND 
+                       site=? AND 
+                       (num=? or name in (?,?,?))";
+    my %cmt_colors;
+    while (my $res = $IDB->select_rows($color_sql, $ORG->{'commentcs'}, $NUM, $PAT->{'cmt1'}, $PAT->{'cmt2'}, $COMMENT)) {
+      $cmt_colors{ trim_ws(uc($res->{'name'}))} = $res->{ 'status' };
+      $COMMENT = $res->{'name'} if $NUM && $NUM == $res->{'num'};
+    }
+
+    if ( $COMMENT ) {
+      ##keep three most recent comments
+      if ($PAT->{'cmt1'} && $PAT->{'cmt2'}) {
+        $PAT->{'cmt3'} = $PAT->{'cmt2'};
+        $PAT->{'cmt_class_3'} = $PAT->{'cmt_class_2'};
+      }
+      if ($PAT->{'cmt1'}) {
+        $PAT->{'cmt2'} = $PAT->{'cmt1'};
+        $PAT->{'cmt_class_2'} = $PAT->{'cmt_class_1'};
+      }
+      $PAT->{'cmt1'} = $COMMENT;
+      $PAT->{'cmt_class_1'} = $cmt_colors{ trim_ws(uc($COMMENT)) };     
+      
+      trx( $COMMENT, $cmt_colors{trim_ws(uc $COMMENT)} );
+    }
+    my $update_sql = 'UPDATE pat SET cmt1=?, cmt2=?, cmt3=?, cmt_class_1=?, cmt_class_2=?, cmt_class_3=? WHERE ibex=? AND site=?';
+    $IDB->execute($update_sql, @{$PAT}{qw(cmt1 cmt2 cmt3 cmt_class_1 cmt_class_2 cmt_class_3)}, $IBEX, $SITE);
+  }
+}
+
+IBEX::Utils::loc( $HOME );
+
+sub trx {
+  my ($name, $alienkey ) = @_;
+  my %trxhash = (
+                  'service'  => 10,
+                  'type'     => 'N',
+                  'name'     => $name,    ##$COMMENT
+                  'alienkey' => $alienkey
+                );        ##$trx_color
+
+  IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT,
+                                      \%trxhash );
+
+  return;
+}
+
+sub trim_ws {
+  my $trim_text = shift;
+
+  $trim_text =~ s/\s+/ /g;
+  $trim_text =~ s/\s+$//;
+
+  return $trim_text;
+}

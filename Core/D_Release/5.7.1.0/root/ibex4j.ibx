@@ -1,0 +1,168 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::DrugDB;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib45.ibx';
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex4j');
+
+my $DRS = $MP->drs;
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') unless $DRS->permissions->is_write(IBEX::Permission::CODES());
+
+my $ORG  = $MP->org;
+my $ROOT = $ORG->get_field('root');
+
+my $UPLOADTEMP = $ROOT . 'temp' . $IBEX::DIR . 'bcm' . $USER;
+my ( $params, $UPLOADFILENAME ) = IBEX::Utils::multi_part_params( $UPLOADTEMP );
+$params = IBEX::Utils::get_params() unless $params;
+
+my ($UPLOAD, %order, $UPLOADCODE, $CLEAR);
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'upload' )     { $UPLOAD         = $VAL; }
+  if ( $NAM eq 'uploadfile' ) { $UPLOADFILENAME = $VAL; }
+  if ( $NAM =~ /^lib45_(.*)$/ ) { $order{ $1 } = $VAL; }
+  if ( $NAM eq 'upcode' ) { $UPLOADCODE = $VAL; }
+  if ( $NAM eq 'clear' ) { $CLEAR = $VAL; }
+}
+
+my $drugdb  = IBEX::DrugDB->new($ORG, $IDB);
+my $main_drug_code_mnemonic = ($drugdb->main_drug_code_mnemonic())[0];
+
+if ( $UPLOAD or $UPLOADCODE ) {
+  my %config_hash = (
+    'site' => {
+      'transform' => [],
+      'validate'  => ['/^\d*$/'],
+      'order'       => -1,
+      'required'    => 'yes',
+      'maxlength'   => 3,
+      'minlength'   => 1,
+      'displayname' => 'Site',
+    },
+    'bar' => {
+      'transform' => [],
+      'validate'  => ['/^[-\dA-Za-z\$.+%\/]+$/'], ##Code 39 barcode characters
+      'order'       => -1,
+      'required'    => 'yes',
+      'maxlength'   => 40,
+      'minlength'   => 1,
+      'displayname' => 'Bar Code',
+      'unique'      => 'yes',
+    },
+    'ndc' => {
+      'transform'   => [ 'tr/-//d', 'tr/\s//d' ],
+      'validate'    => ['/^\d*$/'],
+      'order'       => -1,
+      'required'    => 'no',
+      'maxlength'   => 11,
+      'minlength'   => 0,
+      'displayname' => $main_drug_code_mnemonic.' Code',
+      'or'          => 1,
+    },
+    'combo' => {
+      'transform' => [],
+      'validate'  => ['/^\d*$/'],
+      'order'       => -1,
+      'required'    => 'no',
+      'maxlength'   => 11,
+      'minlength'   => 0,
+      'displayname' => 'Combo Drug ID',
+      'or'          => 1,
+    }
+  );
+  my $obj = IBEX::UPLOAD->new($UPLOADTEMP, \%config_hash, $ROOT);
+  
+  $MP->screen_name('Medication Barcode Mapping');
+  print $MP->get_display(), '<CENTER><FORM ACTION=ibex4j.ibx METHOD=post NAME=forma ONSUBMIT="return isReady(forma);">';
+
+  if ( $UPLOAD ) {
+    print qq[<INPUT TYPE="hidden" NAME="uploadfile" VALUE="$UPLOADFILENAME">];
+    print $obj->preview( 20 );
+  }
+
+  if ( $CLEAR ) {
+    $IDB->execute('DELETE FROM ibex..bcm');
+  }
+  if ( $UPLOADCODE ) {
+    $obj->upload( \%order );
+    my $res     = $IDB->select_row( "SELECT count(*) as cnt from bcm" );
+    my %bcm_info;
+    while (my $res = $IDB->select_rows('SELECT * FROM bcm WHERE site=?', $MP->site())) {
+      $bcm_info{ $res->{'barcode'} } = $res->{'code'} . '|' . $res->{'combo'};
+    }
+    my $formcnt = $res->{ 'cnt' };
+    my $add_cnt;
+    my $edit_cnt;
+    while ( my $row = $obj->getnextrow() ) {
+      if (keys %{$row}) {
+        my $res;
+        my $meddesc;
+        if ( $row->{'ndc'} ) {
+          $res = $drugdb->get_drug_info_by_ndc([$row->{'ndc'}])->[0] || {};
+          $meddesc =
+              $res->{'brand'} . ' : '
+            . $res->{'dose_form'} . ' : '
+            . $res->{'strength'} . ' : '
+            . $res->{'route'};
+        } elsif ( $row->{'combo'} ) {
+          $res = $IDB->select_row( '
+              SELECT DISTINCT
+                c2.name,
+                c2.num AS combo
+              FROM cde c1
+                left join cde c2 on c2.grptype = c1.num
+              WHERE c1.site=? AND c1.type=? AND (c1.altcode=? OR c1.altcode=?) AND c2.num=?',
+              $MP->site(), 'T', 'I', 'X', $row->{'combo'}
+          );
+          $meddesc = $res->{'name'};
+        }
+
+        if ( ! $meddesc ) {
+           $obj->adderr( "No info for '",  ( $row->{'ndc'} ? 'NDC Code' : 'Combo Drug ID' ), ";" );
+        }
+        elsif ( ! $bcm_info{$row->{'bar'}} ) {
+          $IDB->execute('INSERT INTO ibex..bcm (site,barcode,code,drug,combo,ndc,usr,add_date,brand)  VALUES (?,?,?,?,?,?,?,?,?)',
+                      $MP->site(), $row->{'bar'}, $res->{'multum'} || '', $res->{'drug'}, $res->{'combo'}, $res->{'ndc'}, $USER, IBEX::Time::timestamp(), $meddesc);
+          $add_cnt++ if $IDB->error()->num() == 0 
+        }
+        elsif ( $bcm_info{$row->{'bar'}} ne $row->{'code'}.'|'.$row->{'combo'} ) {
+          $IDB->execute('
+            UPDATE ibex..bcm SET code=?,drug=?,combo=?,ndc=?,usr=?,add_date=?,brand=? WHERE site=? AND barcode=?',
+            $res->{'multum'} || '', $res->{'drug'}, $res->{'combo'}, $res->{'ndc'}, $USER, IBEX::Time::timestamp(), $meddesc, $MP->site(), $row->{'bar'}
+          );
+          if ( $IDB->error()->num() == 0 ) {
+            $edit_cnt++;
+            $obj->adderr( 'edited' );
+          }
+        }
+        
+        if ( $IDB->error()->num() > 0 ) {
+          $obj->adderr( $IDB->error()->text() );
+        }
+      }
+    }
+    print
+      '<SPAN CLASS="title_info">Medication Barcode Upload Summary</SPAN><BR>',
+      'Existing Barcodes = ', $formcnt, ' -- ',
+      'Barcodes: added = ', ( $add_cnt ) ? $add_cnt : '0', ( '&nbsp;' x 4 ),
+      'edited = ', ( $edit_cnt ) ? $edit_cnt : '0', ( '&nbsp;' x 4 ),
+      '<br>';
+    print $obj->showerr();
+  }
+
+  print '<BR><center><A HREF="ibex4v.ibx">Back to Medication Barcode Mapping</A></center></FORM>';
+  print $MP->bottom;
+}

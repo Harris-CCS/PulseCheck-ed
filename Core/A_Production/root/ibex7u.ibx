@@ -1,0 +1,1086 @@
+############################################################################
+## EXTERNAL CLINICAL DOCUMENT VIEWER
+## A Model-View-Controller. There is no View class in this design, part of
+## the main script acts as the View.
+## Table of Contents:
+## 1. class IBEX::DataModel::ClinicalFileIndex
+## 2. class IBEX::DataModel
+## 3. class IBEX::Controller::ClinicalFile
+## 4. main script
+############################################################################
+############################################################################
+## IBEX::DataModel::ClinicalFileIndex Class
+## this class should be re-designed, let the inbound HIE interface creates
+## the content of the index, that will boost the performance and robustness
+## (and make the architecture beautiful).
+############################################################################
+package IBEX::DataModel::ClinicalFileIndex;
+
+use strict;
+use Fcntl qw(:DEFAULT :flock);
+use File::stat;
+use Digest::MD5;
+use Time::Local;
+use XML::Simple;
+use POSIX qw(setlocale LC_CTYPE);
+## TODO: this is not a good parser, it doesn't handle namespace right, we
+##       need to get rid of it asap
+$XML::Simple::PREFERRED_PARSER = 'XML::Parser';
+
+use constant INDEXFILENAME => "index.xml";
+
+my $mime_type = {
+	'.doc'	=> 'application/msword',
+	'.docx'	=> 'application/msword',
+	'.jpg'	=> 'image/jpeg',
+	'.jpeg'	=> 'image/jpeg',
+	'.pdf'	=> 'application/pdf',
+	'.txt'	=> 'text/plain',
+	'.xml'	=> 'text/xml',
+    '.xls'  => 'application/vnd.ms-excel',
+    '.xlsx' => 'application/vnd.ms-excel',
+};
+
+# timezone offset abbrieviations for north america
+use constant TZ_OFFSET_NAMES => {
+	'+0000' => 'GMT',
+	'-0100' => 'EGT',
+	'-0200' => 'PMDT,WGST',
+	'-0300' => 'PMST,WGT',
+	'-0330' => 'NST',
+	'-0400' => 'AST',
+	'-0500' => 'EST',
+	'-0600' => 'CST',
+	'-0700' => 'MST',
+	'-0800' => 'PST',
+	'-0900' => 'AKST',
+	'-1000' => 'HAST',
+};
+
+my $parser = {
+	'text/xml' => \&parse_xml,
+};
+
+sub new {
+	my ($class, $root, $folder) = @_;
+
+	if (! -d $root.'\\'.$folder) {
+		die "folder not found $root\\$folder";
+	}
+	my $self = {
+        'root'      => $root,
+		'folder'	=> $folder,
+		'index'		=> $root.'\\'.$folder.'\\'.INDEXFILENAME,
+	};
+	bless ($self, $class);
+
+	## load index file
+    eval {
+		if(-f $self->{'index'}) {
+			$self->load($self->{'index'});
+		}
+    };
+	## get file list from the folder
+	opendir(DIR, $root.'\\'.$folder);
+	my @files;
+	while (defined(my $file = readdir(DIR))) {
+		if (! -d $file && $file ne INDEXFILENAME) {
+			push @files, $file;
+		}
+	}
+	close DIR;
+	## update index file if any file is changed
+	my $update;
+    if(@files) {
+        my $md5 = new Digest::MD5();
+        foreach my $file (@files){
+            my ($checksum);
+            eval {
+                open INPUT, $root.'\\'.$folder.'\\'.$file;
+                binmode INPUT;
+                $md5->addfile(\*INPUT);
+                close INPUT;
+                $checksum = $md5->hexdigest;
+            };
+            if (exists $self->{'files'}->{$file}) {
+                next if $self->{'files'}->{$file}->{'checksum'} eq $checksum;
+            }
+            $self->{'files'}->{$file}->{'checksum'} = $checksum;
+            $self->update($file);
+            $update++;
+        }
+    }
+	if ($update) {
+		$self->save();
+	}
+	## count the unread files
+	foreach (keys %{$self->{'files'}}) {
+		$self->{'unread'}++ if $self->{'files'}->{$_}->{'flag'};
+	}
+	return $self;
+}
+
+sub load {
+	my ($self) = @_;
+	if(open INDEX, $self->{'index'}) {
+		my $xml;
+		flock(INDEX, LOCK_SH);
+		eval { $xml = XML::Simple::xml_in(\*INDEX); };
+		close INDEX;
+		if ($xml) {
+			while (my ($filename, $attribs) = each (%{$xml->{'file'}})) {
+				if (-e $self->{'root'}.'\\'.$self->{'folder'}.'\\'.$filename) {
+					$self->{'files'}->{$filename} = {};
+					$self->{'files'}->{$filename}->{'folder'} = $attribs->{'folder'};
+					$self->{'files'}->{$filename}->{'title'} = $attribs->{'title'};
+					$self->{'files'}->{$filename}->{'mime_type'} = $attribs->{'mime_type'};
+					$self->{'files'}->{$filename}->{'servertime'} = $attribs->{'servertime'};
+					$self->{'files'}->{$filename}->{'epoch'} = $attribs->{'epoch'};
+                    $self->{'files'}->{$filename}->{'checksum'} = $attribs->{'checksum'};
+					$self->{'files'}->{$filename}->{'flag'} = $attribs->{'flag'};
+					$self->{'files'}->{$filename}->{'valid'} = $attribs->{'valid'};
+				}
+			}
+		}
+	}
+}
+
+sub save {
+	my ($self) = @_;
+	if (open INDEX, '>'.$self->{'index'}) {
+		flock(INDEX, LOCK_EX);
+		print INDEX "<?xml version=\"1.0\"?>\n<files>\n";
+		foreach (keys %{$self->{'files'}}) {
+			printf INDEX
+				"<file>\n<name>%s</name>\n".
+				"<folder>%s</folder>\n".
+				"<title>%s</title>\n".
+				"<mime_type>%s</mime_type>\n".
+				"<servertime>%s</servertime>\n".
+				"<epoch>%s</epoch>\n".
+                "<checksum>%s</checksum>\n".
+				"<flag>%s</flag>\n".
+				"<valid>%d</valid>\n</file>\n",
+				$_,
+				$self->{'files'}->{$_}->{'folder'},
+				$self->{'files'}->{$_}->{'title'},
+				$self->{'files'}->{$_}->{'mime_type'},
+				$self->{'files'}->{$_}->{'servertime'},
+				$self->{'files'}->{$_}->{'epoch'},
+                $self->{'files'}->{$_}->{'checksum'},
+				$self->{'files'}->{$_}->{'flag'},
+				$self->{'files'}->{$_}->{'valid'};
+		}
+		print INDEX '</files>';
+		close INDEX;
+	}
+}
+
+sub update {
+	my ($self, $filename, $save) = @_;
+    $self->{'files'}->{$filename}->{'folder'} = $self->{'folder'};
+    my $type = get_mime_type($filename);
+    $self->{'files'}->{$filename}->{'mime_type'} = $type;
+    ( $self->{'files'}->{$filename}->{'title'},
+      $self->{'files'}->{$filename}->{'servertime'},
+      $self->{'files'}->{$filename}->{'epoch'},
+      $self->{'files'}->{$filename}->{'valid'})
+        = $self->_get_file_info($type, $filename);
+    $self->set_read_flag($filename);
+	if ($save) {
+		$self->save();
+	}
+}
+
+sub get_files {
+	my ($self) = @_;
+	return $self->{'files'};
+}
+
+sub get_full_path {
+	my ($self, $file) = @_;
+	if (index($file, '\\') != -1) {
+		$file = substr($file, rindex($file, '\\') + 1);
+	}
+	return exists $self->{'files'}->{$file}?
+		$self->{'root'}.'\\'.$self->{'folder'}.'\\'.$file : '';
+}
+
+sub set_read_flag {
+	my ($self, $filename, $flag, $save) = @_;
+	my $value = $flag? 'read' : 'unread';
+	if (exists $self->{'files'}->{$filename}) {
+		if ($self->{'files'}->{$filename}->{'flag'} ne $value) {
+			$self->{'files'}->{$filename}->{'flag'} = $value;
+			$value eq 'read'? $self->{'unread'}-- : $self->{'unread'}++;
+			if ($self->{'unread'} == 0 && $value eq 'read' ||
+				$self->{'unread'} == 1 && $value eq 'unread') {
+			}
+			if ($save) {
+				$self->save();
+			}
+		}
+	}
+}
+
+sub _get_file_info {
+	my ($self, $type, $filename) = @_;
+	my ($title, $epoch, $tz_offset, $timestamp, $error);
+	my $path = $self->{'root'}.'\\'.$self->{'folder'}.'\\'.$filename;
+	if (exists $parser->{$type}) {
+		($title, $epoch, $tz_offset, $timestamp, $error) = $parser->{$type}->($path);
+	}
+
+    $epoch ||= stat($path)->mtime;
+	return ($title || $filename, epoch_to_localtime($epoch,$timestamp,$tz_offset), $epoch, ! $error);
+}
+
+sub get_mime_type {
+	my ($filename) = @_;
+	my $ext = substr($filename, rindex($filename, '.'));
+	return $mime_type->{lc($ext)} || 'application/octet-stream';
+}
+
+## mime-type parsers
+sub parse_xml {
+	my ($path) = @_;
+	my ($title, $epoch, $tz_offset, $timestamp, $error);
+	($title, $epoch, $tz_offset, $timestamp, $error) = parse_cda($path);
+	if (! defined($epoch)) {
+		($title, $epoch, $error) = parse_ccr($path);
+		## if (! defined($epoch)) {
+		##	 ($title, $epoch, $error) = parse_cdar1($path);
+		## }
+	}
+	return ($title, $epoch, $tz_offset, $timestamp, $error);
+}
+
+sub parse_cda {
+	my ($path) = @_;
+	my ($title, $epoch, $tz_offset, $timestamp, $error);
+	eval {
+		## this may fail without a parser handles namespace
+		my $xml = XML::Simple::XMLin($path, KeepRoot=>1, ForceContent=>1);
+		$error = ! exists $xml->{'ClinicalDocument'};
+		($epoch,$tz_offset,$timestamp) = hl7_date_to_epoch($xml->{'ClinicalDocument'}->{'effectiveTime'}->{'value'});
+		$title = $xml->{'ClinicalDocument'}->{'title'}->{'content'}
+			|| $xml->{'ClinicalDocument'}->{'code'}->{'displayName'};
+	};
+
+	return ($title, $epoch, $tz_offset, $timestamp,  $error);
+}
+
+sub parse_cdar1 {
+	my ($path) = @_;
+	my ($title, $epoch, $tz_offset, $timestamp, $error);
+	eval {
+		my $xml = XML::Simple::XMLin($path, KeepRoot=>1, ForceContent=>1);
+		$error = ! exists $xml->{'levelone'};
+		($epoch,$tz_offset,$timestamp) = hl7_date_to_epoch($xml->{'levelone'}->{'effectiveTime'}->{'value'});
+		$title = $xml->{'ClinicalDocument'}->{'title'}->{'content'}
+			|| $xml->{'ClinicalDocument'}->{'code'}->{'displayName'};
+	};
+
+	return ($title, $epoch, $tz_offset, $timestamp,  $error);
+}
+
+sub parse_ccr {
+	my ($path) = @_;
+	my ($title, $epoch, $tz_offset, $timestamp, $error);
+	eval {
+		## this may fail without a parser handles namespace
+		my $xml = XML::Simple::XMLin($path, KeepRoot=>1, ForceContent=>1);
+		$error = ! exists $xml->{'ContinuityOfCareRecord'};
+		($epoch,$tz_offset,$timestamp) = iso_8601_date_to_epoch($xml->{'ContinuityOfCareRecord'}->{'DateTime'}->{'ExactDateTime'}->{'content'});
+		$title = $xml->{'ContinuityOfCareRecord'}->{'Title'}->{'content'};
+	};
+	return ($title, $epoch, $tz_offset, $timestamp,  $error);
+}
+
+## utility subroutine, should be moved to somewhere else
+sub hl7_date_to_epoch {
+	my ($date) = @_;
+    my ($t, $tz) = $date =~ /^(.+?)([+-]\d\d\d\d)/;
+    my ($year, $mon, $day, $hour, $min, $sec) = unpack('A4A2A2A2A2A2', $t);
+    my $epoch;
+    if ($year && $day) {
+        eval {
+            $epoch = timegm($sec, $min, $hour, $day, $mon - 1, $year - 1900);
+            my ($tz_sign, $tz_hour, $tz_min) = unpack("AA2A2", $tz);
+            my $offset = (($tz_hour) * 3600 + $tz_min * 60);
+           $epoch = $tz_sign eq '-'? $epoch + $offset : $epoch - $offset;
+        };
+    }
+
+    return ($epoch,$tz,$t);
+}
+
+sub iso_8601_date_to_epoch {
+	my ($date) = @_;
+	## ISO_8601 format: CCYY-MM-DDThh:mm:ss-hh:mm
+	$date =~ s/Z$/-00:00/;
+    my ($t, $tz) = $date =~ /^(.+?)([+-]\d\d:\d\d)/;
+    my ($year, $mon, $day, $hour, $min, $sec) = unpack('A4xA2xA2xA2xA2xA2', $t);
+    my $epoch;
+    if ($year && $day) {
+        eval {
+            $epoch = timegm($sec, $min, $hour, $day, $mon - 1, $year - 1900);
+            my ($tz_sign, $tz_hour, $tz_min) = unpack("AA2xA2", $tz);
+            my $offset = (($tz_hour) * 3600 + $tz_min * 60);
+            $epoch = $tz_sign eq '-'? $epoch + $offset : $epoch - $offset;
+        };
+    }
+    return ($epoch,$tz,$t);
+}
+
+my $locale;
+sub epoch_to_localtime {
+    my ($epoch,$timestamp,$tz_offset) = @_;
+    require IBEX::Time;
+    $locale = setlocale(LC_CTYPE) if ! defined($locale);
+
+    my $us_tz = '( ' . $tz_offset . ' )';
+    if (index($locale, 'English_United States') != -1) {
+       ## reference: http://www.timeanddate.com/library/abbreviations/timezones/na
+       $us_tz = TZ_OFFSET_NAMES()->{ $tz_offset } if ( exists TZ_OFFSET_NAMES()->{ $tz_offset } );
+    }
+
+    my ($tz_sign, $tz_hour, $tz_min) = unpack("AA2xA2", $tz_offset);
+    my $offset = ( ( $tz_hour * 3600 ) + ( $tz_min * 60 ) );
+    my ($year, $mon, $day, $hour, $min, $sec) = unpack('A4A2A2A2A2A2', $timestamp);
+
+    return IBEX::Time::full_months($mon-1) . ' ' . $day . ', ' . $year . ' ' . $hour . ':' . $min . ' ' . $us_tz;
+}
+
+############################################################################
+## IBEX::DataModel Class
+############################################################################
+package IBEX::DataModel;
+
+use strict;
+
+use IBEX::AUTH;
+
+sub new {
+	my ($class, $application) = @_;
+	## session authentication
+	require IBEX::Permission;
+
+	my ($uid, undef, $idb, $mp) =
+		IBEX::AUTH::ibexinit($application);
+	my $self;
+	if ($uid && $idb && $mp) {
+		$self = {
+			'idb'	=> $idb,
+			'uid'	=> $uid,
+			'mp'	=> $mp,
+		};
+		bless ($self, $class);
+	}
+	return $self;
+}
+
+sub get_mp {
+  my $self = shift;
+
+  return $self->{'mp'};
+}
+
+sub get_user {
+  my $self = shift;
+
+  return $self->{'user'} if defined($self->{'user'});
+  my $permission = $self->get_mp->drs->permissions->is_at_least_read(IBEX::Permission::CHANGE_PATIENT());
+  return $self->{'user'} if ( !$permission );
+  my $drs = $self->get_mp->drs->get_all_fields();
+  $drs->{$_} = _trim($drs->{$_}) foreach ( keys %{$drs} );
+  $drs->{'username'} = $self->get_mp->drs->get_name();
+  $self->{'user'} = $drs;
+  return $self->{'user'};
+}
+
+sub get_org {
+  my $self = shift;
+
+  return $self->{'org'} if defined($self->{'org'});
+  my $org = $self->get_mp->org->get_all_fields();
+  $org->{$_} = _trim($org->{$_}) foreach ( keys %{$org} );
+  $org->{'root'} = _unc_to_local($org->{'root'});
+  $self->{'org'} = $org;
+
+  return $self->{'org'};
+}
+
+sub get_patient {
+  my ($self, $ibex) = @_;
+
+  return $self->{$ibex} if defined($self->{$ibex});
+  my $pat_obj = $self->get_mp->pat($ibex);
+  my $patient = $pat_obj->get_all_fields();
+  $patient->{$_} = _trim($patient->{$_}) foreach ( keys %{$patient} );
+  $patient->{'history'} = $pat_obj->get_table();
+
+  ## cache the patient object for the session
+  $self->{$ibex} = $patient;
+  return $patient;
+}
+
+sub set_ccd_confirmation {
+	my ($self, $ibex) = @_;
+	$self->get_patient($ibex) if ! exists $self->{$ibex};
+	eval {
+		my $table = $self->{$ibex}->{'history'};
+		$self->{$ibex}->{'ccd_confirmation'} =~ s/O//g;
+		$self->{'idb'}->execute("UPDATE $table SET ccd_confirmation='".$self->{$ibex}->{'ccd_confirmation'}.
+								"' WHERE ibex = '$ibex' AND site=".$self->{'user'}->{'site'});
+	};
+	if ($@) {
+		## log_error($table, $ibex, $site, $self->{$ibex}->{'ccd_confirmation'});
+	}
+}
+
+## utility subroutine, should be moved to somewhere else
+sub _unc_to_local {
+	my ($path) = @_;
+	require Win32;
+	my $host = Win32::NodeName();
+	if ($path =~ /\\\\+$host(.+)$/) {
+		my $share = $1;
+		$share =~ s/\\+/\\/g;
+		## TODO: feature incompleted, convert UNC path to local
+		## note: call NetShareEnum (Netapi32.dll) to get shared folders
+	}
+	return $path;
+}
+
+sub _trim {
+	my ($string) = @_;
+	$string =~ s/\s+$//;
+	return $string;
+}
+
+############################################################################
+## IBEX::Controller::ClinicalFile Class
+############################################################################
+package IBEX::Controller::ClinicalFile;
+
+use strict;
+
+## use IBEX::DataModel::ClinicalFileIndex;
+## use IBEX::DataModel;
+
+sub new {
+  my ($class, $application, $ibex) = @_;
+
+  my $self = { 'ibex' => $ibex };
+  $self->{'model'} = new IBEX::DataModel($application) || die "authentication";
+  $self->{'masterpage'} = $self->{'model'}->get_mp();
+  $self->{'user'} = $self->{'model'}->get_user() || die "user";
+  $self->{'org'} = $self->{'model'}->get_org() || die "user";
+  $self->{'patient'} = $self->{'model'}->get_patient($ibex) || die "patient";
+  my $site_root = $self->{'model'}->{'org'}->{'root'};
+  $site_root =~ s/\\+$//;
+  $self->{'root'} = "$site_root\\link\\ccd";
+  bless ($self, $class);
+  return $self;
+}
+
+sub is_patient_readmit {
+    my ($self) = @_;
+    return $self->{'patient'}->{'readmit'} eq 'Y';
+}
+
+sub is_attending_doctor {
+	my ($self) = @_;
+	return int($self->{'patient'}->{'doctor'} eq $self->{'user'}->{'num'});
+}
+
+sub get_root_path {
+	my ($self) = @_;
+	return $self->{'root'};
+}
+
+sub get_ccd_index {
+	my ($self) = @_;
+	my $index;
+	eval {
+        if ($self->{'patient'}->{'person'} && $self->{'patient'}->{'acctnum'}) {
+            my $path = $self->{'patient'}->{'site'}.'\\'.$self->{'patient'}->{'person'}.'\\'.$self->{'patient'}->{'acctnum'};
+            $index = new IBEX::DataModel::ClinicalFileIndex($self->{'root'}, $path);
+        }
+	};
+	if ($@) {
+		## log_error($ibex);
+	}
+	return $index;
+}
+
+sub get_masterpage {
+  my $self = shift;
+
+  return $self->{'masterpage'};
+}
+
+sub on_access_ccd_file {
+	my ($self) = @_;
+	if($self->is_attending_doctor() && index($self->{'patient'}->{'ccd_confirmation'}, 'O') != -1) {
+		## may need to retrieve the value again and safeguarded with transaction if the value could be modified by other process
+		$self->{'model'}->set_ccd_confirmation($self->{'ibex'});
+	}
+}
+
+sub on_read_ccd_file {
+	my ($self, $ibex, $path) = @_;
+    if ($self->is_attending_doctor($ibex)){
+        my $index;
+        my $i = rindex($path, '\\');
+        my $folder = substr($path, 0, $i);
+        my $filename = substr($path, $i + 1);
+        eval {
+            $index = new IBEX::DataModel::ClinicalFileIndex($self->{'root'}, $folder);
+            $index->set_read_flag($filename, 1, 1);
+        };
+    }
+}
+
+############################################################################
+## main script
+############################################################################
+package main;
+
+use strict;
+## use IBEX::DataModel;
+use IBEX::Tabs;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+
+## process the parameters
+## print "Content-type: text/html\n\n";
+my (%params);
+foreach(IBEX::Utils::get_params()) {
+	$params{$_->{'name'}} = $_->{'val'};
+}
+
+if (exists $params{'resource'}) {
+	## lightweight request, no authentication
+    require MIME::Base64;
+    if (get_resource_raw($params{'resource'}) =~ /^(.+?):(.+)$/s) {
+        binmode STDOUT;
+        printf "Content-type: %s\n\n", $1;
+        print MIME::Base64::decode_base64($2);
+    }
+    exit;
+}
+## session variables
+my ($script, $controller);
+my $ibex = $params{'p'};
+eval {
+	$script = script_name();
+	$controller = new IBEX::Controller::ClinicalFile($script, $ibex);
+};
+if ($@) {
+	## log_error($@);
+    if ($@ =~ /^authentication/) {
+        ## authentication failure (dolphin)
+        IBEX::Utils::wlr('U');
+    }
+    elsif ($@ =~ /^user/) {
+        ## permission failure (hare)
+        IBEX::Utils::wlr('G');
+    }
+    elsif ($@ =~ /^patient/) {
+        ## invalid parameter failure (parrot)
+        IBEX::Utils::wlr('K');
+    }
+}
+
+## send the response
+if (exists $params{'path'}) {
+	my $path = $params{'path'};
+	my $mime_type = $params{'mime_type'};
+	my $anchor;
+	my $found_anchor = index($path, '#');
+	if ( $found_anchor > 0) {
+		## retrieving embedded content
+		$anchor = substr($path, $found_anchor + 1);
+		$path = substr($path, 0, $found_anchor + 1);
+	}
+	## send file content and clear unread flag if needed
+	on_load_file($controller, $mime_type, $path, $anchor);
+	if (not defined ($anchor)) {
+		## only set read flag for non-embedded documents
+		$controller->on_read_ccd_file($path);
+	}
+}
+else {
+  ## send the main page
+
+  if ($controller) {
+    my $title = "External Clinical Data";
+    my $resource = get_resource_dictionary();
+    ## set the PulseCheck header params
+    $controller->get_masterpage->set_all_params('screen_name' => $title,
+                                                'namespace'   => 'IBEX=""',
+																								'doctype' => IBEX::MasterPage::Constants::DOCTYPE_HTML_5(),
+                                                'javascript'  => ['/javascript/chart_menu.js'] );
+    ## create the html for the tabs bar using the IBEX::Tabs methods
+    my $tab_obj = IBEX::Tabs->new('mp'     => $controller->get_masterpage(),
+                                  'active' => IBEX::Tabs::EXTERNAL_CLINICAL_DATA(),
+                                  'ibex'   => $ibex,
+                                  'type'   => IBEX::Tabs::ALL_MED_PRO_TABS());
+    $tab_obj->set_header_content();
+    print $controller->get_masterpage->get_display();
+    ## create the frame for the file
+    create_file_frame(create_file_bar($controller, $script, $title));
+    ## create the pulsecheck bottom
+    print $controller->get_masterpage->bottom();
+  }
+}
+##Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($controller->{'model'}->{'mp'}->{'site'}, $ibex);
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $controller->{'user'}->{'num'},
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'EXTERNAL CLINICAL DATA ACCESSED',
+  'data'     => [],
+}));
+
+## done
+
+## -------------------------------------------------------------------------
+## SUBROUTINES
+## -------------------------------------------------------------------------
+## event handlers
+sub on_load_file {
+	my ($controller, $mime_type, $path, $anchor) = @_;
+
+	my $document = $controller->get_ccd_index()->get_full_path($path);
+	eval {
+		my ($buffer, $content, $length);
+		if(! open CONTENT, $document) {
+			die "Can't open document \"$path\"\n";
+		}
+		binmode CONTENT;
+		while ($length = read (CONTENT, $buffer, 512, 0)) {
+			$content .= $buffer;
+		}
+		close CONTENT;
+
+		if ($mime_type eq 'text/xml') {
+			require Win32::OLE;
+
+			my $stylesheet = undef;
+			my $xml = Win32::OLE->new('Msxml2.DOMDocument.6.0')
+						|| Win32::OLE->new('Msxml2.DOMDocument.4.0');
+			my $xsl = Win32::OLE->new('Msxml2.DOMDocument.6.0')
+						|| Win32::OLE->new('Msxml2.DOMDocument.4.0');
+			if (! $xml || !$xsl) {
+				die "Technical problem: can't create Microsoft XML parser instance\n";
+			}
+			foreach my $x ($xml, $xsl) {
+				$x->setProperty('ProhibitDTD', 'False');
+				$x->setProperty('ResolveExternals', 'False');
+				$x->{async} = 'False';
+				$x->{validateOnParse} = 'False';
+			}
+
+			$xml->loadXML($content);
+			if ($xml->{parseError}->{errorCode}) {
+				## details in $xsl->{parseError}->{reason}
+				die "Can't display the document because the format is incorrect\n";
+			}
+			## try to process as CDA R2
+			$xml->setProperty('SelectionNamespaces', "xmlns:ns='urn:hl7-org:v3'");
+			my $cdar2 = $xml->selectSingleNode('ns:ClinicalDocument');
+			if (defined($cdar2)) {
+				if (defined($anchor)) {
+					## mime_type = _get_embedded_mime_type($cdar2, $anchor);
+					## content = _get_embedded_content($cdar2, $anchor);
+				}
+				else {
+					## search for embedded content and replace them with path+anchor
+					## _replace_cdar2_embedded_resource($cdar2);
+					$stylesheet = _get_stylesheet('cdar2');
+				}
+			}
+			else {
+				## try to process as CCR
+				$xml->setProperty('SelectionNamespaces', "xmlns:ns='urn:astm-org:CCR'");
+				my $ccr = $xml->selectSingleNode('ns:ContinuityOfCareRecord');
+				if (defined($ccr)) {
+					if (defined($anchor)) {
+						## mime_type = _get_embedded_mime_type($ccr, $anchor);
+						## content = _get_embedded_content($ccr, $anchor);
+					}
+					else {
+						## search for embedded content and replace them with path+anchor
+						## _replace_ccr_embedded_resource($ccr);
+						$stylesheet = _get_stylesheet('ccr');
+					}
+				}
+			}
+			if (! defined($anchor)) {
+				## not embedded content, try to render the XML with XSLT
+				my $pi = $xml->selectSingleNode("processing-instruction('xml-stylesheet')");
+				if($pi) {
+					if ($pi->{Text} =~ /href\s*=\s*['"](.+?)['"]/ && $1) {
+						$stylesheet = $1;
+					}
+				}
+				defined($stylesheet)
+					|| die "Don't know how to display the document\n";
+
+				$xsl->load($stylesheet);
+				if ($xsl->{parseError}->{errorCode}) {
+					## details in $xsl->{parseError}->{reason}
+					die "Don't know how to display the document\n";
+				}
+				$content = $xml->transformNode($xsl);
+
+				if ($xml->{parseError}->{errorCode}) {
+					## details in $xsl->{parseError}->{reason}
+					die "Can't display the document because the format is incorrect\n";
+				}
+
+				$mime_type = 'text/html';
+			}
+
+			# Append encoding (if defined)
+			if (defined (my $encoding = _get_encoding($xml))) {
+				$mime_type .= "; charset=$encoding";
+			}
+
+		}
+
+		binmode STDOUT;
+		printf "Content-length: %d\n", length($content);
+		printf "Content-type: %s\n\n", $mime_type;
+		print $content;
+	};
+	if ($@) {
+		printf "Content-type: text/html\n\n";
+		print get_resource('template.errorPage', 'message' => $@);
+	}
+}
+
+## html composers
+sub create_file_bar {
+	my ($controller, $script, $title) = @_;
+
+	my $index = $controller->get_ccd_index();
+    my ($default, $select);
+	if ($index) {
+		my $files = $index->get_files();
+		my $options;
+		my $selected = 1;
+		foreach my $filename (sort {$files->{$b}->{'epoch'} <=> $files->{$a}->{'epoch'}} keys %$files) {
+			my $attribs = $files->{$filename};
+			my $value = $attribs->{'valid'}?
+                sprintf "$script?path=%s&mime_type=%s&p=%s%s",
+					encode_url($attribs->{'folder'}.'\\'.$filename), encode_url($attribs->{'mime_type'}), $controller->{'ibex'}
+                : 'invalid';
+			## if the title is too long
+			my $title = $attribs->{'title'};
+			my $length = length($title);
+			if ($length > 40) {
+				$title = substr($title, 0, 32).'...'.substr($title, $length - 5, 5);
+			}
+			$options .= sprintf "<option class='%s' value='%s'%s>%s - %s</options>\n",
+					$selected && $controller->is_attending_doctor()? 'read' : $attribs->{'flag'},
+					$value, $selected? ' selected' : '', $title, $attribs->{'servertime'};
+			$selected = 0;
+			if (! $default) {
+				$default = $value;
+			}
+		}
+		if ($options) {
+			$select = get_resource('template.fileSelect',
+								   ## poorman's dependency property
+								   'does_change_color' => $controller->is_attending_doctor(),
+								   'options' => $options);
+		}
+	}
+	print get_resource('template.css');
+	print get_resource('script.onEvent');
+	print get_resource('template.fileBar',
+						'select' 		=> $select,
+						'title'			=> $title,
+						'font_weight'	=> $controller->is_patient_readmit()? 'bold' : 'normal',
+						'full_name'		=> $controller->get_masterpage->pat->get_name($controller->{'patient'}));
+	$controller->on_access_ccd_file();
+    return $default;
+}
+
+sub create_file_frame {
+	my ($default) = @_;
+	my $frame = defined ($default)?
+		$default eq 'invalid'?
+		get_resource('template.invalid') :
+		"<iframe id='iframe' src='$default' frameborder='0'></iframe>":
+		get_resource('template.noFileFound');
+	my $container = get_resource('template.fileFrameContainer', 'frame' => $frame);
+	print $container;
+}
+
+# Method:  _get_encoding
+# Purpose: Steps through XML's processing instruction nodes and returns
+#          the endocing value for the 'xml' node if defined
+#          Example xml node: <?xml version="1.0" encoding="UTF-8"?>
+# Params:  0: Msxml2.DOMDocument
+#          1: encoding
+# Returns: nothing
+sub _get_encoding {
+	my $xml  = shift;
+
+	# Loop through XML "processinstruction" nodes
+	my $node = $xml->firstChild();
+	while ($node->{nodeTypeString} eq 'processinginstruction') {
+
+		# If node is 'xml' and it contains an encoding attribute
+		# return attribute value
+		if ($node->{nodeName} eq 'xml') {
+			my $attribute = $node->attributes()->getNamedItem('encoding');
+			if (defined $attribute) {
+				return $attribute->value();
+			}
+
+		}
+
+		# Advance to next node
+		$node = $node->{nextSibling};
+	}
+
+	# No encoding found
+	return;
+}
+
+## property accessors
+sub _get_stylesheet {
+	my ($document_type) = @_;
+
+	## default stylesheet is cda.xsl (CDA Release 2)
+	my $xsl = 'cda.xsl';
+	if ($document_type eq 'ccr') {
+		## CCR stylesheet
+		$xsl = 'ccr.xsl';
+	}
+	elsif ($document_type eq 'cdar1') {
+		## CDA Release 1 stylesheet, don't have the xsl yet.
+		$xsl = 'cdar1.xsl';
+	}
+	return $xsl;
+}
+## -------------------------------------------------------------------------
+## THE RESOURCE DICTIONARY
+## a new design pattern for self-contained Perl scripts
+## -------------------------------------------------------------------------
+my $__resource_ref; ## resource dictionary internal use
+
+sub get_resource_dictionary {
+    return $__resource_ref if defined($__resource_ref);
+	my ($id);
+	while (<DATA>) {
+        last if /^__END__$/;
+        if (/^__ENTRY\{(.+?)\}__$/) {
+            $id = $1;
+            next;
+        }
+        while (my ($exp, $var) = /(__DATA\{(.+?)\}__)/g) {
+            if(exists $__resource_ref->{$2} && $2 ne $id) {
+                $var = $__resource_ref->{$var};
+                $var =~ s/\n/\\n/g;
+				s/$exp/$var/g;
+            }
+        }
+        $__resource_ref->{$id} .= $_;
+    }
+	return $__resource_ref;
+}
+
+sub get_resource {
+    my ($key, %binds) = @_;
+    get_resource_dictionary() if !defined($__resource_ref);
+	my $resource = $__resource_ref->{$key};
+	if ($resource && %binds) {
+		foreach my $name (keys %binds) {
+			$resource =~ s/__BIND\{$name\}__/$binds{$name}/g;
+		}
+	}
+	return $resource;
+}
+
+sub get_resource_raw {
+    my ($key) = @_;
+    return $__resource_ref->{$key} if exists $__resource_ref->{$key};
+	my ($id, $hashref);
+    while (<DATA>) {
+        /^__ENTRY\{(.+?)\}__$/ ? ( $id = $1 ) : ( $hashref->{$id} .= $_ );
+        last if ($hashref->{$key} && $id ne $key) || /^__END__$/;
+    }
+    return $hashref->{$key};
+}
+
+## -------------------------------------------------------------------------
+## utilities, should be moved to somewhere else
+sub encode_url {
+	my ($url) = @_;
+	$url =~ s/([\W])/"%".uc(sprintf("%2.2x",ord($1)))/eg;
+	return $url;
+}
+
+sub decode_url {
+	my ($url) = @_;
+    $url =~ s/\%([A-Fa-f0-9]{2})/pack('C', hex($1))/seg;
+	my $params;
+	foreach (split ("&", $url)) {
+		if (/^(.+?)=(.*)$/) {
+			$params->{$1} = $2;
+		}
+	}
+    return $params;
+}
+
+sub script_name {
+	my $script_name;
+	$script_name = $ENV{'SCRIPT_NAME'};
+	if (! $script_name) {
+		if (exists($ENV{REQUEST_URI})) {
+			my $index;
+			$script_name = decode_url($ENV{REQUEST_URI});
+			$script_name =~ s/\?.+$//s; # strip query string
+			# and path
+			if (exists($ENV{PATH_INFO})) {
+			   my $encoded_path = decode_url($ENV{PATH_INFO});
+			   $script_name =~ s/\Q$encoded_path\E$//i;
+			}
+		}
+	}
+	$script_name =~ s/^\/+//;
+	return $script_name;
+}
+
+__DATA__
+
+__ENTRY{icon.maximize}__
+image/gif:R0lGODlhEAAQAIABAP///wAAACH5BAEAAAEALAAAAAAQABAAAAImhI+pq+EPHYo0TNnseQsbel1cuI2A5p0elo6u9lWQKMNqbTP6fhQAOw==
+
+__ENTRY{icon.restore}__
+image/gif:R0lGODlhEAAQAIABAP///wAAACH5BAEAAAEALAAAAAAQABAAAAImhI+pq+EPHYo0zAqveVse7wHcZ4lkKJYnykZa0y5jh7W1yuQ6UgAAOw==
+
+__ENTRY{template.fileBar}__
+<table id='fileBar' width="100%">
+	<tr class="heading_title"><th style="width:6em;text-align:left;">Document Source:</th>
+	<th style="text-align:left;">__BIND{select}__</th>
+    <th><span id="fileBarTitle" style="display:none;text-align:right;">
+		<span id="fullName" style="font-weight:__BIND{font_weight}__">__BIND{full_name}__</span> - __BIND{title}__</span>
+	</th>
+	<th style="width:18px;">
+		<img id="maximize" src="ibex7u.ibx?resource=icon.maximize" alt="Maximize" onclick="onResizeClicked('none')" style="display:none;">
+		<img id="restore" src="ibex7u.ibx?resource=icon.restore" alt="Restore" onclick="onResizeClicked('block')" style="display:none;">
+	</th></tr>
+</table>
+
+__ENTRY{template.fileSelect}__
+<select name="fileSelect" onchange="onFileSelectChange(this.options[this.options.selectedIndex],__BIND{does_change_color}__)">__BIND{options}__</select>
+
+__ENTRY{template.fileFrameContainer}__
+<div id='iframeContainer'>__BIND{frame}__</div>
+<script>onResize();</script>
+
+__ENTRY{template.noFileFound}__
+<div class="error">There are no documents to review for this patient</div>
+
+__ENTRY{template.invalid}__
+<div class="error">This is not a valid clinical document</div>
+
+__ENTRY{template.errorPage}__
+<html>
+<head>
+<style>
+* {font-family:arial;}
+.error{height:100%;width:100%;color:#ff0000;text-align:center;padding-top:2em;font-weight:bold;}
+</style>
+</head>
+<body>
+	<div class="error">__BIND{message}__</div>
+</body>
+</html>
+
+__ENTRY{template.css}__
+<style>
+.read{color:#999999;}
+.error{height:100%;width:100%;color:#ff0000;text-align:center;padding-top:2em;font-weight:bold;}
+/* #fixed_content{z-index:-1;} */
+#iframeContainer{height:100%;width:100%;overflow:hidden;border:1px solid #cccccc;}
+#iframe{width:100%;height:100%;border:0px solid #ffffff;}
+#fileBar{border-collapse:collapse;margin:0px;padding:0px;width:100%;height:32px;}
+#fileBar th{border:none;margin:0px;}
+#fileBarTitle{font-size:12pt;}
+#maximize,#restore{cursor:pointer;float:right;}
+#orderlink{color:blue;text-decoration:none;font-weight:bold;}
+</style>
+
+__ENTRY{script.onEvent}__
+<script>
+function onFileSelectChange(o,c){
+	var e=document.getElementById("iframeContainer");
+	// prevent Internet Explorer iframe history
+	if(e){e.innerHTML=o.value=='invalid'?
+		'__DATA{template.invalid}__' :
+		'<iframe id="iframe" src="'+o.value+'" frameborder="0"></iframe>';}
+	if(c) o.style.color="#999999";
+}
+function onResizeClicked(d){
+    document.getElementById('fixed_header').style.display=d;
+    document.getElementById('maximize').style.display=d;
+    document.getElementById('restore').style.display=d=='none'?'block':'none';
+    document.getElementById('fileBarTitle').style.display=d=='none'?'block':'none';
+    onResize();
+}
+function onResize() {
+    var fixed_content = document.getElementById('fixed_content');
+    fixed_content.style.position='absolute';
+    fixed_content.style.top=document.getElementById('fixed_header').offsetHeight;
+    fixed_content.style.height=document.body.clientHeight-document.getElementById('fixed_header').offsetHeight;
+	document.getElementById('iframeContainer').style.height
+        =document.getElementById('fixed_content').clientHeight
+			-document.getElementById('fileBar').offsetHeight
+			-parseSize(document.getElementById('fixed_content').currentStyle.paddingTop)
+			-parseSize(document.getElementById('fixed_content').currentStyle.paddingBottom);
+	window.onresize=onResize;
+}
+function parseSize(px){
+	try{return parseInt(px.replace('px',''));}
+	catch(e){return 0;}
+}
+</script>
+
+__END__
+
+=head1 NAME
+
+External Clinical Document Viewer
+
+=head1 NOTES
+
+This design is based on Model-View-Controller pattern. The main script
+acts as the View class, however, the View-Model direct association was
+eliminated to improve the data isolation (like Model-View-ViewModel).
+
+To configure Microsoft Office documents to be openned in the viewer by
+using the Folder Options tool:
+1. Open My Computer.
+2. On the Tools menu (or the View menu), click Folder Options (or click
+Options).
+3. Click the File Types tab.
+4. In the Registered file types list, click the specific Office document
+type (for example, Microsoft Excel Worksheet), and then click Advanced
+(or click Edit).
+5. In the Edit File Type dialog box, click to clear the Browse in same
+window check box (or click to clear the Open Web documents in place
+check box).
+6. Click OK.
+
+Reference: http://support.microsoft.com/?scid=kb;en-us;162059

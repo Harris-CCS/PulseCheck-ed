@@ -1,0 +1,906 @@
+## install.ibx - ICD 9/10 install program
+##  Written by: Brad Harum 5/07/2007
+##  Emended by: John S. Humanski 10/1/2012
+##
+## Copyright: Picis, Inc.
+##
+
+use strict;
+use warnings;
+use 5.8.7;
+use Tk;
+use Tk::BrowseEntry;
+use Tk::ProgressBar;
+use Data::Dumper;
+
+my $debug = shift;
+
+my $obj = IBEX::ICD->new();
+
+if (!ref($obj)) {
+  print 'Failed to initiate IBEX::ICD->new()'."\n";
+  exit 0;
+}
+
+if (!$obj->_initialize($debug)) {
+  print join "\n", @{$obj->{'errors'}};
+  exit 0;
+}
+
+if (!$obj->_init_mainwindow()) {
+  print join "\n", @{$obj->{'errors'}};
+  exit 0;
+}
+
+MainLoop;
+
+package IBEX::ICD;
+
+use DBI;
+use Cwd;
+use 5.8.7;
+use Config;
+use Win32;
+use File::Copy;
+use File::Path;
+use Digest::MD5;
+use LWP::UserAgent;
+use Win32::File qw/GetAttributes SetAttributes/;
+use Win32::TieRegistry( Delimiter=>"/", ArrayValues=>0 );
+use Data::Dumper;
+
+sub new {
+  my $value = shift;
+  my $self  = {};
+  my $class = ref($value) || $value;
+  bless $self, $class;
+  
+  ## Initialize variables and arrays ##
+  if (ref($self)) {
+    $self->{'cd'}        = $self->_format_path(getcwd());
+    $self->{'width'}     = 30;
+    $self->{'browsevar'} = 'Select';
+    $self->{'errors'}    = [];
+    
+    return $self;
+  } else {
+    return undef;
+  }
+}
+
+sub _initialize {
+  my $self  = shift;
+  my $debug = shift;
+  
+  $self->_backup_log();
+  
+  $self->{'db'} = $self->_get_db('ibex');
+  
+  if (!ref($self->{'db'})) {
+    push(@{$self->{'errors'}}, "Database handle not set for ICD");
+  } else {
+    $self->_set_msgout("DATABASE CONNECTION OK");
+    my $sql = 'select root, webroot, mversion from org where site = 1';
+    my $sth = $self->{'db'}->prepare($sql);
+    $sth->execute();
+    my $href = $sth->fetchrow_hashref();
+    $self->{'root'}     = $href->{'root'};
+    $self->{'webroot'}  = $href->{'webroot'};
+    $self->{'exitroot'} = $href->{'root'} . '/exit/';
+    $self->{'mversion'} = $href->{'mversion'};
+  }
+
+  if ($debug) {
+    my $debug_file = "$self->{'cd'}/icdinstall.debug.$$";
+    open my $debug, '>', $debug_file or push(@{$self->{'errors'}}, "Unable to open $self->{'cd'}");
+    $self->{'debug'} = $debug;
+  } else {
+    $self->{'debug'} = undef;
+  }
+  
+  $self->_set_msgout("WORKING DIRECTORY " . $self->_format_display($self->{'cd'}));
+  
+  ## build list of ICD Packages ##
+  opendir(DIR, $self->{'cd'}) || push(@{$self->{'errors'}}, "Unable to open $self->{'cd'}");
+  while (my $file = readdir(DIR)) {
+    if ($file =~ /^.*\.ini$/i) {
+      open(FI, "$self->{'cd'}\\\\$file") || push(@{$self->{'errors'}}, "Unable to open $self->{'cd'}");
+      my $key = lc((split /\./, $file, 2)[0]);
+      while (<FI>) {
+        chomp;
+        my ($hkey,$val) = split /\=/, $_, 2;
+        $val =~ s/(\t+|\s+)$//;
+        if (uc($hkey) eq 'TITLE') { ## reverse it ##
+          $self->{$hkey}->{$val} = $key;
+          next;
+        }
+        $self->{$hkey}->{$key} = $val;
+      }
+      close FI;
+    }
+  }
+  closedir DIR;
+  
+  ## verify sql files ##
+  for my $key (keys %{$self->{'file'}}) {
+    my @files;
+    my $item = $self->{'file'}->{$key};
+    $item =~ s/\t+/ /g;
+    if ($item =~ /.*\.sql\s+[a-z]/i) {
+      for my $file (split(/\s+/, $item)) {
+        if (! -e "$self->{'cd'}\\\\$file") {
+          push(@{$self->{'errors'}}, "Missing file $self->{'cd'}\\\\$file");
+        } else {
+          push(@files, $file);
+        }
+      }
+    } else {
+      push(@files, $item);
+    }
+    for my $val (@files) {
+      my $ctr = 0;
+      my $sqlkey = (split(/\./, $val, 2))[0];
+      if ($self->{'record_count'}->{$key}) {
+        $ctr = $self->{'record_count'}->{$key};
+      } else {
+        open(FI, "$self->{'cd'}\\\\$val");
+        while (<FI>) {
+          $ctr++ if /^\s*$self->{'keyword'}->{$key}/i;
+        }
+        close FI;
+        $self->{'record_count'}->{$key} = $ctr;
+      }
+      $self->{'ctrhash'}->{$sqlkey} = $ctr;
+    }
+    $self->{'file'}->{$key} = \@files;
+  }
+  
+  return @{$self->{'errors'}} ? 0 : 1;
+}
+
+sub _disp_msg {
+  my $self = shift;
+
+  if (@{$self->{'errors'}}) {
+    my $errmsg;
+    for (@{$self->{'errors'}}) {
+      $errmsg .= $_."\n";
+    }
+    $self->{'mwupdatebutton'}->configure(-state=>'disabled');
+    $self->_display_buttons();
+    $self->{'mwtext'}->insert('end',"\t-- FAILURE --\n".$errmsg."\n\t-- END --\n\n".$self->{msgout});
+  } else {
+    $self->_set_msgout("\n* Select ICD Codes *\n".('-' x 32));
+    $self->_display_buttons();
+    }
+
+  $self->_write_msgout();
+
+  return;
+}
+
+sub _set_loadbar {
+  my $self = shift;
+
+  $self->{'mwprogress'} = $self->{'mw'}->ProgressBar(-width => 30, -from => 0, -to => 100, -blocks => 50,
+      -colors => [0, 'blue'], -gap => 0, -variable => \$self->{'percentdone'});
+  $self->{'mwprogress'}->place(-x=>40, -y=>85, -width=>300 , -height=>20);
+
+  $self->{'mwprogresstext'} = $self->{mw}->Label(-text=>'0%', -font=>'Helvetic -16 bold');
+  $self->{'mwprogresstext'}->place(-x=>170, -y=>110, -width=>60 , -height=>20);
+
+  $self->{mw}->update();
+
+  return;
+}
+
+sub _update {
+  my $self = shift;
+  return if ($self->{browsevar} eq 'Select');
+
+  $self->{'mwquit'}->configure(-state=>'disabled');
+  $self->{'mwupdatebutton'}->configure(-state=>'disabled');
+  $self->{droplist}->configure(-state=>'disabled');
+
+  my $in;
+  my $ctr        = 0;
+  my $statement  = '';
+  my $copypsdir  = '';
+  my $copypsflag = 0;
+  my $errorflag  = 0;
+  my $mainkey    = $self->{title}->{$self->{browsevar}};
+
+  if (exists $self->{dir}->{$mainkey}) {
+    $copypsdir  = $self->{dir}->{$mainkey};
+    $copypsflag = 1;
+  }
+
+  $self->_set_loadbar();
+
+  for my $sqlfile (@{$self->{file}->{$mainkey}}) {
+    my $ctr = 0;
+    my $key = (split/\./,$sqlfile,2)[0];
+    $self->{diff} = sprintf("%.4f",(30 / $self->{ctrhash}->{$key}));
+    open(FI,"$self->{cd}\\\\$sqlfile") || $self->_shutdown("Unable to open $sqlfile $!");
+    $self->_set_labels(1,"Loading $key SQL");
+    while($in=<FI>) {
+      if ($in =~ /^\s*$self->{keyword}->{$mainkey}\s*$/i) { ## keyword for sql execute GO ##
+        $ctr++;
+        $self->_update_percents($ctr);
+        if (! $self->_execute_sql($statement)) {
+          $self->_set_msgout("FAILED -- SQL STEP: $ctr\n\t$statement");
+          $self->_build_errors("FAILED STATEMENT -- [ $statement ]\n\nERROR -- $self->{'dbierr'}");
+          $self->_write_msgout();
+          $self->_set_labels(1,"Failed SQL execution number: $ctr");
+          $self->_display_buttons();
+          $copypsflag = 0;
+          $errorflag  = 1;
+          $self->_set_labels(1,'SQL Error...');
+          last;
+        }
+
+        $statement = '';
+        $self->_write_msgout();
+      } else {
+        $statement .= $in;
+      }
+    }
+
+    $self->_reset_percents();
+    close FI;
+  }
+
+  if ($copypsflag) {
+    $self->_set_labels(1,"Prepare for File Copy");
+    $self->_set_copylabel();
+    my $sourcedir = "$self->{cd}\\\\$copypsdir";
+    my ($totfiles,%allrecdirs) = $self->_getdirsfiles("$sourcedir");
+    $self->{diff} = sprintf("%.4f",(30 / $totfiles));
+    $self->_set_labels(1,"Postscript File Copy");
+    $self->_set_copylabel();
+    my $ctr;
+    for my $dir (sort keys %allrecdirs) {
+      $dir = $self->_format_path($dir);
+      my $destdir = $dir;
+      my $base = $self->_format_path($self->{cd});
+      $base =~ s/\\/\//g;
+      $destdir =~ s/\\/\//g;
+      $destdir =~ s/\Q$base//i;
+      $destdir = $self->_format_path("$self->{exitroot}\\\\$destdir");
+      if (! -d "$destdir") {
+        if (! mkpath("$destdir") ) {
+          push(@{$self->{'errors'}},"Unable to create $destdir $!");
+        }
+      }
+      $self->_set_msgout("\nCopy folder '$dir' to '$destdir'");
+
+      if (-d "$destdir") {
+        for my $file (@{$allrecdirs{$dir}}) {
+          $ctr++;
+          $self->_update_percents($ctr);
+          my $srcfile = "$dir\\\\$file";
+          my $dstfile = "$destdir\\\\$file";
+          if (length($srcfile) >= 30) {
+            my $end   = substr($srcfile,(length($srcfile)-(length($file)+1)),length($srcfile));
+            $self->_update_copylabel('Copying  '.$self->_format_display(substr($srcfile,0,15).'..\..'.$end));
+          } else {
+            $self->_update_copylabel('Copying  '.$self->_format_display($srcfile));
+            }
+
+          if (! $self->_check_md5($srcfile,$dstfile)) {
+            if (! copy($srcfile,$dstfile)) {
+              push(@{$self->{'errors'}},"Unable to copy $srcfile $!");
+            }
+          }
+        }
+      }
+    }
+
+    $self->{mwfileslabel}->destroy();
+  }
+
+  $self->{mwprogress}->destroy();
+  $self->{mwprogresstext}->destroy;
+
+  if (! $errorflag) {
+    $self->_set_msgout("\n\t$self->{browsevar} Installed successfully");
+    $self->_set_labels(1,"$self->{browsevar} Finished");
+  } else {
+    $self->_set_msgout("\n\t$self->{browsevar} Installed Failed");
+    $self->_set_labels(1,"$self->{browsevar} Failed");
+    }
+
+  $self->_write_msgout();
+  $self->_display_buttons();
+
+  $self->{'droplist'}->configure(-state=>'normal');
+  $self->{'droplist'}->update;
+
+  $self->{'mwquit'}->configure(-state=>'normal');
+  $self->{'mwquit'}->update;
+
+  $self->{browsevar} = 'Select';
+
+  return;
+}
+
+sub _set_copylabel {
+  my $self = shift;
+
+  $self->{'mwfileslabel'} = $self->{'mw'}->Label(-font=>'Helvetic -12 bold',-justify=>'left');
+  $self->{'mwfileslabel'}->place(-x=>40,-y=>60,-width=>300,-height=>24);
+
+  $self->{mw}->update();
+
+  return;
+
+}
+
+sub _update_copylabel {
+  my $self  = shift;
+  my $title = shift;
+
+  $self->{'mwfileslabel'}->configure(-text=>$title);
+  $self->{'mwfileslabel'}->update;
+
+  return;
+}
+
+sub _check_md5 {
+  my $self        = shift;
+  my $source      = shift;
+  my $destination = shift;
+
+  return 0 if (! -e $destination); 
+  if (! -e $source) {
+    push(@{$self->{'errors'}},"Source file $source does not exist $!");
+    return 1;
+  }
+  my @md5;
+
+  for my $file ($source,$destination) {
+    open(FI, "< $file");
+    binmode(FI);
+    my $md = Digest::MD5->new->addfile(*FI)->hexdigest;
+    push(@md5,$md);
+    close(FI);
+  }
+
+  ($md5[0] ne $md5[1]) ? 0 : 1;
+}
+
+sub _getdirsfiles {
+  my $self   = shift;
+  my (@dirs) = @_;
+
+  my %checked;
+  my %alldirs;
+  my $filecount  = 0;
+  my $allchecked = 1;
+  
+  for my $topdir (@dirs) {
+    my $td = $self->_format_path($topdir);
+    $alldirs{$td} = $td;
+    $checked{$td} = $td;
+  }
+
+  for my $topdir (keys %alldirs) {
+    opendir(DIR,$topdir);
+    while(my $dir = readdir(DIR)) {
+      next if ($dir =~ /^\.+$/);
+      my $path = $self->_format_path($topdir.'\\\\'.$dir);
+      if (-d "$path") {
+        $alldirs{$path} = $path;
+      }
+    }
+
+    closedir DIR;
+  }
+
+  my @newdirs;
+  while($allchecked) {
+    for my $path (keys %alldirs) {
+      next if (exists $checked{$path});
+      $checked{$path} = $path;
+      opendir(DIR,$path);
+      while(my $dir = readdir(DIR)) {
+        next if ($dir =~ /^\.+$/);
+        if (-d "$path\\\\$dir") {
+          push(@newdirs,$self->_format_path($path.'\\\\'.$dir));
+        }
+      }
+      closedir DIR;
+    }
+
+    if (@newdirs) {
+      for my $nd (@newdirs) {
+        $alldirs{$nd} = $nd;
+      }
+
+      @newdirs = ();
+    } else {
+      $allchecked = 0;
+      }
+  }
+
+  for my $dir (keys %alldirs) { ## get the files ##
+    opendir(DIR,$dir);
+    my @tmp;
+    while(my $in = readdir(DIR)) {
+      next if ($in =~ /^\.+$/);
+      chomp;
+      $filecount++;
+      push(@tmp,$in) if (-f "$dir\\\\$in");
+    }
+    closedir DIR;
+  
+    $alldirs{$dir} = \@tmp;
+  }
+
+  return ($filecount,%alldirs);  
+}
+
+sub _set_script_labels {
+  my $self  = shift;
+  my $title = shift;
+  $self->{'mwprogresslabel'}->configure(-font=>'Helvetic -12 bold');
+  $self->{'mwprogresslabel'}->configure(-text=>$title);
+  $self->{'mw'}->title($title);
+
+  $self->{'mwprogresslabel'}->update;
+
+  return;
+}
+
+sub _reset_percents {
+  my $self = shift;
+  $self->{'percentdone'} = 0;
+  $self->_update_percents(0);
+
+  return;
+
+}
+
+sub _execute_sql {
+  my $self = shift;
+  my $sql  = shift;
+  my $sth = $self->{db}->prepare($sql);
+  my $resultval = $sth->execute();
+  if (! $resultval) {
+    $self->{'dbierr'} = $sth->errstr . "\n" . $DBI::errstr;
+  }
+
+  $sth->finish();
+
+  return $resultval;
+}
+
+sub _update_percents {
+  my $self = shift;
+  my $ctr  = shift;
+  $self->{'percentdone'} = (($ctr * $self->{diff} * 100) / 30);
+
+  my $percent;
+  if ($self->{percentdone} <= 100 && $self->{percentdone} >= 1) {
+    $percent = sprintf("%.0f".'%',$self->{percentdone});
+  } elsif($self->{percentdone} >= 100) {
+    $percent = "100".'%';
+  } else {
+    $percent = '0%';
+    }
+
+  $self->{'mwprogresstext'}->configure(-text=>$percent);
+
+  $self->{'mwprogress'}->update;
+  $self->{'mwprogresstext'}->update;
+
+  return;
+}
+
+sub _display_buttons {
+  my $self = shift;
+ 
+  if (-e "$self->{cd}\\\\errors.log") {
+    $self->{'mwerrorlog'}->configure(-state=>'active');
+  } else {
+    $self->{'mwerrorlog'}->configure(-state=>'disabled');
+    }
+
+  return;
+}
+
+sub _set_labels {
+  my $self = shift;
+  my ($redystop,$title) = @_;
+  if ($redystop) {
+    $self->{'mwstatuslabel'}->configure(-image=>$self->{'mwredyimage'});
+  } else {
+    $self->{'mwstatuslabel'}->configure(-image=>$self->{'mwstopimage'});
+    }
+
+  $self->{'mwprogresslabel'}->configure(-font=>'Helvetic 12 bold');
+  $self->{'mwprogresslabel'}->configure(-text=>$title);
+
+  $self->{'mwstatuslabel'}->update;
+  $self->{'mwprogresslabel'}->update;
+    
+  return;
+}
+
+sub _write_logmsg {
+  my $self = shift;
+  my $logfile = $self->{cd}.'\\errors.log';
+
+  if (@{$self->{'errors'}}) {
+    open LOG, ">>$logfile";
+    flock(LOG,2);
+    for my $err (@{$self->{'errors'}}) {
+      $err =~ s/\\\\/\\/g;
+      print LOG $err,"\n";
+    }
+
+    flock(LOG,8);
+    close LOG;
+  }
+
+  $self->{msgout}      = '';
+  @{$self->{'errors'}} = ();
+
+  return;
+}
+
+sub _shutdown{
+  my $self = shift;
+  my $msg  = shift;
+  if ($msg) {
+    print $msg,"\n";
+  }
+
+  if (ref($self->{'mw'})) {
+    $self->{'mw'}->destroy;
+  }
+
+  $self->{db}->disconnect;
+
+  exit 1;
+}
+
+sub _change_display{
+  my $self = shift;
+  if ($self->{'mw'}->cget(-height) == 475){
+    $self->{'mw'}->configure(-height=>250);
+    $self->{'mwdisplaybutton'}->configure(-text=>"More >>");
+  } else {
+    $self->{'mw'}->configure(-height=>475);
+    $self->{'mwdisplaybutton'}->configure(-text=>"Less <<");
+    }
+}
+
+sub _disp_popup {
+  my $self = shift;
+  my $nw = MainWindow->new;
+  $nw->configure(-height=>375, -width=>620);
+  $nw->title('ICD error log');
+  $nw->geometry("+425+100");
+  $nw->resizable(0,0);
+  $nw->protocol('WM_DELETE_WINDOW' => sub {});
+
+  my $scrolly = $nw->Scrollbar();
+  my $scrollx = $nw->Scrollbar(-orient => "horizontal");
+  my $nwtext = $nw->Text(-wrap=>'none', qw/-width 595 -height 150/,-font => 'Helvetic -12',
+    -yscrollcommand=>['set' => $scrolly],
+    -xscrollcommand=>['set' => $scrollx])
+    ->place(-x=>5, -y=>10, -height=>300, -width=>595);
+  $scrolly->configure(-command => ['yview' => $nwtext]);
+  $scrollx->configure(-command => ['xview' => $nwtext]);
+
+  $scrolly->place(-x=>596, -y=>10, -width=>20, -height=>300);
+  $scrollx->place(-x=>5, -y=>311, -width=>595, -height=>20);
+
+  my $nwbuttonexit = $nw->Button(-text=>'Exit', -font=>'Helvetic -12 bold', -command => sub{$nw->destroy();})
+      ->place(-x=>275, -y=>340, -height=>25, -width=>75);
+
+  my $insert;
+  open ( TD,"$self->{cd}\\\\errors.log");
+
+  while(my $in=<TD>) {
+    $insert .= $in;
+  }
+
+  close TD;
+  $nwtext->insert('end', $insert);
+
+  Tk::MainLoop;
+}
+
+sub _init_mainwindow {
+  my $self = shift;
+
+  $self->{'mw'} = MainWindow->new;
+  $self->{'mw'}->title("ICD Codes Install");
+  $self->{'mw'}->configure(-height=>250, -width=>380);
+  $self->{'mw'}->geometry("+20+100");
+  $self->{'mw'}->resizable(0,0);
+
+  $self->{'mw'}->protocol('WM_DELETE_WINDOW' => sub {});
+  
+  $self->{'mwerrorlog'} = $self->{'mw'}->Button(-text => "Error Log", -font=>'Helvetic -12 bold', -command => sub{$self->_disp_popup();});
+  $self->{'mwerrorlog'}->place(-x=>8,-y=>414, -width=>113, -height=>33);
+
+  $self->{'mwquit'} = $self->{'mw'}->Button(-text => "Quit", -font=>'Helvetic -12 bold', -command => sub{$self->_shutdown();});
+  $self->{'mwquit'}->place(-x=>259,-y=>414, -width=>100, -height=>33);
+
+  $self->{'mwlogoimage'} = $self->{'mw'}->Photo(-file => 'dcidb.gif');
+  $self->{'mwlogoimage'} = $self->{'mw'}->Photo(-file => 'icddb.gif');
+  $self->{'mwstopimage'} = $self->{'mw'}->Photo(-file => 'stop.gif');
+  $self->{'mwredyimage'} = $self->{'mw'}->Photo(-file => 'ready.gif');
+
+  $self->{'mw'}->Label(-image=>$self->{'mwlogoimage'})->place(-x=>95,-y=>5,-width=>205,-height=>62);
+  
+  $self->{'mwstatuslabel'} = $self->{'mw'}->Label();
+  $self->{'mwstatuslabel'}->place(-x=>352, -y=>0, -width=>22, -height=>29);
+
+  $self->{'mwupdatebutton'} = $self->{'mw'}->Button(-text => "Load",-font=>'Helvetic -12 bold',
+            -state=>'disabled', -command => sub{$self->_update;});
+  $self->{'mwupdatebutton'}->place(-x=>152, -y=>210, -width=>81, -height=>25);
+
+  $self->{'mwprogresslabel'} = $self->{'mw'}->Label(-font=>'Helvetic -14 bold');
+  $self->{'mwprogresslabel'}->place(-x=>40,-y=>180,-width=>($self->{width} * 10),-height=>30);
+
+  $self->{'mwdisplaybutton'} = $self->{'mw'}->Button(-text => "More >>", -font=>'Helvetic -12 bold', -command=> sub{$self->_change_display;});
+  $self->{'mwdisplaybutton'}->place(-x=>248, -y=>210, -width=>81, -height=>25);
+  
+  $self->{'mwsbary'} = $self->{'mw'}->Scrollbar();
+  $self->{'mwsbarx'} = $self->{'mw'}->Scrollbar(-orient=>'horizontal');
+  $self->{'mwtext'} = $self->{'mw'}->Text(qw/-width 361 -height 134/,
+      -xscrollcommand=>['set' => $self->{'mwsbarx'}],
+      -yscrollcommand => ['set' => $self->{'mwsbary'}],-wrap=>'none')
+      ->place(-x=>8,-y=>250, -width=>341, -height=>134);
+  $self->{'mwsbarx'}->configure(-command => ['xview' => $self->{'mwtext'}]);
+  $self->{'mwsbary'}->configure(-command => ['yview' => $self->{'mwtext'}]);
+  $self->{'mwsbary'}->place(-x=>343, -y=>250, -width=>20, -height=>134);
+  $self->{'mwsbarx'}->place(-x=>8, -y=>384, -width=>341, -height=>20);
+  $self->{'mwprogress'} = $self->{'mw'}->ProgressBar(-width => 30, -from => 0, -to => 100, -blocks => 50,
+      -colors => [0, 'blue'], -gap => 0, -variable => \$self->{'percentdone'});
+  $self->{'mwprogress'}->place(-x=>40, -y=>85, -width=>300 , -height=>20);
+
+  $self->{'mwprogresstext'} = $self->{mw}->Label(-text=>'0%', -font=>'Helvetic -16 bold');
+  $self->{'mwprogresstext'}->place(-x=>170, -y=>110, -width=>60 , -height=>20);
+
+  $self->_set_droplist();
+  $self->_disp_msg();
+
+  @{$self->{'errors'}} ? 0 : 1;
+}
+
+sub _setup_load {
+  my $self = shift;
+  my $val  = shift;
+  
+  if ($self->{'debug'}) {
+    print {$self->{'debug'}} Dumper($self);
+  }
+  
+  if (-e "$self->{'cd'}\\\\$self->{'title'}->{$val}" . '.ini') {
+    $self->_set_labels(1, "Ready to Load $val");
+    $self->{'mwtext'}->insert(
+      'end',
+      "\nSelected $val\n" . "\t* Ready To Load " .
+      $self->{'record_count'}->{ $self->{'title'}->{$val} } .
+      " ICD codes *"
+    );
+    $self->{'mwupdatebutton'}->configure('-state' => 'active');
+  } else {
+    $self->_set_labels(0, "ERROR $val.ini not found");
+  }
+  
+  return;
+}
+
+sub _set_droplist {
+  my $self = shift;
+
+  @{$self->{displist}}   = ();
+  for my $title (sort keys %{ $self->{'title'} }) {
+    push @{$self->{'displist'}}, $title unless $self->{'mversion'} lt '0502' and $title =~ /ICD10/;
+  }
+  $self->{browsevar}   = 'Select';
+
+  $self->{dllabel} = $self->{'mw'}->Label(-text=>'ICD Codes',-font=>'Helvetic -14 bold',);
+  $self->{dllabel}->place(-x=>90,-y=>125,-width=>200,-height=>30);
+
+  $self->{droplist} = $self->{mw}->BrowseEntry(-background=>'white',-variable => \$self->{browsevar},
+           -font=>'Helvetic -12 bold',-justify=>'right',
+           -browsecmd => sub{$self->_setup_load($self->{browsevar});});
+  $self->{droplist}->place(-x=>110, -y=>150);
+  $self->{droplist}->insert("end", @{$self->{displist}});
+
+  return;
+}
+
+sub _format_path {
+  my $self = shift;
+  my ($path) = @_;
+  $path =~ s/\//\\/g;
+  $path =~ s/\\+/\\/g;
+  $path =~ s/\\/\\\\/g;
+
+  return uc($path);
+}
+
+sub _format_display {
+  my $self = shift;
+  my ($path) = @_;
+  $path =~ s/\\+/\\/g;
+
+  return uc($path);
+}
+
+sub _build_errors {
+  my $self = shift;
+  push(@{$self->{'errors'}},shift(@_));
+  return;
+}
+
+sub _write_msgout {
+  my $self = shift;
+  my $file = shift;
+  $self->{'mwtext'}->insert('end',"$self->{msgout}");
+  if (@{$self->{errors}}) {
+    $self->_write_logmsg();
+  } else {
+    $self->{msgout} = '';
+    }
+
+  return;
+}
+
+sub _set_msgout {
+  my $self = shift;
+  $self->{msgout} .= shift(@_)."\n";
+
+  return;
+}
+
+sub Tk::Error {
+  my $self = shift;
+  map{print $_,"\n";}@_;
+  return;
+}
+
+sub _backup_log {
+  my $self = shift;
+
+  my ($SS,$MN,$HH,$DD,$MM,$YY,,,) = localtime(time);
+  my $ext = sprintf("%02d%02d%4d".'-'."%02d%02d%02d", $MM+1, $DD, $YY+1900, $HH, $MN, $SS);
+
+  my $source = $self->{cd}.'\\\\errors.log';
+  my $dest   = $self->{cd}.'\\\\errors.'.$ext.'.log';
+  if ( -e $source) {
+    copy("$source","$dest") || print $!,"\n";
+    if (-e $dest) {
+      unlink($source);
+    }
+  }
+  
+  return;
+}
+
+sub _get_db {
+  my $self = shift;
+  my $dsn  = shift;
+
+  my $db = DBI->connect('dbi:ODBC:'.$dsn);
+  if (! ref($db)) {
+    push(@{$self->{'errors'}},"Error-> _init_vars(),\$DB setting failed, error = [$DBI::errstr]");
+    return '';
+  } else {
+    $db->{'ChopBlanks'}  = 1;
+    $db->{'AutoCommit'}  = 1;
+    $db->{'PrintError'}  = 0;
+    return $db;
+  }
+}
+
+sub _find_exitroot {
+  my $self = shift;
+  my $docroot;
+  my $regkey;
+  my $apache;
+  my $regkeyfound;
+  my $websitepro;
+
+  my $useragent = LWP::UserAgent->new;
+  $useragent->timeout(3);
+  my $response = $useragent->get("http://localhost/");
+  if ($response->status_line() == 200) {
+    if ($response->as_string() =~ /apache/i) {
+      $apache   = 1;
+      $regkey   = $Registry->{"LMachine/System/CurrentControlSet/Services"};
+    } elsif ($response->as_string() =~ /websitepro/i) {
+      $websitepro = 1;
+      $regkey   = $Registry->{"LMachine/Software/Denny/WebServer/CurrentVersion/DocMap"};
+      }
+
+    if (ref($regkey)) {
+      $regkeyfound = 1;
+    }
+  }
+
+  if ($apache && $regkeyfound) {
+    for my $key (keys %$regkey) {
+      if ($key =~ /apache/i) {
+        for my $key2 (keys %{$regkey->{$key}}) {
+          if ($key2 =~ /imagepath/i) {
+            $key =~ s/(\\+|\/+)//g;
+            $regkey->{$key}->{$key2} =~ s/\"//g;
+            if ($regkey->{$key}->{$key2} =~ /^(.*)\\+bin/i) {
+              $docroot = $self->_format_path($1) if (-d $self->_format_path($1));
+            }
+            last;
+          }
+        }
+      }
+    }
+
+    if (-e "$docroot\\\\conf\\\\httpd.conf") {
+      open(FI,"$docroot\\\\conf\\\\httpd.conf");
+      while(<FI>) {
+        chomp;
+        if ($_ =~ /documentroot/i) {
+          $_ =~ s/\//\\/g;
+          $_ =~ s/(\"|\;)//g;
+          if ($_ =~ /([a-zA-Z]\:\\+ibex\\+)/i) {
+            $docroot = $self->_format_path($1);
+            last;
+          }
+        }
+      }
+      close FI;
+    }
+
+  } elsif ($websitepro && $regkeyfound) {
+    my $regkey = $Registry->{"LMachine/Software/Denny/WebServer/CurrentVersion/DocMap"};
+    for my $key (keys %$regkey) {
+      $regkey->{$key} =~ s/\//\\/g;
+      $regkey->{$key} =~ s/(\"|\;)//g;
+
+      if ($regkey->{$key} =~ /^([a-z]\:\\+ibex)/i) {
+        $docroot = $self->_format_path($1);
+      }
+
+      last;
+    }
+  }
+  
+  $docroot =~ s/\\+$//;
+  $docroot =~ s/^(\s+|\t+)//;
+
+  ## last resort, scan all drives looking for [a-z]:\ibex
+  
+  if (! -d $docroot || $docroot !~ /^[a-z]\:\\+ibex$/i || $self->_unc_check($docroot) ) {
+    for my $drive (67..90) {
+      my $path = chr($drive).":\\\\ibex\\\\";
+      if (-d $path  && ! $self->_unc_check($path)) {
+        $docroot = $path;
+        last;
+      }
+    }
+
+  }
+
+  ($docroot !~ /\\\\$/) ? "$docroot\\\\" : $docroot;
+}
+
+sub _unc_check {
+  my $self = shift;
+  my $ret  = 0;
+  my $root = substr(shift(@_),0,1);
+
+  for my $key (keys %{$Registry->{"CUser/network"}}) {
+    $key =~ s/\s+//g;
+    $ret = 1 if (uc(substr($key,0,1)) eq uc($root));
+  }
+
+  return $ret;  
+}

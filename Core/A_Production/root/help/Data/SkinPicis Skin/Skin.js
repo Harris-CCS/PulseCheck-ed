@@ -1,0 +1,13 @@
+var xmlSkinData = "";
+xmlSkinData += '<?xml version=\"1.0\" encoding=\"utf-8\"?>';
+xmlSkinData += '<CatapultSkin Version=\"1\" Comment=\"Blue theme skin\" Anchors=\"\" Width=\"800px\" Height=\"600px\" Top=\"0px\" Left=\"0px\" Bottom=\"0px\" Right=\"0px\" Tabs=\"TOC,Index,Search,Favorites\" DefaultTab=\"TOC\" UseBrowserDefaultSize=\"true\" UseDefaultBrowserSetup=\"false\" AutoSyncTOC=\"true\" NavigationLinkTop=\"true\" BrowserSetup=\"Resizable\" ToolbarInTopic=\"true\" RemoveImagesOnSave=\"true\">';
+xmlSkinData += '    <!-- saved from url=(0014)about:internet -->';
+xmlSkinData += '    <Index BinaryStorage=\"True\" />';
+xmlSkinData += '    <HtmlHelpOptions ShowMenuBar=\"False\" TopmostWindowStyle=\"False\" Buttons=\"Hide,Back,Forward,Options\" EnableButtonCaptions=\"True\" AdvancedSearch=\"false\" />';
+xmlSkinData += '    <Stylesheet Link=\"Stylesheet.xml\">';
+xmlSkinData += '    </Stylesheet>';
+xmlSkinData += '    <Toolbar EnableCustomLayout=\"true\" Buttons=\"Home|ToggleNavigationPane|AddTopicToFavorites|CollapseAll|ExpandAll|Print|QuickSearch|RemoveHighlight|Back|Forward\" ExcludeAccordionTitle=\"false\" />';
+xmlSkinData += '    <Toc AlwaysShowSelection=\"true\" PlusMinusSquares=\"true\" SingleClick=\"true\" Border=\"Fixed3D\" LinesBetweenItems=\"true\" UseFolderIcons=\"true\" />';
+xmlSkinData += '    <WebHelpOptions HideNavigationOnStartup=\"false\" />';
+xmlSkinData += '</CatapultSkin>';
+CMCXmlParser._FilePathToXmlStringMap.Add('Skin', xmlSkinData);

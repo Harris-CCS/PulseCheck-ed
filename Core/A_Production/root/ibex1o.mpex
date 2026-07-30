@@ -1,0 +1,332 @@
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Utils;
+use IBEX::MasterPage::Constants qw(:all);
+
+require 'lib26.ibx';
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex1o' );
+
+my (
+     $MODE, $SEARCH, $COL, $EXCLUDEHR, $ICD,
+     $IBEX, @DATA, $COUNT, $text_keys, %inp
+   );
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if    ( $NAM eq 'mode' )   { $MODE        = $VAL }
+  elsif ( $NAM eq 'search' ) { $SEARCH      = $VAL }
+  elsif ( $NAM eq 'col' )    { $COL         = $VAL }
+  elsif ( $NAM eq 'eh' )     { $EXCLUDEHR   = 1 }
+  elsif ( $NAM eq 'icd' )    { $ICD         = 1 }
+  elsif ( $NAM eq 'p' )      { $IBEX        = $VAL }
+  elsif ( $NAM eq 'k' )      { $text_keys   = $VAL }
+  else                       { $inp{ $NAM } = $VAL }
+}
+
+my $DRS = $MP->drs();
+my $ORG = $MP->org();
+
+print 'Content-type: application/json', "\n", HTTP_NO_CACHE(), "\n\n";
+
+# Escape SQL special characters in search for these modes.
+# TODO: Create IBEX::Escape::sql_escape routine and make
+# the spots in the application doing this RE call that routine.
+if ($MODE eq 'services' || $MODE eq 'cpt' || $MODE eq 'icd') {
+  $SEARCH =~ s/([%\[_])/\[$1\]/g;
+}
+
+if ( $MODE eq 'fax' ) {
+  my ( %FCDE, $QSC, $SC );
+  my $COLS = {
+      'first'   => { 'startsWith' => 1, 'sortOrder' => 'last,first' },
+      'last'    => { 'startsWith' => 1, 'sortOrder' => 'last,first' },
+      'addr1'   => { 'startsWith' => 0, 'sortOrder' => 'last' },
+      'faxtype' => { 'startsWith' => 1, 'sortOrder' => 'faxtype,last,first' },
+  };
+  my @vars = ('C','A',$ORG->get_field('faxcs'),'A',$ORG->get_field('faxsite'));
+  my $sql = "SELECT top 200 f.num, f.last + ', ' + f.first as name, f.addr1, f.city, f.hospid,
+                    f.state, RTRIM(UPPER(ISNULL(i.name,f.faxtype))) as faxname
+             FROM fax f LEFT JOIN idx i ON f.faxtype = i.id AND i.type = ?
+                        AND i.status = ? AND i.site = ?
+             WHERE f.status = ? AND f.site = ? ";
+
+  if ($inp{'faxonly'}) {
+    $sql .= "AND f.fax <> ? ";
+    push @vars, '';
+  }
+  my @search;
+  my $order = 'last,first,addr1';
+  foreach my $col (keys %{$COLS}) {
+    next if ($COL =~ /\S/ && $COL ne $col);
+    push @search, "f.$col LIKE ?";
+    push @vars, (($COL !~ /\S/ || !$COLS->{$col}->{'startsWith'}) ? '%':'').$SEARCH.'%';
+    if ($COL eq $col) {
+      $order = $COLS->{$col}->{'sortOrder'};
+    }
+  }
+  if (!$COL || $COL eq 'faxtype') {
+    push @search, 'i.name LIKE ?';
+    push @vars, (!$COL ? '%' : '') . $SEARCH . '%';
+  }
+
+  $sql .= 'AND ('.join(' OR ', @search).") ORDER BY $order";
+  while (my $res = $IDB->select_rows($sql, @vars)) {
+    my $display;
+    my $addr = {
+      'keys' => ['city','state'],
+      'vals' => [],
+    };
+    if ($res->{'name'} =~ /\w/) {
+      $display = $res->{'name'};
+      unshift @{$addr->{'keys'}}, 'addr1';
+    }
+    else {
+      $display = $res->{'addr1'};
+    }
+    if ($res->{'faxname'} =~ /\S/) {
+      $display .= ' : '.$res->{'faxname'};
+    }
+    foreach my $loc (@{$addr->{'keys'}}) {
+      push @{$addr->{'vals'}}, $res->{$loc} if $res->{$loc} =~ /\S/;
+    }
+    my $address = join ', ', @{$addr->{'vals'}};
+    if ($inp{'followup'}) {
+      if ($address) {
+        $display .= ' . ' . $address;
+      }
+      push @DATA, {'key' => $res->{'num'}, 'value' => $display};
+    }
+    else {
+      push @DATA, {
+        'num'   => $res->{'num'},
+        'hospid' => $res->{'hospid'},
+        'value' => ($res->{'name'} =~ /\w/ ? $res->{'name'} : $res->{'addr1'}),
+        'label' => $display,
+        'address' => $address,
+      };
+    }
+  }
+}
+elsif ( $MODE eq 'complaint' ) {
+  require IBEX::OrgOptions;
+  my $opts = $ORG->org_options();
+  my $cmpl_dx_not_none = $opts->get_option(IBEX::OrgOptions::CHIEF_CMPL_FINAL_DX()) ne IBEX::OrgOptions::NONE();
+  my $mode = $opts->get_option(IBEX::OrgOptions::ICD_REVISION());
+  # If Complaint as Diagnosis equals 'none', all diagnosis code types are used
+  # Otherwise, determine the single code type to use.
+  my $icd9_search = $mode eq IBEX::OrgOptions::ICD9() && $cmpl_dx_not_none;
+  my $icd10_search = ($mode eq IBEX::OrgOptions::ICD10() || $mode eq IBEX::OrgOptions::ICD10_TRANSITION()) && $cmpl_dx_not_none;
+  my ($ADDQRY,@val);
+  if ( $EXCLUDEHR ) {
+    $ADDQRY = " AND status<>?";
+    push @val, 'Z';
+  }
+  my $compl_cs = $ORG->get_field('complaintcs');
+  my $sql = "SELECT name,status,svc,altcode FROM cde
+             WHERE type=? AND site=?
+                   AND status<>? $ADDQRY AND name LIKE ?
+             ORDER BY name";
+  while (my $res = $IDB->select_rows($sql,'P',$compl_cs,'I',@val,"%$SEARCH%")) {
+    last if ($COUNT++ > 100);
+    my $key;
+    if ( !$ICD ) {
+      $key = $res->{'status'};
+    }
+    else {
+      # Triage related search
+      $key = $res->{'name'} . '|%s|' . $res->{'status'};
+      if ($icd9_search) {
+        # ICD-9 search, use 'altcode' column
+        $key = sprintf($key, $res->{'altcode'});
+      }
+      elsif ($icd10_search) {
+        # ICD-10 search, use 'svc' column
+        $key = sprintf($key, $res->{'svc'});
+      }
+    }
+
+    push @DATA, {
+      'key'   => $key,
+      'value' => $res->{'name'},
+      'meta'  => ($res->{ 'status' } eq 'Z' ? 'High risk' : ''),
+    };
+  }
+}
+elsif (    $MODE eq 'pathway'
+        || $MODE eq 'service_name'
+        || $MODE eq 'service_code' )
+{
+  my ( %starts_with, %contains, %ends_with );
+
+  my ( $sql, $key_col, $val_col, @vals );
+  if ( $MODE eq 'pathway' ) {
+    $sql = "SELECT DISTINCT g.name,g.num
+            FROM cde AS g INNER JOIN cde AS t on g.grptype=t.num
+            WHERE t.altcode = ? AND g.site = ? AND
+                  t.site=? AND t.type = ? AND g.type = ? AND
+                  g.status = ? AND t.status = ? AND g.name LIKE ?";
+    @vals = ('C',$ORG->get_field('svccs'),$ORG->get_field('svccs'),'T','G','a','a',"%$SEARCH%");
+    $key_col = 'name';
+    $val_col = 'num';
+  }
+  elsif ( $MODE eq 'service_name' ) {
+    $sql = "SELECT svc, name
+            FROM svc
+            WHERE status = ? AND site = ? AND
+                  name LIKE ? AND face NOT IN (?, ?) AND
+                  searchable = ?";
+    @vals = ('A',$ORG->get_field('svccs'),"%$SEARCH%",'S','','Y');
+    $key_col = 'name';
+    $val_col = 'svc';
+  }
+  else {
+    $sql = "SELECT svc, code
+            FROM svc
+            WHERE status = ? AND site = ? AND
+                  code LIKE ? AND face NOT IN (?, ?) AND
+                  searchable = ?";
+    @vals = ('A',$ORG->get_field('svccs'),"%$SEARCH%",'S','','Y');
+    $key_col = 'code';
+    $val_col = 'svc';
+  }
+
+  ##It's possible to have multiple services with the same name,
+  ## so we want to keep an array of the returned results
+  my $search = qr/\Q$SEARCH/i;
+  while ( my $res = $IDB->select_rows( $sql, @vals ) ) {
+    last if ( $COUNT++ > 100 );
+    if ( $res->{ $key_col } =~ /^$search/ ) {
+      push @{$starts_with{$res->{$key_col}}}, $res->{$val_col};
+    }
+    elsif ( $res->{ $key_col } =~ /$search$/ ) {
+      push @{$ends_with{$res->{$key_col}}}, $res->{$val_col};
+    }
+    else {
+      push @{$contains{$res->{$key_col}}}, $res->{$val_col};
+    }
+  }
+
+  ##When there's more than one services with a name, we'll display the
+  ## name multiple times (for now.)
+  foreach my $start_key (sort { lc $a cmp lc $b } keys %starts_with) {
+    foreach (@{$starts_with{$start_key}}) {
+      push @DATA, {'key' => $_, 'value' => $start_key};
+    }
+  }
+
+  foreach my $contain_key (sort { lc $a cmp lc $b } keys %contains){
+    foreach (@{$contains{$contain_key}}) {
+      push @DATA, {'key' => $_, 'value' => $contain_key};
+    }
+  }
+
+  foreach my $end_key (sort { lc $a cmp lc $b } keys %ends_with) {
+    foreach (@{$ends_with{$end_key}}) {
+      push @DATA, {'key' => $_, 'value' => $end_key};
+    }
+  }
+}
+elsif ( $MODE eq 'discretedata' ) {
+  my $cust_code_wording = 'Custom Code';
+  my ( %custcode, @custsql, @vals );
+  push @custsql, "description like ?";
+  push @vals, "$SEARCH%";
+  for ( 1 .. 8 ) {
+    $custcode{ "$cust_code_wording $_" } = $ORG->get_field("anyname$_");
+    my $sql = "SELECT anyname$_ FROM org WHERE anyname$_ LIKE ? AND site=?";
+    if ($IDB->select_row($sql,"$SEARCH%",$DRS->get_field('site'))->{ 'anyname' . $_ }) {
+      push @custsql, "description = ?";
+      push @vals, "$cust_code_wording $_";
+    }
+  }
+  my $sql = "SELECT description,id FROM cli WHERE " . join( " OR ", @custsql );
+  while ( my $res = $IDB->select_rows( $sql, @vals ) ) {
+    my $value;
+    if ( $res->{ 'description' } =~ /^$cust_code_wording/i ) {
+      $value = $custcode{ $res->{ 'description' } } || $res->{ 'description' };
+    }
+    else {
+      $value = $res->{ 'description' };
+    }
+    push @DATA, {'key' => $res->{'id'}, 'value' => $value};
+  }
+}
+elsif ( $MODE eq 'etg' ) {
+  my $shw = $DRS->get_field('shw');
+  if (substr($shw, 2, 1) != $inp{'etg'}) {
+    substr($shw, 2, 1, $inp{'etg'});
+    $IDB->execute('UPDATE drs SET shw=? WHERE num=?', $shw, $USER);
+  }
+}
+elsif ($MODE eq 'services') {
+  my $sql = 'SELECT top 200 name, code
+             FROM svc
+             WHERE status = ? AND site = ? AND (code LIKE ? OR name LIKE ?) order by name';
+  my @sql_vals = ('A', $ORG->get_field('svccs'), "%$SEARCH%", "%$SEARCH%");
+
+  while (my $res = $IDB->select_rows($sql, @sql_vals)) {
+    push @DATA, {
+      'code'  => $res->{'code'},
+      'name'  => $res->{'name'},
+      'value' => $res->{'code'},
+      'label' => $res->{'code'},
+    }
+  }
+}
+elsif ($MODE eq 'cpt') {
+  my $sql = 'SELECT top 200 name, code
+             FROM cpt
+             WHERE (code LIKE ? OR name LIKE ?) order by name';
+  my @sql_vals = ("%$SEARCH%", "%$SEARCH%");
+
+  while (my $res = $IDB->select_rows($sql, @sql_vals)) {
+    push @DATA, {
+      'code'  => $res->{'code'},
+      'name'  => $res->{'name'},
+      'value' => $res->{'code'},
+      'label' => $res->{'code'},
+    }
+  }
+}
+elsif ($MODE eq 'icd') {
+  require IBEX::CodeSystem;
+
+  my $code_systems;
+  if ($inp{'code_system'} eq IBEX::CodeSystem::ICD9_DIAG()) {
+    $code_systems = IBEX::CodeSystem::ICD9_DIAG();
+  } else {
+    $code_systems = IBEX::CodeSystem::ICD10_DIAG() . ',' . IBEX::CodeSystem::ICD10_CA_DIAG();
+  }
+  my $code_system_criteria = "AND code_system IN($code_systems)";
+  my $sql = "SELECT TOP 200 name, code FROM icd WHERE (code LIKE ? OR name LIKE ?) $code_system_criteria ORDER BY name";
+  my @sql_vals = ("%$SEARCH%", "%$SEARCH%");
+
+  while (my $res = $IDB->select_rows($sql, @sql_vals)) {
+    push @DATA, {
+      'code'  => $res->{'code'},
+      'name'  => $res->{'name'},
+      'value' => $res->{'code'},
+      'label' => $res->{'code'},
+    }
+  }
+}
+elsif ($MODE eq 'cbd_services') {
+	my $sql = "SELECT code, name
+            FROM svc
+            WHERE status = ? AND site = ? AND
+            (code like ? OR name LIKE ?) AND face = ?";
+  my @vals = ('A',$ORG->get_field('svccs'),"%$SEARCH%","%$SEARCH%",'S');
+
+  while ( my $res = $IDB->select_rows( $sql, @vals ) ) {
+  	push @DATA, {
+  		'key'   => $res->{'code'},
+  		'value' => $res->{'name'},
+  		'meta'  => $res->{'code'},
+  		'code'  => 1,
+  	};
+  }
+}
+
+print IBEX::AJAX::build_json_list(\@DATA);

@@ -1,0 +1,256 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+##################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+use List::Util qw(max);
+
+use constant CHARTS => {
+  'bar'  => 'Column3D.swf',
+  'line' => 'Line.swf',
+  'pie'  => 'Pie3D.swf',
+};
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep48');
+
+require 'lib19.ibx';
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+
+unless ($DRS->permissions->is_at_least_read(IBEX::Permission::USAGE_RPTS())) {
+  IBEX::Utils::wlr('G');
+}
+
+my $ORG  = $MP->org->get_all_fields();
+our $ROOT = $ORG->{ 'root' };
+
+our ($GRIDF, $type, $column) = ();
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ($NAM eq 'dogrid') {
+    $GRIDF = $VAL;
+  } elsif ($NAM eq 'type') {
+    $type = $VAL;
+  } elsif ($NAM eq 'col') {
+    $column = $VAL;
+  }
+}
+
+$type = exists CHARTS->{$type} ? $type : 'bar';
+my $use_histogram;
+
+our $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $GRIDF;
+
+$MP->set_all_params(
+  'screen_name'     => 'Report Graph',
+  'javascript'      => {
+    '/fusion/FusionCharts/Charts/FusionCharts.js' => 'load',
+    '/javascript/dashboards.js' => 'load',
+  },
+  'unload' => ['disposeAllFusionCharts()'],
+  'no_fixed_header' => 1,
+);
+
+print $MP->get_display();
+print '<center><div class="larger" style="margin-top:5px;margin-bottom:5px;">';
+if (!(-e $GRIDFILE && -B $GRIDFILE)) {
+  print '<br><br><br><font color="red">Cannot locate grid file.</font></div><br><input type="button" value="Close" onclick="window.close()">';
+  exit;
+}
+
+our $IBEXGRID = IBEX::GRID::read_from_file(IBEX::GRID->new(), $GRIDFILE);
+unless ($IBEXGRID) {
+  $IBEXGRID = IBEX::Report->new($GRIDFILE);
+  $IBEXGRID->extract();
+}
+
+my $extra;
+my $column_name = $IBEXGRID->column_number_to_name($column);
+my $column_type = $IBEXGRID->get_column_type($column);
+if ($column_name =~ /^age$/i) {
+  $extra = " (in years)";
+} elsif ($column_type eq 'HHMM') {
+  $extra = " (in minutes)";
+} elsif ($column_type eq 'CT') {
+  $extra = " (in dollars)";
+}
+print $column_name . $extra . "</div>\n";
+
+my $results = get_graph($IBEXGRID, $column);
+
+# If this column has a lot of rows, we _may_ need to make a histogram...
+if (($IBEXGRID->row_count() > 15) && ($type ne 'line')) {
+
+  my @nums;
+  for (my $i = 0; $i < $IBEXGRID->row_count(); $i++) {
+
+    # Eliminate empty rows
+    my @cell_list = $IBEXGRID->fetch_row($i)->get_cells();
+    my $cur_num   = $cell_list[$column]->get_eval_value();
+    $cur_num      = num_convert($column_name, $cur_num);
+    push(@nums, $cur_num) if ($cur_num);
+  }
+
+  # If we still have a lot of rows, do the histogram stuff
+  if (@nums > 15) {
+    $results = get_histogram(@nums);
+    $use_histogram = 1;
+  }
+}
+
+if ($use_histogram) {
+  print
+    '<span class="moderate_info">',
+    "Because of a large dataset, a $type graph representing frequency distribution is shown below.",
+    '</span><br><br>', "\n";
+}
+print 'Graph type:&nbsp;';
+
+foreach my $chart_type (sort { lc $a cmp lc $b } keys %{CHARTS()}) {
+  print '<a class="standard_link';
+  if ($type ne $chart_type) {
+    print '" href="rep48.ibx?dogrid=', $GRIDF, '&col=', $column, '&type=', $chart_type, '">';
+  } else {
+    print '_select" style="font-weight:bold">';
+  }
+  print ucfirst($chart_type) . '</a>&nbsp;&nbsp;';
+}
+print '</span>';
+
+my $height = $use_histogram ? '75%' : '82%';
+print '<br><br>
+  <span id="repContainer">FusionCharts will load here</span>
+  <script type="text/javascript">
+    var repChart = new FusionCharts("/fusion/FusionCharts/Charts/', CHARTS->{$type}, '", "repChartId", "95%", "', $height ,'", "0", "1");
+    repChart.setXMLData(
+      \'<chart', ($type eq 'pie' ? ' showlabels="0"' : ''), ' basefontcolor="000000" bgalpha="100" autoscale="1" showpercentvalues="1" bgcolor="FFFFFF" origh="', $height ,'" origw="95%" showborder="0" basefontsize="12" showlegend="0">';
+foreach my $set (@{$results}) {
+  print '<set value="', $set->{'value'}, '" label="', IBEX::Escape::xml_escape($set->{'label'}), '"', ($type eq 'line' ? ' color="6480ac"' : ''), ' />';
+}
+print
+  '</chart>\'',"\n",'
+   );
+   repChart.render("repContainer");
+  </script>',
+  $MP->bottom();
+
+sub get_graph {
+  my ($IBEXGRID, $column) = @_;
+  my %LABS_HASH;
+  my $column_name = $IBEXGRID->column_number_to_name($column);
+
+  # Go through each row
+  for (my $i = 0; $i < $IBEXGRID->row_count(); $i++) {
+    my $offset = 2;
+
+    my $cell = $IBEXGRID->fetch_row($i)->get_cell($column);
+    next unless (defined($cell) && ref($cell) =~ /IBEX::\w+::Cell/i);
+
+    my $cur_num = $cell->get_eval_value();
+    next unless $cur_num =~ /^[-.\d]+$/;
+
+    $cur_num = num_convert($column_name, $cur_num);
+
+    # Only put it into the data if the number is non-zero
+    if ($cur_num) {
+
+      # Get the label associated with this data
+      my $cur_lab = $IBEXGRID->fetch_row($i)->get_cell(0)->get_eval_value();
+
+      # If this label already exists, we're going to need to make this new one unique
+      if (exists($LABS_HASH{ $cur_lab })) {
+        while(exists($LABS_HASH{ $cur_lab . "; instance #" . $offset })) {
+          $offset++;
+        }
+        $cur_lab .= "; instance #" . $offset;
+      }
+      $LABS_HASH{ $cur_lab } = $cur_num;
+    }
+  }
+  my @results;
+  foreach my $key (sort { lc $a cmp lc $b } keys %LABS_HASH) {
+    my $h = {'value' => $LABS_HASH{$key}};
+
+    # If this label looks like a date/time string, run it through date2str
+    # to turn it into something that makes more sense to the user.  Note that
+    # this will cut off "00:00" from date2str output, but I do not know of
+    # any graphed report column that would have midnight in it.
+    if ($key =~ /0{6,8}$/ && length($key) >= 12 && $key !~ /\D/) {
+      $key =~ s/(?:00){3,4}$//;
+      $key = IBEX::Time::date2str($key);
+    }
+    $h->{'label'} = $key;
+    push(@results, $h);
+  }
+  return \@results;
+}
+
+sub get_histogram {
+  my @NUMS = sort { $a <=> $b } @_;
+
+  my $count = @NUMS;
+  my $num_bins = int(@NUMS / 5);
+  $num_bins = 15 if ($num_bins > 15);
+  $num_bins ||= 2;
+
+  my $min = $NUMS[0];     # first value is naturally the minimum
+  my $max = $NUMS[-1];    # and last value is the maximum
+
+  # Walk thru the data, incrementing bin counts as we go
+  my $distance = ($max - $min) || 1;
+  my $bin_inc  = $distance / ($num_bins - 1);
+  my $bin_top  = $min + $bin_inc;
+  my $bin_indx = 0;
+
+  my @bins = (0) x $num_bins;
+  foreach my $val (@NUMS) {
+    next unless $val =~ /^[-.\d]+$/;
+    while ($val >= $bin_top) {
+      $bin_top = $min + $bin_inc * (1 + ++$bin_indx);
+    }
+    $bins[$bin_indx]++;
+  }
+
+  # Find maximum bin count (for scaling) and compute scaling factor
+  my $max_count = max @bins;
+  my $scale = $max_count <= 60 ? 1.0 : 60 / $max_count;
+
+  # Push bin counts and labels
+  my $bin_label = $min;
+  my @results;
+  foreach my $bin_count (@bins) {
+    if ($bin_count) {
+      push(@results, {
+        'label' =>
+             sprintf('%0.2f', $bin_label) . ' to '
+           . sprintf('%0.2f', ($bin_label + $bin_inc)),
+        'value' => $bin_count,
+      });
+    }
+    $bin_label += $bin_inc;
+  }
+  $results[-1]->{'label'} =~ s/ to.*$/ and higher/;
+  return \@results;
+}
+
+# Convert days to years for age columns
+sub num_convert {
+  my ($column_name, $cur_num) = @_;
+
+  if ($column_name =~ /^age$/i) {
+    $cur_num = sprintf('%0.2f', ($cur_num / 365));
+  }
+
+  return $cur_num;
+}

@@ -1,0 +1,1557 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Constants;
+use IBEX::Dashboards;
+use IBEX::DrugDB;
+use IBEX::Escape;
+use IBEX::Medication::Actions;
+use IBEX::Org;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Settings::Site;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Constants qw(:all);
+
+use lib55;
+
+use Config;    ###   Used to get the location of Perl executable   ###
+use POSIX qw(ceil strftime);    ### Used to get date/time separators ###
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex31' );
+my $PATH = $Config{perlpath};
+
+my ($NUM,@ERRORS,$MENU,$RFILE);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'n' ) {
+    $NUM = $VAL;
+  }
+  elsif ( $NAM eq 'e' ) {
+    push @ERRORS = $VAL;
+  }
+  elsif ( $NAM eq 't' ) {
+    $MENU = 1;
+  }
+  elsif ( $NAM eq 'rfile' ) {
+    $RFILE = $VAL;
+  }
+}
+
+my $locale_date = strftime( "%x", localtime );
+$locale_date =~ s/[\w\d]//g;
+
+my $date_separator = substr( $locale_date, 0, 1 ) || '/';
+my $locale_time = strftime( "%X", localtime );
+$locale_time =~ s/[\w\d]//g;
+
+my $time_separator = substr( $locale_time, 0, 1 ) || ':';
+my %separators = ( 'timesep' => $time_separator, 'datesep' => $date_separator );
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+
+my $usr_grid = $DRS->permissions();
+IBEX::Utils::wlr('G') if $usr_grid->is_exclude( IBEX::Permission::SITES() ) ;
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+if ( $RFILE eq 'a' ) {
+  print 'Content-type: application/vnd.ms-excel', "\n\n";
+  my $EXEFILE = $ROOT . "utils" . $IBEX::DIR . "userlist.ibx";
+  system "$PATH -I$ROOT/root " . $EXEFILE . " -a -s";
+  exit(0);
+}
+
+if ( $RFILE eq 'n' ) {
+  print 'Content-type: application/vnd.ms-excel', "\n\n";
+  my $EXEFILE = $ROOT . "utils" . $IBEX::DIR . "userlist.ibx";
+  system "$PATH -I$ROOT/root " . $EXEFILE . " -n -s";
+  exit(0);
+}
+
+if ( $RFILE eq 'p' ) {
+  #Display passcode
+  print 'Content-type: text/html', "\n\n";
+  my $PASSFILE = $ROOT . "inc" . $IBEX::DIR . "1" . $IBEX::DIR . "passcode.txt";
+
+  open( PSCD, $PASSFILE );
+  while (<PSCD>) {
+    print $_. "\n";
+  }
+  close PSCD;
+  exit(0);
+}
+
+$MP->screen_name('Site Administration');
+if (@ERRORS) {
+  $MP->body_content(
+    '<CENTER><TABLE class="grid">' .
+    join ( '', map { '<TR><TD style="background-color: yellow;">'.$_.'</TD></TR>' } @ERRORS ) .
+    '</TABLE><BR>'
+  );
+}
+if ($MENU) {
+  $MP->body_content('<CENTER><TABLE class="grid">');
+
+  while ( my $org = $IDB->select_rows('SELECT site,name,status FROM org ORDER BY name') ) {
+    my $class = 'grid';
+    $class .= '_inactive' if $org->{'status'} ne 'A';
+    $MP->body_content('<TR class="data_row0"><TD class="'.$class.'"><A HREF="ibex31.ibx?n='.$org->{'site'}.'">'.$org->{'name'}.'</A></TD></TR>');
+  }
+
+  $MP->body_content('</TABLE><A HREF="ibex31.ibx" class="tabbed_link">Add New Site</A></CENTER>');
+  print $MP->get_display();
+  exit(0);
+}
+
+my ( $selected_org, $org_preferences, $selected_org_messages );
+my %RNLVL;
+my %MDLVLNAM;
+my %MDLVLSEL;
+if ( $NUM == 0 ) {
+  my %org_hash = %{$ORG->get_all_fields()};
+  $org_hash{'visitsvc'}    = 0;
+  $org_hash{'mdvisitsvc'}  = 0;
+  $org_hash{'triagealert'} = 0;
+  $org_hash{'name'}        = '';
+  $org_hash{'street_1'}    = '';
+  $org_hash{'street_2'}    = '';
+  $org_hash{'city'}        = '';
+  $org_hash{'state'}       = '';
+  $org_hash{'zip'}         = '';
+  $selected_org = IBEX::Org->new(\%org_hash);
+}
+else {
+  $selected_org = IBEX::Org->new($NUM);
+  foreach my $row ($IDB->select_rows("SELECT type, text FROM msgs WHERE site=?", $NUM)) {
+    $selected_org_messages->{$row->{'type'}} = $row->{'text'};
+  }
+  $org_preferences = IBEX::SitePreferences->new($IDB, $NUM)->get(IBEX::SitePreferences::ORG_PREFERENCES());
+  IBEX::Utils::wlr('K') if !$selected_org->site();
+  my $sql = 'SELECT num,name FROM cde WHERE status=? AND type=? AND site=?';
+  while ( my $service = $IDB->select_rows($sql, 'A', 'S', $selected_org->get_field('svccs')) ) {
+    $RNLVL{ $service->{'num'} } = $service->{'name'};
+  }
+
+  $sql = 'SELECT num,type,name,grptype FROM cde WHERE status=? AND type IN (?,?) AND site=?';
+  while ( my $group = $IDB->select_rows($sql,'A','T','G',$selected_org->get_field('svccs')) ) {
+    if ( $group->{'type'} eq 'T' ) {
+      $MDLVLNAM{ $group->{'num'} } = $group->{'name'};
+    }
+    else {
+      $MDLVLSEL{ $group->{'grptype'} }{ $group->{'name'} } = $group->{'num'};
+    }
+  }
+}
+
+my $opts = $selected_org->org_options(1);
+my $gotmeds = ($selected_org->get_field('gotmeds') eq 'Y');
+my $site_pref = $selected_org->preferences();
+
+if ( $NUM == 0 ) {
+  $MP->focus('name');
+}
+$MP->onload('doExpandCollapseAll(\'siteSettings\', true)');
+$MP->javascript('javascript/site_settings.js');
+$MP->stylesheets('stylesheet/jquery-ui/jquery-ui-1.9.2.custom.min.css');
+print $MP->get_display();
+
+my $TDTR = "</TD></TR>\n";
+my $EOS  = '</SELECT>' . $TDTR;
+print qq(<CENTER><TABLE class="template" id="siteSettings">\n);
+
+my $heading = 'SITE ADMINISTRATION: ';
+my $onsubmit = 'return(mdlvl() && checkRemovalText());';
+if ($NUM == 0) {
+  $heading .= 'ADD NEW SITE';
+  $onsubmit = "return(mdlvl('NEW') && checkRemovalText());";
+} else {
+  $heading .= 'CHANGE SITE';
+}
+add_section_heading({'main_header' => 1, 'img' => '/rmi/images/button_expand_all.gif" title="Collapse All" onclick="expandCollapseAll(this, \'siteSettings\')" style="float:left;margin-left:-4px;cursor:pointer;', 'text' => $heading});
+print qq[<FORM NAME="site" ACTION="ibex32.ibx" METHOD="POST" OnSubmit="$onsubmit">], "\n";
+
+hid( 'site', $NUM );
+###   Hospital Address   ###
+add_setting_title('Hospital');
+print 'Name: <input name="name" value="', IBEX::Escape::html_escape($selected_org->get_field('name')), '" size=40 maxlength=40><br>';
+print 'Street 1: <input name="street_1" value="', IBEX::Escape::html_escape($selected_org->get_field('street_1')), '" size="35" maxlength="35"><br>';
+print 'Street 2: <input name="street_2" value="', IBEX::Escape::html_escape($selected_org->get_field('street_2')), '" size="35" maxlength="35"><br>';
+print 'City:&nbsp;<input name="city" value="', IBEX::Escape::html_escape($selected_org->get_field('city')), '" size="35" maxlength="35"> ';
+my $state = $selected_org->get_field('state');
+my @state_province = @{ IBEX::address::get_states($IDB) };
+# TODO: change the 'num' hashkey to 'id' to match the table field name, and also update the 2d page and addres book code to use 'id'
+my $state_province_title = 'State/Province';
+if ( $state ) {
+  for ( @state_province ) {
+    if ( $state eq $_->{'id'} ) {
+      $state_province_title = ( $_->{'country'} eq 'US' ) ? 'State' : 'Province';
+      last;
+    }
+  }
+}
+print $state_province_title, ':&nbsp<SELECT name="state">';
+for ( @state_province ) {
+  print '<OPTION VALUE="', $_->{'id'}, '"', ( $state eq $_->{'id'} ? ' SELECTED' : '' ), '>', $_->{'nam'}, '</OPTION>';
+}
+print '</SELECT> ';
+print $ORG->get_field('ziplabel') . ':&nbsp<input name="zip" value="', IBEX::Escape::html_escape($selected_org->get_field('zip')), '" size="15" maxlength="20"><br>';
+print 'Phone: <input name="P-phone" value="', IBEX::Escape::html_escape($org_preferences->{'phone'}), '" size="35" maxlength="35"><br>';
+print 'Fax: <input name="P-fax" value="', IBEX::Escape::html_escape($org_preferences->{'fax'}), '" size="35" maxlength="35">';
+print $TDTR;
+
+if ( $NUM > 0 ) {
+  add_setting_title('Status');
+  print '<SELECT NAME=status>', "\n";
+  my $status = $selected_org->get_field('status');
+  create_option( 'A', 'Active', $status );
+  create_option( 'I', 'Inactive', $status );
+  print $EOS;
+  &usr( 'Started', $selected_org->get_field('useradd'), $selected_org->get_field('dateadd') );
+  &usr( 'Changed', $selected_org->get_field('userchg'), $selected_org->get_field('datechg') );
+}
+
+###   Time Section   ###
+add_section_heading('TIME', 1);
+
+add_setting_title('ADT Messages');
+display_time('adt',$selected_org->get_field('adtkeep'));
+
+add_setting_title('Greet Entries');
+display_time('greet',$selected_org->get_field('greetkeep'));
+
+add_setting_title( 'Stay Long', 'staylong' );
+display_time('long',$selected_org->get_field('staylong'));
+
+add_setting_title( 'Stay Medium', 'staymed' );
+display_time('med',$selected_org->get_field('staymed'));
+
+add_setting_title('Auto Refresh');
+
+print '<SELECT NAME=refresh>';
+my $refresh = $selected_org->get_field('refresh');
+
+foreach ( 60, 75, 90, 105, 120, 140, 160, 180, 200, 220, 240 ) {
+  create_option( $_, $_, $refresh );
+}
+
+print '</SELECT> Seconds', $TDTR;
+
+add_setting_title('Lab Results Life');
+
+print '<SELECT NAME=keeplab>';
+my $keeplab = $selected_org->get_field('keeplab');
+foreach ( 5, 15, 30 ) {
+  create_option( $_, $_, $keeplab );
+}
+print '</SELECT> Days, all sites ';
+
+if ( $usr_grid->get_perm( IBEX::Permission::SITES() ) eq IBEX::Permission::WRITE_PERM() ) {
+  print '<INPUT TYPE=SUBMIT NAME="cleanup" VALUE="Purge Temporary Data">';
+}
+
+print $TDTR;
+
+add_setting_title('Mail Life');
+
+print '<SELECT NAME=gotmail>';
+my $gotmail = $selected_org->get_field('gotmail');
+
+create_option( 'N', 'Off', $gotmail );
+
+foreach ( 1, 2, 4, 6, 8 ) {
+  create_option( $_, $_, $gotmail );
+}
+print '</SELECT> Weeks', $TDTR;
+
+add_setting_title('Returning Patient');
+
+print '<SELECT NAME=oldpatient>';
+my $oldpatient = $selected_org->get_field('oldpatient');
+
+foreach ( 0, 1, 2, 4, 6, 8, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48 ) {
+  create_option( $_, $_, $oldpatient );
+}
+
+print '</SELECT> Months', $TDTR;
+
+add_setting_title('RN Timer');
+
+print '<SELECT NAME=rntimer>', "\n";
+my $rntimer = $selected_org->get_field('rntimer');
+
+create_option( 0, 'Off', $rntimer );
+
+foreach ( 5, 10, 20, 30, 45, 60, 75, 90, 105, 120, 160, 180, 200, 220, 240 ) {
+  create_option( $_, $_, $rntimer );
+}
+
+print '</SELECT> Minutes', $TDTR;
+
+add_setting_title('30-Day Return Indicator');
+print $opts->build_dropdown(IBEX::OrgOptions::THIRTY_DAY_RETURN_IND());
+print $TDTR;
+
+###   Print Section   ###
+add_section_heading('PRINT');
+add_setting_title('Instructions');
+
+ddx( 'exitcopy', $selected_org->get_field('exitcopy'), 1 );
+print 'Receipt? ' . $opts->build_dropdown(IBEX::OrgOptions::INSTRUCTION_RECEIPT());
+
+print ' Final Diagnosis? ', $opts->build_dropdown(IBEX::OrgOptions::FINAL_DX_WITH_DCI());
+
+print ' Treated By? ', $opts->build_dropdown(IBEX::OrgOptions::DCI_TREATED_BY());
+
+print ' Print flowsheet by default? ', build_site_settings_dropdown('include_flowsheet_in_dci_print',
+                                                                    ['N', 'Y'],
+                                                                    {'N' => 'No',
+                                                                     'Y' => 'Yes',
+                                                                    });
+
+add_setting_title('Medication Services');
+
+print 'Autoprint Copies (0 = off)&nbsp;';
+
+ddx( 'opt_'.IBEX::OrgOptions::AUTOPRINT_MED_SVC(), $opts->get_option(IBEX::OrgOptions::AUTOPRINT_MED_SVC()), 0 );
+
+print '</SELECT>';
+print $EOS;
+
+add_setting_title('Orders');
+
+ddx( 'orderprtcopy', $selected_org->get_field('orderprtcopy'), 0 );
+
+print 'Triage Order Sheet? ', $opts->build_dropdown(IBEX::OrgOptions::PRINT_TRIAGE_ORD()), $TDTR;
+
+add_setting_title('Results');
+
+ddx( 'resultsprtcopy', $selected_org->get_field('resultsprtcopy'), 0 );
+
+print 'Printed by? ', build_site_settings_dropdown('results_printed_by',
+                                                  ['F', 'I', 'N'],
+                                                  {'F' => 'Full Name',
+                                                   'I' => 'Initials',
+                                                   'N' => 'None',
+                                                  });
+
+print $EOS;
+
+if ( $selected_org->get_field('nct') eq 'Y' ) {
+  add_setting_title('Charts');
+}
+else {
+  add_setting_title('Physician Charts');
+}
+
+if ( $opts->get_option(IBEX::OrgOptions::TWO_STEP_TRIAGE()) eq IBEX::OrgOptions::YES() ) {
+  print 'Triage: Step 1 - ';
+  ddx( 't1copy', $selected_org->get_field('t1copy'), 0 );
+  print 'Step 2/Full - ';
+  ddx( 'trcopy', $selected_org->get_field('trcopy'), 0 );
+  print '<BR>', "\n";
+}
+else {
+  print 'Triage: ';
+  ddx( 'trcopy', $selected_org->get_field('trcopy'), 0 );
+}
+
+print 'Manual: ';
+
+ddx( 'mdmancopy', $selected_org->get_field('mdmancopy'), 1 );
+
+print 'Discharge: ';
+
+ddx( 'drcopy', $selected_org->get_field('drcopy'), 0 );
+
+print $TDTR;
+
+add_setting_title('Patient Info on Chart');
+
+print $opts->build_dropdown(IBEX::OrgOptions::PS_HEADER_LOC());
+print $TDTR;
+
+add_setting_title('Triage Day Timestamp');
+print '<SELECT NAME=opt_' . IBEX::OrgOptions::TRIAGE_DAY_TIMESTAMP() . '>';
+my $triage_timestamp = $opts->get_option(IBEX::OrgOptions::TRIAGE_DAY_TIMESTAMP());
+create_option( IBEX::OrgOptions::TIMESTAMP_NEVER, 'Never', $triage_timestamp );
+create_option( IBEX::OrgOptions::TIMESTAMP_SIGNATURE_ONLY, 'Signature Only', $triage_timestamp );
+create_option( IBEX::OrgOptions::TIMESTAMP_ALWAYS, 'Always', $triage_timestamp );
+print $EOS;
+
+if ( $selected_org->get_field('nct') eq 'Y' ) {
+  hid( 'rnmancopy', 0 );
+  hid( 'rncopy',    0 );
+}
+else {
+  add_setting_title('Nurse Charts');
+  print 'Manual: ';
+  ddx( 'rnmancopy', $selected_org->get_field('rnmancopy'), 1 );
+  print 'Discharge: ';
+  ddx( 'rncopy', $selected_org->get_field('rncopy'), 0 );
+  print $TDTR;
+}
+
+my $prtset = $selected_org->get_field('prtset');
+my $auxprint = $selected_org->get_field('auxprint');
+if ( $selected_org->get_field('nctcs') != $selected_org->site() ) {
+  my $res = $IDB->select_row('SELECT prtset, auxprint FROM org WHERE site = ?',$selected_org->get_field('nctcs'));
+  $prtset = $res->{'prtset'};
+  $auxprint = $res->{'auxprint'};
+}
+my @print_view_names = split /\|/, $auxprint;
+
+###   Display Auto Fax dropdown list options   ###
+if ( $opts->get_option(IBEX::OrgOptions::ADV_ADM_RN_CHART()) eq IBEX::OrgOptions::YES()
+  || $opts->get_option(IBEX::OrgOptions::ADV_ADM_MD_CHART()) eq IBEX::OrgOptions::YES()
+  || $NUM == 0 ) {
+  add_setting_title('Auto Fax');
+  my $disfax = $opts->get_option(IBEX::OrgOptions::FAX_CHART_ON_DISPO());
+  print '<select name="opt_' .IBEX::OrgOptions::FAX_CHART_ON_DISPO() . '">';
+
+  create_option( 'X', 'None', $disfax );
+  if ( $opts->get_option(IBEX::OrgOptions::ADV_ADM_MD_CHART()) eq IBEX::OrgOptions::YES()
+    || $opts->get_option(IBEX::OrgOptions::ADV_ADM_RN_CHART()) eq IBEX::OrgOptions::YES() ) {
+    create_option( 'D', 'Fax', $disfax );
+    create_option( 'R', 'Medication Reconciliation', $disfax ) if $gotmeds;
+    create_option( 'S', 'PulseCheck Summary', $disfax );
+    create_option( 'M', 'PulseCheck Summary with Medication Reconciliation', $disfax ) if $gotmeds;
+  }
+
+  my @enable_fax = (82 .. 86, 108, 120, 132);
+
+  for ( 0 .. 7 ) {
+    if ( substr( $prtset, $enable_fax[$_], 1 ) eq 'Y' ) {
+      create_option( $_ + 1, $print_view_names[$_], $disfax );
+    }
+  }
+
+  if ( $opts->get_option(IBEX::OrgOptions::ADV_ADM_RN_CHART()) eq IBEX::OrgOptions::YES()
+    && $opts->get_option(IBEX::OrgOptions::ADV_ADM_MD_CHART()) eq IBEX::OrgOptions::YES()
+    && $selected_org->get_field('nct') ne 'Y' ) {
+    create_option( IBEX::OrgOptions::BOTH(), 'Nurse and Doctor', $disfax );
+  }
+
+  print $EOS;
+}
+
+add_setting_title('Print Summary');
+print $opts->build_dropdown(IBEX::OrgOptions::PRINT_SUMMARY()), $TDTR;
+
+add_setting_title('Procedures and Tests');
+
+print '<SELECT NAME="opt_', IBEX::OrgOptions::PROCEDURES_AND_TESTS(), '" onchange="hideShowOpts(this)">', "\n";
+my $procedures_and_tests = $opts->get_option(IBEX::OrgOptions::PROCEDURES_AND_TESTS());
+create_option(IBEX::OrgOptions::ON(), 'On', $procedures_and_tests);
+create_option(IBEX::OrgOptions::OFF(), 'Off', $procedures_and_tests);
+print '</SELECT>';
+
+print '<span id="procedures_and_tests_opts" style="', ($procedures_and_tests ne IBEX::OrgOptions::YES() ? 'display:none' : ''), '">';
+print '&nbsp;Include Results ', $opts->build_dropdown(IBEX::OrgOptions::RESULTS_IN_PANDT());
+
+print '&nbsp;Procedures ', $opts->build_dropdown(IBEX::OrgOptions::PROCEDURE_OPTS());
+print '</span>',$TDTR;
+
+if ( $opts->get_option(IBEX::OrgOptions::ADMISSION_REQ()) ne IBEX::OrgOptions::NO() ) {
+  add_setting_title('Admission Request');
+  print 'Autoprint Copies (0 = off)&nbsp;';
+  ddx( 'admcopy', $selected_org->get_field('admcopy'), 0 );
+}
+
+add_setting_title('Default');
+
+print 'Forms: ', $opts->build_dropdown(IBEX::OrgOptions::NUM_COPIES_FORMS());
+
+print ' Labels: <select name="labdef">';
+my $labdef = $selected_org->get_field('labdef');
+foreach ( 0 .. 15 ) {
+  create_option( $_, $_, $labdef );
+}
+print $EOS;
+
+add_setting_title('Scanner Driver System');
+print $opts->build_dropdown(IBEX::OrgOptions::SCANNER_DRIVER), $TDTR;
+
+add_setting_title('Resolution for Scanning and Image Conversion (dpi)');
+print $opts->build_dropdown(IBEX::OrgOptions::SCAN_CONVERT_DPI);
+print ' NOTE: Higher dpi values will result in larger image files and increased disk usage.';
+
+add_setting_title('Care Coordinator Request');
+print '<select name="opt_'.IBEX::OrgOptions::CARE_COORD_PRINT_VIEW().'">';
+my @individual = ( 77, 78, 79, 80, 81, 103, 115, 127 ); ## list of org.prtset substring locations for individual printing
+my $cc_print_view = $opts->get_option(IBEX::OrgOptions::CARE_COORD_PRINT_VIEW());
+for ( 0 .. 7 ) {
+  if ( substr( $prtset, $individual[$_], 1 ) eq 'Y' ) {
+    create_option( $_ + 1, $print_view_names[$_], $cc_print_view );
+  }
+}
+print '</select><br>Autoprint Copies (0 = off) ';
+print ddx( 'opt_'.IBEX::OrgOptions::CARE_COORD_AUTO_PRINT(), $opts->get_option(IBEX::OrgOptions::CARE_COORD_AUTO_PRINT()), 0 );
+print $TDTR;
+
+###   Login Section   ###
+add_section_heading('LOGIN', 1);
+my @login_list = (
+  { 'description' => 'Password User Change', 'name' => 'chgpass', 'value' => $selected_org->get_field('chgpass'), },
+  { 'description' => 'Simultaneous Logins', 'name' => 'generic', 'value' => $selected_org->get_field('generic'), },
+  { 'description' => 'Password Attempts', 'name' => 'retry', 'value' => $selected_org->get_field('retry'), },
+  { 'description' => 'Password Min Length', 'name' => 'pw_minlength', 'value' => $selected_org->get_field('pw_minlength'), },
+  { 'description' => 'Password Reuse', 'opt' => IBEX::OrgOptions::PWD_REUSE(), },
+  { 'description' => 'Timeout Site (mins)', 'name' => 'timeout', 'value' => $selected_org->get_field('timeout') / 60, },
+  { 'description' => 'Timeout Login (days)', 'name' => 'loginto', 'value' => $selected_org->get_field('loginto'), },
+  { 'description' => 'Anonymous Login', 'opt' => IBEX::OrgOptions::ANONYMOUS_LOGIN(), },
+  { 'description' => 'Signature PIN', 'opt' => IBEX::OrgOptions::SIGNATURE_PIN(), },
+  { 'description' => 'Password Complex', 'opt' => IBEX::OrgOptions::COMPLEX_PASSWORD(), },
+  { 'description' => 'Password Life (days)', 'name' => 'expdays', 'value' => $selected_org->get_field('expdays'), },
+  { 'description' => 'Anonymous Scroll', 'name' => 'scroll', 'value' => $selected_org->get_field('scroll'), },
+  { 'description' => 'Audit Chart Views', 'opt' => IBEX::OrgOptions::LOG_CHART_VIEWS(), },
+);
+lbt(@login_list);
+
+add_setting_title('LDAP Server IP/Port');
+txt( 'ldapserver', $selected_org->get_field('ldapserver'), 15, 15 );
+txt( 'ldapport',   $selected_org->get_field('ldapport'),   3,  3 );
+
+print '<input type="checkbox" name="opt_', IBEX::OrgOptions::LDAP_AUTHENTICATION(), '" value="Y" ',
+       ( $opts->get_option(IBEX::OrgOptions::LDAP_AUTHENTICATION()) eq IBEX::OrgOptions::YES() ) ? 'checked' : '',
+      '>Require</TD>', "\n";
+print $TDTR;
+
+add_setting_title('Windows Domains');
+txt( 'windowsdomains', $selected_org->get_field('windowsdomains'), 60, 80 );
+
+print $TDTR;
+
+add_setting_title('SMTP Server IP/Port');
+txt( 'smtpserver', $selected_org->get_field('smtpserver'), 15, 255 );
+txt( 'smtpport',   $selected_org->get_field('smtpport'),   3,  3 );
+
+print $TDTR;
+
+add_setting_title('ED PulseCheck URL');
+txt( 'url', $selected_org->get_field('url'), 60, 255 );
+
+print $TDTR;
+
+###   Workflow Section   ###
+add_section_heading('WORKFLOW');
+my @workflow_list = (
+  { 'description' =>   'Environmental Services', 'name' => 'housekeep', 'value' => $selected_org->get_field('housekeep'), },
+  { 'description' =>   'Complaint as Diagnosis', 'opt' => IBEX::OrgOptions::CHIEF_CMPL_FINAL_DX(), },
+  { 'description' =>   'Acuity', 'name' => 'acuity', 'value' => $selected_org->get_field('acuity'), },
+  { 'description' =>   'Residents', 'name' => 'residents', 'value' => $selected_org->get_field('residents'), },
+  { 'description' =>   'Nurse Extender', 'name' => 'extender', 'value' => $selected_org->get_field('extender'), },
+  { 'description' =>   'Facility Level Model', 'opt' => IBEX::OrgOptions::EM_LEVEL_CALC(), },
+  { 'description' =>   'Greet', 'opt' => IBEX::OrgOptions::GREETER_PAGE_SORT(), },
+  { 'description' =>   'Call In', 'opt' => IBEX::OrgOptions::CALL_IN_SORT(), },
+  { 'description' =>   'Greet Time in LOS', 'opt' => IBEX::OrgOptions::GREET_TIME_IN_LOS(), },
+  { 'description' =>   'Gender/Birth Sex', 'org_pref' => {'name' => 'gender_system', 'options' => IBEX::SitePreferences::GENDER_SYSTEM_TABLE()}},
+  { 'description' =>   'Ambulance', 'opt' => IBEX::OrgOptions::AMBULANCE_PAGE(), },
+  { 'description' =>   'Pediatric Threshold', 'name' => 'pedage', 'value' => $selected_org->get_field('pedage'), },
+  { 'description' =>   'Visit History ID', 'opt' => IBEX::OrgOptions::VISIT_HIST_ID(), },
+  { 'description' =>   'Disable Custom Nursing Orders', 'opt' => IBEX::OrgOptions::DISABLE_CUSTOM_ORD(), },
+  { 'description' =>   'John Doe ID # (0=disabled)', 'name' => 'johndoeid', 'value' => $selected_org->get_field('johndoeid'), },
+  { 'description' =>   'Data Export', 'opt' => IBEX::OrgOptions::RPT_EXTRACT_FORMAT(), },
+  { 'description' =>   'Orders (blue code)', 'name' => 'opt_' . IBEX::OrgOptions::ORDERS_BLUE_CODE(), 'value' => $opts->get_option(IBEX::OrgOptions::ORDERS_BLUE_CODE())},
+  { 'description' =>   'DOB Entry', 'opt' => IBEX::OrgOptions::DOB_TYPING(), },
+  { 'description' =>   'Date Entry Format', 'name' => 'dateformat', 'value' => $selected_org->get_field('dateformat'), },
+  { 'description' =>   'Disable Mass Signature', 'opt' => IBEX::OrgOptions::DISABLE_MASS_SIGN(), },
+  { 'description' =>   'Display BMI', 'opt' => IBEX::OrgOptions::DISPLAY_BMI(), },
+  { 'description' =>   'Weight', 'opt' => IBEX::OrgOptions::DISPLAY_WEIGHT(), },
+  { 'description' =>   'Sign Details of DCI/Forms', 'opt' => IBEX::OrgOptions::SIGN_FORMS_INSTR(), },
+  { 'description' =>   'Quick Triage', 'opt' => IBEX::OrgOptions::TWO_STEP_TRIAGE(), },
+  { 'description' =>   'Comments Displayed', 'opt' => IBEX::OrgOptions::MTB_COMMENTS(), },
+  { 'description' =>   'Nurse Default Templates', 'opt' => IBEX::OrgOptions::DEFAULT_NURSE_TMPL(), },
+  { 'description' =>   'Profee Billing', 'opt' => IBEX::OrgOptions::PROFEE_BILLING(), },
+  { 'description' =>   'Visit History Triage Pull-Through', 'opt' => IBEX::OrgOptions::PATIENT_HX(), },
+  { 'description' =>   'Store/Display Patient Full Middle Names', 'opt' => IBEX::OrgOptions::FULL_MIDDLE_NAMES(), },
+  { 'description' =>   'Visit History Site Sharing', 'name' => 'siteshare', 'value' => $selected_org->get_field('siteshare'), },
+  { 'description' =>   'Chart Lock Period (Days)', 'name' => 'chart_lock', 'value' => $selected_org->get_field('chart_lk_period'), },
+  { 'description' =>   'Vital Signs Values', 'opt' => IBEX::OrgOptions::VITAL_SIGNS_NUMERIC() },
+  { 'description' =>   'Temperature Units for interface', 'opt' => IBEX::OrgOptions::VITAL_TEMP_UNIT() },
+  { 'description' =>   'Insight External Email', 'opt' => IBEX::OrgOptions::INSIGHT_EXT_EMAIL(), },
+);
+if ( $opts->is_LYNX( IBEX::OrgOptions::CHARGE_CALCULATOR ) ) {
+  push @workflow_list, { 'description' => 'Unknown/Other Gender Mapping', 'opt' => IBEX::OrgOptions::LYNX_GENDER(), };
+}
+else {
+  ## Lynx sites should not have flowsheet points
+  push @workflow_list, { 'description' => 'Flowsheet Points', 'name' => 'flowpt', 'value' => $selected_org->get_field('flowpt') };
+}
+
+lbt(@workflow_list);
+
+if ( $selected_org->{'admdoc'} !~ /\S/ ) { $selected_org->{'admdoc'} = 'Admitting'; }
+if ( $selected_org->{'attdoc'} !~ /\S/ ) { $selected_org->{'attdoc'} = 'Attending'; }
+if ( $selected_org->{'refdoc'} !~ /\S/ ) { $selected_org->{'refdoc'} = 'Referring'; }
+
+add_setting_title('ADT Doctor Titles');
+
+print '1: ';
+
+my $admdoc = $selected_org->get_field('admdoc');
+$admdoc = 'Admitting' if $admdoc !~ /\S/;
+txt( 'admdoc', $admdoc, 12, 12 );
+
+print '2: ';
+
+my $attdoc = $selected_org->get_field('attdoc');
+$attdoc = 'Attending' if $attdoc !~ /\S/;
+txt( 'attdoc', $attdoc, 12, 12 );
+
+print '3: ';
+
+my $refdoc = $selected_org->get_field('refdoc');
+$refdoc = 'Referring' if $refdoc !~ /\S/;
+txt( 'refdoc', $refdoc, 12, 12 );
+
+print $TDTR;
+
+add_setting_title('Phrasing for Documented as Seen');
+
+print 'Attending: ';
+txt( 'doctor_seen_text', $selected_org->get_field('doctor_seen_text'), 40, 120 );
+
+print ' Resident: ';
+txt( 'resident_seen_text', $selected_org->get_field('resident_seen_text'), 40, 120 );
+
+print $TDTR;
+
+add_setting_title('Doctor Extender');
+
+print '<SELECT NAME=drextender onchange="hideShowOpts(this)">';
+my $drextender = $selected_org->get_field('drextender');
+
+create_option( 'Y', YES(), $drextender );
+create_option( 'N', NO(), $drextender );
+
+print '</SELECT>';
+print '<span id="drextender_opts" style="', ($drextender ne IBEX::OrgOptions::YES() ? 'display:none' : ''), '">';
+print '&nbsp;DCI Printed Title:&nbsp;';
+my $drextname = $selected_org->get_field('drextname') || 'Extender';
+txt( 'drextname', $drextname, 10, 10 );
+
+print 'Phrasing for Documented as Seen:&nbsp;';
+txt( 'drextender_seen_text', $selected_org->get_field('drextender_seen_text'), 40, 120 );
+print '</span>',$TDTR;
+
+my @drug_areas_used = IBEX::DrugDB::drug_areas_used($NUM);
+unless ( @drug_areas_used ) {
+  my @available_db_list = IBEX::DrugDB::available_db_list();
+  if ( @available_db_list ) {
+    my $current_sel = '';
+    if ($NUM) {
+      $current_sel = $opts->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+    }
+    add_setting_title('Vendor Drug Database' );
+    print '<SELECT NAME=vendor_drug_db>';
+    foreach my $sel ( @available_db_list ) {
+      create_option( $sel->{'code'}, $sel->{'name'}, $current_sel );
+    }
+    print '</SELECT>', $TDTR;
+  }
+}
+
+add_setting_title('Rx Custom ID');
+txt( 'rxcustomid', $selected_org->get_field('rxcustomid'), 20, 20 );
+
+print $TDTR;
+
+add_setting_title('Rx / Med Svc Interactions');
+
+print '<SELECT NAME="rxalert">', "\n";
+my $rxalert = $selected_org->get_field('rxalert');
+
+# Depends on multum or FDB drug database used in this site, the dropdown menu
+# for severity level display is different
+if ($opts->is_FDB(IBEX::OrgOptions::DRUG_DB_VENDOR()) || $opts->is_CAN_FDB(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+  create_option(0, 'Show All', $rxalert);
+  create_option(5, 'Show Moderate, Severe and Contraindicated Only', $rxalert);
+  create_option(6, 'Show Severe and Contraindicated Only', $rxalert);
+}
+elsif ($opts->is_MULTUM(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+  create_option(0, 'Show All', $rxalert);
+  create_option(1, 'Show Moderate and Severe Only', $rxalert);
+  create_option(2, 'Show Severe Only', $rxalert);
+}
+elsif ($opts->is_MEDISPAN(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+  create_option(0, 'Show All', $rxalert);
+  create_option(1, 'Show Moderate and Major Only', $rxalert);
+  create_option(2, 'Show Major Only', $rxalert);
+}
+
+print $EOS;
+
+add_setting_title('Rx Formulary Required');
+add_rx_checkbox( 'rxinpat',  'Inpatient',  1 );
+add_rx_checkbox( 'rxoutpat', 'Outpatient', 1 );
+add_rx_checkbox( 'rxpyxis', 'Automated Dispensing Machine' );
+
+print ' &nbsp;&nbsp;-&nbsp;&nbsp; ';
+
+add_rx_checkbox( 'rxexactmatch', 'Only Matching Drugs in Formulary' );
+
+print $TDTR;
+
+add_setting_title('Rx Icon Display');
+add_rx_checkbox('rx_inpat_icon', 'Inpatient', 1);
+add_rx_checkbox('rx_outpat_icon', 'Outpatient', 1);
+add_rx_checkbox('rx_pyxis_icon', 'Automated Dispensing Machine');
+
+print $TDTR;
+
+add_setting_title('Rx Banner');
+print '<script type="text/javascript">
+  function checkRxBannerLength() {
+  var max = 255;
+    var rxb = document.getElementById("rx_banner");
+    var txt = rxb.value;
+    var len = txt.length;
+    if (len > max) {
+      txt = txt.slice(0, max);
+      rxb.value = txt;
+      alert("Banner Text is limited to " + max + " characters.");
+      return false;
+    }
+  }
+</script>';
+print '<textarea onkeyup="checkRxBannerLength();" id="rx_banner" name="rx_banner" rows="3" cols="85" maxlength="255">' . $selected_org_messages->{'rx_banner'} . '</textarea>';
+
+print $TDTR;
+
+if ($opts->is_ERX_ORDER(IBEX::OrgOptions::ERX) || $opts->is_ERX_BOTH(IBEX::OrgOptions::ERX)) {
+  add_setting_title('ePrescribed Rx Authentication');
+  print ' Non-Controlled Substances: ' . $opts->build_dropdown(IBEX::OrgOptions::ERX_AUTHENTICATION(), $ORG->get_field('gotbio'));
+  print $TDTR;
+}
+
+add_setting_title('Medication Formulary Required');
+add_rx_checkbox( 'medinpat',  'Inpatient',  1 );
+add_rx_checkbox( 'medoutpat', 'Outpatient', 1 );
+add_rx_checkbox( 'medpyxis', 'Automated Dispensing Machine' );
+
+print ' &nbsp;&nbsp;-&nbsp;&nbsp; ';
+
+add_rx_checkbox( 'medexactmatch', 'Only Matching Drugs in Formulary' );
+
+print $TDTR;
+
+add_setting_title('Medication Services Barcoding');
+print 'Barcode Scanning:'.$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_BARCODE_SCAN());
+print ' Medication Matching:'.$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_BARCODE_MATCH());
+print $TDTR;
+
+add_setting_title('Medication Services Confirmation');
+print "Pop-up on 'Give':".$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_CONFIRM_ALERT());
+print ' Chart Documentation:'.$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_CONFIRM_DOCUMENT());
+print $TDTR;
+
+add_setting_title('Medication Services Notification');
+print 'PulseCheck Mail Ordering Physician:'.$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_NOTIFY_ORD_PHYS());
+print $TDTR;
+
+add_setting_title('Medication Services Authentication');
+
+print 'Authentication:' . $opts->build_dropdown(IBEX::OrgOptions::MED_SVC_AUTHENTICATION(), $ORG->get_field('gotbio'));
+my $med = IBEX::Medication::Actions->new($selected_org);
+print ' For Default Actions:';
+print $site_pref->build_multi_select(IBEX::SitePreferences::MED_SVC_AUTH_STATIC(), $med->get_actions({'static'=>1,'collapsed'=>1,'auth'=>1}), {'value'=>'code','text'=>'description'},1);
+print ' For Custom Actions:';
+print $site_pref->build_multi_select(IBEX::SitePreferences::MED_SVC_AUTH_CUSTOM(), $med->get_actions({'custom'=>1}), {'value'=>'code','text'=>'description'},1);
+
+print $TDTR;
+
+add_setting_title('Medication Services Name Display');
+print "Show 'Dose Form':".$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_DOSE());
+print " Show 'Strength':".$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_STRENGTH());
+print $TDTR;
+
+if ( $opts->get_option(IBEX::OrgOptions::DOSING_DECISION_SUPPORT()) eq IBEX::OrgOptions::YES() ) {
+  add_setting_title('Automatic Dose Range Checking');
+  print 'Medication Services:'.$opts->build_dropdown(IBEX::OrgOptions::MED_SVC_DDS_DOSE_RANGE_CHECK());
+  print ' Rx:'.$opts->build_dropdown(IBEX::OrgOptions::RX_DDS_DOSE_RANGE_CHECK());
+  print $TDTR;
+}
+
+my %DRS_Entries;
+if ( $NUM > 0 ) {
+  add_setting_title('Level Service');
+  print 'RN: <SELECT NAME=visitsvc>', "\n";
+  my $visitsvc = $selected_org->get_field('visitsvc');
+  create_option( 0, '&nbsp;&nbsp;None', $visitsvc );
+
+  {
+    use locale;
+    foreach ( sort { $RNLVL{$a} cmp $RNLVL{$b} } keys %RNLVL ) {
+      create_option( $_, $RNLVL{$_}, $visitsvc );
+    }
+  }
+
+  print '</SELECT>',                                                "\n";
+  print 'MD: <SELECT NAME=mdvisitsvc OnChange="return(mdlvl());">', "\n";
+  my $mdvisitsvc = $selected_org->get_field('mdvisitsvc');
+
+  create_option( 0, 'None', $mdvisitsvc );
+
+  foreach my $grptype ( keys %MDLVLNAM ) {
+    create_option( ' ', ' ', $mdvisitsvc );
+    create_option( ' ', $MDLVLNAM{$grptype}, $mdvisitsvc );
+    my $mdlvlsel = $MDLVLSEL{$grptype};
+    use locale;
+    foreach ( sort keys %{$mdlvlsel} ) {
+      create_option( $$mdlvlsel{$_}, '&nbsp;&nbsp;' . $_, $mdvisitsvc );
+    }
+  }
+
+  print $EOS;
+
+  add_setting_title('Triage Notification');
+
+  print '<SELECT NAME=triagealert>', "\n";
+  my $triagealert = $selected_org->get_field('triagealert');
+
+  create_option( 0, ' ', $triagealert );
+
+  my @DRS_ordering;
+  my $sql = "SELECT num,last,first,grid FROM drs WHERE site=$NUM AND status='A' ORDER BY last,first";
+
+  while ( my $href = $IDB->select_rows($sql) ) {
+    $DRS_Entries{ $href->{'num'} } = $href;
+
+    if ( !$usr_grid->is_exclude( IBEX::Permission::PHYSICIAN_CHART() ) || !$usr_grid->is_exclude( IBEX::Permission::NURSE_CHART() ) ) {
+      create_option( $href->{'num'}, $href->{'last'} . ' ' . $href->{'first'}, $triagealert );
+    }
+
+    push( @DRS_ordering, $href->{'num'} );
+  }
+
+  print $EOS;
+
+  add_setting_title('Credentials Notification');
+
+  print '<SELECT NAME=licalert>', "\n";
+  my $licalert = $selected_org->get_field('licalert');
+
+  create_option( 0, ' ', $licalert );
+
+  foreach my $num (@DRS_ordering) {
+    create_option( $num, $DRS_Entries{$num}->{'last'} . ' ' . $DRS_Entries{$num}->{'first'}, $licalert );
+  }
+
+  print $EOS;
+
+  add_setting_title('Care Coordinator Request Notification');
+  print 'Alpha Pager: ';
+  txt('care_coordinator_pager', $selected_org->get_field('care_coordinator_pager'), 30, 60);
+  print '<br>Entry Message: ';
+  txt('care_coordinator_entry_text', $selected_org->get_field('care_coordinator_entry_text'), 60, 120);
+  print '<br>Update Message: ';
+  txt('care_coordinator_update_text', $selected_org->get_field('care_coordinator_update_text'), 60, 120);
+  print '<br>Cancel Message: ';
+  txt('care_coordinator_cancel_text', $selected_org->get_field('care_coordinator_cancel_text'), 60, 120);
+
+  print $TDTR;
+}
+
+add_setting_title('Orders Section');
+
+my %ORDSECT = (
+                '_' => ' Unknown/Other',
+                'E' => 'EKG',
+                'L' => 'Lab',
+                'X' => 'Radiology',
+                'S' => 'Supply',
+                'C' => 'CVT',
+                'R' => 'Respiratory',
+                'N' => 'EEG',
+                'Q' => 'Nurse',
+                'D' => 'Nutrition',
+                'H' => 'Physical Therapy',
+                'Z' => 'Consults'
+              );
+
+print '<SELECT MULTIPLE SIZE=5 NAME="orderssection">';
+
+{
+  use locale;
+  foreach ( sort { $ORDSECT{$a} cmp $ORDSECT{$b} } keys(%ORDSECT)) {
+    print '<OPTION VALUE=', $_, ' ', ( index( $selected_org->get_field('orderssection'), $_ ) > -1 ) ? 'SELECTED' : '', '>', $ORDSECT{$_}, '</OPTION>', "\n";
+  }
+}
+
+print $EOS;
+
+add_setting_title('Problem List');
+print $opts->build_dropdown(IBEX::OrgOptions::PROBLEM_LIST());
+print $TDTR;
+
+add_setting_title('Problem List: Default Confirm Status');
+print 'From ED PulseCheck:'.$opts->build_dropdown(IBEX::OrgOptions::PROB_LIST_CONFIRM_PULSECHECK());
+print 'From Interface:'.$opts->build_dropdown(IBEX::OrgOptions::PROB_LIST_CONFIRM_INTERFACE());
+print $TDTR;
+
+
+add_setting_title('Problem List: Chart Display');
+print $opts->build_dropdown(IBEX::OrgOptions::PROB_LIST_CHART_CONFIRM());
+print $TDTR;
+
+add_setting_title('Problem List: Outbound');
+print $opts->build_dropdown(IBEX::OrgOptions::PROB_LIST_OUTBOUND());
+print $TDTR;
+
+
+add_diagnosis_code_type_setting();
+
+my $gotrx = ($selected_org->get_field('gotrx') eq 'Y');
+if ($gotrx || $gotmeds) {
+  add_setting_title('Pick List');
+  print 'Allergies:', $opts->build_dropdown(IBEX::OrgOptions::ALG_PICK_LIST());
+} else {
+  hid('opt_' . IBEX::OrgOptions::ALG_PICK_LIST(), $opts->get_option(IBEX::OrgOptions::ALG_PICK_LIST()));
+}
+if ($gotmeds) {
+  print '&nbsp;Current Medications:', $opts->build_dropdown(IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST());
+} else {
+  hid('opt_' . IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST(), $opts->get_option(IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST()));
+}
+print $TDTR if ($gotrx || $gotmeds);
+
+add_setting_title('Current Medications Print');
+print "Show 'Dose Form':".$opts->build_dropdown(IBEX::OrgOptions::CURR_MEDS_DOSE());
+print " Show 'Strength':".$opts->build_dropdown(IBEX::OrgOptions::CURR_MEDS_STRENGTH());
+print $TDTR;
+if ($opts->is_YES(IBEX::OrgOptions::CANADIAN())) {
+  add_setting_title('Insurance Custom ID');
+  txt( 'custom_insurance_id_label', $selected_org->get_field('custom_insurance_id_label'), 25, 25 );
+  print ' Short Label: ';
+  txt( 'custom_insurance_short_label', $selected_org->get_field('custom_insurance_short_label'), 10, 10 );
+}
+add_setting_title('Phrasing for Remove from ED');
+txt('removal_text', $selected_org->get_field('removal_text'), 100, 250);
+print $TDTR;
+add_section_heading('DIGITAL SIGNATURES', 1);
+coc('Number of Retries');
+
+print '<SELECT NAME=digsig_retries>';
+my $digsig_retries = $selected_org->get_field('digsig_retries');
+
+for ( 0 .. 3 ) {
+  create_option( $_, $_, $digsig_retries );
+}
+
+print "</SELECT>\n</TD>\n";
+
+coc('Notify Signer of Failure');
+
+print '<SELECT NAME=digsig_pmail_user_flag>';
+my $digsig_pmail_user = $selected_org->get_field('digsig_pmail_user_flag');
+
+create_option( 'Y', YES(), $digsig_pmail_user );
+create_option( 'N', NO(), $digsig_pmail_user );
+
+print "</SELECT>\n</TD>\n</TR>";
+
+add_setting_title('Notify User on Failure');
+
+print '<SELECT NAME=digsig_pmail_admin>';
+my $digsig_pmail_admin = $selected_org->get_field('digsig_pmail_admin');
+
+create_option( 0, ' ', $digsig_pmail_admin );
+
+for my $drs (
+  sort {
+    $DRS_Entries{$a}->{'last'} . ' ' . $DRS_Entries{$a}->{'first'} cmp $DRS_Entries{$b}->{'last'} . ' ' . $DRS_Entries{$b}->{'first'}
+  } keys %DRS_Entries
+  ) {
+  create_option( $DRS_Entries{$drs}->{'num'}, $DRS_Entries{$drs}->{'last'} . ' ' . $DRS_Entries{$drs}->{'first'}, $digsig_pmail_admin );
+}
+
+add_setting_title('Alpha Page User on Failure');
+
+print '<SELECT NAME=digsig_page_admin>';
+my $digsig_page_admin = $selected_org->get_field('digsig_page_admin');
+
+create_option( 0, ' ', $digsig_page_admin );
+
+for my $drs (
+  sort {
+    $DRS_Entries{$a}->{'last'} . ' ' . $DRS_Entries{$a}->{'first'} cmp $DRS_Entries{$b}->{'last'} . ' ' . $DRS_Entries{$b}->{'first'}
+  } keys %DRS_Entries
+  ) {
+  create_option( $DRS_Entries{$drs}->{'num'}, $DRS_Entries{$drs}->{'last'} . ' ' . $DRS_Entries{$drs}->{'first'}, $digsig_page_admin );
+}
+
+print $EOS;
+
+add_section_heading('DASHBOARDS', 1);
+my $dashboards = IBEX::Dashboards->new($selected_org->get_all_fields());
+my $tab_names = $dashboards->get_tab_names();
+
+foreach my $i (0 .. $#{$tab_names}) {
+  print '<TR class="template_row"><TD class="rowlabel">&nbsp;Tab ' , ($i + 1) , ':</TD>', "\n";
+  print '<TD class="template" COLSPAN=4>';
+  txt( 'dashboard_tab_' . ($i+1), $tab_names->[$i], 25, 25 );
+  print $TDTR;
+}
+
+###   Barcodes Section   ###
+
+my @BARCOD = split( /\|/, $selected_org->get_field('barcode') );
+
+add_section_heading('BARCODES (zero does not print)', 1);
+add_setting_title('MD/RN Charts');
+bcd( $BARCOD[0], 1 );
+add_setting_title('Forms');
+bcd( $BARCOD[1], 2 );
+add_setting_title('Instructions');
+bcd( $BARCOD[2], 3 );
+add_setting_title('Prescriptions');
+bcd( $BARCOD[3], 4 );
+
+my @barcode_list = (
+  { 'description' => 'Barcode Labels', 'opt' => IBEX::OrgOptions::LABEL_BARCODES(), },
+  { 'description' => 'PostScript Barcode', 'opt' => IBEX::OrgOptions::PS_BARCODE(), },
+  { 'description' => 'Barcode Swap', 'opt' => IBEX::OrgOptions::SWAP_BARCODES(), },
+);
+
+lbt(@barcode_list);
+
+###   Anonymous Tracking Section   ###
+add_section_heading('ANONYMOUS TRACKING (zero does not display)', 1);
+
+my $TTR = '</TR><TR class="template_row">';
+print '<TR class="template_row"><TD class="template" COLSPAN=4>Patient Name: ';
+
+pkb( 'N', 'apatcol', 'Anonymous' );
+pkb( 'Y', 'apatcol', 'Full Name' );
+pkb( 'I', 'apatcol', 'Last Name, Initial' );
+pkb( 'S', 'apatcol', 'Initials' );
+
+print '</TD>', $TTR;
+print qq(<TD class="template"><INPUT TYPE=CHECKBOX NAME="abedcol" VALUE="Y") . ( ( $selected_org->get_field('abedcol') eq 'Y' ) ? ' CHECKED' : '' ) .
+  ">&nbsp;Bed</TD>\n";
+
+ordering_input( 'aagecol',  'Age' );
+ordering_input( 'acompcol', 'Complaint' );
+ordering_input( 'amdcol',   'MD' );
+
+print $TTR;
+
+ordering_input( 'arncol',   'RN' );
+ordering_input( 'aordcol',  'Orders' );
+ordering_input( 'adonecol', 'Done' );
+ordering_input( 'acomcol',  'Comment' );
+
+print $TTR;
+
+ordering_input( 'aloscol',    'LOS' );
+ordering_input( 'artimecol',  'RN Time' );
+ordering_input( 'apmdadmcol', 'Adm Physician' );
+ordering_input( 'apmdattcol', 'Att Physician' );
+
+print $TTR;
+
+ordering_input( 'apmdrefcol',     'Ref Physician' );
+ordering_input( 'acallbackcol',   'Callback' );
+ordering_input( 'adispocol',      'Disposition' );
+ordering_input( 'adispotimercol', 'Dispo Timer' );
+
+print $TTR;
+
+ordering_input( 'aindcol',  'Indicators' );
+ordering_input( 'aroomcol', 'Room Time' );
+
+print qq(<TD class="template"><INPUT TYPE=CHECKBOX NAME="aempty" VALUE="Y") . ( ( $selected_org->get_field('aempty') eq 'Y' ) ? ' CHECKED' : '' ) .
+  ">&nbsp;Empty Beds</TD>\n";
+
+ordering_input( 'amedreccol', 'Medical Record' );
+
+print $TTR;
+
+ordering_input( 'abroselowcol', 'Broselow' ) if $opts->get_option(IBEX::OrgOptions::BROSELOW()) eq IBEX::OrgOptions::YES();
+
+print '<TD class="template" COLSPAN=3>&nbsp;</TD>';
+print '</TR>';
+
+if ( $opts->get_option(IBEX::OrgOptions::CCOW_AVAIL_DEBUG()) eq IBEX::OrgOptions::YES()
+    || $opts->get_option(IBEX::OrgOptions::CCOW_AVAIL_DEBUG()) eq IBEX::OrgOptions::DEBUG() ) {
+  open my $LSTDRS, '<', $ROOT . 'utils' . $IBEX::DIR . 'lstdrs.txt' ;
+  my $LASTNUM;
+  while (<$LSTDRS>) {
+    chomp;
+    $LASTNUM = $_;
+  }
+  close $LSTDRS;
+
+  ###   CCOW Section   ###
+  add_section_heading('CCOW', 1);
+
+  my @ccsuff = split /\|/, $selected_org->get_field('ccowsuffix');
+  print '<TR class="template_row">';
+
+  coc('Required');
+
+  print '<input type="checkbox" name="opt_', IBEX::OrgOptions::FORCE_CCOW_ON(), '" value="Y"', ( $opts->get_option(IBEX::OrgOptions::FORCE_CCOW_ON()) eq IBEX::OrgOptions::YES() ) ? ' checked' : '', '></td>', "\n";
+
+  coc('Site Suffix');
+  txt( 'ccowsitesuffix', $ccsuff[0], 8, 14 );
+
+  print '</TD>';
+  print $TTR;
+
+  coc('Alt Application ID');
+  txt( 'ccowusersuffix', $ccsuff[1], 8, 14 );
+
+  print '</TD>';
+
+  coc('Alt Code');
+  txt( 'ccowmastersuffix', $ccsuff[2], 12, 14 );
+
+  if ( -e $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'passcode.txt' ) {
+    print $TTR;
+
+    coc('Passcode');
+
+    print '<A HREF="ibex31.ibx?rfile=p" target=new>View</A>';
+    print '</TD>';
+    print '<TD class="template" colspan=2>&nbsp;</TD>';
+  }
+
+  print $TTR;
+
+  coc('List All Users');
+
+  print '<A HREF="ibex31.ibx?rfile=a" target="new">List</A>';
+  print '</TD>';
+  my $href = $IDB->select_row("SELECT count(num) as cnt from drs where num>$LASTNUM");
+
+  if ( $href->{'cnt'} > 0 ) {
+    coc('List New Users');
+
+    print '<A HREF="ibex31.ibx?rfile=n" target="new">List</A>';
+    print '</TD>';
+  }
+  else {
+    print '</TD>';
+    print '<TD class="TEMPLATE" colspan="2">&nbsp;</TD>';
+  }
+
+  print $TDTR;
+}
+
+if ( $usr_grid->is_write( IBEX::Permission::SITES() ) ) {
+  print '<TR class="template_footer"><TD COLSPAN="4" class="template_footer" style="border:1px solid #6D7A87;"><INPUT TYPE="SUBMIT" VALUE="Enter"></TD></FORM></TR>', "\n";
+}
+
+print '</TABLE>', "\n";
+
+print $MP->get_bottom();
+
+sub add_rx_checkbox {
+  my $field = shift;
+  my $display = shift;
+  my $add_space = shift;
+
+  print '<INPUT TYPE="CHECKBOX" NAME=', $field, ' VALUE="Y"';
+  if ( $selected_org->get_field($field) eq 'Y' ) {
+    print ' CHECKED';
+  }
+  print '>', $display;
+  print '&nbsp;' x 5 if $add_space;
+
+  return;
+}
+
+sub display_time {
+  my $name = shift;
+  my $time = shift;
+
+  my $hour = int($time/60);
+  my $min = $time%60;
+
+  print '<SELECT NAME="'.$name.'hrs">';
+  foreach (0 .. 23) {
+    create_option( $_, $_, $hour );
+  }
+
+  if ( $name eq 'greet' ) {
+    create_option( 48, 48, $hour );
+    create_option( 72, 72, $hour );
+  }
+  print '</SELECT> Hours'."\n".'<SELECT NAME="'.$name.'mins">';
+  foreach (0 .. 11) {
+    my $secs = $_ * 5;
+    create_option( $secs, $secs, $min );
+  }
+  print '</SELECT> Minutes', $TDTR;
+
+  return;
+}
+
+sub hid {
+  print '<INPUT TYPE=HIDDEN NAME="', $_[0], '" VALUE="', $_[1], '">', "\n";
+  return;
+}
+
+sub create_option {
+  my $value = shift;
+  my $display = shift;
+  my $selected = shift;
+
+  print '<OPTION VALUE="'.$value.'"';
+  print ' SELECTED' if $selected eq $value;
+  print '>'.$display.'</OPTION>';
+  return;
+}
+
+sub add_setting_title {
+  print '<TR class="template_row"><TD class="rowlabel" WIDTH="20%">', $_[0], '</TD><TD COLSPAN=3';
+  my %classes = (
+                  'default'  => 'template',
+                  'staymed'  => 'grid_staymed',
+                  'staylong' => 'grid_staylong'
+                );
+  my $class = $_[1] ? $_[1] : 'default';
+  my $style = $_[1] ? 'style="{ text-align: left }"' : '';
+  print qq( class="$classes{$class}" $style>\n);
+
+  return;
+}
+
+sub coc {
+  print '<TD class="rowlabel" WIDTH="20%">', $_[0], '</TD><TD class="template">', "\n";
+  return;
+}
+
+sub txt {
+  my ($name, $value, $size, $maxlength) = @_;
+
+  print '<INPUT NAME="', $name, '" VALUE="', IBEX::Escape::html_escape($value), '" SIZE=', $size, ' MAXLENGTH=', $maxlength, '>', "\n";
+  return;
+}
+
+sub bcd {
+  my ( $bcm, $bca ) = split( /:/, $_[0] );
+  print 'Medrec: ';
+
+  txt( 'bc' . $_[1] . 'm', $bcm, 8, 14 );
+
+  print 'Account: ';
+
+  txt( 'bc' . $_[1] . 'a', $bca, 8, 14 );
+
+  print $TDTR;
+  return;
+}
+
+sub ddx {
+  my $name = shift;
+  my $selected = shift;
+  my $start = shift;
+
+  print '<SELECT name="'.$name.'">';
+  foreach my $i ( $start .. 5 ) {
+    print '<OPTION VALUE='. $i;
+    print ' SELECTED' if $i == $selected;
+    print '>', $i, '</OPTION>', "\n";
+  }
+
+  print '</SELECT>', "\n";
+  return;
+}
+
+sub add_section_heading {
+  my $heading = shift;
+  my $collapsed = shift;
+
+  my $img = $collapsed ? 'up.gif' : 'down.gif';
+
+  $heading = {'text' => $heading} unless (ref $heading eq ref {});
+  print '<tr class="template_header"';
+  print ' style="cursor:pointer" onclick="expandCollapse(this)"' unless $heading->{'main_header'};
+  print '>';
+  my $cell_type = 'td';
+  my $text_align = 'left';
+  if ($heading->{'main_header'}) {
+    $text_align = 'center';
+    $cell_type = 'th';
+  }
+  print '<', $cell_type, ' class="template_header" style="border:1px solid #6D7A87;text-align:', $text_align, '" colspan="4">';
+  if ($heading->{'img'}) {
+    print '<img src="', $heading->{'img'}, '">';
+  } else {
+    print '<img src="/rmi/images/', $img, '" style="margin-top:4px;margin-left:5px">';
+  }
+  print '&nbsp;';
+  print '<a href="' . $heading->{'link'} . '" onclick="event.cancelBubble=true">' if $heading->{'link'};
+  print $heading->{'text'};
+  print '</a>' if $heading->{'link'};
+  print '</', $cell_type, '></tr>';
+
+  return;
+}
+
+sub usr {
+  my $rec = 'Record ' . $_[0];
+
+  if ( $_[0] eq 'Changed' && $_[1] > 0 && !$usr_grid->is_exclude( IBEX::Permission::RECORD_CHANGES() ) ) {
+    my $sql = 'SELECT num FROM aud WHERE site=? AND prog=? AND audkey=? AND dte>?';
+    my $href = $IDB->select_row( $sql, $NUM, 'ibex32', $NUM, '0' );
+    if ( $href->{'num'} ) {
+      $rec = '<A HREF="javascript:ow(' . "'" . $NUM . "'" . ');">' . $rec . '</A>';
+    }
+  }
+
+  add_setting_title($rec);
+
+  if ( $_[1] == 0 ) {
+    print '&nbsp;', $TDTR;
+    return;
+  }
+
+  my $href = $IDB->select_row("SELECT last,first FROM drs WHERE num=$_[1]");
+  my $mm = substr( $_[2], 4, 2 );
+  my $mth = IBEX::Time::abbrev_months( $mm - 1 );
+  print $mth, ' ', substr( $_[2], 6, 2 ), ' ', substr( $_[2], 0, 4 ), ' at ', substr( $_[2], 8, 2 ), ':', substr( $_[2], 10, 2 );
+  print ' by ', $href->{'first'}, ' ', $href->{'last'}, $TDTR;
+
+  return;
+}
+
+sub ordering_input {
+  my $field = shift;
+  my $display = shift;
+  my $value = $selected_org->get_field($field);
+
+  print qq(<TD class="template"><INPUT TYPE=TEXT SIZE=1 MAXLENGTH=2 NAME="$field" VALUE="$value">&nbsp;$display</TD>\n);
+
+  return;
+}
+
+sub pkb {
+  my( $KEY, $SEL, $NAME ) = @_;
+  print '<INPUT TYPE=RADIO NAME=', $SEL, ' VALUE=', $KEY;
+
+  if ( $selected_org->get_field($SEL) eq $KEY ) { print ' CHECKED'; }
+
+  print '>', $NAME, '&nbsp;' x 2;
+
+  return;
+}
+
+sub lbt {
+  my @list = sort {lc $a->{'description'} cmp lc $b->{'description'}} @_;
+
+  my $count = ceil( @list / 2 ) - 1;
+
+  foreach my $i ( 0 .. $count ) {
+    print qq(<TR class="template_row">\n);
+
+    my $k = $i + $count + 1;
+    foreach my $item ($i, $k) {
+      if ($item < scalar @list) {
+        my $item_info = $list[$item];
+
+        coc($item_info->{'description'});
+
+        if (exists $item_info->{'opt'}) {
+          print $opts->build_dropdown($item_info->{'opt'});
+        }
+        elsif (exists $item_info->{'org_pref'}) {
+          my $options = $item_info->{'org_pref'}{'options'};
+          print $site_pref->build_pair_dropdown(IBEX::SitePreferences::ORG_PREFERENCES(), 'P-', $item_info->{'org_pref'}{'name'},
+                                                [map {{'value' => $_, 'text' => $options->{$_}}} sort {$options->{$a} cmp $options->{$b}} keys %$options]
+                                               );
+        }
+        else {
+          my $field = $item_info->{'name'};
+          my $value = $item_info->{'value'};
+
+          if ( $field ne 'flowpt' && $field ne 'johndoeid' ) {
+            print qq(<SELECT NAME="$field">\n);
+          }
+
+          if ( $field eq 'retry' ) {
+            foreach ( 3 .. 10 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'timeout' ) {
+            my @timeout_site_min = ( 1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 120, 180, 240 );
+
+            foreach (@timeout_site_min) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'loginto' ) {
+            create_option( 0, 'Off', $value );
+
+            foreach ( 7, 14, 21, 30, 60, 90, 120, 180, 240 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'acuity' ) {
+            foreach ( 0 .. 10 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'chart_lock' ) {
+            foreach ( 0 .. 30 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'trcopy' || $field eq 'orderprtcopy' ) {
+            foreach ( 0 .. 3 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'labdef' ) {
+            foreach ( 0 .. 15 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'flowpt' ) {
+            txt( 'flowpt', $selected_org->get_field('flowpt'), 8, 15 );
+          }
+          elsif ( $field eq 'johndoeid' ) {
+            txt( 'johndoeid', $selected_org->get_field('johndoeid'), 16, 32 );
+          }
+          elsif ( $field eq 'pw_minlength' ) {
+            foreach ( 1 .. IBEX::Constants::PASSWORD_MAXLENGTH() ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'expdays' ) {
+            create_option( 0, 'Off', $value );
+
+            foreach ( 10, 20, 30, 60, 90, 120, 180, 365 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'scroll' ) {
+            create_option( 0,    'Off', $value );
+            create_option( 100,  'Very Fast', $value );
+            create_option( 250,  'Fast', $value );
+            create_option( 500,  'Medium', $value );
+            create_option( 750,  'Slow', $value );
+            create_option( 1000, 'Very Slow', $value );
+          }
+          elsif ($field eq 'opt_' . IBEX::OrgOptions::ORDERS_BLUE_CODE()) {
+            create_option( 'O', 'Off', $value );
+            create_option( IBEX::OrgOptions::PAYCODE(), 'Pay Code', $value );
+            create_option( IBEX::OrgOptions::ZIPCODE(), $selected_org->get_field('ziplabel'), $value );
+          }
+          elsif ( $field eq 'dateformat' ) {
+            my $year_label   = 'Year';
+            my $month_label  = 'Month';
+            my $day_label    = 'Day';
+            my $hour_label   = 'Hours';
+            my $minute_label = 'Minutes';
+
+            create_option( '[MMM][dd][yyyy] [HHmm]',
+                 "$month_label$separators{datesep}$day_label$separators{datesep}$year_label $hour_label$separators{timesep}$minute_label", $value );
+            create_option( '[dd][MMM][yyyy] [HHmm]',
+                 "$day_label$separators{datesep}$month_label$separators{datesep}$year_label $hour_label$separators{timesep}$minute_label", $value );
+            create_option( '[yyyy][dd][MMM] [HHmm]',
+                 "$year_label$separators{datesep}$day_label$separators{datesep}$month_label $hour_label$separators{timesep}$minute_label", $value );
+            create_option( '[yyyy]][MMM][dd] [HHmm]',
+                 "$year_label$separators{datesep}$month_label$separators{datesep}$day_label $hour_label$separators{timesep}$minute_label", $value );
+          }
+          elsif ( $field eq 'keeplab' ) {
+            foreach ( 5, 15, 30 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'pedage' ) {
+            foreach ( 4 .. 25 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          elsif ( $field eq 'oldpatient' ) {
+            foreach ( 0, 1, 2, 4, 6, 8, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48 ) {
+              create_option( $_, $_, $value );
+            }
+          }
+          else {
+            create_option( IBEX::OrgOptions::YES(), YES, $value );
+            create_option( IBEX::OrgOptions::NO(), NO, $value );
+          }
+
+          print '</SELECT>' if $field ne 'flowpt' && $field ne 'johndoeid';
+        }
+        print "</TD>\n";
+      }
+      else {
+        print '<TD class="template" COLSPAN=2>&nbsp;</TD>';
+      }
+    }
+
+    print '</TR>', "\n";
+  }
+
+  return;
+}
+
+
+
+sub add_diagnosis_code_type_setting {
+
+  my $canadian = $opts->is_YES(IBEX::OrgOptions::CANADIAN());
+  my $canadian_setting = $opts->get_option(IBEX::OrgOptions::CANADIAN());
+
+  add_setting_title('Diagnosis Code Type');
+  print $opts->build_dropdown(IBEX::OrgOptions::ICD_REVISION(), $canadian_setting);
+
+  # Only show the custom diagnosis code set settings if canadian is turned on
+  unless ($canadian) {
+    print $TDTR;
+    return;
+  }
+
+  my $site_settings = IBEX::Settings::Site->new({
+      'db'   => $IDB,
+      'site' => $selected_org->{'site'},
+    });
+
+  my $template = {
+    'custom_diagnosis_title' => $site_settings->get('custom_diagnosis_title'),
+    'checkbox' => 'custom_diagnosis',
+    'checkbox_status' => $site_settings->get('custom_diagnosis') eq '1' ? 'checked="checked"' : '',
+  };
+
+
+  print <<Template;
+    <br>
+    <input type="checkbox" name="$template->{'checkbox'}" id="$template->{'checkbox'}" $template->{'checkbox_status'} />
+        $template->{'custom_diagnosis_title'}
+    $TDTR
+Template
+
+}
+
+sub build_site_settings_dropdown {
+  my $site_settings = IBEX::Settings::Site->new({
+      'db'   => $IDB,
+      'site' => $selected_org->{'site'},
+    });
+
+  my $setting = shift;
+  my $settings_order = shift;
+  my $settings_table = shift;
+  my $default_setting = shift || $settings_order->[0];
+  my $setting_value = $site_settings->get($setting);
+  $setting_value = $default_setting unless defined $setting_value;
+  my $dropdown = qq{<select name='$setting'>} . join('', map {"<option value='$_'  >$settings_table->{$_}</option>"} @$settings_order) . qq{</select>};
+  $dropdown =~ s/(<option value='${setting_value}') /$1 selected='selected'/;
+
+  return $dropdown;
+}

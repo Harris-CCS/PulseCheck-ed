@@ -1,0 +1,357 @@
+# Library for reading interface information from flat file
+*socketinfo    = *IBEX::NETWORK::socketinfo;
+*socket_listen = *IBEX::NETWORK::socket_listen;
+*print_log     = *IBEX::NETWORK::print_log;
+*set_log_root  = *IBEX::NETWORK::set_log_root;
+*C             = *IBEX::NETWORK::C;
+*S             = *IBEX::NETWORK::S;
+
+## Exported for stand alone interfaces.  Since
+## lib11 was packaged these interfaces need to
+## be able to resolve the XMLin method which is
+## why it is exported below.
+*XMLin = *XML::Simple::XMLin;
+
+package IBEX::NETWORK;
+use FileHandle;
+use IBEX::Time;
+use XML::Simple;
+use Socket;
+use strict qw(vars subs);
+
+sub socketinfo {
+  my $PROGRAM = $_[0];
+  my $ROOT    = $_[1];
+  my $INFPATH =
+    $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'ip.xml';
+  my @IPDX;
+  my $find = 0;
+  unless ( -e $INFPATH ) { return ( 0 ); }
+  my $IP = XMLin(
+                  $INFPATH,
+                  KeyAttr    => { 'face' => 'name', 'set' => 'name' },
+                  ForceArray => ['face'],
+                  SuppressEmpty => ''
+                );
+  my @order = split( /,/, $IP->{ interface }->{ define }->{ sort } );
+  undef my $find;
+
+  if ( defined $IP->{ interface }->{ face }->{ $PROGRAM } ) {
+    push( @IPDX, $PROGRAM );
+    $find = 1;
+    foreach my $parm ( @order ) {
+      my $value =
+          $IP->{ interface }->{ face }->{ $PROGRAM }->{ $parm }
+        ? $IP->{ interface }->{ face }->{ $PROGRAM }->{ $parm }
+        : '';
+      push( @IPDX, $value );
+    }
+  }
+  shift @IPDX;
+  return $find ? @IPDX : ( '', '' );
+}
+
+{
+  my $ibex_root;
+  my %log_files;
+
+  sub set_log_root {
+    $ibex_root = shift;
+  }
+
+  sub print_log {
+    my $log_type   = shift;
+    my $log_string = shift;
+    unless ( $ibex_root ) {
+      my $date_time_string = IBEX::Time::datetime_str();
+      print STDERR "[$date_time_string] $log_string\n";
+      return ();
+    }
+    my $errmsg;
+    while ( 1 ) {
+      my ( $sec, $min, $hour, $day, $month, $year ) =
+        IBEX::Time::formatted_times();
+      my $log_date = $year . $month . $day;
+      my $log_file =
+          $ibex_root . 'link'
+        . $IBEX::DIR . $log_date
+        . $log_type . '.txt';
+      my $date_time_string = IBEX::Time::datetime_str();
+      if ( $log_files{ $log_type }{ 'file_name' } ne $log_file or $errmsg ) {
+        if ( $log_files{ $log_type }{ 'file_handle' } ) {
+          print { $log_files{ $log_type }{ 'file_handle' } }
+            "[$date_time_string] Log file roll over\n";
+          $log_files{ $log_type }{ 'file_handle' }->close();
+        }
+        until ( $log_files{ $log_type }{ 'file_handle' } = new FileHandle( ">> $log_file" ) ) {
+          sleep 5;
+        }
+        $log_files{ $log_type }{ 'file_name' } = $log_file;
+        $log_files{ $log_type }{ 'file_handle' }->autoflush();
+        my $msg = $errmsg || "[$date_time_string] Log file opened by process ID $$\n";
+        print { $log_files{ $log_type }{ 'file_handle' } } $msg;
+        if ( $errmsg ) {
+          print { $log_files{ $log_type }{ 'file_handle' } } "[$date_time_string] Log File communications restored\n";
+          $errmsg = undef;
+        }
+      }
+      last if print { $log_files{ $log_type }{ 'file_handle' } } "[$date_time_string] $log_string\n";
+      $errmsg = "[$date_time_string] ERROR: Log file communications lost\n";
+    }
+  }
+}
+
+sub socket_listen {
+  my $port = shift;
+  my $log  = shift;
+  print_log( $log, 'Opening socket' );
+LISTEN:
+  {
+    unless (
+            socket( S, PF_INET, SOCK_STREAM, getprotobyname( 'tcp' ) ) )
+    {
+      print_log( $log, "socket() call failed: $!" );
+      print_log( $log, 'Retrying in 10 seconds...' );
+      sleep( 10 );
+      redo LISTEN;
+    }
+    my $packed_address = sockaddr_in( $port, INADDR_ANY );
+    unless ( bind( S, $packed_address ) ) {
+      print_log( $log, "bind() call failed: $!" );
+      print_log( $log, 'Retrying in 10 seconds...' );
+      sleep( 10 );
+      redo LISTEN;
+    }
+    unless ( listen( S, 0 ) ) {
+      print_log( $log, "listen() call failed: $!" );
+      print_log( $log, 'Retrying in 10 seconds...' );
+      sleep( 10 );
+      redo LISTEN;
+    }
+  }
+  print_log( $log, "Listening on port $port..." );
+  my $packed_address = accept( C, S );
+  my ( $client_port, $packed_ip ) = sockaddr_in( $packed_address );
+  my $client_ip = inet_ntoa( $packed_ip );
+  print_log( $log, "Connection from $client_ip port $client_port" );
+  select( C );
+  $| = 1;
+  binmode( C );
+  select( STDOUT );
+  print_log( $log, 'Waiting for messages...' );
+}
+
+package IBEX::HL7Helper;
+
+use IBEX::FinalDiagnosis;
+
+use Data::Dumper;
+
+use constant {
+  CARRIAGE_RETURN         => chr(13),
+  DG1                     => 'DG1',
+  HL7_COMPONENT_SEPARATOR => '^',
+  HL7_FIELD_SEPARATOR     => '|',
+};
+
+# Number of fields in HL7 segements
+use constant NUMBER_OF_FIELDS => { DG1() => 19, };
+
+# Create blank HL7 segements
+use constant BLANK_DG1_SEGMENT => map { $_ ? undef : DG1() }
+    0 .. NUMBER_OF_FIELDS()->{ DG1() };
+
+# DG1-6 Diagnosis type
+# Identifies the type of diagnosis being sent
+# User-defined Table 0052 - Diagnosis Type
+use constant {
+  ADMITTING => 'A',
+  WORKING   => 'W',
+  FINAL     => 'F',
+};
+use constant DIAGNOSIS_TYPES => {
+  IBEX::FinalDiagnosis::PRIMARY    => FINAL(),
+  IBEX::FinalDiagnosis::ADDITIONAL => FINAL(),
+  IBEX::FinalDiagnosis::ADMITTING  => ADMITTING(),
+};
+
+# DG1-15 Diagnosis priority
+# Identifies the significance or priority of the diagnosis code
+use constant DIAGNOSIS_PRIORITIES => {
+  IBEX::FinalDiagnosis::PRIMARY    => 1,
+  IBEX::FinalDiagnosis::ADDITIONAL => 2,
+  IBEX::FinalDiagnosis::ADMITTING  => 2,
+};
+
+# Map core ICD values to interface
+# option tag names
+use constant CODE_SYSTEM_OPTIONS => {
+  'ICD-9'     => 'icd9',
+  'ICD-10'    => 'icd10',
+  'ICD-10-CA' => 'icd10ca',
+};
+
+#=== FUNCTION =============================================
+#         NAME: build_DG1
+#  DESCRIPTION: Builds string containing patient's
+#               DG1 segements
+#      RETURNS: string contain patient's DG1 segments
+#   PARAMETERS: $site - patient's site id
+#               $ibex - patient's ibex number
+#               $config - interface config hash
+#               $profee - Include Profee codes (1: yes)
+#==========================================================
+sub build_DG1 {
+  my $site    = shift;
+  my $ibex    = shift;
+  my $config  = shift;
+  my $options = ref $_[0] eq ref {} ? shift :
+               @_                  ? { @_ } : {
+    'admitting_only' => 0,
+    'profee'         => 1,
+    'complaint'      => undef,
+  };
+
+  # Retrieve patient's final diagnoses
+  my $final_diagnosis = IBEX::FinalDiagnosis->new(
+    'org' => { site => $site },
+    'pat' => { ibex => $ibex }
+  );
+
+  # Process each diagnois
+  my $diagnoses = $final_diagnosis->get_diagnoses(
+    {
+      'type'   => 1,
+      'code'   => 1,
+      'user'   => 1,
+      'profee' => $options->{ 'profee' },
+    }
+  );
+
+  my @segments;
+  foreach my $diagnosis ( @{ $diagnoses } ) {
+
+    # If option admitting_only is true, only send admitting diagnosis.
+    if ( $options->{ 'admitting_only' }
+      && $diagnosis->{ 'type' } ne IBEX::FinalDiagnosis::ADMITTING )
+    {
+      next;
+    }
+
+    # Intialize fields
+    my @fields = BLANK_DG1_SEGMENT();
+
+    # DG1-1 Set ID
+    $fields[1] = @segments + 1;
+
+    # DG1-3 Diagnosis code
+    # Components: <identifier (ST)> ^ <text (ST)> ^
+    # <name of coding system (IS)> ^ <alternate identifier (ST)> ^ <alternate text (ST)>
+    # ^ <name of alternate coding system (IS)>
+    my @diagnosis_field;
+    push @diagnosis_field, $diagnosis->{ 'code' }->{ 'code' };
+    push @diagnosis_field, $diagnosis->{ 'description' };
+    push @diagnosis_field, get_icd_code_type( $config, $diagnosis );
+    $fields[3] = join( HL7_COMPONENT_SEPARATOR(), @diagnosis_field );
+
+    # DG1-4 Diagnosis Description
+    # Populate with $options->{complaint} (if defined)
+    if ( defined $options->{ complaint } ) {
+      $fields[4] = $options->{ complaint };
+    }
+
+    # DG1-5 Diagnosis date/time
+    $fields[5] = $diagnosis->{ 'dx_time' };
+
+    # DG1-6 Diagnosis type
+    $fields[6] = DIAGNOSIS_TYPES->{ $diagnosis->{ 'type' } };
+
+    # DG1-15 Diagnosis priority
+    $fields[15] = DIAGNOSIS_PRIORITIES->{ $diagnosis->{ 'type' } };
+
+    # DG1-16 Diagnosing clinician (if defined)
+    if ( $diagnosis->{ 'attending' }->{ 'user_id' } > 0 ) {
+      my $attending = $diagnosis->{ 'attending' };
+
+      my @clinician;
+      push @clinician,
+          defined $attending->{ 'hosp_id' } ? $attending->{ 'hosp_id' } : '';
+      push @clinician,
+          defined $attending->{ 'last' } ? $attending->{ 'last' } : '';
+      push @clinician,
+          defined $attending->{ 'first' } ? $attending->{ 'first' } : '';
+      $fields[16] = join( HL7_COMPONENT_SEPARATOR(), @clinician );
+
+    }
+
+    # Join fields
+    push @segments, join( HL7_FIELD_SEPARATOR(), @fields );
+
+  }
+
+  return join( CARRIAGE_RETURN(), @segments );
+
+}
+
+#=== FUNCTION =============================================
+#         NAME: get_icd_code_type
+#  DESCRIPTION: Returns interfaces code system name
+#      RETURNS: code system name
+#   PARAMETERS: $config - interface config hash
+#               $diagnosis - diagnosis hashref
+#==========================================================
+sub get_icd_code_type {
+  my $config    = shift;
+  my $diagnosis = shift;
+
+  # Verify type is defined
+  if ( !exists $diagnosis->{ 'code' }->{ 'type' } ) {
+    return q{};
+  }
+
+  # Verify code system option is defined
+  if ( !exists CODE_SYSTEM_OPTIONS->{ $diagnosis->{ 'code' }->{ 'type' } } ) {
+    return q{};
+  }
+
+  # Return value if defined
+  my $key = CODE_SYSTEM_OPTIONS->{ $diagnosis->{ 'code' }->{ 'type' } };
+  if ( defined $config->{ $key }->{ 'val' } ) {
+    return $config->{ $key }->{ 'val' };
+  }
+
+  # Return blank if no value is defined
+  return q{};
+
+}
+
+#=== FUNCTION =============================================
+#         NAME: has_admitting_diagnosis
+#  DESCRIPTION: Checks if the patient has a admitting
+#               diagnosis ( IBEX::FinalDiagnosis::ADMITTING )
+#      RETURNS: 1: YES undef: NO
+#   PARAMETERS: $site - patient's site id
+#               $ibex - patient's ibex number
+#==========================================================
+sub has_admitting_diagnosis {
+  my $site = shift;
+  my $ibex = shift;
+
+  # Retrieve patient's final diagnoses
+  my $final_diagnosis = IBEX::FinalDiagnosis->new(
+    'org' => { site => $site },
+    'pat' => { ibex => $ibex }
+  );
+
+  # Process each diagnois
+  my $diagnoses = $final_diagnosis->get_diagnoses();
+  foreach my $diagnosis ( @{ $diagnoses } ) {
+    if ( $diagnosis->{ 'type' } eq IBEX::FinalDiagnosis::ADMITTING ) {
+      return 1;
+    }
+  }
+  return;
+
+}
+
+1;

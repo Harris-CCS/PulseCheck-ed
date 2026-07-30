@@ -1,0 +1,189 @@
+use strict;
+
+##################################################################################################################
+#Purpose :
+# Load the DCI instructions(title) from the webservice for the ExitWriter vendor "M".
+#
+#
+###################################################################################################################
+use Rest::Client;
+use POSIX qw(strftime);
+use XML::Simple;
+use DBI;
+
+use constant {
+  VENDOR_CODE   => 'M',
+  VERSION       => 'N/A',
+};
+my (%data,$sql,$dbh, $url, $ROOT);
+my ($yr, $mon, $day);
+BEGIN {
+
+  $dbh = DBI->connect( 'dbi:ODBC:IBEX') || die 'Unable to connect to database';
+
+  my $url_sql = "select root,dci_web_url from org where site=1";
+
+  my %org = %{$dbh->selectrow_hashref($url_sql)};
+  $url = $org{ 'dci_web_url'};
+  $ROOT = $org{'root'};
+  $ROOT=~s/\s//g;
+
+  if ($ROOT =~ /\S/) {
+    push @INC, "$ROOT\\root";
+  }
+  ($day, $mon, $yr) = (localtime)[3 .. 5];
+  $yr += 1900;
+  $mon++;
+}
+use IBEX::DB;
+use IBEX::Time;
+
+my $client = REST::Client->new({ host => $url . '/Content.svc'});
+
+my $result = $client->GET( "/ListAllContent" )->responseContent();
+my $xmlins  = XML::Simple->new();
+my $xmlcontent = $xmlins->XMLin($result);
+my $log_file = $ROOT . 'utils' . $IBEX::DIR . 'intial_content_load_log.txt';
+
+open my $LOG,'>', $log_file;
+
+my $db = IBEX::DB->allocate();
+
+my $now = IBEX::Time::timestamp_no_seconds();
+
+my $date_sql = qq[select date_loaded from dci_version where vendor=?];
+my $date_loaded = $db->select_row( $date_sql, VENDOR_CODE )->{'date_loaded'};
+
+# Need to account for the case where this is the first time the titles are loaded
+unless ($date_loaded) {
+  # Adding an entry to the dci_version table for vendor M if no data exists
+  my $date_loaded_sql = "insert into dci_version (vendor, date_loaded, date_created, version) values (?,GETDATE(),?,?)";
+  $db->execute($date_loaded_sql, VENDOR_CODE, $now, VERSION) || die $db->error();
+}
+
+log_write(sprintf("Started upoading  the content for vendor M on %4d-%02d-%02d %02d:%02d:%02d\n", reverse(IBEX::Time::formatted_times())));
+my (%lang_code_hash, $content_id);
+
+## Keep track of the languages for the vendor. The first load shouldn't have any, but check, just in case
+my %languages_for_this_vendor;
+while (my $res = $db->select_rows('select type from dis_languages where vendor = ?', 'M')) {
+  $languages_for_this_vendor{$res->{'type'}} = 1;
+}
+
+my %existing_language_cols = %{$db->select_row('select top 1 * from dis')};
+
+foreach my $content (@{$xmlcontent->{'ContentObject'}}) {
+
+  my $language_code = $content->{'Language'}->{'Code'};
+
+  ## Unfortunately, the language description isn't included with the main content update, but it is for an individual instruction
+  ## Get the info for one, and use the language for all with that code
+  unless (exists $lang_code_hash{$language_code}) {
+    my $response = $client->GET( qq[/GetContent?xmlRequest=<GetContent ContentTypeId="$content->{'ContentTypeId'}" ContentId="$content->{'ContentId'}" IncludeBlocked="false" GetOriginal="false" />] )->responseContent();
+    my $xmlresponse = $xmlins->XMLin($response);
+
+    my $temp_language_code = $xmlresponse->{'ContentObject'}->{'Language'}->{'Code'};
+    $lang_code_hash{$language_code} = $xmlresponse->{'ContentObject'}->{'Language'}->{'content'};
+  }
+
+  my $language = $lang_code_hash{$language_code};
+
+  unless (exists $existing_language_cols{$language_code}) {
+    dis_add_new_lang($language_code);
+    $existing_language_cols{$language_code} = 1;
+  }
+
+  unless ($languages_for_this_vendor{$language_code}) {
+    dis_languages_add_new_lang($language_code, $language);
+    $languages_for_this_vendor{$language_code} = 1;
+  }
+
+  if ($content->{'ContentTypeId'} == 82) {
+    ($content_id) = $content->{'ContentId'} =~ /^(\d+)/;
+  }
+  else {
+    #Remove the language code if the language is not English
+    #Use it as the data for 'alienkey' column for content type other than 82.
+    if ( $language ne "English")  {
+      my @content_arr = split (/_/,$content->{'ContentId'});
+      my $content_arr_code = pop @content_arr;
+      $content_id = join("_",@content_arr);
+    }
+    else {
+      $content_id = $content->{'ContentId'};
+    }
+  }
+
+  log_write("Title: $content->{'RegularTitle'}\nContentID: $content->{'ContentId'}\nContentTypeId: $content->{'ContentTypeId'}\n$content_id\n$language_code\n$language\n\n");
+
+  my $needs_content = 'Needs content';
+  my $alienkey = $content->{'ContentTypeId'} . '-' . $content_id;
+
+  my $dcisql = qq[select alienkey from dis where alienkey = '$alienkey' and $language_code is not null];
+  my $records = $db->select_rows($dcisql);
+  next if ( $records);
+
+  if (exists $data{$content_id}) {
+    $sql = "update dis set $language_code = ?, type = ?, chgusr = ? , vendor = ? , chgdate = ? , status = ? where alienkey = ?";
+    unless ($db->execute($sql, $needs_content, 'I', 0, VENDOR_CODE, $now, 'A', $alienkey)) {
+      log_write("Failed on update: $sql");
+      die $db->error();
+    }
+  }
+  else {
+    $sql = "insert into dis(title, $language_code, type, alienkey, chgusr, vendor, chgdate, status, site) Values(?, ?, ?, ?, ?, ?, ?, ?,?)";
+    unless ($db->execute($sql, $content->{'RegularTitle'}, $needs_content, 'I', $alienkey, 0, VENDOR_CODE, $now, 'A', 0)) {
+      log_write("Failed on insert: $sql");
+      die $db->error();
+    }
+  }
+
+  $data{$content_id} = {
+    'title' => $content->{'RegularTitle'},
+    $language_code => $content->{'ContentId'},
+    'type' => 'I',
+    'alienkey' => $content_id,
+    'chgusr' => '0',
+    'vendor' => VENDOR_CODE,
+  };
+}
+
+log_write(sprintf("Completed upoading the content/languages for vendor M on %4d-%02d-%02d %02d:%02d:%02d\n", reverse(IBEX::Time::formatted_times())));
+
+# subroutine to add a new language column to dis table if not exists
+sub dis_add_new_lang {
+  my $lang_code = shift;
+
+  log_write("Adding new language column to dis: $lang_code");
+
+  my $alter1_sql = "alter table dis add $lang_code varchar(max) null";
+  unless ($dbh->do($alter1_sql)) {
+    log_write("Cannot add new column $lang_code to dis table: " . $dbh->errstr);
+    die $dbh->err();
+  }
+}
+
+# subroutine to add a new language to dis_languages table if not exists
+sub dis_languages_add_new_lang {
+  my $lang_code = shift;
+  my $lang_desc = shift;
+
+  log_write("Adding new language row to dis_languages: $lang_code - $lang_desc");
+
+  my $lang_sql = "insert into dis_languages(vendor, type, description) Values(?,?,?)";
+  unless ($db->execute($lang_sql, VENDOR_CODE, $lang_code, $lang_desc)) {
+    log_write("Cannot add new language $lang_code ($lang_desc) to dis_languages table: " . $db->error);
+  }
+}
+
+# Write messages to the log
+sub log_write {
+  my $msg = shift;
+
+  print $LOG "$msg\n";
+}
+
+$dbh->disconnect();
+close $LOG;
+
+1;

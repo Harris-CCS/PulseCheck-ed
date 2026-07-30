@@ -1,0 +1,203 @@
+####################################################################
+#                                                                  #
+#                             lib44.t                              #
+#                                                                  #
+#   This program uses the Test::More module to test the packages   #
+#   and subroutines contained in lib44.ibx.  These tests deal with #
+#   activating/inactivating patients and writing such actions to   #
+#   the chart.                                                     #
+#                                                                  #
+#   R. Rarey  07/11/2007                                           #
+#                                                                  #
+####################################################################
+use strict;
+
+BEGIN {
+  *CORE::GLOBAL::exit = sub { if ((caller())[1] =~ /\Q$0/) { exit } };
+}
+
+use Test::More 'no_plan';
+use Test::Exception;
+use_ok('IBEX::AUTH');
+use_ok('IBEX::DB');
+use_ok('IBEX::EMR');
+use_ok('IBEX::Utils');
+use_ok('TestMethods');
+require_ok('lib44.ibx');
+
+# Test values
+my $SITE = 255;
+my $USER = 1;
+my @ibex_list = (
+                 '20070199999999',
+                 '20070188888888',
+                 '20070177777777',
+                );
+my $solo_ibex = '20070166666666';
+
+my $DB = IBEX::DB->create();
+ok($DB, 'Got database');
+
+# Create test patient hst table entries
+foreach my $ibex (@ibex_list, $solo_ibex) {
+  foreach my $tbl ('pat', 'hst') {
+    $DB->execute("DELETE FROM $tbl WHERE ibex=?", $ibex);
+  }
+  get_test_patient({'ibex' => $ibex, 'site' => $SITE}, 1);
+}
+
+# Create new test chart files
+my @chart_lines = <DATA>;
+foreach my $ibex (@ibex_list, $solo_ibex) {
+  my $emr = IBEX::EMR->new($SITE, $ibex, {'for_writing' => 1});
+  $emr->write_lines(@chart_lines);
+  ok($emr, "Created test chart file to play with");
+}
+
+# wlr(K) when patient does not exist
+my $out = redirect_stdout();
+IBEX::PATIENT::activate($DB, $SITE, $USER, 'Y', 'DNE', 'Test');
+like(${$out}, qr/ibex00.+t=K/, 'Parameter fault when patient does not exist');
+
+my $original_orderentry = $DB->select_row('SELECT orderentry FROM org WHERE site=?', $SITE)->{'orderentry'};
+
+my $start_trans = $IBEX::DBSTARTTRANS;
+
+# Make sure we got an orderentry column value
+ok($original_orderentry =~ /\S/, "Retrieved orderentry column value");
+
+# Perform a series of tests that check for proper looping over $PATLIST,
+# proper table updates based on orderentry substring position 1, inactivate/
+# activate skip based on site number, and activate/inactivate flag
+
+# Test array/scalar patient lists
+my $text = 'ABCDEF';
+my $DID_IN;
+foreach my $PATLIST (\@ibex_list, $solo_ibex) {
+  my $list = (ref($PATLIST) eq ref []) ? $PATLIST : [$PATLIST];
+
+  # Test each order entry type
+  foreach my $oe_type ('Y','N') {
+    my $new_orderentry = $original_orderentry;
+    substr($new_orderentry,1,1) = $oe_type;
+    $DB->execute('UPDATE org SET orderentry=? WHERE site=?', $new_orderentry, $SITE);
+
+    # Test each activate/inactivate flag
+    my $ACPAT;
+    foreach $ACPAT ('Y','N') {
+
+      # Append a known incorrect line to the test chart files to ensure that
+      # the write tests do not return a false positive
+      foreach my $ibex (@{$list}) {
+        append_chart($ibex, $SITE, $text);
+      }
+
+      $IBEX::DBSTARTTRANS = ($ACPAT eq 'Y') ? (! defined $start_trans) ? 'BEGIN TRANSACTION' : undef : $start_trans;
+
+      # Call activate
+      IBEX::PATIENT::activate($DB, $SITE, $USER, $ACPAT, $PATLIST, "Test");
+
+      # Make sure the test patient's chart was properly updated.  Tests
+      # ensure that an activated patient is inactivated, and inactivated
+      # patient is activated, and an activated patient is skipped when
+      # attempting to activate them again (assumes same logic will work
+      # for inactivating an inactive patient, since lib44 is just doing
+      # a next based on site number.
+      my $match_str = $ACPAT eq 'N' ? 'ACTIVATE' : 'INACTIVATE';
+      if (ref($PATLIST) eq ref []) {
+        foreach my $p (@{$PATLIST}) {
+          my $line = last_chart_line($p, $SITE);
+          ok($line->{'section'} eq 'ADMIN' && $line->{'part'} eq $match_str, "Array patient $p was properly $match_str" . "D");
+        }
+      } else {
+        my $line = last_chart_line($PATLIST, $SITE);
+        ok($line->{'section'} eq 'ADMIN' && $line->{'part'} eq $match_str, "Scalar patient $PATLIST was properly $match_str" . "D");
+      }
+
+      foreach my $ibex (@{$list}) {
+        append_chart($ibex, $SITE, $text);
+      }
+
+      $IBEX::DBSTARTTRANS = ($ACPAT eq 'Y') ? (! defined $start_trans) ? 'BEGIN TRANSACTION' : undef : $start_trans;
+
+      # Call activate again, to make sure it doesn't repeat action (activate an already active patient or inactivate an already inactive one)
+      IBEX::PATIENT::activate($DB, $SITE, $USER, $ACPAT, $PATLIST, "Test");
+
+      if (ref($PATLIST) eq ref []) {
+        foreach my $p (@{$PATLIST}) {
+          my $line = last_chart_line($p, $SITE);
+          like($line->{'data'}, qr/\Q$text/, "Array patient $p was properly NOT $match_str" . "D");
+        }
+      } else {
+        my $line = last_chart_line($PATLIST, $SITE);
+        like($line->{'data'}, qr/\Q$text/, "Scalar patient $PATLIST was properly NOT $match_str" . "D");
+      }
+
+    }
+  }
+}
+# Force database failures
+{
+  $IBEX::AUTH::MasterPage->user($USER);
+  $IBEX::AUTH::MasterPage->site($SITE);
+  my $out = redirect_stdout();
+
+  local *IBEX::EMR::write_lines = sub {
+    my $self = shift;
+    return 0;
+  };
+  IBEX::PATIENT::activate($DB, $SITE, $USER, 'N', $ibex_list[0], "Test");
+  like(${$out}, qr/Can not open chart file/i, 'Found "can not open chart file" message in editcheck');
+
+  local *IBEX::DB::error = sub {
+    my $DB = shift;
+    return "Error!\n";
+  };
+  IBEX::PATIENT::activate($DB, $SITE, $USER, 'N', $ibex_list[0], "Test");
+  foreach(1..4) {
+    like(${$out}, qr/Invalid update$_.<br>/i, 'Found "invalid update" message in editcheck');
+  }
+}
+
+# Restore orderentry value
+$DB->execute('UPDATE org SET orderentry=? WHERE site=?', $original_orderentry, $SITE);
+
+# Erase test patient chart files and hst table entries
+foreach my $ibex (@ibex_list, $solo_ibex) {
+  $DB->execute('DELETE FROM hst WHERE site IN (?,?) AND ibex=?', $SITE, -$SITE, $ibex);
+  $DB->execute('DELETE FROM charting..archive_charts WHERE site IN (?,?) AND ibex=?', $SITE, -$SITE, $ibex);
+}
+
+sub append_chart {
+  my ($ibex, $site, $line) = @_;
+  my $emr = IBEX::EMR->new($site, $ibex);
+  unless ($emr) {
+    $emr = IBEX::EMR->new(-1 * $site, $ibex);
+  }
+  $emr->write_lines({'sys_time' => '20070155555555',
+                     'user'     => $USER,
+                     'nct'      => 9999,
+                     'data'     => $line,
+                    });
+  return;
+}
+
+sub last_chart_line {
+  my $ibex = shift;
+  my $site = shift;
+  my $emr = IBEX::EMR->new($site, $ibex);
+  unless ($emr) {
+    $emr = IBEX::EMR->new(-1 * $site, $ibex);
+  }
+  my @lines = grep {!exists($_->{'empty_label'})} @{$emr->get_emr_lines()};
+  return $lines[-1];
+}
+
+__DATA__
+20070101130851:903:|1|TRIAGE|COMMENT|^s=Leper colonist
+20070101130851:903:|1|TRIAGE|COMPLAINT|^sCOMPLAINT:^TRIAGEHEADER0=Leprosy
+20070101130851:903:|1|TRIAGE|ADMISSION|^sURGENCY:^TRIAGEHEADER6=Urgent&^sDEPT:^TRIAGEHEADER10=Emergency&^sBED:^TRIAGEHEADER11=ADMIT
+20070101130851:903:|1|TRIAGE|PATIENT|^sNAME:=Triagetest Test&^sGENDER:^TRIAGEHEADER2=male&^sLANGUAGE:=English
+20070101130851:903:::I|1|TRIAGE|PATIENT|^sIBEX NUMBER:=20070101130851
+20070101130851:903|10|FLOWSHEET|VITAL SIGNS|BP^PULSE^RESP^TEMP^PAIN^O2 SAT^TIME
+20070101131115:903|16|DISPOSITION|PATIENT|^s=Disposition Transport: test&^s=Condition: Guarded&^s=Remove from ER

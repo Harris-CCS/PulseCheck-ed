@@ -1,0 +1,786 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Disposition;
+use IBEX::Escape;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Patient::Signups;
+use IBEX::Patient::Signups::Constants;
+use IBEX::Permission;
+use IBEX::Pharmacy;
+use IBEX::SitePreferences;
+use IBEX::SuperSelect;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Vital_signs;
+
+use lib54;
+use lib58;
+
+require JSON;
+require 'lib26.ibx';
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex44');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my $IBEX;
+my $MEDREC_ID;
+my $PERSON_ID;
+my $AJAX_CALL;
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 'mid') {
+    $MEDREC_ID = $VAL;
+  } elsif ($NAM eq 'pid') {
+    $PERSON_ID = $VAL;
+  } elsif ($NAM eq 'ajax') {
+    $AJAX_CALL = 1;
+  }
+}
+
+
+my $DRS = $MP->drs();
+if ($IBEX =~ /\S/) {
+  $DRS->set_fields({'ibex'=>$IBEX});
+}
+else {
+  $IBEX = $DRS->get_field('ibex');
+}
+
+my $SITE = $DRS->get_field('site');
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $OPTS = $ORG->org_options();
+my $PAT = $MP->pat($IBEX);
+my $pat_hash = $PAT->get_all_fields();
+$MP->editchecks(['Patient not found']) unless $PAT->get_field('ibex');
+
+my $CUR_PAT = 1;
+my $PERMISSION = IBEX::Permission::CHANGE_PATIENT();
+if ($PAT->archived()) {
+  $CUR_PAT = 0;
+  $PERMISSION = IBEX::Permission::UPDATE_ARCHIVE();
+}
+
+my $perm = $DRS->get_permission($PERMISSION);
+IBEX::Utils::wlr('G') if $perm eq 'X';
+
+my $code_share_obj = IBEX::CodeShare->new($IDB, $SITE);
+my $CODESHARE = $code_share_obj->get_all_cs();
+
+$pat_hash->{drextender} ||= 0;
+
+my $CUSTOM_INSURANCE_ID_LABEL = $ORG->get_field('custom_insurance_id_label');
+my $CANADIAN = $CUSTOM_INSURANCE_ID_LABEL && $OPTS->is_YES(IBEX::OrgOptions::CANADIAN());
+
+# Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'PATIENT DATA ACCESSED',
+  'data'     => [],
+}));
+
+my $uniq_id = '';
+my %patinfo;
+
+if ($CUR_PAT) {
+  $uniq_id = 'medrec';
+  my $id_desc = 'medical record number';
+  my $id_val  = $MEDREC_ID;
+  if ($OPTS->is_PERSON_ID(IBEX::OrgOptions::VISIT_HIST_ID())) {
+    $uniq_id = 'person';
+    $id_desc = 'person ID';
+    $id_val  = $PERSON_ID
+  }
+
+  if ($AJAX_CALL) {
+
+    print 'Content-type: text/plain', "\n", HTTP_NO_CACHE(), "\n\n";
+    $id_val =~ s/\s+$//;
+    $id_val =~ s/^\s+//;
+    if ($id_val =~ /\S/) {
+      my $res = $IDB->select_row(
+        "SELECT ibex,bed,ward,lname,fname,mname,suffix FROM pat WHERE ibex<>'$IBEX' AND "
+          . $uniq_id . "='"
+          . $id_val
+          . "' AND site=$SITE");
+      if ($res->{'ibex'} ne '') {
+        my $patient = IBEX::Patient->new({'ibex' => $res, 'site' => $ORG});
+        print "This $id_desc already in ", $res->{'ward'}, ' ', $res->{'bed'}, ' (', $patient->get_name(), ')';
+      }
+    }
+    exit;
+  }
+
+  # Create hash of initial (from flat file hack) patient data for later comparison
+  # Some data is missing including: weight, height, admid, attid, refid, present_prob_x, person, acuity, concode
+  foreach my $key (qw(fname lname mname suffix complaint medrec acctnum custom_insurance_id
+                   doctor resident drextender scribe primarynurse triagenurse chargenurse
+                   extender care_coordinator gender dob zip language ssn eun phone admitcode
+                   ttranscode dtranscode paycode broselow exittype exitcode)) {
+    $patinfo{$key} = $pat_hash->{$key};
+  }
+}
+
+my $SIGNUPS = IBEX::Patient::Signups->new({'pat'=>$PAT,'drs'=>$DRS});
+$SIGNUPS->preload();
+
+$MP->javascript({
+  'javascript/super_search.js' => 'load',
+  'javascript/erx.js'          => 'load',
+  'javascript/popup_iframe.js' => 'load',
+});
+$MP->screen_name('Patient Data');
+$MP->calendar(1);
+$MP->stylesheets(['res/stylesheets/form.css', 'res/stylesheets/button.css', 'res/stylesheets/content-display.css']);
+
+# Template parameters.  Mostly labels.
+my ($dobyr, $dobmth, $dobday) = $pat_hash->{'dob'} =~ /(\d{4})(\d{2})(\d{2})/;
+my $template = IBEX::HTML::TEMPLATE::create('ibex44.tmpl');
+my @height_parts = ( $pat_hash->{'height'} > 0 ? split ( /\./, $pat_hash->{'height'} ) : ( '', '' ) );
+$template->param(
+  ibex_num   => $IBEX,
+  pat_txt    => 'Patient',
+  name_txt   => 'Name',
+  l_name_txt => 'Last',
+  f_name_txt => 'First',
+  suffix_txt => 'Suffix',
+  suffix     => IBEX::Escape::html_escape($pat_hash->{suffix}),
+  l_name        => IBEX::Escape::html_escape($pat_hash->{lname}),
+  f_name        => IBEX::Escape::html_escape($pat_hash->{fname}),
+  zipcode       => IBEX::Escape::html_escape($pat_hash->{zip}),
+  phone_num     => IBEX::Escape::html_escape($pat_hash->{phone}),
+  soc_num       => IBEX::Escape::html_escape($pat_hash->{ssn}),
+  gender_txt    => $GENDER_SYSTEM_LABEL,
+  payment_txt   => 'Payment',
+  zipcode_txt   => IBEX::Escape::html_escape($ORG->get_field('ziplabel')),
+  phone_txt     => 'Phone',
+  ssn_display   => '1',
+  soc_num_txt   => IBEX::Escape::html_escape($ORG->get_field('ssnlabel')),
+  pat_lang_txt  => 'Preferred Language',
+  race_txt      => 'Race',
+  birthdate_txt => 'Date of Birth',
+  custom_indicators_txt => 'Indicators',
+  weight_height_txt => 'Weight/Height',
+  weight_txt    => 'Weight',
+  kilo_txt      => 'kg',
+  lb_txt        => 'lbs',
+  or_txt        => 'OR ',
+  lb_convert     => '(pounds will be converted to kilograms)',
+  est_weight_txt => 'Estimated Weight',
+  height_txt     => 'Height/Length',
+  height_cent    => $height_parts[0],
+  height_dec     => $height_parts[1],
+  cent_txt       => 'cm',
+  height_convert => '(ft/in will be converted to centimeters)',
+  feet_txt       => 'ft',
+  inch_txt       => 'in',
+  nurse_txt      => 'Nurse',
+  triage_nurse_txt => 'Triage',
+  prime_nurse_txt  => 'Primary',
+  charge_nurse_txt => 'Charge',
+  doctor_txt       => 'Doctor',
+  attend_txt       => 'Attending',
+  coord_txt        => 'Coordinator',
+  complaint_txt    => 'Complaint',
+  ids_txt      => 'IDs',
+  mrn_txt          => 'Medical Record Number',
+  acct_txt         => 'Account Number',
+  person_txt       => 'Person ID',
+  mrn_value        => IBEX::Escape::html_escape($pat_hash->{'medrec'}),
+  acct_value       => IBEX::Escape::html_escape($pat_hash->{'acctnum'}),
+  person_id_value  => IBEX::Escape::html_escape($pat_hash->{'person'}),
+  triage_txt       => 'Triage',
+  source_txt       => 'Source',
+  urgency_txt      => IBEX::Escape::html_escape($ORG->get_field('urglabel')),
+  acuity_txt       => 'Acuity',
+  discharge_txt    => 'Discharge',
+  transport_txt    => 'Transport',
+  condition_txt    => 'Condition',
+  admission_txt    => 'Admission',
+  admit_room_txt   => 'Room',
+  admit_area_txt   => 'Area',
+  registration_txt => 'Ready for Registration',
+  admit_room       => IBEX::Escape::html_escape($pat_hash->{'admitroom'}),
+  admit_area       => IBEX::Escape::html_escape($pat_hash->{'admitarea'}),
+  enter_label      => 'Enter',
+  write_mode_flag  => ($perm eq 'W'),
+  address_txt      => 'Address',
+  uniq_id          => $uniq_id,
+  ethnicity_txt    => 'Ethnicity',
+  dob_year         => $dobyr  || 0,
+  dob_month        => $dobmth || 0,
+  dob_day          => $dobday || 0,
+  gi_txt           => 'Gender Identity',
+  sx_txt           => 'Sexual Orientation',
+);
+if ($CANADIAN) {
+  $template->param(
+    'custom_insurance_id_value' => IBEX::Escape::html_escape($pat_hash->{'custom_insurance_id'}),
+    'custom_insurance_id_txt'   => IBEX::Escape::html_escape($CUSTOM_INSURANCE_ID_LABEL),
+  );
+}
+
+if ($OPTS->is_YES(IBEX::OrgOptions::DISPLAY_BMI())) {
+  $template->param(
+    bmi_txt => 'BMI',
+    bmi_val => ($pat_hash->{bmi} == 0) ? '' : sprintf("%.2f", $pat_hash->{bmi}),
+  );
+}
+
+$template->param('m_kg_pound_flag' => $OPTS->is_KG_POUND(IBEX::OrgOptions::DISPLAY_WEIGHT()));
+
+# Create a data items object and get the withdraw consent value
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::TRIAGE()});
+if ($di_obj->get(IBEX::DataItems::NO_CONSENT()) ne 'A') {
+  $template->param(
+    'consent_txt'  => 'Patient has withdrawn consent to release information',
+    'consent_flag' => ($pat_hash->{withdraw} eq 'Y'),
+  );
+}
+
+if (($OPTS->is_YES(IBEX::OrgOptions::FULL_MIDDLE_NAMES())) &&
+    (($pat_hash->{'mname'} !~ /\S/) || (length($pat_hash->{'mname'}) > 1))) {
+  $template->param(
+    m_name_flag => 1,
+    m_name_txt  => 'Middle',
+    m_name      => IBEX::Escape::html_escape($pat_hash->{'mname'}),
+  );
+} else {
+  $template->param(
+    m_name_txt => 'Initial',
+    m_name     => IBEX::Escape::html_escape(substr($pat_hash->{'mname'}, 0, 1)),
+  );
+}
+
+###   Display the gender choices and match on the selected one   ###
+$template->param('gender_options'     => IBEX::Patient::build_gender_dropdown_options($gender_system, $pat_hash->{'gender'}),
+                 'gender_discrep_txt' => $PAT->get_gender_discrepancy_text(),
+                );
+
+# Display the language, payment, source, transport, urgency, discharge
+# transport, discharge conditions, selecting the
+# currently chosen value if present.
+$template->param(
+  lang_opts      => idx('L',  $ORG->get_field('langcs'),      $pat_hash->{'language'}),
+  pay_opts       => idx('F',  $ORG->get_field('paycs'),       $pat_hash->{'paycode'}),
+  source_opts    => idx('A',  $ORG->get_field('admitcs'),     $pat_hash->{'admitcode'}),
+  transport_opts => idx('6',  $ORG->get_field('ttrancs'),     $pat_hash->{'ttranscode'}),
+  urgency_opts   => idx('Z',  $ORG->get_field('urgcs'),       $pat_hash->{'eun'}),
+  trans_opts     => idx('5',  $ORG->get_field('dtrancs'),     $pat_hash->{'dtranscode'}),
+  cond_opts      => idx('D',  $ORG->get_field('concs'),       $pat_hash->{'concode'})
+);
+
+# Multiselect or other Gender Identity Dropdown
+my (@gi_list, %gi_hash);
+my $sql = 'SELECT name,id FROM idx WHERE type=? AND site=? AND status <> ? ORDER BY misc3';
+while (my $res = $IDB->select_rows($sql, 'GI', $CODESHARE->{IBEX::CodeShare::GENDER_IDENTITY()}, 'I')) {
+  push @gi_list, {
+	'text'  => $res->{'name'},
+	'value' => $res->{'id'},
+  };
+  $gi_hash{$res->{'id'}} = 1;
+}
+
+my $GENDER_IDENTITY = $PAT->get_demo(IBEX::Patient::GENDER_IDENTITY());
+my @selected_gi = ( keys %{$GENDER_IDENTITY} );
+my $sql = 'SELECT other_text FROM demographics WHERE ibex=? AND type=? AND site=?';
+my $res = $IDB->select_row($sql, $IBEX, IBEX::Patient::GENDER_IDENTITY_TYPE(), $SITE);
+my $other_text = $res->{'other_text'} ;
+$template->param('gi_opts' => multi_dropdown(\@gi_list,'gender_identity',\@selected_gi,$other_text));
+if ($CUR_PAT) {
+  $patinfo{'gender_identity'} = join('|', sort @selected_gi);
+}
+
+# Sexual Orientation dropdown with other option
+my @sx_list = {'text' => ' ', 'value' => ' '};
+my $sql = 'SELECT name,id FROM idx WHERE type=? AND site=? AND status <> ? ORDER BY misc3';
+while (my $res = $IDB->select_rows($sql, 'SX', $CODESHARE->{IBEX::CodeShare::SEXUAL_ORIENTATION()}, 'I')) {
+  push @sx_list, {
+    'text' => $res->{'name'},
+    'value' => $res->{'id'},
+	};
+}
+
+my $SEXUAL_ORIENTATION = $PAT->get_demo(IBEX::Patient::SEXUAL_ORIENTATION());
+my @selected_sx = ( keys %{$SEXUAL_ORIENTATION} );
+my $super_select = IBEX::SuperSelect->new({
+  'label_classes' => 'form-control medium',
+  'id' => 'sexual_orientation',
+  'selected' => \@selected_sx,
+  'options' => \@sx_list,
+  'free_text' => 'Something else, please describe.',
+});
+my $render_element = $super_select->get_display();
+$render_element->set_attribs({'tabindex'=>0});
+$template->param('sx_opts' => $render_element->get_html());
+if ($CUR_PAT) {
+  $patinfo{'sexual_orientation'} = join('|', sort @selected_sx);
+}
+
+# Multiselect race dropdown
+my $RACES = $PAT->get_demo(IBEX::Patient::RACE());
+my @selected_races;
+foreach my $race (sort { $a->{'name'} cmp $b->{'name'} } values %{$RACES}) {
+  push @selected_races, {
+    'display' => $race->{'name'},
+    'extra' => $race->{'standard_description'},
+    'value' => $race->{'id'},
+  }
+}
+
+$MP->add_bootstrapped_data({
+  'selectedRaces' => \@selected_races,
+  'complaint' => $pat_hash->{'complaint'},
+  'complaintHidden' => $pat_hash->{'ord10'}
+});
+
+if ($CUR_PAT) {
+  $patinfo{'race'} = join('|', sort map {$_->{'value'}} @selected_races);
+}
+
+# Multiselect ethnicity dropdown
+my (@ethnicity_list, %ethnicity_hash);
+my $ethnicitycs = $ORG->get_field('ethnicitycs');
+my $sql = "SELECT name,id FROM idx WHERE type=? AND site=? AND status <> 'I' ORDER BY status,name";
+while (my $res = $IDB->select_rows($sql, 'EC', $ethnicitycs)) {
+  push @ethnicity_list, {
+    'text'  => $res->{'name'},
+    'value' => $res->{'id'},
+  };
+  $ethnicity_hash{$res->{'id'}} = 1;
+}
+my $ETHNICITIES = $PAT->get_demo(IBEX::Patient::ETHNICITY());
+my @selected_ethnicities = ( keys %{$ETHNICITIES} );
+push @ethnicity_list, map {{'text'=>$_,'value'=>$_}} grep { !$ethnicity_hash{$_} } @selected_ethnicities;
+$template->param('ethnicity_opts' => multi_dropdown(\@ethnicity_list,'ethnicity',\@selected_ethnicities));
+if ($CUR_PAT) {
+  $patinfo{'ethnicity'} = join('|', sort @selected_ethnicities);
+}
+
+
+# Display the dispo dropdowns
+my $dispo = IBEX::Disposition->new(
+  $ORG->get_all_fields(),
+  $DRS->get_all_fields(),
+  {
+    'pat' => $pat_hash,
+    'dropdown_class' => 'form-control medium',
+    'no_spacer' => 1,
+  }
+);
+$dispo->add_dropdown(IBEX::Disposition::EXITTYPE);
+
+## doing two objects because multiple other pages require the existing HTML
+my $dispo_code = IBEX::Disposition->new(
+  $ORG->get_all_fields(),
+  $DRS->get_all_fields(),
+  {
+    'pat' => $pat_hash,
+    'dropdown_class' => 'form-control medium',
+    'no_spacer' => 1,
+  }
+);
+$dispo_code->add_dropdown(IBEX::Disposition::EXITCODE);
+
+$template->param('dispo' => $dispo->{'output'}->get_html, 'dispo_code' => $dispo_code->{'output'}->get_html);
+
+###   Display Date of Birth   ###
+###   Determine if pick from list or key date has been selected   ###
+###   This is set in Admin->Sites for DOB                         ###
+$template->param(
+  birthday_object =>
+    IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'   => 'dob',
+      'datetime' => $pat_hash->{'dob'},
+      'max'      => $IBEX,
+      'type'     => $OPTS->get_option(IBEX::OrgOptions::DOB_TYPING()) eq 'P' ? 'S' : 'F',
+      'end_year' => substr($IBEX, 0, 4),
+    })
+);
+
+# Display the Custom Indicator fields
+my @ind;
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+my $res = IBEX::PatientIndicators::get_customindicators('ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB);
+foreach my $ind (sort {$ci_vals->{$a}->{'position'} <=> $ci_vals->{$b}->{'position'}} keys %{$ci_vals}) {
+  my $data = $ci_obj->get_template_data($ind);
+  my $opts;
+  foreach my $row (sort {$a->{'description'} cmp $b->{'description'}} @{$data}) {
+    next if $row->{'status'} ne 'A';
+    $opts .= '<option value="' . IBEX::Escape::html_escape($row->{'code'}) . '"'
+           . ($row->{'code'} eq $res->{$ind}->{'code'} ? ' selected' : '') . '>'
+           . IBEX::Escape::html_escape($row->{'description'})
+           . '</option>';
+  }
+
+  my %h = ('custom_txt' => IBEX::Escape::html_escape($ci_vals->{$ind}->{'description'}),
+           'name'       => 'ci_'.$ind,
+           'opts'       => $opts);
+  push @ind, \%h;
+}
+$template->param('cust_loop' => \@ind);
+
+my %ci_info;
+if ($CUR_PAT) {
+  foreach my $ci (keys %{$res}) {
+    $patinfo{'ci_'.$ci} = $res->{$ci}->{'code'};
+  }
+  foreach my $ci (keys %{$ci_vals}) {
+    $ci_info{'ci_'.$ci} = $ci_vals->{$ci}->{'description'};
+  }
+  $template->param(pat_indicator_txt  => 'Patient Indicator') if $pat_hash->{'ord21'} !~ /\S/;
+  $template->param(name_indicator_txt => 'Name Indicator')    if $pat_hash->{'naalert'} !~ /\S/;
+  $template->param(obscure_name       => ' checked')          if $pat_hash->{'ord31'};
+  $template->param(hide_name_txt      => 'Obscure patient name on tracking board');
+}
+
+# Weight
+my $est_weight_flg;
+###   Check for an estimated weight and set the flag for a checkbox   ###
+if ($pat_hash->{weight} < 0) {
+  $pat_hash->{weight} = sprintf "%.1f", -$pat_hash->{weight};
+  $est_weight_flg = 1;
+}
+my @weight_part = split /\./, $pat_hash->{'weight'};
+$weight_part[1] =~ s/0+$//;
+$template->param(
+  est_weight_flg => $est_weight_flg,
+  pat_weight     => $weight_part[0],
+  pat_weight_dec => $weight_part[1],
+);
+
+# Attending physician, Triage, Primary, and Charge nurse option creation
+drs('doctor',       IBEX::Patient::Signups::Constants::ATTENDING());
+drs('triagenurse',  IBEX::Patient::Signups::Constants::TRIAGE_NURSE());
+drs('primarynurse', IBEX::Patient::Signups::Constants::PRIMARY_NURSE());
+drs('chargenurse',  IBEX::Patient::Signups::Constants::CHARGE_NURSE());
+
+if ($ORG->get_field('extender') eq 'Y') {
+  $template->param(extend_nurse_txt => 'Extender');
+  drs('extender', IBEX::Patient::Signups::Constants::RN_EXTENDER());
+}
+
+###   Display resident physician choices if they exist   ###
+if ($ORG->get_field('residents') ne 'N') {
+  $template->param(resident_txt => 'Resident');
+  drs('resident', IBEX::Patient::Signups::Constants::RESIDENT());
+}
+
+###   Display doctor extender choices if they exist   ###
+if ($ORG->get_field('drextender') ne 'N') {
+  $template->param(extend_doc_txt => 'Extender');
+  drs('drextender', IBEX::Patient::Signups::Constants::DR_EXTENDER());
+}
+
+$template->param(scribe_txt => 'Scribe');
+drs('scribe', IBEX::Patient::Signups::Constants::SCRIBE());
+
+$template->param(care_coord_txt => 'Care Coordinator');
+drs('care_coordinator', IBEX::Patient::Signups::Constants::CARE_COORDINATOR());
+
+###   Display primary care data if not an archive patient   ###
+if ($CUR_PAT) {
+  require IBEX::SuperSearch;
+  $template->param(
+    prime_care_flag   => '1',
+    prime_care_txt    => 'Primary Care',
+  );
+  my @pcp_docs;
+  foreach my $pcp_type ('adm', 'att', 'ref') {
+    my $searcher = IBEX::SuperSearch->new({
+      'name' => $pcp_type . 'doc',
+      'size' => 20,
+      'maxlength' => 30,
+      'value' => IBEX::Escape::html_escape($pat_hash->{$pcp_type . 'doc'}),
+      'hidden' => {$pcp_type . '_follow' => 'num', $pcp_type . '_id' => 'hospid'},
+      'display_additional' => {'address' => {}},
+      'results_class' => 'pcp_search',
+      'search_url' => 'ibex1o.mpex?mode=fax',
+      'class' => 'form-control medium',
+    });
+    push @pcp_docs, {
+      'pcp_input' => $searcher->get_display(),
+      'pcp_type' => $pcp_type,
+      'pcp_hospid' => IBEX::Escape::html_escape($pat_hash->{$pcp_type . 'id'}),
+      'pcp_label' => IBEX::Escape::html_escape($ORG->get_field($pcp_type . 'doc')),
+    };
+  }
+  $template->param('pcp_docs' => \@pcp_docs);
+}
+
+###   Display Complaint information and autosearch   ###
+$template->param(
+   IBEX::AJAX::load_auto_search_template(
+     "search_box"               => "complaint",
+     "search_box_width"         => "200px",
+     "hidden_field"             => "disp",
+     "search_indicator_span"    => "hourglass",
+     "search_indicator_content" => "rmi/images/hourglass_ani.gif",
+     "query_url"                => "ibex1o.mpex?mode=complaint&search=",
+     "search_box_value"         => IBEX::Escape::html_escape($pat_hash->{'complaint'}),
+     "hidden_field_value"       => ($pat_hash->{'complaint'} ? $pat_hash->{'ord10'} : ""),
+     "maxlength"                => "80",
+     'show_meta'                => 1,
+   )
+);
+
+if ($OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR())) {
+  require 'lib20.ibx';
+  my $days_old = IBEX::Age::daysold($pat_hash->{'age'}, $pat_hash->{'ageunits'});
+  my $obj = IBEX::LYNX::PROBLEM->new(
+    $IDB,
+    {
+      'days_old' => $days_old,
+      'gender' => $pat_hash->{'gender'},
+      'ibex'   => $IBEX,
+    }
+  );
+  my @pp_list = $obj->get_selected();
+  $template->param(
+    pp_txt     => 'Presenting Problem',
+    pp_btn_txt => ((grep {$_->{'description'} =~ /\S/} @pp_list) > 0 ? 'Edit' : 'Add') . ' Presenting Problem(s)',
+    pps        => \@pp_list,
+  );
+}
+
+###   Determine if Badge ID section should be displayed   ###
+if ($CUR_PAT && $ORG->get_field('ptrackip') =~ /\S/ && $ORG->get_field('ptrackport') > 0) {
+  my $sql = "SELECT name,id FROM idx WHERE type='Q' AND site=$SITE AND status='P' AND (misc='' OR misc='$IBEX')";
+  my %BADGES;
+  while (my $res = $IDB->select_rows($sql)) {
+    $BADGES{$res->{'name'}} = $res->{'id'};
+  }
+  if (scalar keys %BADGES > 0) {
+    $template->param(badge_txt => 'Badge ID');
+    my @badge_array;
+    use locale;
+    foreach (sort keys %BADGES) {
+      push @badge_array, {
+        badge_num   => IBEX::Escape::html_escape($BADGES{$_}),
+        badge_value => IBEX::Escape::html_escape($_),
+        selected    => ($pat_hash->{ptrack} eq $BADGES{$_})
+      };
+    }
+    $template->param(badge_loop => \@badge_array);
+  }
+}
+
+### Determine if any custom patient IDs exist and should be displayed (such as eCTAS)
+my %patient_id_data;
+my @patient_id_loop;
+my $patient_id_type_sql = "
+  select  *
+  from    patient_id_type pit
+          inner join site_patient_id_map spip on spip.patient_id_type_id = pit.patient_id_type_id
+  where   pit.status='A' and spip.site=$SITE
+";
+while (my $res = $IDB->select_rows($patient_id_type_sql)) {
+  $patient_id_data{ $res->{'patient_id_type_id'} } = {
+    'patient_id_type_id' => $res->{'patient_id_type_id'},
+    'type_desc'          => $res->{'type_desc'},
+    'type'               => $res->{'type'},
+  };
+}
+my $patient_id_sql = "
+  select pi.patient_id_type_id, pi.patient_id
+  from   patient_id pi
+         inner join patient_id_type pit on pit.patient_id_type_id = pi.patient_id_type_id
+         inner join site_patient_id_map spip on spip.patient_id_type_id = pit.patient_id_type_id and spip.site = pi.site
+  where  pi.ibex='$IBEX' and pi.site=$SITE";
+while (my $res = $IDB->select_rows($patient_id_sql)) {
+  my $patient_id_type_id = $res->{'patient_id_type_id'};
+  $patient_id_data{$patient_id_type_id}{'patient_id'} = $res->{'patient_id'};
+}
+foreach my $patient_id_type_id (keys %patient_id_data) {
+  push @patient_id_loop, $patient_id_data{$patient_id_type_id};
+}
+$template->param('patient_id_loop' => \@patient_id_loop);
+
+# Display acuity options
+$template->param(
+  acuity_loop => [
+    map {
+      'num'      => $_,
+      'selected' => ($pat_hash->{'acuity'} eq $_),
+    },
+    (0 .. $ORG->get_field('acuity'))
+  ]
+);
+
+###   Check that patient is ready for registration   ###
+$template->param(reg_ready => ($pat_hash->{'tstatus'} % 10)) if $CUR_PAT;
+
+if ($pat_hash->{'medrec'} =~ /\S/) {
+  my $res = $IDB->select_row(
+    "SELECT addr1,addr2,city,state,zip,county,h_phone,w_phone FROM adr where medrec='$pat_hash->{medrec}' and site=$SITE ORDER BY datechg DESC"
+  );
+  my $home_phone_txt = ($res->{'h_phone'} =~ /\S/) ? ' - Home: ' : '';
+  my $work_phone_txt = ($res->{'w_phone'} =~ /\S/) ? ' - Work: ' : '';
+  $template->param(
+    pat_address => IBEX::Escape::html_escape(
+        $res->{'addr1'} . ' '
+      . $res->{'addr2'} . ' '
+      . $res->{'city'} . ' '
+      . $res->{'state'} . ' '
+      . $res->{'zip'}
+      . (
+          $res->{'county'} =~ /\S/
+          ? (' - County: ' . $res->{'county'})
+          : ''
+        )
+      . $home_phone_txt
+      . $res->{'h_phone'}
+      . $work_phone_txt
+      . $res->{'w_phone'}
+    )
+  );
+}
+
+# Generate a JSON object containing Weight vs. Age Groups information,
+# which can be used by javascript to locate the patient's age group
+# based on BOD.
+my $json_weight_range_obj = 0;
+my $weight_hash_param = {
+  'site'  => $ORG->get_field('vscs') || $SITE,
+  'type'  => 'Weight (kg)'
+};
+
+my $weight_data_range_hash_ref = IBEX::Vital_signs::generate_vs_data_range_hash($weight_hash_param);
+if ($weight_data_range_hash_ref) {
+  $json_weight_range_obj = JSON::to_json($weight_data_range_hash_ref);
+}
+$template->param(json_weight_range => $json_weight_range_obj);
+my $patinfo_obj = keys %patinfo ? JSON::to_json(\%patinfo) : 0;
+$template->param(patient_data => $patinfo_obj);
+my $ciinfo_obj = keys %ci_info ? JSON::to_json(\%ci_info) : 0;
+$template->param(ci_data => $ciinfo_obj);
+
+## if we have eRx on, we need to check the eligibility demographics data
+unless ($MP->org()->org_options()->is_OFF(IBEX::OrgOptions::ERX)) {
+  require IBEX::WS::ERx::Helper;
+  $template->param(
+    'pbm_code'  => IBEX::WS::ERx::Helper::eligibility_check($MP, 1),
+    'pbm_text'  => 'PBM',
+    'pbm_title' => 'Pharmacy Benefit Manager',
+  );
+
+  if ($MP->org()->org_options()->is_ERX_HX(IBEX::OrgOptions::ERX) || $MP->org()->org_options()->is_ERX_BOTH(IBEX::OrgOptions::ERX)) {
+    $template->param(
+      'erx'                      => 1,
+      'erx_text'                 => 'e-Prescribing',
+      'erx_med_hst_consent_text' => 'Patient has withdrawn consent to e-Rx medication history requests',
+      'erx_med_hst_consent_flag' => ($pat_hash->{'erx_med_hst_consent'} eq 'Y')
+    );
+  }
+
+  if ($MP->org()->org_options()->is_ERX_ORDER(IBEX::OrgOptions::ERX) || $MP->org()->org_options()->is_ERX_BOTH(IBEX::OrgOptions::ERX)) {
+    # If the patient doesn't have a pharmacy, assign the previous pharmacy to the template, but don't yet assign it until the form is submitted.
+    my $patient_pharmacy = $PAT->get_field('pharmacy');
+    if ($CUR_PAT) {
+      unless ($patient_pharmacy =~ /\S/) {
+        my $pharmacy = new IBEX::Pharmacy('db' => $IDB, 'org' => $ORG);
+        my $last_pharmacy = $pharmacy->get_last('medrec' => $PAT->get_field('medrec'), 'person' => $PAT->get_field('person'));
+        if ($last_pharmacy->{'RcopiaID'} =~ /\S/) {
+          $patient_pharmacy = $last_pharmacy->{'RcopiaID'};
+        }
+      }
+    }
+    $template->param(
+      'pharm_search' => IBEX::WS::ERx::Helper::search_pharmacy($MP, $patient_pharmacy)->get_html(),
+      'pharm_text' => 'Pharmacy',
+    );
+  }
+}
+$MP->bottom('');
+print $MP->get_display();
+
+print $template->output;
+print $MP->get_bottom();
+
+sub drs {
+  my $field = shift;
+  my $role = shift;
+
+  my $valid_users = $SIGNUPS->get_valid_users($role);
+
+  my $str;
+  foreach my $user (@{$valid_users}) {
+    my $id = $user->user();
+    $str .= '<option value="'.$id.'"';
+    $str .= ' selected' if $id == $PAT->get_field($field);
+    $str .= '>'.$user->get_name().'</option>'."\n";
+  }
+  $template->param($field . '_opts' => $str);
+  return;
+}
+
+sub multi_dropdown {
+  my ($list, $list_name, $list_vals, $other) = @_;
+
+  require IBEX::MultiSelect;
+    my $multi_select = IBEX::MultiSelect->new({
+      'id'         => $list_name,
+      'select_all' => IBEX::MultiSelect::NONE(),
+      'options'    => $list,
+      'selected'   => $list_vals,
+      'style'      => 'background-color: white',
+      'data_entry' => 1,
+      'free_text'  => ($list_name eq 'gender_identity' ? IBEX::MultiSelect::OTHER_DEFAULT() : undef),
+	  'free_text_val' => ($other ? $other : 0),
+    });
+
+  my $render_element = $multi_select->get_display();
+  $render_element->set_attribs({'tabindex'=>0});
+  return $render_element->get_html();
+}
+
+sub idx {
+  my ($type, $site, $selected) = @_;
+  my @ret;
+  my $sql = "SELECT id, status, name, misc FROM idx WHERE type=? AND site=? AND status<>? ORDER BY name";
+  while (my $res = $IDB->select_rows($sql, $type, $site, 'I')) {
+    my $id = $res->{'id'};
+    push(@ret, {
+      'value'    => $id,
+      'text'     => $res->{'name'},
+      'selected' => $id eq $selected,
+    });
+  }
+
+  return join('',
+    map {
+          '<option value="' . IBEX::Escape::html_escape($_->{value}) . '"'
+        . ($_->{'selected'} ? ' selected' : '') . '>'
+        . IBEX::Escape::html_escape($_->{'text'})
+        . '</option>'
+    } @ret
+  );
+}

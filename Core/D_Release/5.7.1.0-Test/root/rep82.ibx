@@ -1,0 +1,937 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AlgMed;
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::CustomIndicators;
+use IBEX::Escape;
+use IBEX::MultiSelect;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+use lib54;
+use JSON;
+
+require IBEX::HTML::TEMPLATE;
+require 'lib26.ibx';
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep82' );
+
+my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+my $GRID = $MP->drs()->permissions();
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+my $code_share_obj = IBEX::CodeShare->new($IDB, $SITE);
+my $CODESHARE = $code_share_obj->get_all_cs();
+
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude(IBEX::Permission::PATIENT_LIST_RPT());
+
+my @gender_systems = IBEX::Patient::gender_systems_with_hst_patients($IDB);
+my %gender_system_labels;
+@gender_system_labels{@gender_systems} = @{IBEX::SitePreferences::GENDER_SYSTEM_TABLE()}{@gender_systems};
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{ 'root' };
+
+my @dropdown_list =
+  (
+	   {'name' => 'reaction_list', 'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_allergy_reaction_options($SITE, $IDB)])},
+	   {'name' => 'severity_list', 'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_allergy_severity_options($SITE, $IDB)])},
+	   {'name' => 'source_list',   'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_allergy_source_options($SITE, $IDB)])},
+	   {'name' => 'unit_list',     'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)])},
+	   {'name' => 'route_list',    'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_medication_route_options($SITE, $IDB)])},
+	   {'name' => 'schedule_list', 'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_prescription_schedule_options($SITE, $IDB)])},
+	   {'name' => 'svcschedule_list', 'data' => IBEX::AlgMed::build_option_list([IBEX::AlgMed::get_medication_schedule_options($SITE, $IDB)])},
+	);
+
+$MP->set_all_params(
+  'screen_name' => 'Patient List',
+  'focus'       => 'trgdate',
+  'onload'      => "doExpandCollapseAll('PatientList', true)",
+  'javascript'  => [
+    'client06.js',
+    '/javascript/super_search.js',
+    '/javascript/patient_list.js',
+  ],
+  'calendar'    => 1,
+  'doctype'     => IBEX::MasterPage::Constants::DOCTYPE_HTML_5(),
+);
+
+my ($RECALL, $REDO, $LOS, %INP,
+    @gender, @lang, @race, @ethnicity, @gender_identity,
+	@sexual_orientation, @admitcode, @ttranscode, @exittype,
+    @exitcode, @primaryrn, @rnextender, @resident, @doctor,
+    @drextender, @prob_status,
+	%indicators,
+    $saved_report, $ind_type, $usegreet, $show_sql);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'recall') {
+  	$saved_report = $VAL;
+  	if ($saved_report =~ /^(\d+)-(.+)\.(\d+)$/) {
+  		$saved_report = $2 . ($3 > 1 ? (' ' . $3) : '');
+  	}
+  	$RECALL = IBEX::Escape::url_escape(IBEX::Escape::html_unescape($VAL));
+  }
+  elsif ($NAM eq 'redo') {
+    $REDO = $VAL;
+  }
+  elsif ( $NAM eq 'x' && $VAL eq 'x' ) {
+    $show_sql = 1;
+  }
+}
+
+my $report_header = 'Patient List';
+my $patlist_dir = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'patient_list' . $IBEX::DIR;
+my $patlist_file;
+
+# opening a saved report should repopulate the fields
+if($RECALL) {
+  $patlist_file = $patlist_dir . $RECALL . '.rep';
+	$report_header .= ' : ' . $saved_report;
+  qry();
+}
+
+# clicking on the change report button should repopulate the selected fields
+if ($REDO =~ /\S/) {
+  $patlist_file = $patlist_dir . $USER . ".redo.rep";
+  qry();
+}
+
+my ($adfromyy, $adfrommm, $adfromdd, $adfromhh, $adthruyy, $adthrumm, $adthrudd, $adthruhh,
+    $trgdate, $disdate, $trg_show, $exit_show);
+if ($REDO =~ /\S/ || $RECALL) {
+  ($adfromyy, $adfrommm, $adfromdd, $adfromhh) = ($INP{adfromyy}, $INP{adfrommm}, $INP{adfromdd}, $INP{adfromhh});
+  ($adthruyy, $adthrumm, $adthrudd, $adthruhh) = ($INP{adthruyy}, $INP{adthrumm}, $INP{adthrudd}, $INP{adthruhh});
+  $trgdate = $INP{'repdate'} eq 'trgdate' ? 'checked' : '';
+	$disdate = $INP{'repdate'} eq 'disdate' ? 'checked' : '';
+	$trg_show = $INP{'ibex_show'} ? 'checked' : '';
+	$exit_show = $INP{'exitdate_show'} ? 'checked' : '';
+} else {
+	my $LY = $YY;
+	my $LM = $MM;
+	my $LD = $DD;
+	if ($LM == 1) {
+	  $LM = 12;
+	  $LY--;
+	} else {
+	  $LM--;
+	}
+	$LM = sprintf("%02d", $LM);
+	$adfrommm = $LM;
+	$adfromdd = '01';
+	$adfromyy = $LY;
+	$adfromhh = '00';
+	$adthrumm = $LM;
+	$adthrudd = IBEX::Time::days_in_month($LM - 1, $LY);
+	$adthruyy = $LY;
+	$adthruhh = '23';
+
+  $trgdate = 'checked';
+  $trg_show = 'checked';
+  $exit_show = 'checked';
+}
+
+my $ORGYEAR = substr( $ORG->{ dateadd }, 0, 4 );
+$ORGYEAR = '1998' if ( $ORGYEAR lt '1998' );
+
+my $from_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+  'prefix'   => 'adfrom',
+  'datetime' => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+  'type'     => 'S',
+  'beg_year' => $ORGYEAR,
+});
+
+my $thru_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+  'prefix'   => 'adthru',
+  'datetime' => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+  'type'     => 'S',
+  'beg_year' => $ORGYEAR,
+});
+
+my @fixed_header = $MP->header_content();
+
+push(@fixed_header,
+  '<form name="patlist" method=post action=rep83.ibx onsubmit="clearSearch();">',"\n",
+   '<center><table border=0 cellpadding=2 cellspacing=8><tr><td><table class="TEMPLATE">',"\n",
+  '<tr class="template_header">',
+        '<th class="template_header" style="border:1px solid #6D7A87,text-align:center" colspan=2>Visit Date</th>',
+        '<th class="template_header">Show</th>',
+        '</tr>',"\n",
+  '<tr class="template_row">',
+        '<td class="TEMPLATE"><input type="radio" name="repdate" value="trgdate" ', $trgdate, '>Triage Date</td>',"\n",
+
+  '<td class="TEMPLATE" rowspan=2>From', $from_widget, 'To', $thru_widget,
+  '</td><td class="TEMPLATE"><input type="checkbox" name="ibex_show" ', $trg_show, '></td></tr>',"\n",
+  '<tr class="template_row">',
+        '<td class="TEMPLATE"><input type="radio" name="repdate" value="disdate" ', $disdate, '>Dispo Date</td>',
+        '<td class="TEMPLATE"><input type="checkbox" name="exitdate_show" ', $exit_show, '></td>',
+        '</tr>',"\n",
+
+  '</table></td><td valign="middle" align="middle">',
+  '<input class="placeholder_text" type=text name="rptname" id="rptname" placeholder="--Save As--" size=20 maxlength=20><BR>',
+  '<input name="search" class="btn_text btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)" type="submit" value="Enter">',
+  '</td></tr></table>',
+);
+
+push(@fixed_header, <<"EOJS"
+  <script type="text/javascript">
+    var save_input = document.getElementById('rptname');
+    if (save_input) {
+      save_input.value = save_input.placeholder;
+      save_input.onfocus = saveReport;
+    }
+    function saveReport() {
+      if(this.value == this.placeholder) {
+        this.value='';
+        this.className = '';
+      }
+      if (!this.onblur) {
+        this.onblur = saveBlur;
+      }
+    }
+    function saveBlur() {
+      if (!/\\S/.test(this.value)) {
+        this.value = this.placeholder;
+        this.className = 'placeholder_text';
+      }
+    }
+  </script>
+EOJS
+
+);
+
+$MP->header_content(\@fixed_header);
+print $MP->get_display();
+do_js();
+
+print '<center><table class="TEMPLATE" id="PatientList">',"\n";
+
+### Patient List ###
+hdg({'main_header' => 1, 'img' => '/rmi/images/button_collapse_all.gif" title="Expand All" onclick="expandCollapseAll(this, \'PatientList\')" style="float:left;margin-left:-4px;cursor:pointer;', 'text' => $report_header});
+
+show('lname', 1);
+gry('Last Name');
+txt('lname',20,20);
+
+show('fname', 1);
+gry('First Name');
+txt('fname',20,20);
+
+
+### Demographics ###
+hdg('Demographics', 1);
+
+show('gender');
+gry(join(' / ', @gender_system_labels{@gender_systems}));
+my @gender_dropdowns;
+for my $system (@gender_systems) {
+  my @gender_vals = map {my $gmap = IBEX::Patient::get_gender_map($_);
+                         {'text' => $gmap->{'label'}, 'value' => $_};
+                       } IBEX::Patient::list_gender_codes_in_system($system);
+
+  my $render_element = build_list(\@gender_vals, "gender_${system}_system", \@gender);
+  $render_element->set_style('width'=>'15%');
+  push @gender_dropdowns, "$gender_system_labels{$system}:&nbsp" . $render_element->get_html();
+}
+print join('&nbsp&nbsp&nbsp OR &nbsp&nbsp&nbsp', @gender_dropdowns);
+
+show('gender_identity');
+gry('Gender Identity');
+get_list('GI', $CODESHARE->{IBEX::CodeShare::GENDER_IDENTITY()}, 'gender_identity', \@gender_identity);
+
+show('sexual_orientation');
+gry('Sexual Orientation');
+get_list('SX', $CODESHARE->{IBEX::CodeShare::SEXUAL_ORIENTATION()}, 'sexual_orientation', \@sexual_orientation);
+
+show('age');
+gry('Age');
+txt('fromage',3, 3);
+print '<select name="fageunits">';
+sel('Y', 'Years',  'fageunits');
+sel('M', 'Months', 'fageunits');
+sel('W', 'Weeks',  'fageunits');
+sel('D', 'Days',   'fageunits');
+selend();
+print '&nbsp;To&nbsp;';
+txt('toage',3, 3);
+print '<select name="tageunits">';
+sel('Y', 'Years',  'tageunits');
+sel('M', 'Months', 'tageunits');
+sel('W', 'Weeks',  'tageunits');
+sel('D', 'Days',   'tageunits');
+selend();
+
+show('dob');
+gry('DOB');
+display_shortdate('dob');
+
+show('acctnum');
+gry('Account Number');
+txt('acctnum',14,14);
+
+show('medrec');
+gry('Medical Record');
+txt('medrec',14,14);
+
+if (IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES())->{'ectas'} eq 'Y') {
+  show('ectasid');
+  gry('eCTAS ID');
+  txt('ectasid',25,25);
+}
+
+show('language');
+gry('Preferred Language');
+get_list('L', $ORG->{'langcs'}, 'language', \@lang);
+
+show('race');
+gry('Race');
+get_list('R', $ORG->{'racecs'}, 'race', \@race);
+
+show('ethnicity');
+gry('Ethnicity');
+get_list('EC', $ORG->{'ethnicitycs'}, 'ethnicity', \@ethnicity);
+
+show('height');
+gry('Height');
+txt_time('height', 6, 6, 'cm');
+
+show('weight');
+gry('Weight');
+txt_time('weight', 6, 6, 'kg');
+
+show('bmi');
+gry('BMI');
+txt_time('bmi', 6, 6);
+
+show('admitcode');
+gry('Triage Source');
+get_list('A', $ORG->{'admitcs'}, 'admitcode', \@admitcode);
+
+show('ttranscode');
+gry('Triage Transport');
+get_list('6', $ORG->{'admitcs'}, 'ttranscode', \@ttranscode);
+
+show('exittype');
+gry('Disposition Type');
+get_list('ET', $ORG->{'exitcs'}, 'exittype', \@exittype);
+
+show('exitcode');
+gry('Disposition');
+get_list('E', $ORG->{'exitcs'}, 'exitcode', \@exitcode);
+
+show('complaint');
+gry('Complaint');
+make_searcher('complaint', 'ibex1o.mpex?mode=complaint&search=');
+
+show('diagnosis');
+gry('Diagnosis');
+
+make_searcher('diagnosis', 'ibex51.ibx?t=i&mx=80&ajax=');
+
+show('primarynurse');
+gry('Primary Nurse');
+@primaryrn = get_drs('N');
+provider_sel(\@primaryrn, 'primarynurse');
+
+if ($ORG->{'extender'} eq 'Y') {
+	show('extender');
+	gry('Nurse Extender');
+	@rnextender = get_drs('N');
+	provider_sel(\@rnextender, 'extender');
+}
+
+if ($ORG->{'residents'} eq 'Y') {
+	show('resident');
+	gry('Resident');
+	@resident = get_drs('D');
+	provider_sel(\@resident, 'resident');
+}
+
+show('doctor');
+gry('Attending');
+@doctor = get_drs('D');
+provider_sel(\@doctor, 'doctor');
+
+if ($ORG->{'drextender'} eq 'Y') {
+	show('drextender');
+	gry('Doctor Extender');
+	@drextender = get_drs('D');
+  provider_sel(\@drextender, 'drextender');
+}
+
+if (substr($ORG->{ 'opts' }, 147, 1) eq 'Y') {
+	$usegreet = ' + greet';
+  $LOS = 'gtime';
+} else {
+	$LOS = 'losmins';
+}
+show($LOS);
+gry( 'LOS' . $usegreet );
+txt_time($LOS, 5, 5, 'mins');
+
+show('zip');
+gry('Zip');
+txt('zip', 5, 5);
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+foreach my $type (sort {$ci_vals->{$a}->{'description'} cmp $ci_vals->{$b}->{'description'}} keys %{$ci_vals}) {
+  show('ci_' . $type);
+  gry(IBEX::Escape::html_escape($ci_vals->{$type}->{'description'}));
+  get_ind($type, $ci_obj->get_template_data($type), $indicators{$type});
+}
+
+### Problem List ###
+hdg('Problem List', 1, 'problem_list');
+
+
+gry('Confirm Status', 1);
+my $checked = $INP{'prob_confirm_status'} eq 'C' ? ' checked' : '';
+print '<input type="checkbox" name="prob_confirm_status" value="C"', $checked, '>Confirmed';
+
+gry('Problem Name', 1);
+
+make_searcher('prob_problem_name', 'ibex51.ibx?t=i&all=1&ajax=');
+
+gry('Status', 1);
+get_list('PL', $ORG->{'problemlistcs'}, 'prob_status_display', \@prob_status);
+
+gry('Date Diagnosed', 1);
+display_shortdate('prob_onset_date');
+
+gry('Date Resolved', 1);
+display_shortdate('prob_resolution_date');
+
+gry('Notes', 1);
+txt('prob_comment', 40, 40);
+
+my $drug_url_info = {'api_path' => '/pcng/api/drugs'};
+
+### Allergies ###
+hdg('Allergies',1, 'allergies');
+
+gry('Drug Name', 1);
+make_searcher('alg_name', $drug_url_info);
+
+gry('Alternate Name', 1);
+txt('alg_alt_name', 40, 40);
+
+gry('Reaction', 1);
+display_dropdown('reaction', '', $INP{'reaction|disp'}, $INP{'reaction'});
+
+gry('Severity', 1);
+display_dropdown('severity', '', $INP{'severity|disp'}, $INP{'severity'});
+
+gry('Source', 1);
+display_dropdown('source', '', $INP{'source|disp'}, $INP{'source'});
+
+gry('Comment', 1);
+txt('alg_cmt',40, 40);
+
+gry('Status', 1);
+print '<input type="checkbox" name="alg_active" value="A"', $INP{'alg_active'} =~ /\S/ ? ' checked' : '', '>Active&nbsp;&nbsp;',
+      '<input type="checkbox" name="alg_inactive" value="I"', $INP{'alg_inactive'} =~ /\S/ ? ' checked' : '', '>Inactive';
+
+
+### Current Medications ###
+hdg('Current Medications',1, 'current_meds');
+
+gry('Drug Name', 1);
+make_searcher('currmed_name', $drug_url_info);
+
+gry('Alternate Name', 1);
+txt('currmed_alt_name', 40, 40);
+
+gry('Dose', 1);
+print 'Min <input name="currmed_dose_min" size=10 maxlength=40 value="', $INP{'currmed_dose_min'}, '"> ',
+      'Max <input name="currmed_dose_max" size=10 maxlength=40 value="', $INP{'currmed_dose_max'}, '">',"\n";
+
+gry('Unit', 1);
+display_dropdown('unit', 'currmed', $INP{'currmed_unit|disp'}, $INP{'currmed_unit'});
+
+gry('Route', 1);
+display_dropdown('route', 'currmed', $INP{'currmed_route|disp'}, $INP{'currmed_route'});
+
+gry('Schedule', 1);
+display_dropdown('schedule', 'currmed', $INP{'currmed_schedule|disp'}, $INP{'currmed_schedule'});
+
+gry('Last Taken', 1);
+txt('currmed_taken', 20, 20);
+
+gry('Comment', 1);
+txt('currmed_cmt', 40, 40);
+
+gry('Status', 1);
+print '<input type="checkbox" name="currmed_active" value="A"', $INP{'currmed_active'} =~ /\S/ ? ' checked' : '', '>Active&nbsp;&nbsp;',
+      '<input type="checkbox" name="currmed_inactive" value="I"', $INP{'currmed_inactive'} =~ /\S/ ? ' checked' : '', '>Inactive';
+
+
+### Medication Services ###
+hdg('Medication Services', 1, 'med_services');
+
+gry('Drug Name', 1);
+make_searcher('med_brand_name', $drug_url_info);
+
+gry('Dose', 1);
+print 'Min <input name="med_dose_min" size=10 maxlength=40 value="', $INP{'med_dose_min'}, '"> ',
+      'Max <input name="med_dose_max" size=10 maxlength=40 value="', $INP{'med_dose_max'}, '">',"\n";
+
+gry('Unit', 1);
+display_dropdown('unit', 'medsvc', $INP{'medsvc_unit|disp'}, $INP{'medsvc_unit'});
+
+gry('Route', 1);
+display_dropdown('route', 'medsvc', $INP{'medsvc_route|disp'}, $INP{'medsvc_route'});
+
+gry('Schedule', 1);
+display_dropdown('schedule', 'medsvc', $INP{'medsvc_schedule|disp'}, $INP{'medsvc_schedule'});
+
+gry('Repeat', 1);
+txt('med_med_repeat', 20, 20);
+
+gry('Notes', 1);
+txt('med_med_notes', 40, 40);
+
+
+### Orders ###
+hdg('Orders',1, '', 'orders');
+
+show('orders', '', 1);
+gry('Service');
+make_searcher('service_name', 'ibex1o.mpex?mode=service_name&search=');
+
+### Results ###
+hdg('Results', 1, '', 'results');
+
+show('results', '', 1);
+gry('Result Name');
+make_txt_results('result_name', 20, 20);
+
+gry('LOINC', 1);
+make_txt_results('loinc', 8, 20);
+
+gry('Result Value', 1);
+print 'Value: ';
+txt('result_value', 20, 20);
+print '<BR>Range: ';
+txt('range_from', 8, 8);
+print ' to ';
+txt('range_to', 8, 8);
+print '<BR>';
+print '<input type="radio" id="result_type" name="result_type" value="all" checked>All Results&nbsp;&nbsp;',
+      '<input type="radio" id="result_type" name="result_type" value="abnormal"',
+      $INP{'result_type'} eq 'abnormal' ? ' checked' : '', '>Abnormal Results&nbsp;&nbsp;',
+      '<input type="radio" id="result_type" name="result_type" value="normal"',
+      $INP{'result_type'} eq 'normal' ? ' checked' : '', '>Normal Results',
+      '</td>';
+
+gry('Post Care', 1);
+print '<input type="radio" id="post_care" name="post_care" value="pcare_only"',
+       $INP{'post_care'} eq 'pcare_only' ? ' checked' : '', '>Post Care Only&nbsp;&nbsp;',
+      '<input type="radio" id="post_care" name="post_care" value="no_pcare"',
+       $INP{'post_care'}eq 'no_pcare' ? ' checked' : '', '>Exclude Post Care',
+      '</td>';
+
+### Charting Elements ###
+hdg('Charting', 1, '', 'charting');
+
+show('charting', '', 1);
+gry('Clinical Identifier');
+make_searcher('clinical_id', 'ibex7j.ibx?ajax=search&ignore_codes=1&search=');
+
+gry('Value', 1);
+txt('charting_value', 20, 20);
+
+show('services', '', 1);
+gry('Services');
+make_searcher('services', 'ibex1o.mpex?mode=cbd_services&search=');
+
+print '</table>',"\n";
+print '<input type=hidden name=x value=x>', "\n" if ($show_sql);
+print '<input type=hidden name="saved_rep_name" value="', IBEX::Escape::html_escape($saved_report), '">', "\n" if ($saved_report);
+print '</form>',"\n";
+print '<div id="spacer_div" style="height:210px;display:none"></div>';
+
+print $MP->bottom();
+
+
+### SUBROUTINES ###
+
+sub do_js {
+  print '<script type="text/javascript">', "\n";
+	for ( @dropdown_list ) {
+	  print "var $_->{'name'} = new Array($_->{'data'});\n";
+	}
+  print '</script>', "\n";
+}
+
+# repopulating fields for save report or change report
+sub qry {
+  open my $QRY, '<', $patlist_file;
+  my $QUERY = <$QRY>;
+  close $QRY;
+
+  foreach ( IBEX::Utils::parse_params( $QUERY ) ) {
+    my $NAM = $_->{'name'};
+    my $VAL = $_->{'val'};
+    if ($NAM =~ /^gender_\w+_system$/) {
+      push (@gender, $VAL) if ($VAL =~ /\S+/);
+    }
+    elsif ($NAM eq 'language') {
+	   push (@lang, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'race') {
+	   push (@race, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'ethnicity') {
+	   push (@ethnicity, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'gender_identity') {
+	   push (@gender_identity, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'sexual_orientation') {
+	   push (@sexual_orientation, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'admitcode') {
+	  	push (@admitcode, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'ttranscode') {
+	  	push (@ttranscode, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'exittype') {
+	  	push (@exittype, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM eq 'exitcode') {
+	  	push (@exitcode, $VAL) if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM =~ /^ci_(.*)/ && $NAM !~ /_show$/) {
+	    $ind_type = $1;
+	    push @{$indicators{$ind_type}}, $VAL if ($VAL =~ /\S+/);
+	  }
+	  elsif ($NAM  eq 'prob_status_display') {
+      push(@prob_status, $VAL) if ($VAL =~ /\S+/);
+    }
+	  else {
+      $INP{$NAM} = $VAL;
+    }
+  }
+}
+
+# Building super search input fields using lib26 super search
+sub get_searchdata {
+  my ($search, $num, $url_info, $hidden) = @_;
+
+  my $search_tmpl = IBEX::HTML::TEMPLATE::create('lib26_load_search.tmpl');
+  my $name = $search . ($num =~ /\d/ ? '_' . $num : '');
+  $search_tmpl->param(
+    IBEX::AJAX::load_auto_search_template(
+      'maxlength'                => 255,
+      'search_box'               => $name,
+      'search_box_width'         => "125px",
+      'search_box_value'         => IBEX::Escape::html_escape($INP{$name}),
+      'search_indicator_span'    => "hourglass_$name",
+      'search_indicator_content' => "rmi/images/hourglass_ani.gif",
+      'query_url'                => ref $url_info ? $url_info->{'api_path'} . '?resultLimit=100&name=' : $url_info,
+      'hidden_field'             => "dummy_$name",
+      'hidden_field_value'       => $INP{"dummy_$name"},
+    )
+  );
+  $search_tmpl->param('lib26_skip_src' => 1);
+  if($search =~ /complaint/ || $search =~ /diagnosis/ || $search =~ /services/) {
+    $search_tmpl->param('lib26_onchange' => $search);
+    $search_tmpl->param('lib26_search_num' => $num);
+  }
+  if ($search =~ /clinical_id/ || $search =~ /services/) {
+    $search_tmpl->param('lib26_show_meta' => 'search-result-tabbed');
+    $search_tmpl->param('lib26_only_results' => 1) if ($search =~ /clinical_id/);
+  }
+  $search_tmpl->param('lib26_hide_keyboard' => 1) if ($num =~ /\d/ && $num <= 4);
+  $search_tmpl->param('lib26_hide_search_box' => 1) if ($hidden);
+  print $search_tmpl->output();
+
+  if ($num =~ /\d/ && $num < 4) {
+    print '<input type="button" id="', $name, '_or" onclick="enable(\'', $search, '\',', $num + 1, ')" value="Or.." ', ($INP{"$name"} || $INP{"dummy_$name"}) ? '' : 'style="visibility:hidden;"', ' />';
+  }
+}
+
+sub txt_results {
+	my ($name, $input_size, $input_maxsize, $num, $hidden) = @_;
+	my $input_name = $name . '_' . $num;
+	my $next = $num + 1;
+	print '<input type="text" id="', $input_name, '" name="', $input_name, '" size=', $input_size, ' maxlength=', $input_maxsize,
+	      ' value="', $INP{$input_name}, '" ', ($INP{$input_name} ? '' : $hidden ? 'style="visibility:hidden;"' : ''), 'onfocus="enable_or(this.id);">';
+	if ($name eq 'loinc') {
+		my $text_name = $input_name . '_text';
+		my $label_name = $input_name . '_label';
+	  print '<label id="', $label_name, '" ', ($INP{$input_name} ? '' : 'style="visibility:hidden;"'), '> As </label><input type="text" id="', $text_name, '" name="', $text_name, '" size=', $input_size, ' maxlength=', $input_maxsize,
+	        ' value="', $INP{$text_name}, '" ', ($INP{$input_name} ? '' : 'style="visibility:hidden;"'), '>' if ($num =~ /\d/ && $num <= 4);;
+	}
+	print '<input type="button" id="', $input_name, '_or" onclick="enable(\'', $name, '\',', $next, ')" value="Or.." ', $INP{"$input_name"} ? '' : 'style="visibility:hidden;"', '>',"\n" if ($num =~ /\d/ && $num < 4);
+}
+
+# Building dropdowns for Allergy, Current meds, and Med svc input fields
+sub display_dropdown {
+	my ($type, $name, $input_value, $hidden_value) = @_;
+
+	my $hidden = ($name) ? $name . '_' . $type : $type;
+	print '<span class="super_search" onclick="showOptions(\'', $hidden, '|disp\')">',
+      '<input type="text" value="', $input_value, '" id="', $hidden, '|disp" name="', $hidden, '|disp" size="9" onfocus="InitQueryCode(this.name,', $type, '_list,null,\'', $hidden, '\',\'undef\',true)">',
+      '</span>',
+      '<input type="hidden" name="', $hidden, '" id="', $hidden, '" value="', $hidden_value, '">',"\n";
+}
+
+sub display_shortdate {
+	my $name = shift;
+
+	my $adfrommm = '';
+  my $adfromdd = '';
+  my $adfromyy = '';
+  my $adthrumm = '';
+  my $adthrudd = '';
+  my $adthruyy = '';
+	if ($INP{"${name}_from_val"}) {
+    $adfrommm = $INP{"${name}_frommm"};
+    $adfromdd = $INP{"${name}_fromdd"};
+    $adfromyy = $INP{"${name}_fromyy"};
+    }
+  if($INP{"${name}_to_val"}) {
+    $adthrumm = $INP{"${name}_tomm"};
+    $adthrudd = $INP{"${name}_todd"};
+    $adthruyy = $INP{"${name}_toyy"};
+  }
+	print 'between ';
+	print IBEX::LocalizedDateTimeEntry::short_widget(
+                  {
+                    'prefix'   => $name.'_from',
+                    'type'     => 'S',
+                    'datetime' => "$adfromyy$adfrommm$adfromdd",
+                    'end_year' => ( localtime )[5] + 1900,
+                    'finish_func' => 'processDate',
+                  }
+  );
+  print ' and ';
+  print IBEX::LocalizedDateTimeEntry::short_widget(
+                  {
+                    'prefix'   => $name.'_to',
+                    'type'     => 'S',
+                    'datetime' => "$adthruyy$adthrumm$adthrudd",
+                    'end_year' => ( localtime )[5] + 1900,
+                    'finish_func' => 'processDate',
+                  }
+  );
+  print '</select></td>' . "\n";
+}
+
+sub get_drs {
+	my $TYP = shift;
+
+	my @list;
+  my $sql = "SELECT type,num,last+' '+first AS name,status FROM drs WHERE type=? AND site=? ORDER BY status,last,first";
+  while (my $res = $IDB->select_rows($sql, $TYP, $SITE)) {
+    $res->{'status'} = ($res->{'status'} eq 'I') ? '*' : '';
+    $res->{'name'} = $res->{'status'} . $res->{'name'};
+  	push @list, {
+  		'text'  => $res->{'name'},
+  		'value' => $res->{'num'},
+  	};
+  }
+  return @list;
+}
+
+sub get_list {
+  my ($TYP, $CS, $list_name, $list_vals) = @_;
+  my (@active, @inactive);
+  my $sql = "SELECT name,id,status FROM idx WHERE type=? AND site=? ORDER BY name";
+  while (my $res = $IDB->select_rows($sql, $TYP, $CS)) {
+    if ($res->{'status'} eq 'I') {
+      push @inactive, {
+           'text'  => '* ' . $res->{'name'},
+           'value' => $res->{'id'},
+       }
+    } else {
+      push @active, {
+           'text'  => $res->{'name'},
+           'value' => $res->{'id'},
+       }
+    }
+  }
+  my @list = (@active, @inactive);
+  my $render_element = build_list(\@list, $list_name, $list_vals);
+  $render_element->set_style('width'=>'15%');
+  print $render_element->get_html();
+}
+
+sub get_ind {
+  my ($list_name, $data, $list_vals) = @_;
+  my (@active, @inactive);
+  foreach my $row (sort {$a->{'description'} cmp $b->{'description'}} @{$data}) {
+    if ($row->{'status'} eq 'I') {
+	  push @inactive, {
+	    'text' => '* ' . $row->{'description'},
+		'value' => $row->{'code'},
+	  }
+	} else {
+	  push @active, {
+	    'text' => $row->{'description'},
+		'value' => $row->{'code'},
+	  }
+	}
+  }
+  my @list = (@active, @inactive);
+  my $render_element = build_list(\@list, 'ci_' . $list_name, $list_vals);
+  $render_element->set_style('width'=>'15%');
+  print $render_element->get_html();
+}
+
+# Building multi-select dropdowns
+sub build_list {
+	my ($list, $list_name, $list_vals) = @_;
+	my $multi_select = IBEX::MultiSelect->new({
+      'id'         => $list_name,
+      'select_all' => IBEX::MultiSelect::NONE(),
+      'options'    => $list,
+      'selected'   => $list_vals,
+      'on_change'    => 'processMultiSelect(this.id)',
+    });
+
+  return $multi_select->get_display();
+}
+
+# Building provider list dropdowns
+sub provider_sel {
+	my ($arr, $name) = @_;
+	print '<select id="', $name, '" name="', $name, '" onChange="processMultiSelect(this.id);">';
+  print '<option value=""></option>';
+	foreach my $arr (@{$arr}) {
+		print '<option value="', IBEX::Escape::html_escape($arr->{'value'}), '"';
+	  print ' selected' if ($INP{$name} eq $arr->{'value'});
+	  print ">", IBEX::Escape::html_escape($arr->{'text'}), "</option>\n";
+	}
+	selend();
+}
+
+sub sel {
+  my ($value, $text, $name) = @_;
+
+  my $value_esc = IBEX::Escape::html_escape($value);
+  my $text_esc = IBEX::Escape::html_escape($text);
+
+  print '<option value="', $value_esc, '"';
+  print ' selected' if ($INP{$name} eq $value);
+  print ">$text_esc</option>\n";
+}
+
+sub selend {
+	print '</select>',"\n";
+}
+
+sub txt {
+	my ($input_name, $input_size, $input_maxsize, $input_show) = @_;
+
+	print '<input type="text" id="', $input_name, '" name="', $input_name, '" size=', $input_size, ' maxlength=', $input_maxsize, ' value="', $INP{$input_name}, '" onChange="processText(this.id);"', ">\n";
+}
+
+sub txt_time {
+	my ($input_name, $input_size, $input_maxsize, $input_suffix) = @_;
+
+	print '<input type="text" id="', $input_name, '" name="', $input_name, '_min" size=', $input_size, ' maxlength=', $input_maxsize,
+	      ' value="', $INP{"${input_name}_min"}, '" onChange="processText(this.id, \'min\');">';
+	print ' to ';
+	print '<input type="text" id="', $input_name, '" name="', $input_name, '_max" size=', $input_size, ' maxlength=', $input_maxsize,
+	      ' value="', $INP{"${input_name}_max"}, '" onChange="processText(this.id, \'max\');">', $input_suffix, "\n";
+}
+
+sub show {
+	my ($input_name, $input_sel, $opt) = @_;
+	$input_name .= $opt ? '' : '_show';
+	print '<TR class="template_row">';
+	print '<td class="TEMPLATE" style="width=20px;"><center><input type="checkbox" id="', $input_name, '" name="', $input_name, '"',
+	      ($INP{$input_name} || $input_sel) ? ' checked' : '', '></center></td>', "\n";
+
+}
+
+sub gry {
+  if ($_[1]) {
+    print '<TR class="template_row"><td class="TEMPLATE">&nbsp;</td>';
+  }
+  print '<TD class="rowlabel" WIDTH="20%">', IBEX::Escape::html_escape($_[0]), '</TD><TD COLSPAN=3 class="TEMPLATE">';
+  return;
+}
+
+sub hdg {
+  my ($heading, $collapsed, $show, $set) = @_;
+
+  my $img = $collapsed ? 'up.gif' : 'down.gif';
+  my $set_checkbox = $show || $set;
+
+  $heading = {'text' => $heading} unless (ref $heading eq ref {});
+  print '<tr class="template_header"';
+  unless ($heading->{'main_header'}) {
+    print ' style="cursor:pointer" onclick="expandCollapse(this);', ($set_checkbox ? 'setCheckbox(\'' . $set_checkbox . '\');' : ''), '"';
+  }
+  print '>';
+  my $cell_type = 'td';
+  my $text_align = 'left';
+  if ($heading->{'main_header'}) {
+    $text_align = 'center';
+    $cell_type = 'th';
+  }
+  if($heading->{'main_header'}) {
+    print '<', $cell_type, ' class="template_header">Show</', $cell_type, '>';
+  }
+  else {
+  	if ($show) {
+      print '<', $cell_type, ' class="template_header" style="border:1px solid #6D7A87;width=20px;"><center><input type="checkbox" onclick="event.cancelBubble = true;" id="',
+          $show, '" name="', $show, '"', $INP{$show} ? ' checked' : '', '></center></', $cell_type, '>',"\n";
+    } else {
+    	print '<', $cell_type, ' class="template_header" style="border:1px solid #6D7A87;">&nbsp;</', $cell_type, '>',"\n";
+    }
+  }
+  print '<', $cell_type, ' class="template_header" style="border:1px solid #6D7A87;text-align:', $text_align, '" colspan="4">';
+  if ($heading->{'img'}) {
+    print '<img src="', $heading->{'img'}, '">';
+  } else {
+    print '<img src="/rmi/images/', $img, '" style="margin-top:4px;margin-left:5px">';
+  }
+  print '&nbsp;';
+  print $heading->{'text'};
+  print '</', $cell_type, '>';
+  print '</tr>';
+
+  return;
+}
+
+sub make_searcher {
+  my $name = shift;
+  my $url_info = shift;
+
+  for (0 .. 4) {
+    get_searchdata($name, $_, $url_info, $_);
+  }
+
+  return;
+}
+
+sub make_txt_results {
+  my $name = shift;
+  my $size = shift;
+  my $max_size = shift;
+
+  for (0 .. 4) {
+    txt_results($name, $size, $max_size, $_, $_);
+  }
+
+  return;
+}

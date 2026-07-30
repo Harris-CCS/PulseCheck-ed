@@ -1,0 +1,238 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Medication;
+use IBEX::OrgOptions;
+use IBEX::Patient::Meds::MedSvc;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep57');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS = $MP->drs();
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? q[onClick="reportLocationEnd()"] : '';
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+
+my $ORG = $MP->org();
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %SITES, %STATUSES);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID      = $VAL; }
+  elsif ($NAM eq 'site' && $VAL)      { $SITES{$VAL} = 1;    }
+  elsif ($NAM =~ /site(\d+)/ && $VAL) { $SITES{$1}   = 1;    }
+  elsif ($NAM eq 'status')            { $STATUSES{$VAL} = 1; }
+}
+
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE > $THRUDATE);
+
+my $site_criteria = (%SITES) ? 'IN (' . join(',', keys(%SITES)) . ')' : '>0';
+my $GRIDFILE      = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep57.grid';
+my $BASEURL       = "rep57.ibx?dogrid=rep57&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&" . join('&', map { "$_=$STATUSES{$_}" } keys(%STATUSES)) . '&' . join('&', map { "site$_=1" } keys(%SITES));;
+my @header = ('Patient', 'Triage', 'Medical Record', 'Account Number', 'RN', 'NE', 'Medication', 'Route Type', 'Site # / Location', 'Status', 'Order Date', 'User Start Date', 'System Start Date', 'User Stop Date', 'System Stop Date', 'Total Infusion Time', 'Last Calculation Date');
+
+my $REPORT = IBEX::Report->new($GRIDFILE);
+if ($DOGRID) {
+  $REPORT->extract($params);
+} else {
+  require IBEX::Patient;
+  $REPORT->set_header(\@header);
+  $REPORT->set_column_type('Medical Record', IBEX::Report::CHAR);
+  $REPORT->set_column_type('Account Number', IBEX::Report::CHAR);
+
+  # Get site names
+  if (%SITES) {
+    my $sql = "SELECT name FROM org WHERE site $site_criteria ORDER BY site";
+    my @sites;
+    while(my $res = $IDB->select_rows($sql)) {
+      push(@sites, $res->{'name'});
+    }
+    $REPORT->{'sites_label'} = join(', ', @sites);
+  } else {
+    $REPORT->{'sites_label'} = 'All Sites';
+  }
+
+  # Get list of meds within range
+  my (%meds, $i, %calculation_times, %users);
+  my $sql = "SELECT med.ibex,med.losecs,hst.lname,hst.fname,hst.mname,
+                    hst.suffix,hst.medrec,hst.acctnum,med.cpt_losecslink,
+                    med.site,hst.extender,hst.primarynurse
+             FROM med
+             INNER JOIN hst ON med.ibex=hst.ibex AND med.site=hst.site
+             WHERE hst.ibex BETWEEN '$FROMDATE' AND '$THRUDATE' AND
+                   hst.site $site_criteria AND
+                   med.iv_type IN ('Infusion','Injection','Hydration') AND
+                   med.status<>'I'";
+  while (my $res = $IDB->select_rows($sql)) {
+    $meds{ $res->{'ibex'} }->{ $res->{'losecs'} } = $res;
+    @users{ $res->{'primarynurse'}, $res->{'extender'} } = ({}, {});
+  }
+
+  make_medication_objects(\%meds);
+  get_user_info(\%users);
+
+  use Data::Dumper;
+  open DEBUG, ">debug.pm";
+	my $prev_ibex;
+  foreach my $ibex (sort {$a <=> $b} keys %meds) {
+    foreach my $losecs (keys %{ $meds{ $ibex } }) {
+      my $res = $meds{$ibex}->{$losecs};
+      my $med = $res->{'med'};
+      next unless $med;
+
+      my $status = $med->get_med_status();
+      print DEBUG Dumper $status;
+      next if !$STATUSES{$status->{'name'}};
+      $med->{'status_text'} = $status->{'verbiage'};
+
+  		$i++ if ($prev_ibex ne $ibex);
+   	  my $style = 'data_row' . (($i % 2) ? '0' : '1');
+      my $iv_site_and_location;
+         $iv_site_and_location .= $med->{'iv_site'} = '#' . $med->{'iv_site'} if ($med->{'iv_site'});
+      if ($med->{'iv_location'} =~ /\S/) {
+        $iv_site_and_location .= ' - ' if ($iv_site_and_location =~ /\S/);
+        $iv_site_and_location .= $med->{'iv_location'};
+      }
+      $iv_site_and_location = IBEX::Escape::html_escape($iv_site_and_location);
+
+      if ($med->{'iv_type'} =~ /injection/i) {
+        $med->{'stop_date'} = $med->{'give_date'};
+        $med->{'stop_sysdate'} = $med->{'give_sysdate'};
+      }
+
+      my ($give_date, $give_sysdate, $stop_date, $stop_sysdate, $last_calculation) = ('') x 5;
+      my $total_infusion_time = ':00';
+      if ($med->{'give_date'} !~ /\D/ && $med->{'give_date'} > 0) {
+        $give_date = $med->{'give_date'};
+        $give_sysdate = $med->{'give_sysdate'};
+        if ($med->{'stop_date'} !~ /\D/ && $med->{'stop_date'} > 0) {
+          $stop_date = $med->{'stop_date'};
+          $stop_sysdate = $med->{'stop_sysdate'};
+          $total_infusion_time = IBEX::Time::minutes_to_los(IBEX::Time::diff_minutes($give_date, $stop_date));
+          if ($res->{'cpt_losecslink'} !~ /\D/ && $res->{'cpt_losecslink'} > 0) {
+            my $ll = $res->{'cpt_losecslink'};
+            unless (exists $calculation_times{$ibex}->{$ll}) {
+              $calculation_times{$ibex}->{$ll} = $IDB->select_row("SELECT sysdate FROM trx WHERE type='Q' AND service='210' AND site=$SITE AND ibex='$ibex' AND losecslink='$ll'")->{'sysdate'};
+            }
+            $last_calculation = $calculation_times{$ibex}->{$ll};
+          }
+        }
+      }
+
+      my $patient = IBEX::Patient->new({'ibex' => $res, 'site' => $ORG});
+      my $row = $REPORT->add_row(
+        IBEX::Escape::html_escape($patient->get_name()),
+        $ibex,
+        $res->{'medrec'},
+        $res->{'acctnum'},
+        $users{$res->{'primarynurse'}}->{'init'},
+        $users{$res->{'extender'}}->{'init'},
+        $med->get_name(),
+        $med->{'iv_type'},
+        $iv_site_and_location,
+        $med->{'status_text'},
+        $med->{'order_date'},
+        $give_date,
+        $give_sysdate,
+        $stop_date,
+        $stop_sysdate,
+        $total_infusion_time,
+        $last_calculation,
+      );
+
+      if ($res->{'site'} == $SITE) {
+        $row->get_cell(0)->set_html_prefix(qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$res->{'ibex'}" $AUTOSCROLL>]);
+      }
+      $row->set_class($style);
+    	$prev_ibex = $ibex;
+    }
+  }
+  close DEBUG;
+}
+
+
+$MP->set_all_params(
+  'screen_name' => 'Injections & Infusions',
+  'javascript'  => ['javascript/popup_iframe.js', 'javascript/trackingboard.js'],
+);
+print $MP->get_display();
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+print
+  '<center>',
+  $REPORT->{'sites_label'},'<br>',
+  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), '<br><br>',
+  "<!--Output Start-->\n",
+  '<form name=forma action="ibex37.mpex" method="POST">',
+  '<table class="grid highlightable">', "\n";
+
+$REPORT->html_render($BASEURL);
+print "<!--Output Stop-->\n";
+if ($REPORT && $row_count) {
+  print '<tr class="entry_row"><td colspan="20" class="grid">';
+  print IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG->get_all_fields()), '</td></tr>';
+}
+
+print '</form></table><div class="select_info">', "\n";
+if ($row_count) {
+  print $row_count . ' case' . ($row_count > 1 ? 's' : '');
+} else {
+  print 'No cases found';
+}
+print '</div>';
+
+if ( $row_count && $GRID->is_at_least_read(IBEX::Permission::REPORT_EXTRACT()) ) {
+  IBEX::Report::extract_form('rep57.ibx', undef, $ORG->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep57');
+}
+
+print $MP->bottom();
+
+sub make_medication_objects {
+  my $meds = shift;
+
+  foreach my $ibex (keys %{$meds}) {
+    foreach my $losecs (keys %{$meds->{$ibex}}) {
+      if ($ibex && $losecs) {
+        my $site = $meds->{$ibex}->{$losecs}->{'site'};
+        $meds->{$ibex}->{$losecs}->{'med'} = IBEX::Medication->load_from_patient($IDB, $USER, $ibex, $site, $losecs);
+      } else {
+        delete $meds->{$ibex}->{$losecs};
+      }
+    }
+  }
+
+  return;
+}
+
+sub get_user_info {
+  my $users = shift;
+  my $sql = "SELECT num,init,last,first FROM drs WHERE num IN (" . (join ',', keys %{$users}) . ')';
+  while (my $res = $IDB->select_rows($sql)) {
+    $users->{ $res->{'num'} } = {
+      'init' => $res->{'init'},
+      'name' => $res->{'last'} . ', ' . $res->{'first'},
+    };
+  }
+
+  return;
+}

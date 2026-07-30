@@ -1,0 +1,14 @@
+USE [IBEX]
+GO
+
+SET ANSI_PADDING ON
+GO
+
+/****** Object:  Index [IX_pat_PersonSite]    Script Date: 8/28/2018 11:07:12 AM ******/
+CREATE NONCLUSTERED INDEX [IX_pat_PersonSite] ON [dbo].[pat]
+(
+	[site] ASC,
+	[person] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY]
+GO
+

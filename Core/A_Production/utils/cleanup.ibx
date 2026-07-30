@@ -1,0 +1,670 @@
+# Cleanup routine to delete all unwanted files from the root directory.
+# perl cleanup.ibx
+
+use strict;
+
+use DBI;
+use Win32::TieRegistry( TiedHash => '%reg' );
+use XML::Simple;
+use POSIX qw(strftime);
+
+my $debug = 0; # Non-zero for debug mode (do not run SQL/unlinks, write to log)
+
+my $db_count;
+
+my $DB = db_connect();
+while (!$DB) {
+  if ($db_count++ > 5) {
+    print STDERR "FAIL opening database: $DBI::errstr\n";
+    exit 0;
+  }
+  sleep(30);
+  $DB = db_connect();
+}
+
+my %ORG = %{$DB->selectrow_hashref("SELECT root,webroot,dateclean,keeplab,opts,weblogroot FROM org where site=1")};
+my $ROOT    = $ORG{'root'};
+my $WEBROOT = $ORG{'webroot'};
+
+if ($ROOT =~ /\S/) {
+  push @INC, "$ROOT\\root";
+  require "IBEX\\Results.pm";
+  require "IBEX\\Results\\ProcessResultsFiles.pm";
+  require "IBEX\\OrgOptions.pm";
+  require "IBEX\\Time.pm";
+  require IBEX::WS::ERx;
+  require IBEX::DB;
+  require IBEX::Org;
+}
+
+my $timestamp = IBEX::Time::timestamp();
+my $SYSDATE  = substr($timestamp, 0, 8);
+my $PDATELOG = $timestamp;
+my $LOGGDELDATE = IBEX::Time::subtract_days(365) . '00';
+my $ERX_DELDATE = substr(IBEX::Time::subtract_days(365*2),0,8);
+
+my $log_file = $ROOT . 'utils' . $IBEX::DIR . 'cleanup_log.txt';
+my $error_log_file = $ROOT . 'utils' . $IBEX::DIR . 'cleanup_errlog.txt';
+
+open my $LOG,'>', $log_file;
+open my $LOGERR, '>>', $error_log_file;
+
+log_write(sprintf("Cleaning began on %4d-%02d-%02d %02d:%02d:%02d\n", reverse(IBEX::Time::formatted_times())));
+
+## HSF interface_events table cleanup for service broker
+remove_old_interface_events();
+remove_old_interface_events_conversations();
+
+# cleanup some of the directories under root.
+cleandir('temp');
+cleandir('link');
+cleandir('link', 'alg');
+cleandir('link', 'extranet');
+cleandir('link', 'ins');
+cleandir('link', 'trn');
+cleandir('link', 'ord');
+cleandir('link', 'mtc');
+cleandir('link', 'pvw');
+cleandir('utils');
+cleandir('xls');
+cleandir('weblogs');
+
+# This is set by mtech cleanup subroutines
+our $mtdebug;
+
+our %svccs;
+my $sites = $DB->selectall_arrayref(
+  "SELECT site,svccs,opts,root,dateclean,gotmail,mailroot,weblogroot,keeplab,loginto FROM org",
+  {'Slice' => {}},
+);
+
+# Loop through each site
+foreach (@{$sites}) {
+  my %ORG  = %{$_};
+  my $SITE = $ORG{'site'};
+  $svccs{$SITE} = $ORG{'svccs'};
+
+  ## move data to archive if needed
+  if (substr($ORG{'opts'}, IBEX::OrgOptions::DATABASE_RESULTS(), 1) eq 'Y') {
+    my $ibex_limit = substr(IBEX::Time::subtract_days($ORG{'keeplab'}), 0, 8) . '000000';
+    my $res = $DB->selectrow_hashref('SELECT COUNT (*) AS count FROM ' . IBEX::Results::ProcessResultsFiles::RESULTS_TABLE() . ' WHERE site=? AND ibex<?', undef, $SITE, $ibex_limit);
+    if ( $res->{'count'} ) {
+      if ( move_results_data( $ibex_limit, $SITE, $ROOT ) ) {
+        store_mu_results_report_data( $ibex_limit, $SITE );
+        IBEX::Results::ProcessResultsFiles::remove_results_from_db( $ibex_limit, $SITE );
+      }
+    }
+  }
+
+  my $DATECLEAN = $ORG{'dateclean'};
+  if (($SYSDATE ne $DATECLEAN) && ($ORG{'gotmail'} =~ /^\d+$/ ) or $debug) {
+    my @DELFILES = ();
+    my $MPURGE     = $ORG{'gotmail'};
+    my $MPURGETIME = IBEX::Time::subtract_days($MPURGE * 7);
+    my $delfiles = $DB->selectall_arrayref(
+      'SELECT mid,rec FROM mal WHERE site=? AND dateadd < ?', {'Slice' => {}}, $SITE, $MPURGETIME
+    );
+    open my $LOGMAIL, '>>', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'mail_purge.log';
+    print $LOGMAIL scalar @{$delfiles}, ' to purge', "\n";
+    foreach (@{$delfiles}) {
+      my ($rec, $mid) = @{$_}{'rec','mid'};
+      my $delfile = $ORG{'mailroot'} . $rec . $IBEX::DIR . $mid;
+      print $LOGMAIL scalar localtime(), '   ';
+      if (!delete_file($delfile)) {
+        print $LOGMAIL 'File not found. Deleting DB record  ';
+      }
+      print $LOGMAIL $mid, '-', $rec, ' MPURGE:', $MPURGE, ' MPURGETIME:', $MPURGETIME, "\n";
+
+      do_logged_sql("DELETE FROM mal WHERE rec='$rec' AND mid='$mid' AND site=$SITE");
+    }
+    close $LOGMAIL;
+
+    opendir(DR, $ORG{'weblogroot'});
+    foreach my $FIL (readdir(DR)) {
+      if (substr($FIL, 0, 7) eq 'access-') {
+        my $current_file = $ORG{'weblogroot'} . $IBEX::DIR . $FIL;
+        if (-M $current_file > 14) {
+          delete_file($current_file);
+        }
+      }
+    }
+    closedir(DR);
+
+    my $test_patients = $DB->selectall_arrayref(
+      "SELECT TOP 60 ibex FROM hst WHERE site=? AND fname=? AND lname=? ORDER BY ibex",
+      {'Slice' => {}}, $SITE, 'test', 'test'
+    );
+    foreach my $pat (@{$test_patients}) {
+      my $IBEX = $pat->{'ibex'};
+      my $ERR = 0;
+      do_logged_sql($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION');
+
+      $ERR += invert_site('trx', $SITE, $IBEX);
+      $ERR += invert_site('hst', $SITE, $IBEX);
+      $ERR += invert_site('ced', $SITE, $IBEX);
+      $ERR += invert_site('alg', $SITE, $IBEX);
+
+      do_logged_sql(($ERR > 0) ? 'ROLLBACK' : 'COMMIT');
+    }
+
+    my $log_file = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'history_update.log';
+
+    if (-s $log_file > 100000) {
+      my $log_file_new = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'history_update.log' . $PDATELOG;
+      if (!$debug) {
+        rename $log_file, $log_file_new;
+        log_write("Renamed $log_file to $log_file_new.");
+      } else {
+        log_write("Would have renamed $log_file to $log_file_new if debug mode was off.");
+      }
+    }
+
+    do_logged_sql("DELETE FROM logg where logdate<$LOGGDELDATE AND site=$SITE");
+    do_logged_sql("UPDATE org SET dateclean='$SYSDATE' WHERE site=$SITE");
+
+    # Set users who have not logged in within the loginto (timeout) period to inactive
+    if ($ORG{'loginto'} > 0) {
+      # No. of seconds for specified period(in days).
+      my $time_to = time() - (86400 * $ORG{'loginto'});
+      ### cleanup the inactive user files in inc\$SITE ###
+      my @inactives;
+      my $sql = "SELECT num FROM drs WHERE status<>? AND type<>? AND lastlogin>? AND lastlogin<? AND site=? AND ordonly<>?";
+      my $sth = $DB->prepare($sql);
+      $sth->execute('I', 'A', 0, $time_to, $SITE, 'Y');
+      while(my $res = $sth->fetchrow_hashref()) {
+        push @inactives, $res->{'num'};
+      }
+      $sth->finish;
+
+      my $inact_list = join('|', @inactives);
+      my $inc_dir = $ROOT . 'inc' . $IBEX::DIR . $SITE;
+
+      # define the post fixes of the inactive users files to be removed
+      my $file_postfixes = join('|', 'go\.txt', 'ibex33new\.txt',
+                                     'ibex33newpat\.txt', 'toolbar\.txt',
+                                     'toolbarpat\.txt', '\.obj', '\.pdf');
+      opendir(INC, $inc_dir);
+      my @old_files = grep{/^(?:$inact_list)(?:$file_postfixes)$/ &&
+                           -f "$inc_dir/$_"} readdir(INC);
+      closedir(INC);
+      foreach my $file_to_delete (@old_files) {
+        delete_file($inc_dir . $IBEX::DIR . $file_to_delete);
+      }
+
+      do_logged_sql("UPDATE drs set status='I' WHERE status<>'I' AND type<>'A' AND lastlogin>0 AND lastlogin<$time_to AND site=$SITE AND ordonly<>'Y'");
+    }
+  }
+}
+
+
+# Delete temp tables from uploads -> tables are temp_{page type}_{user id}
+delete_temp_tables();
+
+####### e-PRESCRIBE CLEANUP
+##
+## Remove entries filled over 2 years before todays date
+do_logged_sql("DELETE FROM rcopia_drug_history WHERE substring(fill_date,7,4)+substring(fill_date,1,2)+substring(fill_date,4,2) < '$ERX_DELDATE'");
+
+###### SECURITY TOKEN CLEANUP
+remove_old_security_tokens();
+
+###### PIE DATABASE CLEANUP ROUTINE
+##
+## This routine will delete all messages in the pie_hl7_log and
+## the pie_info_log that are 30 days old
+my $del_pie_hl7  = 'DELETE FROM pie_hl7_log WHERE message_id in ';
+my $del_pie_info = 'DELETE FROM pie_info_log WHERE message_id in ';
+
+my $SQL = "SELECT message_id from pie_hl7_log where received_datetime <= ?";
+my $sth = $DB->prepare($SQL);
+my $time_cond = IBEX::Time::subtract_days(30) . '00';
+$sth->execute($time_cond);
+
+my ($ctr, @list, @deletes);
+while (my $res = $sth->fetchrow_hashref()) {
+  push(@list, "'" . $res->{'message_id'} . "'");
+  $ctr++;
+  if ($ctr == 100) { ## 100 records at a time ##
+    $ctr = 0;
+    my $list = join(',', @list);
+    push(@deletes, [$del_pie_hl7.'('.$list.')', $del_pie_info.'('.$list.')']);
+    @list = ();
+  }
+}
+$sth->finish;
+
+## catch remainder if less than 100
+if (@list) {
+  my $list = join(',',@list);
+  push(@deletes, [$del_pie_hl7.'('.$list.')', $del_pie_info.'('.$list.')']);
+}
+
+for my $entry (@deletes) {
+  for my $sql (@{$entry}) {
+    do_logged_sql($sql);
+  }
+}
+
+our (%INTOPTS, %TABLES);
+if (substr($ORG{'opts'}, 220, 1) eq 'M') {
+  my $mt_count = 0;
+  my $MT = db_connect('mtech');
+  while (!$MT) {
+    if ($mt_count++ > 5) {
+      print STDERR "FAIL opening mtech database: $DBI::errstr\n";
+      exit 0;
+    }
+    sleep(30);
+    $MT = db_connect('mtech');
+  }
+
+  %INTOPTS = (
+    'datecheck' => '7',
+    'debug' => 0,
+  );
+
+  ##  Set all of the switches  #############
+  my $CONFIGPATH = $ROOT.'inc'.$IBEX::DIR.'1'.$IBEX::DIR.'ip.xml';
+
+  my $CONFIG = XMLin($CONFIGPATH,KeyAttr=>{'face'=>'name','set'=>'name'},
+            ForceArray=>['face'],
+            SuppressEmpty=>'');
+  my $xmlopts = $CONFIG->{'options'}->{'ibexrcr'}->{'set'};
+
+  ####### load flags/site flags ##########
+  foreach my $opt (keys %{ $xmlopts }){
+    $INTOPTS{$opt} = $xmlopts->{$opt}->{val};
+  }
+
+  $mtdebug = $INTOPTS{'debug'} == 1 ? $INTOPTS{'debug'} : $debug;
+
+  $SQL = "SELECT sysobjects.name AS object,syscolumns.name AS field
+            FROM syscolumns,sysobjects
+            WHERE sysobjects.id = syscolumns.id
+            AND syscolumns.name = 'entry_date'";
+  my $sth = $MT->prepare($SQL);
+  $sth->execute();
+  cleanup_log($SQL, $DBI::err, $DBI::errstr);
+
+  log_write("Ran SQL: \"$SQL\" to select table names.");
+  while(my $res = $sth->fetchrow_hashref()) {
+    my $table = $res->{'object'};
+    my $column = $res->{'field'};
+    $TABLES{$table} = $column;
+  }
+  $sth->finish;
+  purge_MT_records($MT);
+  $MT->disconnect;
+}
+
+sub db_connect {
+  my $dsn = shift;
+  $dsn ||= 'ibex';
+
+  return DBI->connect("dbi:ODBC:$dsn", undef, undef, {
+    'ChopBlanks'  => 1,
+    'AutoCommit'  => 1,
+    'PrintError'  => 0,
+    'LongReadLen' => 65536,
+  });
+}
+
+# Cleanup routine
+sub cleandir {
+  my ($typ, $subtyp) = @_;
+
+  my ($DIR, $FIL);
+  if ($typ eq 'link' && $subtyp) {
+    $DIR = $ROOT . $typ . $IBEX::DIR . $subtyp;
+  } elsif ($typ eq 'xls') {
+    $DIR = $WEBROOT . $typ;
+  } elsif ($typ eq 'weblogs'){
+    if (index($ORG{'weblogroot'}, 'Apache') > -1) {
+      $DIR = $ORG{'weblogroot'};
+    } else {
+      my $logkey = 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Denny\\WebServer\\CurrentVersion\\ServerRoot';
+      $DIR = $reg{$logkey} . '\\logs';
+    }
+  } else {
+    $DIR = $ROOT . $typ;
+  }
+
+  opendir(DR, $DIR);
+  foreach $FIL (readdir(DR)) {
+    next if ($FIL =~ /^\.{1,2}$/);
+    my $current_file = $DIR . $IBEX::DIR . $FIL;
+
+    # Delete files in temp and xls that were last modified more than
+    # two days ago
+    if ((-M $current_file > 2) && ($typ eq 'temp' || $typ eq 'xls')) {
+      delete_file($current_file);
+
+    # Delete files in link
+    } elsif ($typ eq 'link') {
+
+      # Delete files in link with a .err extension
+      if ( ($current_file =~ /\.err$/ || $current_file =~ /err\d*\.txt$/i) && -M $current_file > 30) {
+        delete_file($current_file);
+      }
+
+      # Delete files in link/ins or link/trn with a txt or xml extension
+      # that have not been modified in more than thirty days
+      if ($subtyp eq 'ins' || $subtyp eq 'trn') {
+        if (-M $current_file > 30 && ((substr($FIL, -4) eq '.txt') || (substr($FIL, -4) eq '.xml'))) {
+          delete_file($current_file);
+        }
+
+      # Delete files in link/ord with a txt extension that have not been
+      # modified in more than $ORG{keeplab} days
+      } elsif ($subtyp eq 'ord') {
+        my %keepord = ('1111.txt' => 1, '1222.txt' => 1, '1333.txt' => 1);
+        next if (exists($keepord{$FIL}));
+        if (-M $current_file > $ORG{'keeplab'} && substr($FIL, -4) eq '.txt') {
+          delete_file($current_file);
+        }
+      }
+
+      # Delete files in link that have a txt extension, look like log
+      # file names, and were last modified more than thirty days ago
+      elsif (-M $current_file > 30 && substr($FIL, -4) eq '.txt' && ($FIL=~ /^\d{8,}/)) {
+        delete_file($current_file);
+      }
+      ###   Delete digsig files with a .log extension older than 30 days   ###
+      elsif (-M $current_file > 30 && substr($FIL, -4) eq '.log' && ($FIL=~ /^digsig/)) {
+        delete_file($current_file);
+      }
+
+    # Delete files in utils with a log extension that have not been
+    # modified in more than 60 days
+    } elsif ($typ eq 'utils') {
+      if (-M $current_file > 60 && substr($FIL, -4) eq '.log') {
+        delete_file($current_file);
+      }
+
+    # Delete apache log files after 14 days
+    } elsif($typ eq 'weblogs') {
+      if (-M $current_file > 14 && substr($FIL, -4) eq '.log') {
+        delete_file($current_file);
+      }
+    }
+  }
+  closedir(DR);
+}
+
+log_write(sprintf("\nCleaning concluded on %4d-%02d-%02d %02d:%02d:%02d\n", reverse(IBEX::Time::formatted_times())));
+close $LOG;
+close $LOGERR;
+
+# Write messages to the error log
+sub cleanup_log {
+  my ($SQL, $ERN, $ERT) = @_;
+
+  if ($ERN) {
+    my ($SS, $MN, $HH, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+    print $LOGERR $YY,'-',$MM,'-',$DD,' ',$HH,':',$MN,':',$SS, ":\t$SQL\t:\t", $ERN, ' ', $ERT, "\n";
+  }
+}
+
+# Delete files
+sub delete_file {
+  my $file_to_delete = shift;
+  if (!$debug) {
+    log_write("Deleted file: \"$file_to_delete\".");
+    return unlink($file_to_delete);
+  } else {
+    log_write("Would have deleted file: \"$file_to_delete\" if debug mode was off.");
+    return 1;
+  }
+}
+
+# Given a SQL statement, run it if debug mode is off, and call routines to
+# do logging of debug output and errors
+#
+# Returns error number encountered, if applicable
+sub do_logged_sql {
+  my $SQL = shift;
+
+  my $ERN;
+  unless($debug) {
+    $DB->do($SQL);
+    $ERN = $DBI::err;
+  }
+  cleanup_log($SQL, $ERN, $DBI::errstr);
+  log_sql($SQL);
+
+  return $ERN;
+}
+
+# Sets site to negative site number to mark it as inactive
+sub invert_site {
+  my ($table, $site, $ibex) = @_;
+
+  my $ERN = do_logged_sql("UPDATE $table SET site=-$site WHERE ibex='$ibex' AND site=$site");
+  return ($ERN > 0) ? 1 : 0;
+}
+
+# Write SQL statements to the log
+sub log_sql {
+  my @sql_statements = @_;
+
+  foreach my $sql (@sql_statements) {
+    if ($debug || $mtdebug) {
+      log_write('Would have run SQL: "' . $sql . '" if debug mode was off.');
+    } else {
+      log_write('Ran SQL: "' . $sql . '".');
+    }
+  }
+}
+
+# Write messages to the log
+sub log_write {
+  my $msg = shift;
+
+  print $LOG "$msg\n";
+}
+
+## moves the results data from ibex database to archive database
+sub move_results_data {
+  my( $ibex_limit, $site, $root ) = @_;
+
+  my $config     = IBEX::Results::ProcessResultsFiles::get_config_file( $site );
+  my $config_obj = IBEX::Results::ProcessResultsFiles::get_config_object( $site );
+
+  ## add columns to table in case columns were added
+  IBEX::Results::ProcessResultsFiles::update_results( { config_file => $config, site => $site, archive => 1 } );
+
+  ## update columns' sizes to table in case columns' sizes changed
+  my $table_column_lengths = IBEX::Results::ProcessResultsFiles::get_results_name_type(IBEX::Results::ProcessResultsFiles::RESULTS_ARCHIVE_DB());
+  my @columns = keys %{ $table_column_lengths };
+
+  my $db_archive = db_connect();
+  $db_archive->do("USE " . IBEX::Results::ProcessResultsFiles::RESULTS_ARCHIVE_DB());
+
+  do_logged_sql($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION');
+
+  my $SQL = 'SELECT * FROM ' . IBEX::Results::ProcessResultsFiles::RESULTS_TABLE() . ' WHERE site=? AND ibex<?';
+  my $sth = $DB->prepare($SQL);
+  $sth->execute($site, $ibex_limit) unless $debug;
+  my $found_error;
+  while (my $res = $sth->fetchrow_hashref()) {
+    ## adjust column length if needed for the archive table
+    foreach my $field ( keys %{$res} ) {
+      my $length = length $res->{$field};
+      if ( $table_column_lengths->{$field} > 0 && $table_column_lengths->{$field} < $length ) {
+        IBEX::Results::ProcessResultsFiles::update_column_results($field, $length, '', 1);
+        $table_column_lengths->{$field} = $length;
+      }
+    }
+
+    my $sql = 'INSERT INTO ' . IBEX::Results::ProcessResultsFiles::RESULTS_TABLE() .
+               ' ( ' . ( join ', ', keys %{$res} ) . ' ) VALUES ( ' . join(',', (('?') x keys %{$res})) . ')';
+    $db_archive->do($sql, undef, values %{$res}) unless $debug;
+
+    # If an error occurs and it is not because of a key collision (result has
+    # already been archived), then log it and stop processing.
+    if ($DBI::err && $DBI::errstr !~ /duplicate key row/i) {
+      cleanup_log($sql, $DBI::err, $DBI::errstr);
+      log_write("Failed execution of $sql\nParameters:" . join(',', values %{$res}) . "\nRolling back transaction.\nUnable to archive results data.\n");
+      do_logged_sql('ROLLBACK');
+      $found_error = 1;
+      last;
+    }
+  }
+
+  do_logged_sql('COMMIT') unless $found_error;
+  $sth->finish;
+  $db_archive->disconnect;
+  return !$found_error;
+}
+
+# Mtech purge routine
+sub purge_MT_records {
+  #### cleanup routine for mtech files remove files older than datecheck #####
+  #### minus number of seconds in $DATECHECK days ####
+  my $MT = shift;
+  $mtdebug = $INTOPTS{'debug'} == 1 ? $INTOPTS{'debug'} : $debug;
+
+  my $SQL = 'BEGIN TRANSACTION';
+  do_logged_sql($SQL);
+
+  my $time_xxdago = substr(IBEX::Time::subtract_days($INTOPTS{'datecheck'}), 0, 8) . '000000';
+  foreach my $key (keys %TABLES) {
+    my $SQL = "DELETE FROM $key WHERE $TABLES{$key} < $time_xxdago";
+    do_logged_sql($SQL);
+  }
+
+  $SQL = ($DBI::err > 0) ? 'ROLLBACK' : 'COMMIT';
+  do_logged_sql($SQL);
+}
+
+## stores the relevant data needed for producing the meaningful use results
+## report on data that has been archived
+sub store_mu_results_report_data {
+  my( $ibex_limit, $site ) = @_;
+
+  my $table = IBEX::Results::ProcessResultsFiles::RESULTS_TABLE();
+
+  my $patients = $DB->selectall_arrayref(
+    "SELECT DISTINCT(hst.ibex) FROM hst,$table WHERE hst.ibex<? AND hst.site=? AND hst.ibex=$table.ibex AND hst.site=$table.site",
+    {'Slice' => {}}, $ibex_limit, $site,
+  );
+
+  my %ibex_users;
+  my $sth = $DB->prepare('SELECT DISTINCT usrorder FROM ord_info WHERE ibex=? AND site=?');
+  foreach my $pat ( @{$patients} ) {
+    $sth->execute($pat->{'ibex'}, $site);
+    while(my $res = $sth->fetchrow_hashref()) {
+      push @{ $ibex_users{$pat->{'ibex'}} }, $res->{'usrorder'};
+    }
+  }
+  $sth->finish;
+
+  my $code_values = join(',', map { "'$_'" } keys (%{IBEX::Results::LOINC_IDENTIFIERS()}));
+  foreach my $ibex ( %ibex_users ) {
+    foreach my $ordered_by ( @{ $ibex_users{$ibex} } ) {
+      my $denominator_sql = <<EOS;
+SELECT COUNT(*) AS denominator FROM ord_info
+WHERE usrorder = '$ordered_by' AND
+      alienkey IN ( SELECT code FROM svc WHERE lab = 'Y' AND site = $svccs{$site} ) AND
+      ibex = '$ibex' AND
+      site = $site
+EOS
+
+      my $denominator;
+      unless($debug) {
+        my $res = $DB->selectrow_hashref($denominator_sql);
+        $denominator = $res->{'denominator'} || 0;
+      }
+      log_sql($denominator_sql);
+
+      my $numerator_sql = <<EOS;
+SELECT COUNT(DISTINCT(order_number)) AS numerator FROM $table
+WHERE ( (alternate_code_system_name IN ( $code_values ) AND alternate_code IS NOT NULL AND alternate_code > '') OR
+        (tests_code_system_name IN ( $code_values ) AND tests_code IS NOT NULL AND tests_code > '') OR
+        (tests_alternate_code_system_name IN ( $code_values ) AND tests_alternate_code IS NOT NULL AND tests_alternate_code > '') ) AND
+      site = $site AND
+      order_number IN (
+    SELECT unit FROM ord_info
+    WHERE usrorder = '$ordered_by' AND
+          alienkey IN ( SELECT code FROM svc WHERE lab = 'Y' AND site = $svccs{$site} ) AND
+          ibex = '$ibex' AND
+          site = $site
+  )
+EOS
+
+      my $numerator_rec;
+      unless($debug) {
+        my $res = $DB->selectrow_hashref($numerator_sql);
+        $numerator_rec = $res->{'numerator'} || 0;
+      }
+      log_sql($numerator_sql);
+
+      $numerator_sql .=
+        "AND order_number IN ( SELECT order_number FROM " . IBEX::Results::ProcessResultsFiles::RESULTS_POSTED_TABLE() . " WHERE ibex = '$ibex' AND site = $site )";
+
+      my $numerator_post;
+      unless($debug) {
+        my $res = $DB->selectrow_hashref($numerator_sql);
+        $numerator_post = $res->{'numerator'} || 0;
+      }
+      log_sql($numerator_sql);
+
+      my $insert =<<EOS;
+ INSERT INTO mu_results_report
+  ( site, ibex, numerator_rec, numerator_post, ordered_by )
+  VALUES ( $site, $ibex, $numerator_rec, $numerator_post, $ordered_by )
+EOS
+
+      do_logged_sql($insert);
+    }
+  }
+}
+
+## remove old HSF interface_events table entries over 30 days old
+sub remove_old_interface_events {
+  do_logged_sql("DELETE FROM ibex.dbo.interface_events WHERE event_creation_datetime < DATEADD(day, -30, SYSDATETIME()) AND status IN ('COMPLETE','FAILED','INCOMPLETE')");
+}
+
+## end Service Broker conversations more than 30 days old
+## and delete their records from the interface_events_conversations table
+sub remove_old_interface_events_conversations {
+	do_logged_sql('EXEC dbo.pci_CleanUpInterfaceEventsConversations @MoreThanThisManyDaysOld = 30;');
+}
+
+sub remove_old_security_tokens {
+  do_logged_sql('DELETE FROM security_tokens WHERE created_at < DATEADD(day, -1, SYSDATETIMEOFFSET())');
+}
+
+
+sub delete_temp_tables {
+  my $sql = "SELECT table_name 
+              FROM information_schema.tables 
+              WHERE table_catalog = 'ibex' 
+                AND table_type = 'BASE TABLE'
+                AND table_name like 'temp_%'";
+  my $temp_tables = $DB->selectall_arrayref($sql);
+
+  if ($temp_tables && @{$temp_tables}) {
+
+    use Data::Dumper;
+    for my $table (@{$temp_tables}) {
+      $table = @{$table}[0];
+
+      # Table name can only contain a-zA-Z0-9 and _
+      if ($table =~ /[^a-zA-Z0-9_]/) {
+        next;
+      }
+
+      # table name has to be temp_{page_type}_{user_id}
+      if ($table !~ /_\d+$/) {
+        next;
+      }
+
+      $sql = "IF OBJECT_ID('$table', 'U') IS NOT NULL DROP TABLE $table";
+      $DB->do($sql);
+      log_sql($sql);
+
+    }
+  }
+
+}

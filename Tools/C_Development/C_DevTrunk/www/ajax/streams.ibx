@@ -1,0 +1,377 @@
+#!/perl/bin/perl
+use strict;
+use warnings;
+
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+use CGI;
+use CGI::Cookie;
+use Update::Permissions;
+use Update::Session;
+use Update::Config;
+use Update::JIRA;
+use P4Driver;
+use JSON;
+use URI::Escape qw (uri_unescape);
+use Data::Dumper;
+
+
+no strict 'refs';
+
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+our $session = Update::Session->load_session();
+$session->set_ajax();
+
+
+
+our $permissions = new Update::Permissions( 'session'     =>  $session,
+                                            'page_level'  => ADMIN_PERMISSIONS
+                                         );
+
+my $p4 = new P4Driver (
+                       'USER'       => 'edpctasks',
+                       'NONDEFAULT_CLIENTNAME' => 'edpctasks_servicepack_merging',
+                      ); 
+
+# Valid API Calls
+my %methods = ( 'get_service_pack_streams'   =>  \&_get_service_pack_streams,
+                'create_service_pack_stream' =>  \&_create_service_pack_stream,
+                'merge_tickets'              =>  \&_merge_tickets,
+
+
+
+
+
+              );
+
+_unserialize_data();
+
+
+
+
+print $QUERY->header();
+$methods{$PARAMS->{'method'}}->();
+
+
+
+
+
+
+
+
+# API Methods
+
+
+# Create a new stream for a service pack based on the last service pack stream
+# ARGUMENTS  - new stream name
+#              parent stream name
+#              last service pack name
+sub _create_service_pack_stream {
+  my $new_stream    = $PARAMS->{'new_service_pack'};
+  my $parent_stream = $PARAMS->{'parent_stream'};
+  my $last_sp_stream   = $PARAMS->{'base_service_pack'};
+
+
+  # Do not try to create the stream if it already exists
+  if ($p4->check_if_stream_exists($new_stream)) {
+    print encode_json({'error' => 'false', 
+                       'exists' => 'true' });
+    return;
+  }
+
+  my $success = $p4->create_service_pack_stream($new_stream, $last_sp_stream, $parent_stream);
+
+
+
+  print encode_json({'error' => $success->{'error'}, 
+                     'error_message' => $success->{'error_message'} });
+
+}
+
+
+
+
+# Get a list of service packs that are under a parent stream
+# ARGUMENTS  - Parent Stream Name
+sub _get_service_pack_streams {
+  my $parent_stream = $PARAMS->{'parent_stream'};
+
+  my @streams = $p4->get_service_pack_streams_for_parent($parent_stream);
+
+  my @service_packs;
+
+  # Only include streams with Patch in the name - (Denotes Service Pack Stream)
+  for my $stream (@streams) {
+    if ($stream->{'Name'} !~ m/Patch/) {
+      next;
+    }
+
+    push @service_packs, $stream->{'Name'};
+  }
+
+  # Get mainline streams for initial service packs (ie SP A)
+  @streams = $p4->get_release_streams();
+  for my $stream (@streams) {
+    if ($stream->{'Name'} =~ m/(patch)|(release)/i){
+      next;
+    }
+    push @service_packs, $stream->{'Name'};
+  }
+
+  print encode_json( {'errors'  => 'false',
+                      'streams' => [@service_packs]});
+
+}
+
+
+
+
+
+
+# Merge all files in the service pack tickets according to JIRA
+#   Skip over any conflicts and only merge files that have 0 conflicts
+#   Return a list of conflicts and successes to user
+# ARGUMENTS  - parent stream name
+#              base service pack stream name
+#              new service pack name
+#              jira ticket bucket name
+sub _merge_tickets {
+  my ($self) = @_;
+
+
+
+  my $last_servicepack = "//PulseCheck/" . $PARAMS->{'base_service_pack'};
+  my $parent_stream = "//PulseCheck/" . $PARAMS->{'parent_stream'};
+  my $new_servicepack = "//PulseCheck/" . $PARAMS->{'new_service_pack'};
+  my $jira_bucket = $PARAMS->{'jira_name'};
+
+  my $jira = Update::JIRA->new();
+
+  my $return_time = 1;
+  my ($sp_tickets, $min_time) = $jira->get_service_pack_tickets($jira_bucket, $return_time);
+
+
+
+    # Instantiate the tickets hash with all the tickets in the service pack
+    my %tickets;
+    for my $sp_ticket (@{$sp_tickets}){
+      $sp_ticket = uc($sp_ticket);
+      $tickets{$sp_ticket} = {'description' => $sp_ticket,
+                              'changesets'  => [],
+                              'files'       => []
+                             };
+    
+    }
+    
+    
+    
+    # Get the minimum date needed to find all changesets in Perforce for this service pack
+    my @min_date = localtime $min_time;
+    $min_date[4] += 1;
+    $min_date[5] += 1900;
+    
+    
+    # Get all the changesets from the min time to now
+    my @changes = $p4->get_changesets_for_stream($parent_stream);
+    
+    
+    my ($ticket_number, @depotFiles);
+    for my $change (@changes) {
+    
+      $ticket_number = undef;
+    
+      # Extract the JIRA ticket number from the changelist description
+      unless($change->{'desc'} =~ m/(PC\-[\d]+)/i) {
+        next;
+      }
+      $ticket_number = $1;
+    
+    
+      # Skip changelists without any ticket numbers in them
+      unless (defined $ticket_number) {
+        next;
+      }
+    
+      # Skip changesets that don't have ticket numbers in the service pack
+      unless (exists $tickets{$ticket_number}) {
+        next;
+      }
+    
+      # Save the changelist info into the appropriate ticket
+      push $tickets{$ticket_number}->{'changesets'}, $change;
+    
+    
+      # Get the files in the changeset
+      @depotFiles = $p4->get_files_in_changeset($change->{'change'}, $change->{'path'});
+    
+    
+      # Get the files and revisions of the files that are in the changelists in the service pack
+      for my $depotFile (@depotFiles){
+    
+            my @revisions =  @{$depotFile->Revisions()};
+            for my $revision (@revisions) {
+              # Make sure the revisions saved are only the changelists in the service pack 
+              unless ($revision->{'change'} eq $change->{'change'}) {
+                next;
+              }
+
+
+              # Make sure the filename is in the parent depot
+              unless ($revision->{'depotfile'} =~ m/^$parent_stream\//) {
+                next;
+              }
+    
+              # Only add the file to the list if it is not already in the array
+              if (_in_array($revision->{'depotfile'}, $tickets{$ticket_number}->{'files'})){
+                next;
+              }
+
+
+    
+              # Add the file under the proper ticket number
+              push $tickets{$ticket_number}->{'files'}, $revision->{'depotfile'};
+    
+            }
+          }
+    
+      }
+    
+
+
+    # Create and Set client for merging
+    $p4->create_client_for_merging($new_servicepack);
+    
+    
+    
+    # Get a list of all possible merges between stream and parent
+    my @mergefiles = $p4->get_possible_merges_for_stream($new_servicepack);
+    
+    
+    
+    my $conflicts = [];
+    my $success = [];
+    for my $ticket_number (keys %tickets) {
+      my $ticket = $tickets{$ticket_number};
+    
+    
+      # Skip ticket if no files were modified
+      unless (scalar @{$ticket->{'files'}}) {
+        next;
+      }
+    
+    
+    
+      # Pull in all the files into this changelist
+      for my $file (@{$ticket->{'files'}}) {
+          $file =~ s/$parent_stream/$new_servicepack/;
+    
+        # Create a new changelist for this ticket
+        my $changelist_number = $p4->create_changelist($ticket->{'description'});
+    
+        my @merge = $p4->merge_changelist_files($changelist_number, $new_servicepack, $file);
+    
+        # Merge the file in this changelist under the current ticket number (1 file per changelist even if a ticket has > 1 file)
+        my ($result, $resolve_info) = $p4->resolve_files_in_changelist($changelist_number);
+    
+        # Strip out the Depot Path for simplifying user output of filepath
+        $file =~ s/$new_servicepack\///;
+
+        if( $result == 0){
+          push @{$conflicts}, {'file'         => $file, 
+                               'mergeDetails' => @{$resolve_info}[1], 
+                               'ticket'       => $ticket->{'description'},
+                               'changelist'   => $ticket->{'changesets'}
+                              };
+          next;
+        }
+      
+    
+    
+    
+    
+        # No conflicts, safe to submit merge:
+        $p4->submit_specific_changelist($changelist_number);
+    
+        push @{$success}, {'file'         => $file, 
+                           'mergeDetails' => @{$resolve_info}[1], 
+                           'ticket'       => $ticket->{'description'},
+                           'changelist'   => $ticket->{'changesets'}
+                          };
+    
+      }
+    
+    
+    
+    
+    }
+    
+     print encode_json({'conflicts' => $conflicts, 'success' => $success});
+
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Determine if item is in array or not
+# ARGUMENTS  - needle   (value)
+#              haystack (array)
+sub _in_array {
+  my ($self, $needle, $haystack) = @_;
+
+  for my $value (@{ $haystack }) {
+    if ($value eq $needle) {
+      return 1;
+    }
+  }
+
+
+  return 0;
+
+}
+
+
+
+
+
+
+
+
+
+# Unserialize the form data passed in via ajax
+# ARGUMENTS  - None
+sub _unserialize_data {
+
+  my @pairs = split '&', $PARAMS->{'form_data'};
+  my %data;
+  for my $pair (@pairs) {
+     my @pieces = split '=', $pair;
+     my ($key, $value) = @pieces;
+
+       $value =~ s/\+/ /g;
+       $value = uri_unescape( $value );
+
+     # This is an array group, push array into PARAMS
+     if ($key =~ /%5B%5D$/) {
+       unless (defined $PARAMS->{ $key } ) {
+         $PARAMS->{ $key } = [];
+       }
+       push @ {$PARAMS->{ $key } }, $value ;
+     }
+     else {
+
+       $PARAMS->{ $key } = $value;
+     }
+     
+  } 
+
+}

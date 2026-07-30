@@ -1,0 +1,802 @@
+use strict;
+
+my $ROOT;
+BEGIN {
+  foreach my $d ('A' .. 'Z') {
+    my $path = $d . ':\\ibex';
+    if (-d $path && -d "$path\\root\\t") {
+      $ROOT = $path;
+      last;
+    }
+  }
+  die 'Unable to determine $ROOT. Cannot run.' unless $ROOT;
+  push(@INC, $ROOT . '\\root', $ROOT . '\\root\\t');
+  
+  # Add Apache directories
+  foreach my $drive ('A' .. 'Z') {
+    my $path = $drive . ':/Apache22-interfaces/bin';
+    if (-d $path) {
+      my $modules = $drive . ':/Apache22-interfaces/modules';
+      $ENV{'PATH'} .= ';' . join(';', $path, $modules);
+      last;
+    }
+  }
+};
+
+use CommandLine;
+use Fcntl qw(:DEFAULT :flock);
+use HipChat;
+use Socket;
+use Sys::Hostname;
+use TestMethods;
+use IBEX::EMR;
+
+use constant {
+  # If true, the script will output messages to STDOUT, not send out
+  # result messages to HipChat, and only send email messages to
+  # MAIL_SENDER.
+  DEBUG => 0,
+
+  # List of files to exclude from application walker checks
+  EXCLUDE_LIST => ['ibex1w.ibx'],
+
+  # Tests that fail will be wrapped by this HTML in the email message
+  FAILURE_FORMAT_START => '<font color="red"><b>',
+  FAILURE_FORMAT_END   => '</b></font>',
+
+  # If true, various actions and messages from this script are logged
+  # to a file
+  LOG_ACTIONS => 1,
+
+  MAIL_DOMAIN => 'picis.com',
+
+  # Test site number
+  TEST_SITE   => 255,
+
+  # If true, the behavior of this script changes and developers making changes
+  # will receive individual emails with their change results. If false, only
+  # Greg will receive the results.
+  USE_SOURCE_CONTROL => 1,
+
+  # If true, the behavior of this script changes and test results are sent
+  # to the Programmers room in HipChat instead of as emails.
+  USE_HIPCHAT => 0,
+};
+
+use constant {
+  # This is converted to an email address through the email_address routine
+  MAIL_SENDER => 'greg augustine',
+  MAIL_SERVER => 'mail.' . MAIL_DOMAIN(),
+
+  # If a file change causes a test failure, that file will be retested again
+  # once this defined period of time has elapsed (in seconds)
+  REPEAT_INTERVAL => 1800,
+
+  # Time to wait between checks (in seconds)
+  WAIT_TIME => 30,
+};
+
+my ($IP)   = inet_ntoa((gethostbyname(hostname))[4]);
+my $name   = $ENV{'COMPUTERNAME'};
+my $source = $name =~ /\S/ ? "$name ($IP)" : $IP;
+
+my $TEST_DIR = $ROOT . '\\root\\t';
+
+# Request to cancel scheduled re-testing
+if($ENV{'REQUEST_METHOD'}) {
+  require CGI;
+  my $query = new CGI;
+  my $cancel = $query->param('cancel');
+  if ($cancel =~ /^[a-fA-F0-9]+_\d{10,}$/) {
+    my ($file, $ts) = split(/_/, $cancel);
+    $file = hex_to_file($file);
+    my $t = scalar(localtime($ts));
+    print "Content-type:text/html\n\n<center><font face=Helvetica>";
+    if (-e $file) {
+      open my $qf, '>', $TEST_DIR . '\\' . 'cw_' . $cancel;
+      close $qf;
+      print "Your request to cancel the repeated testing of <b>$file</b> scheduled for <b>$t</b> has been received.<br><br>You should no longer receive failure notifications for this file.</font>\n";
+      print qq[<br><br><img src="http://ibex-dev/happy.jpg">], "\n";
+    } else {
+      print qq[<span style="font-weight:bold;color:red">This file does not exist!</span><br><br><img src="http://ibex-dev/shenanigans.jpg">];
+    }
+  }
+  exit;
+}
+
+my $LOG_FILE = $TEST_DIR . '\watch_checkins.log';
+my $results_file = $TEST_DIR . '\watch_checkins_failure.txt';
+my $excludes = '(?:' . join('|', map { quotemeta } @{EXCLUDE_LIST()}) . ')';
+
+# Lock file - exit if script seems to already be running... Task Manager
+# actually managed to start two instances of this script once.
+my $lock_file = $TEST_DIR . '\watch_checkins.lock';
+open my $lock, '>>', $lock_file;
+unless(flock($lock, LOCK_EX | LOCK_NB)) {
+  die "$0 is already running!";
+}
+
+# Yep, removing the log file each time this script starts.
+unlink $LOG_FILE;
+
+message("Using \$ROOT: $ROOT");
+
+# Test lists.
+our (@any_file_list, @package_tests, @additional_tests) = ();
+
+load_all_tests();
+
+my (%mod_times, %forced_repeat);
+my $startup = 1;
+while(1) {
+  message("Checking for file changes");
+  my @check_list = @{check_files()};
+  $startup = 0;
+
+  # Run tests if we have files to test
+  if (@check_list) {
+    chdir($TEST_DIR);
+
+    my (@changed_tests, @changed_code, @new_tests);
+    foreach(@check_list) {
+      if (is_test($_)) {
+        if (skip_test($_)) {
+          message("Test script $_ was changed, but is not going to be run because it is in the skip list");
+        } else {
+          push(@changed_tests, $_);
+          push(@new_tests, $_) unless(known_test($_));
+        }
+      } else {
+        push(@changed_code, $_);
+      }
+    }
+
+    if (@new_tests) {
+      message("The following tests are not currently known to this script. The test lists will be rebuilt.\n  " .
+        test_list(\@new_tests)
+      );
+      load_all_tests();
+    }
+
+    my $next_test = (time + REPEAT_INTERVAL);
+
+    # %recipients holds user-specific failures to email to those among us
+    # who prefer to read less. $results holds all results
+    my (%recipients, $results);
+    if (@changed_code) {
+
+      # First run non-file-specific tests on all changed code
+      my $files_to_test = join(' ', map { '"' . $_ . '"' } @changed_code);
+      foreach(@any_file_list) {
+        my $individual_result;
+
+        # Application walker requires special input. Find the ibex number of a
+        # patient on TEST_SITE that has a chart file, and append that ibex number
+        # as a p= parameter to any ibex script being tested. Only run those files,
+        # which may or may not be the entire file list that was just changed.
+        if (ref $_ eq ref {} && $_->{'test'} =~ /application_walker/) {
+          require IBEX::DB;
+          my $DB = IBEX::DB->create();
+          my $sql = 'SELECT ibex FROM pat WHERE site=? ORDER BY ibex DESC';
+          while(my $res = $DB->select_rows($sql, TEST_SITE)) {
+            my $chart = IBEX::EMR->new(TEST_SITE, $res->{'ibex'});
+            next unless $chart;
+            my $files_to_test_subset = join(' ', map { '"' . $_ . '?p=' . $res->{'ibex'} . '"' } grep { $_ =~ /ibex\w\w\.(?:ibx|mpex)/ && $_ !~ /$excludes/ } @changed_code);
+            if ($files_to_test_subset =~ /\S/) {
+              $individual_result = do_test($_, $files_to_test_subset);
+              $DB->finish();
+              last;
+            }
+          }
+          $DB->close();
+        } else {
+          $individual_result = do_test($_, $files_to_test);
+        }
+
+        results_to_users($individual_result, \%recipients);
+        $results .= $individual_result;
+      }
+
+      # Then run individual file-specific tests (if found) on changed code
+      foreach my $file_to_test (@changed_code) {
+        my $matches = get_package_matches($file_to_test);
+        foreach(@package_tests, @additional_tests) {
+          next unless ($_->{'test'} =~ /^(?:$matches)/i);
+          my $individual_result = do_test($_);
+          results_to_users($individual_result, \%recipients, $file_to_test);
+          $results .= $individual_result;
+        }
+      }
+    }
+
+    # Run any automated tests that have changed
+    foreach(@changed_tests) {
+      my $individual_result = do_test($_);
+      results_to_users($individual_result, \%recipients, $_);
+      $results .= $individual_result;
+    }
+
+    my %cancel_urls;
+    if ($results =~ /\S/) {
+      my $failures = ($results =~ /${\FAILURE_FORMAT_START}/ && $results =~ /${\FAILURE_FORMAT_END}/);
+
+      # There were results, so set this list of files to be tested again
+      # later if there were failures, unless a file is currently checked out or
+      # is an automated test. In this case, we'll just let the tests be run again
+      # when the file is checked in or changed again
+      foreach my $file (@check_list) {
+        next if is_test($file) || !USE_SOURCE_CONTROL;
+        my $user = get_checkout_user($file);
+        if ($user !~ /\S/) {
+          if ($failures) {
+            message("$file will be retested at " . scalar(localtime($next_test)));
+            $forced_repeat{$file} = $next_test;
+            $cancel_urls{$file} = 'http://' . $IP . '/t/watch_checkins.ibx?cancel=' . generate_repeat_clear($file, $next_test);
+          }
+        } else {
+          message("$file is currently checked out, so it will not be retested until it changes again");
+        }
+      }
+
+      # HipChat may not support links in the messages properly, and we don't use it now
+      # anyway, so I am not doing linking to repeated testing cancelation for HipChat.
+      my $check_list;
+      unless(USE_HIPCHAT) {
+        my @file_links;
+        foreach(@check_list) {
+          if (exists $cancel_urls{$_}) {
+            $_ = '<a href="' . $cancel_urls{$_} . '" title="Cancel scheduled repeat testing of this file">' . $_ . '</a>';
+          }
+          push(@file_links, $_);
+        }
+        $check_list = join(', ', @file_links);
+      } else {
+        $check_list = join(', ', @check_list);
+      }
+
+      if (USE_HIPCHAT) {
+
+        # If somehow these failures could not be associated with a particular
+        # person, use MAIL SENDER as the mention in HipChat.
+        my $unknown_modifier;
+        unless (%recipients) {
+          $recipients{lc MAIL_SENDER()} = $results;
+          $unknown_modifier = ' * Unable to determine which developer made these changes! *';
+        }
+        foreach my $name (sort { lc $a cmp lc $b } keys %recipients) {
+          my ($f, $l) = split(/\s+/, $name, 2);
+          my $mention = '@' . ($f =~ /\S/ && $l =~ /\S/ ? substr($f, 0, 1) . $l : $name);
+
+          my $results = $recipients{$name};
+
+          my ($test_type, $color, $notify_message);
+          if ($results =~ /${\FAILURE_FORMAT_START}/ && $results =~ /${\FAILURE_FORMAT_END}/) {
+            $test_type = 'Failures';
+            $color = 'red';
+            $notify_message = "$mention - Failures encountered while testing recently modified files.$unknown_modifier (thumbsdown)";
+          } else {
+            $test_type = 'Results';
+            $color = 'green';
+            $notify_message = "$mention - Results for recently modified files.$unknown_modifier It looks like all tests passed! (thumbsup)";
+          }
+          hipchat_message('Programmers', $color, $test_type, $notify_message);
+
+          if ($results =~ /\S/) {
+            sleep(2);
+            my $message = "Tested: $check_list\nResults:\n$results";
+            $message =~ s/${\FAILURE_FORMAT_START}//g;
+            $message =~ s/${\FAILURE_FORMAT_END}//g;
+            $message =~ s/  #/ #/g;
+
+            # Trim down long messages to fit a HipChat message, including
+            # details from the start and end
+            if (length($message) > 10000) {
+              $message = substr($message, 0, 4995) . "\n...\n" . substr($message, -5000);
+            }
+            message("Length of message being sent: " . length($message));
+            hipchat_message('Programmers', $color, $test_type, $message);
+          }
+        }
+      } else {
+        # Default email to Greg if we can't figure out who is responsible
+        my $modifier = 'you';
+        my $extra = 'Please correct them ASAP.';
+        if (!%recipients) {
+          $recipients{'greg augustine'} = $results;
+          $modifier = 'someone';
+          $extra = 'Drop everything you are doing, find the developer responsible for this, and punish them ASAP.';
+        }
+
+        # For now always email the full results to the sender
+        $recipients{lc MAIL_SENDER()} = $results;
+
+        my $formatted_email_list = join(', ', map { email_address($_) } sort { lc $a cmp lc $b } keys %recipients);
+
+        message("");
+        message("Mailing results to $formatted_email_list");
+
+        my $message_header = '<html><font face="Courier New">';
+        my $message_footer = '<br><font face="Arial" size="2">Note that files tested may include files that you did not modify, but there should be results in this message that apply to you.<br>Results were sent to ' . $formatted_email_list . '</font></html>';
+
+        foreach my $name (sort { lc $a cmp lc $b } keys %recipients) {
+          my $email = email_address($name);
+
+          # Store results in a file, add HTML formatting, and mail them out.
+          my $test_results = $recipients{$name};
+          $test_results =~ s/\n/<br>/g;
+
+          my $test_type;
+          open my $f, '>', $results_file;
+          print $f $message_header;
+          if ($test_results =~ /${\FAILURE_FORMAT_START}/ && $test_results =~ /${\FAILURE_FORMAT_END}/) {
+            $test_type = 'Failures';
+            print $f qq[<font size="+2" color="red"><b>Below are test failures encountered while testing files that $modifier recently modified. $extra</b></font><br><br><img src="http://192.168.224.8/bad_code.jpg">];
+          } else {
+            $test_type = 'Results';
+            print $f qq[<font size=+2 color="green"><b>Below are test results for files that $modifier recently modified. It looks like all tests passed!</b></font><br><br><img src="http://192.168.224.8/good_code.jpg">];
+          }
+          print $f "<br><br><b>Files Tested:</b><br>$check_list<br><br><b>Test Results:</b><br><pre>$test_results</pre></font>";
+
+          # If debugging, ONLY email the sender
+          if (DEBUG) {
+            print $f qq[<font face="Arial" size="2">This message was intended for $email</font><br>];
+            $email = email_address(MAIL_SENDER);
+          }
+
+          print $f $message_footer;
+          close $f;
+
+          my $cmd = 'perl ' . $TEST_DIR . '\\_email_tests.pl ' . MAIL_SERVER . ' ' . email_address(MAIL_SENDER) . ' ' . $email . ' "Test ' . $test_type . ' From Recent File Changes on ' . $source . '" ' . $results_file;
+          message("Running mail command: $cmd");
+          system($cmd);
+          unlink $results_file;
+        }
+      }
+
+    # No failures!
+    } else {
+      # Since there were no failures, remove any forced repeat times that may
+      # be set for the files that just passed.
+      message("No failures encountered while testing the following files, so any forced repeats scheduled will be removed:\n" . join(', ', @check_list));
+      delete @forced_repeat{@check_list};
+    }
+  } else {
+    message("No file changes");
+  }
+
+  # Sleep in 1-second intervals - makes it easier to catch Ctrl+C.
+  foreach(1..WAIT_TIME) { sleep 1; }
+}
+
+# Get complete list of files, store modification times, and trigger checks on
+# files that have changed, are new, or failed in the past and still have a
+# forced repeat scheduled.
+sub check_files {
+  chdir $TEST_DIR;
+  opendir(TD, $TEST_DIR);
+  my @clear_repeats = grep { /^cw_[a-fA-F0-9]+/ } readdir(TD);
+  closedir(TD);
+  foreach(@clear_repeats) {
+    unlink $_;
+    s/^cw_//;
+    my ($file, $ts) = split(/_/, $_);
+    $file = hex_to_file($file);
+    delete $forced_repeat{$file};
+    message("$file was going to be retested, but the retest was canceled");
+  }
+
+  chdir($ROOT);
+  my @list = get_file_list($ROOT, 1);
+
+  push(@list, map { full_path($_) } (get_tests($TEST_DIR)));
+  my @check_list;
+  foreach(@list) {
+    my $last_modified = (stat($_))[9];
+    if ($mod_times{$_}) {
+      my $diff = ($last_modified - $mod_times{$_});
+      # If the difference is exactly 3600 (one hour) and it's early Sunday morning
+      # in March or November, then we'll assume daylight savings time just started
+      # or ended. Adjust modification times accordingly.
+      my ($SS, $MN, $HH, $DD, $MM, $YY, $WD) = localtime();
+      if ((abs($diff) == 3600) && ($HH < 4) && ($WD == 0) && ($MM == 2 || $MM == 10)) {
+        message("Adjusting stored modification and forced repeat times by $diff seconds because of recent DST change");
+        foreach(keys %mod_times) {
+          $mod_times{$_} += $diff;
+        }
+        foreach(keys %forced_repeat) {
+          $forced_repeat{$_} += $diff;
+        }
+      }
+    }
+    if ($mod_times{$_} && ($last_modified > $mod_times{$_})) {
+      message("$_ was recently changed");
+      push(@check_list, $_);
+    } elsif ($forced_repeat{$_} && ($forced_repeat{$_} <= time)) {
+      message("$_ was scheduled for a forced repeat, and will now be tested again");
+      delete $forced_repeat{$_};
+      push(@check_list, $_);
+    } elsif (!$startup && !$mod_times{$_}) {
+      message("$_ was recently added");
+      push(@check_list, $_);
+    }
+    $mod_times{$_} = $last_modified;
+  }
+
+  return \@check_list;
+}
+
+# Run a test and return a formatted failure if encountered
+sub do_test {
+  my ($test, $arguments) = @_;
+
+  my ($test_loc, $return_all);
+  if (ref $test eq ref {}) {
+    $test_loc = full_path($test);
+  } else {
+    $test_loc = $test;
+    $return_all = 1;
+  }
+
+  my $cmd = 'perl' .
+            ' -I'  . $ROOT . '\\root\\t' .
+            ' -I'  . $ROOT . '\\root'    .
+            ' -I'  . $ROOT . '\\root\tbuilder\lib' .
+            ' "'    . $test_loc . '"';
+  if ($arguments =~ /\S/) {
+    $cmd .= ' ' . $arguments;
+  }
+  $cmd .= ' 2>&1';
+
+  message("Running $test_loc");
+  message("  Command: $cmd");
+  chomp(my $output = `$cmd`);
+  my $result = process_result($output, $return_all, $test_loc);
+  if ($result =~ /\S/) {
+    message($result);
+  }
+
+  return $result;
+}
+
+# Given a user's full name, return the associated email address
+sub email_address {
+  my $name = lc(shift);
+
+  $name =~ tr/[a-z ]//dc;
+  $name =~ s/^\s+//;
+  $name =~ s/\s+$//;
+  $name =~ tr/ /_/;
+  $name .= '@' . MAIL_DOMAIN;
+
+  return $name;
+}
+
+# Take an array of lines from a test result and format them for the email
+sub format_result {
+  my $output = shift;
+
+  return join("\n", map { '  ' . $_ } @{$output}) . "\n\n";
+}
+
+# Handle paths to files in a consistent manner. Given a hashref or
+# scalar of file information, return the full path for the file.
+# It is assumed that scalars already have the full path, while
+# hashrefs have the full path defined in the keys 'path' and 'test'.
+sub full_path {
+  my $data = shift;
+
+  if (ref $data eq ref {}) {
+    return $data->{'path'} . '\\' . $data->{'test'};
+  } else {
+    return $data;
+  }
+}
+
+# Given a file (and optional timestamp), generate the name of a file used
+# to trigger the clearing of a forced repeat for that file the next time
+# the file change check runs.
+sub generate_repeat_clear {
+  my $file = shift;
+
+  my $ts = shift;
+  $ts = (stat($file))[9] unless $ts =~ /^\d+$/;
+
+  $file =~ s/(.)/sprintf("%x",ord($1))/eg;
+
+  return $file . '_' . $ts;
+}
+
+# Given the full path to a file and its name, return a pipe-delimited, RE-safe
+# string of values that can be matched against to determine which tests might
+# be associated with this file
+sub get_package_matches {
+  my $file_to_test = shift;
+
+  my $match_file = $file_to_test;
+  $match_file =~ s/\..+$//;
+  $match_file =~ s/^.+root\W*//;
+  $match_file =~ tr/\\/_/s;
+  my @matches = ($match_file);
+  open my $file, '<', $file_to_test;
+  while(<$file>) {
+    if(/^\s*package (.+);/) {
+      my $package_name = $1;
+      $package_name =~ tr/:/_/s;
+      push(@matches, $package_name);
+    }
+  }
+  close $file;
+
+  return join('|', map { quotemeta($_) } @matches);
+}
+
+# Load tests stored in a particular directory
+sub get_tests {
+  my $path = shift;
+
+  $path =~ tr/\\/\\/s;
+  $path =~ tr/\//\//s;
+  $path =~ s/[\/\\]+$//;
+
+  my @list;
+  opendir my $DIR, $path;
+  foreach my $test (readdir $DIR) {
+    next unless is_test($test);
+    push(@list, {'path' => $path, 'test' => $test});
+  }
+  closedir $DIR;
+
+  @list = sort { lc $a->{'test'} cmp lc $b->{'test'} } @list;
+
+  return @list;
+}
+
+# Determine who currently has a file checked out
+sub get_checkout_user {
+  my $file = shift;
+
+  my $p4 = P4Wrapper::CommandLine->new({'port' => TestMethods::P4PORT()});
+  message("P4 location for this file: " . $p4->p4_path($file));
+
+  my $user = lc $p4->file_checked_out($file);
+
+  return lc P4Wrapper::CommandLine::USERS()->{$user};
+}
+
+# Take a provided hex string and turn it back into a file name/path
+sub hex_to_file {
+  my $str = shift;
+
+  $str =~ s/([a-fA-F0-9][a-fA-F0-9])/chr(hex($1))/eg;
+
+  return $str;
+}
+
+# Send a message to HipChat
+sub hipchat_message {
+  my ($room, $color, $test_type, $message, $message_format) = @_;
+
+  my $name = "Test $test_type";
+  message("Sending $color message to HipChat room '$room' as '$name':\n$message");
+
+  unless(DEBUG) {
+    eval {
+    	my $token = '38e1c3079d8fb52257d7ad3bcc3736';
+    	my $hipchat = HipChat->new('token' => $token, 'name' => $name);
+  	  $hipchat->send_message(
+  		  'room'           => $room,
+  		  'color'          => $color,
+  		  'message'        => $message,
+  		  'message_format' => $message_format,
+  	  );
+    };
+  }
+
+  return;
+}
+
+# Return boolean for whether we think a file is a test file
+sub is_test {
+  my $file = shift;
+
+  return ($file =~ /\.t$/) ? 1 : 0;
+}
+
+# Return boolean for whether a test script is already known to this script
+sub known_test {
+  my $file = shift;
+
+  foreach(@any_file_list, @package_tests, @additional_tests) {
+    my $full_path = full_path($_);
+    if ($full_path eq $file) {
+      return 1;
+
+    # We do not care where these tests are located
+    } elsif (($full_path =~ /all_root_programs_compile/i && $file =~ /all_root_programs_compile/i) ||
+             ($full_path =~ /application_walker/i        && $file =~ /application_walker/i)) {
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+# Look for various unit tests in and under $TEST_DIR and put them into
+# different lists to exectute under various conditions.
+sub load_all_tests {
+
+  # List of tests to run on any file that changes
+  @any_file_list = get_tests($TEST_DIR . '\\ChangeSpecific\\AnyFile');
+  unless (grep { $_->{'test'} =~ /all_root_programs_compile/i } @any_file_list) {
+    unshift(@any_file_list, {'path' => $TEST_DIR, 'test' => 'all_root_programs_compile.t'});
+  }
+  unless (grep { $_->{'test'} =~ /application_walker/i } @any_file_list) {
+    unshift(@any_file_list, {'path' => $TEST_DIR, 'test' => 'application_walker.t'});
+  }
+
+  # List of tests to run when only when their associated package changes
+  @package_tests = get_tests($TEST_DIR . '\\ChangeSpecific\\PackageOnly');
+
+  # Store additional file-specific tests that may not have been cleared
+  # yet to only run when their specific package changes
+  @additional_tests = ();
+  my @possible_additional_tests = get_tests($TEST_DIR);
+  foreach my $t (@possible_additional_tests) {
+    next if skip_test($t->{'test'});
+
+    # Don't include tests that may currently exist in two places
+    if (grep { lc $_->{'test'} eq lc $t->{'test'} } (@any_file_list, @package_tests)) {
+      next;
+    }
+    push(@additional_tests, $t);
+  }
+
+  message(
+    "Tests to run when any file changes:\n  " .
+    test_list(\@any_file_list) . "\n"
+  );
+  message(
+    "Tests to run only when the associated package changes:\n  " .
+    test_list(\@package_tests) . "\n"
+  );
+  message(
+    "Tests to run whenever they can be linked to a changed file:\n  " .
+    test_list(\@additional_tests) . "\n"
+  );
+
+  return;
+}
+
+# Print out a message
+sub message {
+  my $msg = shift;
+
+  if (DEBUG) {
+    print $msg, "\n";
+  }
+  if (LOG_ACTIONS) {
+    my ($sec, $min, $hour, $day, $month, $year) = localtime(time);
+    my $ts = '[' . sprintf('%02d:%02d:%02d', $hour, $min, $sec) . '] ';
+    my $ws = ' ' x length($ts);
+    $msg =~ s/\n/\n$ws/g;
+    open my $log_fh, '>>', $LOG_FILE;
+    print $log_fh $ts, $msg, "\n";
+    close $log_fh;
+  }
+
+  return;
+}
+
+# Given the result of a test, pull it apart and return failure info if present
+sub process_result {
+  my ($output, $return_all, $test_loc) = @_;
+
+  my @output = split(/\n/, $output);
+
+  message("Processing results:\n$output\n");
+
+  # First determine whether tests failed, the test exited early,
+  # or no tests were run at all.
+  my ($failed_tests, $exited_test);
+  foreach(@output) {
+    if (/No tests run/) {
+      return '';
+    } elsif (/Failed test/i || (/^not ok/ && !/TODO /)) {
+      $failed_tests = 1;
+      last;
+    } elsif (/your test exited/i || /aborted due to compilation errors/i) {
+      $exited_test = 1;
+      last;
+    }
+  }
+
+  if ($failed_tests || $exited_test) {
+    # If the return_all flag is set, we want to see all of the results.
+    # If not, and the test exited early, grab everything that wasn't a
+    # passing test (should be the last few lines that led to the exit),
+    # or if the test did not exit, grab everything that starts with '#',
+    # because that is the failing test output.
+    if (!$return_all) {
+      if ($exited_test) {
+        @output = grep { !/^ok / } @output;
+        unshift(@output, "$test_loc exited prematurely!");
+      } else {
+        @output = grep { /^#/ } @output;
+      }
+    }
+
+    # Add failure formatting to the appropriate lines
+    foreach(@output) {
+      s/</&lt;/g;
+      s/>/&gt;/g;
+      if (/Failed test/i || /your test exited/i || !/^(?:1\.+|ok )/) {
+        $_ = FAILURE_FORMAT_START . $_ . FAILURE_FORMAT_END;
+      }
+    }
+    return format_result(\@output);
+  } elsif ($return_all) {
+    return format_result(\@output);
+  }
+
+  return '';
+}
+
+# Get the full name of the user responsible for a file
+sub responsible_user {
+  my $file = shift;
+
+  my $user = get_checkout_user($file);
+  if (!$user) {
+    my $p4 = P4Wrapper::CommandLine->new({'port' => TestMethods::P4PORT()});
+    $user = $p4->last_modified($file);
+  }
+
+  return lc($user ? $user : MAIL_SENDER);
+}
+
+# Take a test result and append it to the results for a specific
+# user if a last modification user can be found. If provided with
+# a specific file, the last modifier of that file will be used, followed by
+# the user who currently has the file checked out.
+# If not provided with a file, the results will be parsed to find last
+# modifier(s).
+sub results_to_users {
+  my ($test_result, $recipients, $tested_file) = @_;
+
+  return unless USE_SOURCE_CONTROL;
+
+  if ($tested_file =~ /\S/ && $test_result =~ /\S/) {
+    my $user = responsible_user($tested_file);
+    message("  Associating results with $user from source control");
+    $recipients->{lc $user} .= $test_result;
+  } elsif (!$tested_file) {
+    foreach(split(/\n/, $test_result)) {
+      if (/\(Last Modified by: (.+)\)/) {
+        my $user = $1;
+        message("  Associating results with $user from output");
+        $recipients->{lc $user} .= $test_result;
+      }
+    }
+  }
+
+  return;
+}
+
+# Certain tests should be skipped by this script. List them here.
+sub skip_test {
+  my $test_name = shift;
+
+  if ($test_name =~ /\b(?:application_walker|big|weekly)/i) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+
+# Given a list of test file information hashrefs or scalars, return a string
+# of formatted full paths to the files in the list
+sub test_list {
+  my $list = shift;
+
+  return join("\n  ", map { full_path($_) } @{$list});
+}

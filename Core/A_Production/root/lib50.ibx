@@ -1,0 +1,835 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+
+package IBEX::Transfer;
+
+#
+#  IBEX::Transfer
+#
+#  This package contains the definition and methods for an IBEX::Transfer object.
+#  This package handles the transfer of a patient from one bed to another.
+#
+#  It is recommended that only one object be created per patient per transfer
+#
+# Methods: new
+#          is_fatal
+#          errtype
+#          errmsg
+#          get_beds
+#          get_beds_html
+#          transfer_patient
+#          write_event_to_chart
+#          DESTROY
+#          _dbi_error_handler
+#          _fatal_error
+#          _parameter_fault
+#          _trx
+#
+# Tests: lib50.t
+#
+
+use strict;
+use IBEX::DB;
+use IBEX::Escape;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+
+# Globals package variables
+#
+# - errtype contains error code on fatal error
+# - errmsg contains any error messages
+# - is_fatal is true if error encountered was fatal
+#
+our $errtype;
+our @errmsgs;
+our $is_fatal = 0;
+
+# Private package variables
+#
+# - key_collision is global used by DB error handler
+#
+my $key_collision = 0;
+
+#
+#  Constructor method
+#
+#  Input:
+#
+#  Hash containing the following keys:
+#
+#    ibex
+#    site
+#    user
+#
+#  Output:
+#
+#  Either a ref to an IBEX::Transfer object or undef.  If undef, errmsg, errtype and is_fatal
+#  are set appropriately.  is_fatal is set to true if there are problems with DB connectivity or
+#  initialization problems.
+#
+sub new {
+  my $class = shift;
+
+  unless ( @_ ) {
+    $is_fatal = 1;
+    $errtype  = 'K';    # Parameter error
+    push @errmsgs, 'No parameters sent to transfer object';
+    return;
+  }
+
+  my $self;
+  my %h = @_;           # Temporary hash
+
+  # Copy user parameters
+  if (exists $h{'ibex'} and exists $h{'site'} and exists $h{'user'}) {
+    %{ $self } = %h;
+  } else {
+    $is_fatal = 1;
+    $errtype  = 'K';    # Parameter error
+    push @errmsgs, 'Invalid user parameters.';
+    return;
+  }
+
+  # Get DB connection
+  unless ( $self->{'db'} = IBEX::DB->create() ) {
+    $is_fatal = 1;
+    $errtype  = 'D';    # Database error
+    push @errmsgs, 'Could not connect to DB';
+    return;
+  }
+
+  # Assign my own error handler
+  $self->{'db'}->{'db'}->{'odbc_err_handler'} = \&_dbi_error_handler;
+  
+  $self = bless $self, $class;
+
+  # Get site parameters
+  my $sql = 'select root, gottriadt, housekeep, maxdepts from org where site=?';
+  my $href = $self->{'db'}->select_row($sql, $self->{'site'});
+
+  # Initialize object with site parameters
+  @{ $self }{'root',  'gottriadt', 'maxdepts'} = @{ $href }{'root', 'gottriadt', 'maxdepts'};
+  $self->{'bedstatus'} = $href->{'housekeep'} eq 'Y' ? 'H' : 'A';
+
+  # Error message storage
+  $self->{'errmsgs'} = [];
+
+  # Set default transfer parameters
+  %{ $self->{'trfr'} } = (
+    'deptname' => '',
+    'return'  => 'N',
+  );
+
+  return $self;
+}
+
+#
+#  Error accessor methods
+#
+sub errmsg {
+  my $self = shift;
+  my $arr  = ( ref $self ) ? $self->{'errmsgs'} : \@errmsgs;
+  my @arr  = @{ $arr };
+  
+  # Clear out error messages
+  @{ $arr } = ();
+  
+  # Determine error message delimiter - are we in a web environment?
+  my $delim = exists $ENV{'REQUEST_METHOD'} ? '<br>' : "\n";
+  
+  return join($delim, @arr);
+}
+
+sub errtype {
+  my $self = shift;
+  
+  return $self->{'errtype'};
+}
+
+#
+#  Method:
+#    get_beds
+#
+#  Input:
+#    None
+#
+#  Output:
+#    Array reference to the beds information
+#
+sub get_beds {
+  my $self = shift;
+  
+  my (@beds, @holds, @empty);
+
+  my $sql = "
+  SELECT b.name, b.ward, b.bed, b.type, b.dept, b.status
+  FROM bed b
+  INNER JOIN drs d
+     ON b.dept = d.deptview
+    AND b.site = d.site
+  WHERE d.num = ?
+    AND b.status <> ?
+    AND (b.type = ? OR (b.type = ? AND b.ibex = ?))
+  ORDER BY b.type,b.ward,b.bed";
+  while(my $bed = $self->{'db'}->select_rows($sql, $self->{'user'}, 'I', 'H', 'B', ' ')) {
+    if ( $bed->{'type'} eq 'H' ) {
+      push @holds, $bed;
+    }
+    elsif ( $bed->{'status'} =~ /^(A|T)$/ ) {
+      push @empty, $bed;
+    }
+  }
+
+  foreach my $hold ( @holds ) {
+    push(@beds, {
+       'opt_val'  => $hold->{'dept'} . '|' . $hold->{'ward'} . '^HB',
+       'opt_name' => $hold->{'name'} . ' (Hold Bed)'
+    });
+  }
+  foreach my $bed ( @empty ) {
+    my $beds = {
+      'opt_val'  => $bed->{'dept'} . '|' . $bed->{'ward'} . '|' . $bed->{'bed'},
+      'opt_name' => $bed->{'ward'} . ' ' . $bed->{'bed'}
+    };
+    $beds->{'firstbed'} = 1 if ( $bed == $empty[0] );
+    push @beds, $beds;
+  }
+  foreach my $hold ( @holds ) {
+    my $beds = {
+      'opt_val'  => $hold->{'dept'} . '|' . $hold->{'ward'},
+      'opt_name' => $hold->{'name'}
+    };
+    $beds->{'firstbed'} = 1 if ( $hold == $holds[0] );
+    push @beds, $beds;
+  }
+  push(@beds,
+    {
+      'opt_val'  => '**RTB**',
+      'opt_name' => '**Return to Bed**',
+      'firstbed' => 1
+    },
+    {
+      'opt_val'  => '**SHARE**',
+      'opt_name' => '**Share**'
+    },
+    {
+      'opt_val'  => '**OOD**',
+      'opt_name' => '**Out of Dept**'
+    },
+  );
+
+  return \@beds;
+}
+
+#
+#  Method:
+#    get_beds_html
+#
+#  Input:
+#    None
+#
+#  Output:
+#    html text based on the information returned from get_beds()
+#
+sub get_beds_html {
+  my $self = shift;
+  
+  my $beds = $self->get_beds();
+  my $html;
+
+  foreach my $bed ( @{ $beds } ) {
+    $html .= qq[<IBEX:ibex_option value="$bed->{'opt_val'}" display="$bed->{'opt_name'}"]  
+          .  ($bed->{'firstbed'} ? ' class="standard_top_border" mouseoverclass="highlighted_top_border"' : '') 
+          . q[></IBEX:ibex_option>];
+  }
+  
+  return $html;
+}
+
+sub is_fatal {
+  my $self = shift;
+  
+  return $self->{'is_fatal'};
+}
+
+#
+#  transfer a patient
+#
+#  Input:
+#
+#  Hash containing the following key/value pairs:
+#
+#    newdept => department patient is transfering to
+#    newward => ward patient is transfering to
+#    newbed  => bed patient is transfering to
+#
+#    The following are optional:
+#
+#    holdbed  => 'Y' if bed transfering to is a hold bed (default = 'N')
+#    deptname => name of new department transfering to in multi-site environments (default = newdept)
+#    share    => 'Y' if transfering to a shared bed (default = 'N')
+#    return   => 'Y' if new department is 'return to bed' (default = 'N')
+#
+#  Output:
+#
+#  Either a ref to the object or undef.  If undef, an error was encountered and errmsg,
+#  errtype and is_fatal are set appropriately.
+#
+sub transfer_patient {
+  my $self = shift;
+  
+  my $db   = $self->{'db'};
+  my %trfr = %{ $self->{'trfr'} };
+  my $patbed;
+  
+  unless ( @_ ) {
+    push @{$self->{'errmsgs'}}, 'No location given to transfer to';
+    $self->{'errtype'} = 'K';    # Parameter fault
+    return;
+  }
+
+  #
+  # Check to see if we got the required parameters
+  #
+  my %h = @_; # Temporary hash
+  foreach my $k (keys %h) {
+    # undef values become empty strings so DBI doesn't make them NULL and cause SQL to fail
+    $trfr{$k} = defined $h{$k} ? $h{$k} : '';
+  }
+
+  push(@{$self->{'errmsgs'}}, "New department is required.") unless exists $trfr{'newdept'};
+  push(@{$self->{'errmsgs'}}, "New ward is required.") unless exists $trfr{'newward'};
+  push(@{$self->{'errmsgs'}}, "New bed is required.") unless exists $trfr{'newbed'};
+  if (@{$self->{'errmsgs'}}) {
+    $self->{'errtype'} = 'K';    # Parameter fault
+    return;
+  }
+  
+  # If we don't know if we want to share or we think we're sharing, but the bed is empty,
+  # set share properly
+  if (!exists $trfr{'share'} || $trfr{'share'} eq 'Y') {
+    my $sql = 'select count(*) as cnt from pat where bed=? and ward=? and dept=?';
+    my $h = $db->select_row($sql, @trfr{'newbed','newward','newdept'});
+    $trfr{'share'} = $h->{'cnt'} ? 'Y' : 'N';
+  }
+
+  my $rc;
+  $rc = $db->execute('BEGIN TRANSACTION');
+
+  # Get patient information
+  my $sql =
+    "SELECT ibex,resident,drextender,doctor,primarynurse,extender,bed,
+      ward2,ward,dept,lname,fname,mname,suffix
+     FROM pat
+     WHERE ibex=? AND site=?";
+  my $pat = $db->select_row($sql, @{$self}{'ibex','site'});
+  if ( $pat->{'ibex'} eq '' ) {
+    $self->_parameter_fault('This patient is discharged.');
+    return;
+  }
+  $patbed = $pat;
+  $trfr{'pat_info'} = $patbed;
+
+  # Set previous location values in transfer hash
+  $trfr{'old' . $_ } = $pat->{ $_ } for ( 'dept', 'ward', 'bed' );
+
+  # Cannot transfer to hold area if already there
+  if ($trfr{'holdbed'} eq 'Y' and $trfr{'newward'} eq $pat->{'ward2'}) {
+    $self->_parameter_fault("This patient is already in $pat->{'ward2'}.");
+    return;
+  }
+
+  # Cannot return to a bed if already returned
+  if ( $trfr{'return'} eq 'Y' and $pat->{'ward2'} !~ /\w/ ) {
+    $self->_parameter_fault(
+      "This patient has already returned to $pat->{'ward'} $pat->{'bed'}.",
+    );
+    return;
+  }
+
+  if ($trfr{'return'} ne 'Y') {
+    # Straight transfer to a bed - check to see if it is available and not occupied
+    if ($trfr{'newbed'} =~ /\w/ and $trfr{'share'} eq 'N') {
+      $sql = 'SELECT status,ibex,linkurl
+              FROM bed
+              WHERE type=? AND site=? AND dept=? AND ward=? AND bed=?';
+      my $h = $db->select_row($sql, 'B', $self->{'site'}, @trfr{'newdept','newward','newbed'});
+      s/\s+$// for values %{ $h };
+
+      # Bed is not available
+      if ( $h->{'status'} ne 'A' ) {
+        $self->_parameter_fault(
+          "This bed ($trfr{'newward'} $trfr{'newbed'}) is not available.",
+        );
+        return;
+      }
+
+      # Bed is occupied
+      if ( $h->{'ibex'} =~ /\w/ ) {
+        $self->_parameter_fault('This bed is occupied.');
+        return;
+      }
+      $patbed->{'linkurl'} = $h->{'linkurl'};
+    }
+    else {
+      $sql = 'SELECT COUNT(*) AS cnt FROM bed WHERE dept=? AND ward=? AND bed=? AND site=? AND status in (?,?,?)';
+      my $count = $db->select_row($sql, @trfr{'newdept','newward','newbed'}, $self->{'site'}, 'A', 'T', 'D')->{'cnt'};
+      unless ($count) {
+        my $bed_name = join ' ', @trfr{'newdept', 'newward', 'newbed'};
+        $bed_name =~ s/\s+$//;
+        $self->_parameter_fault("This bed ($bed_name) is not valid.");
+        return;
+      }
+    }
+  }
+     
+  my $date = IBEX::Time::timestamp_no_seconds();
+
+  # Not holding current bed
+  if ( $trfr{'holdbed'} ne 'Y' ) {
+    my @bed_params = @trfr{'olddept','oldward','oldbed'};    
+
+    if ( $trfr{'return'} ne 'Y' ) {
+      
+      # Remove current bed from bed table if it is a shared bed (status = 'T')
+      my $sql = 'DELETE FROM bed
+                 WHERE type=? AND status=? AND dept=? AND ward=?
+                   AND bed=?  AND site=? AND ibex=?';
+      $rc = $db->execute($sql, 'B', 'T', @bed_params, @{$self}{'site','ibex'});
+
+      my $sql = 'SELECT count(*) as cnt FROM bed
+                 WHERE type=? AND site=? AND dept=? AND
+                       ward=? AND bed=?  AND status=?';  
+      my $h = $db->select_row($sql, 'B', $self->{'site'}, @bed_params, 'T');
+
+      if ( $h->{'cnt'} == 1 ) {
+        $sql = 'UPDATE bed SET status=?, usrchg=?, datechg=?
+                WHERE type=? AND site=? AND dept=? AND
+                      ward=? AND bed=?  AND status=?';
+        $rc = $db->execute($sql, 'A', $self->{'user'}, $date, 'B', $self->{'site'}, @bed_params, 'T');
+      }
+    }
+
+    my $wc;
+    my @params = ('W', $trfr{'olddept'}, @{$self}{'site','ibex'});
+    if ( $trfr{'return'} eq 'Y' ) {
+      $wc = " AND ward=?";
+      push(@params, $pat->{'ward2'});
+    }
+    elsif ( $rc != 1 ) {
+      $sql = 'UPDATE bed
+                SET status=?, ibex=?, usrchg=?, datechg=?
+                WHERE type=? AND dept=? AND ward=?
+                  AND bed=?  AND site=? AND ibex=?';
+      $rc = $db->execute($sql, $self->{'bedstatus'}, ' ', $self->{'user'}, $date, 'B', @bed_params, @{$self}{'site','ibex'});
+    }
+
+    $sql = "DELETE FROM bed WHERE type=? AND dept=? AND site=? AND ibex=?$wc";
+    $rc = $db->execute($sql, @params);
+  }
+
+  if ( $trfr{'return'} ne 'Y' ) {
+    my ($sql, @sql_params);
+    my ($sql1, @sql1_params);
+
+    if ( $trfr{'share'} eq 'Y' ) {
+      my %info = (
+        'bed'     => "$trfr{'newbed'}",   # Quoting values to handle possible NULLs
+        'cmt'     => "$trfr{'newcmt'}",
+        'datechg' => $date,
+        'dept'    => "$trfr{'newdept'}",
+        'ibex'    => $self->{'ibex'},
+        'id'      => '',
+        'linkurl' => "$trfr{'newlinkurl'}",
+        'occy'    => '',
+        'site'    => $self->{'site'},
+        'status'  => 'T',
+        'type'    => 'B',
+        'monitor' => "$trfr{'newmon'}",
+        'name'    => "$trfr{'newname'}",
+        'usrchg'  => $self->{'user'},
+        'ward'    => "$trfr{'newward'}",
+      );
+      $sql = 'INSERT INTO bed(' . join(',', keys %info) . ') VALUES (' . join(',', (('?') x keys %info)) . ')';
+      @sql_params = values %info;
+
+      $sql1 =
+        "UPDATE bed SET status=?, usrchg=?, datechg=?
+           WHERE type=? AND site=? AND dept=? AND bed=? AND ward=?";
+      @sql1_params = (
+        'T', $self->{'user'}, $date, 'B', $self->{'site'}, $trfr{'newdept'}, $trfr{'newbed'}, 
+        $trfr{'newward'},
+      );
+    }
+    elsif ( $trfr{'newbed'} !~ /\w/ or $trfr{'holdbed'} eq 'Y' ) {
+      my %info = (
+        'bed'     => $trfr{'newbed'},
+        'cmt'     => '',
+        'datechg' => $date,
+        'dept'    => $trfr{'newdept'},
+        'ibex'    => $self->{'ibex'},
+        'id'      => '',
+        'occy'    => '',
+        'site'    => $self->{'site'},
+        'status'  => 'A',
+        'type'    => 'W',
+        'monitor' => '',
+        'name'    => '',
+        'usrchg'  => $self->{'user'},
+        'ward'    => $trfr{'newward'},
+      );
+      $sql = 'INSERT INTO bed(' . join(',', keys %info) . ') VALUES (' . join(',', (('?') x keys %info)) . ')';
+      @sql_params = values %info;
+    }
+    else {
+      $sql = 'UPDATE bed
+              SET status=?, ibex=?, usrchg=?, datechg=?
+              WHERE type=? AND dept=? AND ward=?
+                AND bed=?  AND site=? AND ibex=?';
+      @sql_params = (
+        'A', $self->{'ibex'}, $self->{'user'}, $date, 'B', $trfr{'newdept'},
+        $trfr{'newward'}, $trfr{'newbed'}, $self->{'site'}, ' ',
+      );
+    }
+
+    $rc = $db->execute($sql, @sql_params);
+    $rc = $db->execute($sql1, @sql1_params) if $sql1;
+  }
+
+  my $now = time;
+  my $deptdate;
+  my @params = ('', @trfr{'newdept','newward','newbed'}, $now);
+  if ( $trfr{'newdept'} ne $trfr{'olddept'} ) {
+    $deptdate = ', deptdate=?';
+    push(@params, $date);
+  }
+  if ( $trfr{'holdbed'} eq 'Y' ) {
+    my $sql = 'UPDATE pat SET ward2=? WHERE ibex=? AND site=?';
+    $rc = $db->execute($sql, $trfr{'newward'}, @{$self}{'ibex','site'});
+  }
+  elsif ( $trfr{'return'} eq 'Y' ) {
+    my $sql = 'UPDATE pat SET ward2=? WHERE ibex=? AND site=?';
+    $rc = $db->execute($sql, '', @{$self}{'ibex','site'});
+  }
+  else {
+    my $sql = "UPDATE pat SET ward2=?, dept=?, ward=?, bed=?, roomtimer=?$deptdate WHERE ibex=? AND site=?";
+    $rc = $db->execute($sql, @params, @{$self}{'ibex','site'});
+    
+    if ( $self->{'gottriadt'} eq 'Y' ) {
+      foreach my $type ('A02', '88_') {
+        my $file = join($IBEX::DIR, $self->{'root'}, 'link', 'tri', $type . $self->{'ibex'});
+        $file .= '.txt' if ($type eq 'A02');
+        open my $tx, '>>', $file;
+        print $tx "$self->{'user'}|$trfr{'olddept'}^$trfr{'oldward'}^$trfr{'oldbed'}|$trfr{'newdept'}^$trfr{'newward'}^$trfr{'newbed'}|\n";
+        close $tx;
+      }
+    }
+  }
+
+  my $losmins = IBEX::Time::diff_minutes( $self->{'ibex'} );
+  my $losecs;
+
+  # Transfer from holding bed to non-holding
+  if (     $trfr{'oldbed'} !~ /\w/
+       and $trfr{'newbed'} =~ /\w/
+       and $trfr{'return'} ne 'Y' )
+  {
+    $sql = 'SELECT ibex FROM trx WHERE ibex=? AND site=? AND type=? AND service=?';
+    my $h = $db->select_row($sql, @{$self}{'ibex','site'}, 'S', '10');
+
+    if ( $h->{'ibex'} eq '' ) {
+      $pat->{'dept'} = $trfr{'newdept'};
+      $pat->{'ward'} = $trfr{'newward'};
+      $pat->{'bed'}  = $trfr{'newbed'};
+
+      my $trx_info = {                   
+        'name'     => 'Time to Bed',
+        'service'  => 10,
+        'type'     => 'S',
+        'mins'     => $losmins,
+        'trxdate'  => $self->{'ibex'},
+        'thrudate' => $date,
+      };
+      my $optional_info = {
+        'yesroll' => 1,
+        'nowlr'   => 1,
+        'losecs'  => $losecs,        
+      };      
+      
+      $losecs = $self->_trx($pat, $trx_info, $optional_info);
+
+      unless ( $losecs ) {
+        $self->_fatal_error('Error writing trx record');
+        return 0;
+      }
+    }
+  }
+
+  if ( $trfr{'holdbed'} ne 'Y' ) {
+    my $ward = $trfr{'oldward'};
+    if ( $trfr{'return'} eq 'Y' ) {
+      $ward = $pat->{'ward2'};
+      $trfr{'oldbed'} = '';
+    }
+    $sql = 'SELECT trxdate,losecs FROM trx
+            WHERE ibex=? AND site=? AND type=? AND thrudate=?
+              AND dept=? AND ward=? AND bed=?';
+    my $h = $db->select_row($sql, @{$self}{'ibex','site'}, 'B', ' ', $trfr{'olddept'}, $ward, $trfr{'oldbed'});
+
+    if ( $h->{'trxdate'} ne '' ) {
+      my $trxmins = IBEX::Time::diff_minutes( $h->{'trxdate'}, $date );
+      my $sql = 'UPDATE trx SET mins=?,thrudate=? WHERE ibex=? AND site=? AND losecs=?';
+      $rc = $db->execute($sql, $trxmins, $date, @{$self}{'ibex','site'}, $h->{'losecs'})
+    }
+  }
+
+  if ( $trfr{'return'} ne 'Y' ) {
+    my $trxnam = 'Transfer to ';
+    if ( $trfr{'newdept'} ne $trfr{'olddept'} ) {
+      if ( $self->{'maxdepts'} > 1 and not exists $trfr{'deptname'} ) {
+        my $sql = 'SELECT name FROM bed WHERE type=? AND site=? AND dept=?';
+        my $h = $db->select_row($sql, 'D', $self->{'site'}, $trfr{'newdept'});
+        $trfr{'deptname'} = $h->{'name'};
+      }
+      $trxnam .=
+        length $trfr{'deptname'}
+        ? $trfr{'deptname'}
+        : $trfr{'newdept'}; 
+      $trxnam .= ' ';
+    }
+    $trxnam .= $trfr{'newward'} . ' ' . $trfr{'newbed'};
+    $trxnam =~ s/\s+$//;
+
+    $pat->{'dept'} = $trfr{'newdept'};
+    $pat->{'ward'} = $trfr{'newward'};
+    $pat->{'bed'}  = $trfr{'newbed'};
+    
+    my $trx_info = {
+      'name'    => $trxnam,
+      'service' => 20,
+      'type'    => 'B'
+    };
+    my $optional_info = {
+      'yesroll' => 1,
+      'nowlr'   => 1,
+    };
+    
+    $losecs = $self->_trx($pat, $trx_info, $optional_info);
+    
+    unless ( $losecs ) {
+      $self->_fatal_error('Error writing trx record');
+      return 0;
+    }
+  }
+  
+  unless ( $self->write_event_to_chart( \%trfr ) ) {
+    $self->_fatal_error('Error updating chart file');
+    return 0;
+  } 
+    
+  $db->execute('COMMIT');
+  
+  return $patbed;
+}
+
+#
+#  Method:
+#    write_event_to_chart
+#
+#  Input:
+#    Hash reference to information and options
+#    
+#    Options:
+#      chart_fp - optional file pointer of the opened chart file where the entry is stored.
+#      start - the operation used to place a patient in place of the 'oldbed' info
+#      remove - show 'Removed from' instead of the olld bed info
+#      olddept, oldward, oldbed - where the patient is moving from
+#      newdept, newward, newbed - where the patient is moving to
+#
+#  Output:
+#    0 - failed, 1 - success
+#
+sub write_event_to_chart {
+  my ( $self, $trfr ) = @_;
+  
+  my ( %full_name, @old_location, @new_location );
+  
+  my $sql = 'SELECT type,dept,ward,name FROM bed WHERE site=? AND ibex=? AND ' .
+            '( (dept=? AND (type=? OR (type IN (?,?) AND ward=?))) OR (dept=? AND (type=? OR (type IN (?,?) AND ward=?))) )';
+  my @params = (
+    $self->{'site'}, '',
+    $trfr->{'olddept'}, 'D', 'A', 'H', $trfr->{'oldward'},
+    $trfr->{'newdept'}, 'D', 'A', 'H', $trfr->{'newward'},
+  );
+  while(my $bed = $self->{'db'}->select_rows($sql, @params)) {
+    $bed->{'type'} = 'A' if $bed->{'type'} eq 'H';
+    $full_name{$bed->{'type'}.$bed->{'dept'}.$bed->{'ward'}} = $bed->{'name'};
+  }
+  
+  my $olddept = $trfr->{'olddept'};
+  if (exists $full_name{'D' . $olddept}) {
+    $olddept = $full_name{'D' . $olddept};
+  }
+  push @old_location, $olddept;
+  if ( $trfr->{'olddept'} ne $trfr->{'newdept'} ) {
+    my $newdept = $trfr->{'newdept'};
+    if (exists $full_name{'D' . $newdept}) {
+      $newdept = $full_name{'D' . $newdept};
+    }
+    push @new_location, $newdept;
+  }
+  
+  my $oldward = $trfr->{'oldward'};
+  my $oldward_key = 'A' . $trfr->{'olddept'} . $trfr->{'oldward'};
+  if (exists $full_name{$oldward_key}) {
+    $oldward = $full_name{$oldward_key};
+  }
+  push @old_location, $oldward;
+  if ( @new_location || $trfr->{'oldward'} ne $trfr->{'newward'} ) {
+    my $newward = $trfr->{'newward'};
+    my $newward_key = 'A' . $trfr->{'newdept'} . $trfr->{'newward'};
+    if (exists $full_name{$newward_key}) {
+      $newward = $full_name{$newward_key};
+    }
+    push @new_location, $newward;
+  }
+  
+  push(@old_location, $trfr->{'oldbed'}) if ($trfr->{'oldbed'} =~ /\S/);
+  if ($trfr->{'holdbed'} eq 'Y') {
+    push(@new_location, '(Hold Bed)'); 
+  }
+  push(@new_location, $trfr->{'newbed'}) if ($trfr->{'newbed'} =~ /\S/);
+  
+  my $transfer_info;
+  if ( exists $trfr->{'start'} ) {
+    $transfer_info = $trfr->{'start'} . ' to ' . join ( ' ', @new_location );
+  } elsif ( exists $trfr->{'remove'} ) {
+    $transfer_info = 'Removed from ' . join ( ' ', @old_location );
+  } elsif ( $trfr->{'return'} eq 'Y' ) {
+    push(@old_location, $trfr->{'pat_info'}->{'bed'}) if ($trfr->{'pat_info'}->{'bed'} =~ /\S/);
+    $transfer_info = 'Return to ' . join(' ', @old_location);
+  } else {
+    $transfer_info = join ( ' ', @old_location ) . ' to ' . join ( ' ', @new_location );
+  }
+  
+  my ($transfer_data, @transfer_entry);
+  my $transfer_data = IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+          'value' => IBEX::Escape::chart_escape($transfer_info),
+  });
+  push(@transfer_entry, IBEX::EMR::Line->new({
+	      'sys_time' => IBEX::Time::timestamp,
+	      'user'     => $self->{'user'},
+	      'nct'      => 238,
+	      'section'  => 'EVENTS',
+	      'part'     => 'TRANSFER',
+	      'data'     => $transfer_data,
+	    })
+	);
+	my $EMR = IBEX::EMR->new($self->{'site'}, $self->{'ibex'}, {'idb' => $self->{'db'}, 'for_writing' => 1});
+	my $wrote_to_chart = $EMR->write_lines(@transfer_entry);
+  
+  #my $wrote_to_chart = print $chart_file "$hdr|238|EVENTS|TRANSFER|^c=", IBEX::Escape::chart_escape($transfer_info), "\n";
+  #close $chart_file unless exists $trfr->{'chart_fp'};
+
+  return $wrote_to_chart ? 1 : 0;
+}
+
+
+#
+# Destructor method
+#
+# Explicitly disconnect from the DB
+#
+sub DESTROY {
+  my $self = shift;
+  
+  return $self->{'db'}->close;
+}
+
+# Local DBI error handler
+# Used to interrogate the native error code
+#
+# DBI, in its infinite wisdom, provides little if any useful error information
+# Plus it does not allow easy access to the native error code despite what the documentation states
+# In order to query the native error code, we must provide our own error handler
+#
+# This routine determines if the native error code is a DB key collide error and sets a global appropriately
+
+sub _dbi_error_handler {
+  my ( $state, $errmsg, $native ) = @_;
+  
+  $key_collision = 1 if $native == IBEX::DB::KEY_COLLIDE;
+  
+  return 1;
+}
+
+#
+#  Method:
+#    _fatal_error
+#
+#  Input:
+#    Error message for fatal error
+#    
+#  Output:
+#    N/A
+#
+sub _fatal_error {
+  my ($self, $message) = @_;
+  
+  $self->{'is_fatal'} = 1;
+  $self->{'errtype'} = 'F'; # Data write failure
+  push(@{$self->{'errmsgs'}}, $message);
+  $self->{'db'}->execute('ROLLBACK');
+  
+  return;
+}
+
+#
+#  Method:
+#    _parameter_fault
+#
+#  Input:
+#    Error message for parameter fault
+#    
+#  Output:
+#    N/A
+#
+sub _parameter_fault {
+  my ($self, $message) = @_;
+  
+  $self->{'errtype'} = 'K'; # Parameter fault
+  push(@{$self->{'errmsgs'}}, $message);
+  $self->{'db'}->execute('ROLLBACK');
+  
+  return;
+}  
+
+#
+#  Method:
+#    _trx
+#
+#  Input:
+#    Hash reference to patient information
+#    Hash reference to trx entry information
+#    Hash reference to optional additional information to modify behavior of 
+#      IBEX::Transaction::add_transaction
+#    
+#  Output:
+#    losecs number returned from IBEX::Transaction::add_transaction
+#
+sub _trx {
+  my ($self, $pat, $trx_info, $optional_info) = @_;
+  
+  return IBEX::Transaction::add_transaction(
+    @{$self}{'db','site','ibex','user'},
+    $pat, $trx_info, $optional_info,
+  );
+}
+
+1;

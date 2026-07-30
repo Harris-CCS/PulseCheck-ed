@@ -1,0 +1,393 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+# need to resolve -- localization problem
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::SitePreferences;
+use IBEX::Utils;
+my ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit( 'ibex6o', undef, undef, 1, { 'use_dbi' => 1 } );
+use Win32::Service;
+use XML::Simple;
+use HTML::Template;
+use CGI;
+
+require 'lib14.ibx';
+
+## defaults
+##
+$SEL   = 'v';
+$TYP   = 'MSH';
+$COUNT = 1;
+my $RULETYPE = 'map';
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 's' ) {
+    $SEL = $VAL;
+  }
+  elsif ( $NAM eq 'd' ) {
+    $xml = $VAL;
+  }
+  elsif ( $NAM eq 'f' ) {
+    $FACE = $VAL;
+  }
+  elsif ( $NAM eq 'rt' ) {
+    $RULETYPE = $VAL;
+  }
+  elsif ( $NAM eq 't' ) {
+    $TYP = $VAL;
+    $TYP = "" if ( $TYP eq 'unmapped' );
+  }
+  elsif ( $NAM eq 'c' ) {
+    $COUNT = $VAL;
+  }
+  elsif ( $NAM eq 'hl7' ) {
+    $hl7id = $VAL;
+  }
+  elsif ( $NAM eq 'r' ) {
+    $RESTART = $VAL;
+  }
+  elsif ( $NAM ne 'dogrid' ) {
+    $REPARM .= $NAM . '=' . IBEX::Escape::url_escape($VAL).'&';
+  }
+  elsif ( $NAM eq 'x' ) {
+    $showall = $VAL;
+  }
+}
+
+my @PATH = split( /$IBEX::DIR/, $0 );
+my $PROG = ( split( /\./, pop @PATH ) )[0];
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,timeout,init FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ site };
+$GRID = $DRS->{ grid };
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 25, 1 ) eq 'X' );
+
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'}};
+
+my %USERS;
+my $SQL = "SELECT num,first,last FROM drs WHERE site = $SITE";
+while ( my $res = $IDB->select_rows( $SQL ) ) {
+  $USERS{ $res->{ 'num' } } =
+    $res->{ 'last' } . ', ' . $res->{ 'first' };
+}
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,gotmail,
+             ccowpage,generic,root,gotadt,gotord,gotrad,gottxt,gotchg,
+             gottriadt,gotmon,gotbil,ptrackip,ptrackport FROM org WHERE site=$SITE"
+                       );
+
+$ROOT = $ORG->{ 'root' };
+$IDB->execute( "USE touchpoint" );
+$IDB->{ 'db' }->{ 'LongReadLen' } = 2097152; # 2 x 1024 x 1024
+my $message_type =
+  ( $RULETYPE eq 'ack' ? 'ack_message' : 'raw_message' );
+my $display_link =
+  'View ' . ( $RULETYPE eq 'map' ? 'Ack Response' : 'HL7 Message' );
+my $display_ruletype = ( $RULETYPE eq 'map' ? 'ack' : 'map' );
+
+my $results = $IDB->select_row(
+       "SELECT $message_type, path FROM pie_hl7_log WHERE message_id=$hl7id" );
+
+my $HL7data = CGI::unescape( $results->{ $message_type } );
+
+## Assign the message path for validation if it was not 
+## argumented in via cgi parameters.
+##
+if ( $SEL == 'v' && $FACE !~ /\S/ ) {
+  $FACE = $results->{ 'path' };
+}
+
+$IDB->{ 'db' }->{ 'LongReadLen' } = 10240;
+$IDB->execute( "USE ibex" );
+IBEX::HEADER::top( $DRS, 'TouchPoint ED HL7 Validation Tool', $ORG );
+
+my %paths = (
+              'root'   => $ROOT,
+              'config' => $ROOT . 'link'
+                . $IBEX::DIR . 'pie'
+                . $IBEX::DIR
+                . 'config'
+                . $IBEX::DIR,
+              'logs' => $ROOT . 'link'
+                . $IBEX::DIR . 'pie'
+                . $IBEX::DIR . 'logs'
+                . $IBEX::DIR,
+              'modules' => $ROOT . 'link'
+                . $IBEX::DIR . 'pie'
+                . $IBEX::DIR
+                . 'modules'
+                . $IBEX::DIR
+            );
+push( @INC, $paths{ 'modules' } );
+my %map_rules;
+
+if ( $xml ) {
+  my $XML = XMLin( "$paths{config}$xml" );
+  foreach my $path ( keys %{ $XML->{ 'paths' } } ) {
+    foreach my $rule ( @{ $XML->{ 'paths' }{ $path }{ 'rule' } } ) {
+      if ( $rule->{ 'type' } eq $RULETYPE ) {
+        push @{ $map_rules{ $path }{ $rule->{ 'from' }{ 'segment' } } },
+          $rule;
+      }
+    }
+  }
+  foreach my $path ( keys %{ $XML->{ 'outbound' }->{ 'paths' } } ) {
+    foreach my $rule (
+             @{ $XML->{ 'outbound' }->{ 'paths' }{ $path }{ 'rule' } } )
+    {
+      if ( $rule->{ 'type' } eq $RULETYPE ) {
+        push @{ $map_rules{ $path }{ $rule->{ 'from' }{ 'segment' } } },
+          $rule;
+      }
+    }
+  }
+}
+
+our @LNS;
+%HL7 = &parseHL7( $HL7data );
+
+$TMPL = IBEX::HTML::TEMPLATE::create( 'ibex6o.tmpl' );
+$TMPL->param( 'PROG' => $PROG );
+
+if ( $SEL eq 'v' ) {
+  &buildvalidate( $FACE );
+  &end;
+}
+
+sub end {
+  print cleanup( $TMPL->output );
+  print IBEX::HEADER::bottom();
+  exit( 0 );
+}
+
+sub cleanup {
+  my $output = shift;
+  $output =~ s/\n+(\s+\n)?/\n/g;
+  $output =~ s/>\n\s+([^<]+)\n\s+</>$1</g;
+  $output =~ s/TH>\n\s+<([^>]+)>\n\s+<\/TH/TH><$1><\/TH/g;
+  return $output;
+}
+
+sub buildvalidate {
+  my $face = shift;
+  my $XML  = XMLin( "$paths{config}$xml" );
+  my $desc = $XML->{ paths }->{ $face }->{ 'description' }
+    || $XML->{ outbound }->{ paths }->{ $face }->{ 'description' };
+
+  require "$paths{'modules'}libcore01.pm";
+  if ( exists $XML->{ outbound }->{ paths }->{ $face } ) {
+    $prod = $XML->{ outbound }->{ paths }->{ $face }->{ 'product' };
+  }
+  else {
+    $prod = $XML->{ paths }->{ $face }->{ 'product' };
+  }
+
+  my %fieldnames =
+    PIE::CORELIBS->new()->supported_fields( $face, $prod, {'gender' => $gender_system_label} );
+  $TMPL->param( 'segment_table'   => 1 );
+  $TMPL->param( 'face'            => $face );
+  $TMPL->param( 'xml'             => $xml );
+  $TMPL->param( 'desc'            => $desc );
+  $TMPL->param( 'typ'             => $TYP );
+  $TMPL->param( 'count'           => $COUNT );
+  $TMPL->param( 'hl7id'           => $hl7id );
+  $TMPL->param( 'restart'         => $RESTART );
+  $TMPL->param( 'reparm'          => $REPARM );
+  $TMPL->param( 'displayruletype' => $display_ruletype );
+  $TMPL->param( 'displaylink'     => $display_link );
+  push( @SEGHEADER, { 'header' => 'Field Name' } );
+  push( @SEGHEADER, { 'header' => 'Segment' } );
+  push( @SEGHEADER, { 'header' => 'Field' } );
+  push( @SEGHEADER, { 'header' => 'Component' } );
+  push( @SEGHEADER, { 'header' => 'Subcomp' } );
+  push( @SEGHEADER, { 'header' => 'Data Value' } );
+  $TMPL->param( 'seg_header' => \@SEGHEADER );
+
+  my @rules = @{ $map_rules{ $face }->{ $TYP } };
+  $value = "";
+  my @map_values;
+  foreach ( @rules ) {
+    if ( $_->{ type } eq $RULETYPE ) {
+      if ( exists $fieldnames{ $_->{ to }->{ field } }
+           || ( defined $showall && exists $_->{ to }->{ field } ) )
+      {
+        if ( defined $showall ) {
+          $Tofield = $fieldnames{ $_->{ to }->{ field } }
+            || $_->{ to }->{ field };
+        }
+        else {
+          $Tofield = $fieldnames{ $_->{ to }->{ field } };
+        }
+
+        $from    = $_->{ from };
+        $segment = $from->{ segment };
+        $field   = $from->{ field };
+        $comp    = $from->{ component };
+        $scomp   = '';
+
+        if ( defined $from->{ subcomponent }
+             && $from->{ subcomponent } gt "" )
+        {
+          $scomp = $from->{ subcomponent };
+          if ( $scomp ne '0' ) {
+            $value =
+              $HL7{ "$segment.$COUNT" }{ $field }{ $comp }{ $scomp };
+          }
+          else {
+            my @fieldarr;
+            my %fieldhash =
+              %{ $HL7{ "$segment.$COUNT" }{ $field }{ $comp } };
+            for my $key ( sort keys %fieldhash ) {
+              push( @fieldarr, $fieldhash{ $key } );
+            }
+            $value = join " ", @fieldarr;
+          }
+        }
+        else {
+          if ( $comp ne '0' ) {
+            $value = $HL7{ "$segment.$COUNT" }{ $field }{ $comp };
+          }
+          else {
+            my @fieldarr;
+            my %fieldhash = %{ $HL7{ "$segment.$COUNT" }{ $field } };
+            foreach my $key ( sort keys %fieldhash ) {
+              push( @fieldarr, $fieldhash{ $key } );
+            }
+            $value = join " ", @fieldarr;
+          }
+        }
+        push(
+              @map_values,
+              {
+                'face'    => $face,
+                'xml'     => $xml,
+                'typ'     => $TYP,
+                'sel'     => $SEL,
+                'Tofield' => $Tofield,
+                'segment' => $segment,
+                'field'   => $field,
+                'value'   => $value,
+                'comp'    => $comp,
+                'scomp'   => $scomp
+              }
+            );
+      }
+    }
+  }
+  $TMPL->param( 'map_values' => \@map_values );
+  $TMPL->param( 'xml_table'  => 1 );
+  push( @XMLHEADER, { 'header' => 'Segment' } );
+  push( @XMLHEADER, { 'header' => 'HL7 Data' } );
+  $TMPL->param( 'xml_header' => \@XMLHEADER );
+  my @seg_counts;
+  my %segcounts = ();
+
+  for ( $RX = 0; $RX < @LNS; $RX++ ) {
+    my $CT = $LNS[$RX];
+    my $SEG = substr( $CT, 0, 3 );
+    $segcounts{ $SEG }++;
+    my $CNTR = $segcounts{ $SEG };
+    push(
+          @seg_counts,
+          {
+            'cnt'      => $CT,
+            'seg'      => $SEG,
+            'cntr'     => $CNTR,
+            'face'     => $FACE,
+            'xml'      => $xml,
+            'hl7id'    => $hl7id,
+            'restart'  => $RESTART,
+            'reparm'   => $REPARM,
+            'ruletype' => $RULETYPE
+          }
+        );
+  }
+  $TMPL->param( 'seg_counts' => \@seg_counts );
+}
+
+sub parseHL7 {
+  my %HL7;
+  $MSG = shift;
+  $MSG =~ s/\x0A//g;    #'
+  $MSG =~ s/'/''/g;     #'
+  @LNS = split( /\x0D\s*/, $MSG );
+
+  my %segcounts = ();
+  for ( $RX = 0; $RX < @LNS; $RX++ ) {
+    my $CT = $LNS[$RX];
+    if ( substr( $CT, 0, 3 ) eq 'MSH' ) {
+      $D1 = substr( $CT, 3, 1 );
+      $D2 = substr( $CT, 4, 1 );
+      $D3 = substr( $CT, 5, 1 );
+      $D4 = substr( $CT, 6, 1 );
+
+      ## Empty MSH 2 in ack message accounted for here
+      ##
+      $D2 = '^'  if ( $D2 =~ /\|/ || $D2 =~ /[a-zA-Z0-9]/ );
+      $D3 = '~'  if ( $D3 =~ /\|/ || $D2 =~ /[a-zA-Z0-9]/ );
+      $D4 = "\\" if ( $D4 =~ /\|/ || $D2 =~ /[a-zA-Z0-9]/ );
+
+      ## Actual delimeters
+      ##
+      $D1e = $D1;
+      $D2e = $D2;
+      $D3e = $D3;
+    }
+    my $delimstring = $D2 . $D3 . $D4;
+
+    my $SEG = substr( $CT, 0, 3 );
+    $segcounts{ $SEG }++;
+    my $CNTR = $segcounts{ $SEG };
+
+    my @FLDS = split( /\Q$D1e/, $CT );
+
+    for ( $Fcnt = 0; $Fcnt < @FLDS; $Fcnt++ ) {
+      my @SUBS;
+
+      if ( $FLDS[$Fcnt] =~ /\Q$delimstring/ig ) {
+        @SUBS = $FLDS[$Fcnt];
+      }
+      else {
+        @SUBS = split( /\Q$D2e/, $FLDS[$Fcnt] );
+      }
+      for ( $Scnt = 0; $Scnt < @SUBS; $Scnt++ ) {
+        if (    $SUBS[$Scnt] =~ m/\Q$D3/
+             && $SUBS[$Scnt] !~ /\Q$delimstring/ig )
+        {
+          my @SUBCMPS = split( /\Q$D3e/, $SUBS[$Scnt] );
+          for ( $SCcnt = 0; $SCcnt < @SUBCMPS; $SCcnt++ ) {
+            if ( $SEG ne 'MSH' ) {
+              $HL7{ "$SEG.$CNTR" }{ $Fcnt }{ $Scnt + 1 }{ $SCcnt + 1 } =
+                $SUBCMPS[$SCcnt];
+            }
+            else {
+              $HL7{ "$SEG.$CNTR" }{ $Fcnt + 1 }{ $Scnt + 1 }
+                { $SCcnt + 1 } = $SUBCMPS[$SCcnt];
+            }
+          }
+        }
+        else {
+          if ( $SEG ne 'MSH' ) {
+            $HL7{ "$SEG.$CNTR" }{ $Fcnt }{ $Scnt + 1 } = $SUBS[$Scnt];
+          }
+          else {
+            $HL7{ "$SEG.$CNTR" }{ $Fcnt + 1 }{ $Scnt + 1 } =
+              $SUBS[$Scnt];
+          }
+        }
+      }
+    }
+  }
+  return %HL7;
+}

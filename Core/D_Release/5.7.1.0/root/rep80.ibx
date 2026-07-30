@@ -1,0 +1,164 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::CodeSystem::Searcher;
+use IBEX::Constants;
+use IBEX::Drs;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::Patient::Constants;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Utils;
+
+use constant HEADER  => [
+  'Type',
+  'Code',
+  'Linked',
+  'Description',
+  'Quantity',
+  'Charge Date',
+  'Entry Date',
+  'Status',
+  'Action Date',
+  'User',
+];
+
+use constant TYPE_MAP => {
+  '200' => 'ICD',
+  '201' => 'ICD',
+  '203' => 'ICD',
+  '210' => 'SVC',
+  '220' => 'CPT',
+  '230' => 'Nurse',
+  '300' => 'Pro ICD',
+  '301' => 'Pro ICD',
+};
+
+my( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('rep80');
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('G') if $PERM->is_exclude( IBEX::Permission::CHART_CODING() );
+
+my $ORG = $MP->org();
+
+my $IBEX;
+my $dogrid;
+
+my $params = IBEX::Utils::get_params();
+foreach my $param ( IBEX::Utils::parse_params($params) ) {
+  if ( $param->{'name'} eq 'p' ) {
+    $IBEX = $param->{'val'};
+  }
+  elsif ( $param->{'name'} eq 'dogrid' ) {
+    $dogrid = $param->{'val'};
+  }
+}
+
+IBEX::Utils::wlr('K') unless $IBEX;
+my $PAT = $MP->pat($IBEX);
+
+my $gridfile = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep80.grid';
+my $baseurl  = "rep80.ibx?p=$IBEX&dogrid=rep80";
+
+my $report = IBEX::Report->new($gridfile);
+
+if ($dogrid) {
+  $report->extract($params);
+}
+else {
+  $report->set_header( HEADER() );
+  $report->set_column_type('Charge Date', IBEX::Report::DATE());
+  $report->set_column_type('Entry Date', IBEX::Report::DATE());
+  $report->set_column_type('Action Date', IBEX::Report::DATE());
+
+  my $sql = 'SELECT * FROM trx_charge_history WHERE ibex=? ORDER BY modify_date DESC';
+
+  my @audit;
+  while (my $change = $IDB->select_rows($sql, $IBEX)) {
+    push @audit, $change;
+  }
+
+  my $users = {
+    $USER => $DRS->get_name(),
+  };
+  foreach my $change (@audit) {
+    my $user = $change->{'usr'};
+    if ($change->{'datechg'}) {
+      $user = $change->{'usrchg'};
+    }
+    if (!exists $users->{$user}) {
+      my $drs = IBEX::Drs->new($user);
+      $users->{$user} = $drs->get_name();
+    }
+
+    my $type = TYPE_MAP()->{$change->{'service'}};
+    my $code = $change->{'alienkey'};
+
+    if ($type eq 'SVC') {
+      if ($change->{'cpt'} =~ /\S/) {
+        my $cpt = $change->{'cpt'};
+        substr($cpt, 5, 0, '-') if length $cpt > 5;
+        $code .= ' '.$cpt;
+      }
+      if ($change->{'cr'} eq 'Y') {
+        $type = 'Rev';
+      }
+    }
+    elsif ($type eq 'CPT') {
+      $code .= $change->{'dispense'};
+      substr($code, 5, 0, '-') if length $code > 5;
+    }
+    elsif ($type =~ /ICD/) {
+      my $code_system = IBEX::CodeSystem::Searcher::find_by_diagnosis({
+        'code_system' => $change->{'riskgreen'},
+        'code'        => $change->{'alienkey'},
+        'description' => $change->{'name'},
+      });
+      if (my $code_display = $code_system->get_display()) {
+        $type = ($type =~ /Pro/ ? 'Pro ' : '') . $code_display;
+      }
+    }
+
+    my $row = $report->add_row(
+      $type,
+      $code,
+      $change->{'losecslink'} ? 'Yes' : '',
+      IBEX::Escape::html_escape($change->{'name'}),
+      $change->{'qty'} <= 1 ? '' : $change->{'qty'},
+      $change->{'trxdate'},
+      $change->{'sysdate'},
+      IBEX::Constants::STATUS_DISPLAY()->{$change->{'status'}} || 'Unknown',
+      $change->{'datechg'},
+      $users->{$user}
+    );
+  }
+}
+
+my $row_count = ( $report && $report->row_count() ) ? $report->row_count() : 0;
+
+$MP->screen_name('Charge Audit Log');
+$MP->no_toolbar(1);
+$MP->javascript({'javascript/utilities.js' => 'load'});
+$MP->patbar_params({IBEX::Patient::Constants::NO_LINK() => 1});
+print $MP->get_display();
+
+print '<center><form name=forma action="ibex37.mpex" method="POST"><table class="grid highlightable">';
+
+$report->html_render($baseurl);
+
+print '</table></form>';
+
+if ( $row_count && $PERM->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() ) ) {
+  IBEX::Report::extract_form( 'rep80.ibx', undef, $ORG->org_options->get_option( IBEX::OrgOptions::RPT_EXTRACT_FORMAT() ), 'rep80' );
+}
+
+print
+  '</center>',
+  '<script type="text/javascript">',
+  'eventAttach(window.opener.parent.frames[1], \'unload\', function() { self.close(); })',
+  '</script>',
+  $MP->get_bottom();

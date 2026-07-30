@@ -1,0 +1,1361 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use lib54;
+
+require 'lib34.ibx';
+require 'lib48.ibx';
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex4b');
+
+my ($CHART,      $PART,            $PART2,         $MED,           $WHAT,
+    $WHAT2,      $ETG,             $TIMESTAMP,     $STEAL_ENTRY,   $BUTTONLVL,
+    $TABNEXT,    $TABALL,          $DOSIGN,        $THISTABNEXT,
+    $NCTLVL,     $ALREADYLVL,      $TEMPLATE_TABS, $TABFINISH,     $REDO,
+    $HASVITAL,   $DATALVL,         %HPIROS,        %DOCTYPERN,     $PREVTIME,
+    $CHART_LOCK, $ADDENDUM_MODE,   $load_left,     $LINE_NUMBER,
+);
+
+our ($HNAME, $PAT,      $FROM_EPOINT, $LOSECS,       $inactive,
+     $POPUP, $SEENTIME, @CARRYOVER,  %permissions, $patient_name, $USERTYPE,
+     $IBEX,
+) = ();
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 'M') {
+    $MED = $VAL
+  } elsif ($NAM eq 'n') {
+    $VAL += 0;
+    $CHART = $VAL if $VAL;
+  } elsif ($NAM eq 'H') {
+    $PART = $VAL
+  } elsif ($NAM eq 'w') {
+    $WHAT = $VAL
+  } elsif ($NAM eq 'w2') {
+    $WHAT2 = $VAL
+  } elsif ($NAM eq 'cl') {
+    $ADDENDUM_MODE = $VAL
+  } elsif ($NAM eq 'losecs') {
+    $LOSECS = $VAL
+  } elsif ($NAM eq 'ts') {
+    $TIMESTAMP = $VAL
+  } elsif ($NAM eq 'line') {
+    $LINE_NUMBER = $VAL;
+  } elsif ($NAM eq 'se' && $VAL eq '1') {
+    $STEAL_ENTRY = 1
+  } elsif ($NAM eq 'bl') {
+    $BUTTONLVL = 'Y'
+  } elsif ($NAM eq 'tabnext') {
+    $TABNEXT = $VAL
+  } elsif ($NAM eq 'taball') {
+    $TABALL = $VAL
+  } elsif ($NAM eq 'si') {
+    $DOSIGN = $VAL
+  } elsif ($NAM eq 'ut') {
+    $PREVTIME = $VAL
+  } elsif ($NAM eq 'popup') {
+    $POPUP = $VAL;
+  } elsif ($NAM eq 'epoint') {
+    $FROM_EPOINT = $VAL;
+  } elsif ($NAM eq 'seentime') {
+    $SEENTIME = $VAL;
+  } elsif ($NAM eq 't') {
+    $USERTYPE = $VAL;
+  } elsif ($NAM eq 'load_left') {
+    $load_left = 1;
+  }
+
+  # passed from 4c for inactive audio
+  elsif ($NAM eq 'ia') { $inactive = $VAL }
+
+  # tab view level 2 link needs the hname without interfering with $PART
+  elsif ($NAM eq 'h2') { $PART2 = $VAL }
+}
+our $DRS = $MP->drs();
+our $GRID = $DRS->permissions();
+
+if ($GRID->is_exclude(IBEX::Permission::PHYSICIAN_CHART()) &&
+    $GRID->is_exclude(IBEX::Permission::NURSE_CHART()) &&
+    $GRID->is_exclude(IBEX::Permission::CARE_COORD_CHART())) {
+  IBEX::Utils::wlr('G')
+}
+
+our $SITE = $DRS->get_field('site');
+our $ORG = $MP->org();
+our $ROOT = $ORG->get_field('root');
+our $OPTS = $ORG->org_options();
+our $GOTEPOINT = $OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+our $DREXTENDERS = ($ORG->get_field('drextender') eq 'Y');
+our $user_is_a_doctor = ($DRS->get_field('type') eq 'D');
+
+our %chart_hash = (
+  'pat_num'       => $IBEX,
+  'what'          => $WHAT,
+  'what2'         => $WHAT2,
+  'pat_chart'     => $CHART,
+  'pat_timestamp' => $TIMESTAMP,
+
+  # COLSPAN to be used based on template column count displayed within the tables
+  'max_colspan'   => 3,
+  'user'          => $USER,
+);
+
+my (%PATSTAFF, @DATS, %SIGNS, %HPI, %names_from_chart, $ARCHIVE_PATIENT);
+
+if ($IBEX) {
+  if ($ORG->get_field('firstnct') !~ /\S/ || $IBEX lt $ORG->get_field('firstnct')) {
+    $MP->editchecks('This patient has a 2.x version chart. That chart version is incompatible with this operation.');
+  }
+
+  my $patient = $MP->pat($IBEX);
+  $patient_name = $patient->get_name();
+  $PAT = $patient->get_all_fields();
+  $ARCHIVE_PATIENT = $PAT->{'exitdate'} ? 1 : 0;
+  %PATSTAFF = (
+    $PAT->{'doctor'}        => 1,
+    $PAT->{'resident'}      => 1,
+    $PAT->{'drextender'}    => 1,
+    $PAT->{'primarynurse'}  => 1,
+    $PAT->{'extender'}      => 1,
+    $PAT->{'facilitycoder'} => 1,
+    $PAT->{'profeecoder'}   => 1,
+  );
+
+  my $emr = IBEX::EMR->new($SITE, $IBEX);
+  foreach my $line (@{$emr->get_active_emr_lines()}) {
+    my $emr_line = IBEX::EMR::Line->new($line);
+
+    my $nct = $emr_line->nct();
+    $SIGNS{ $emr_line->user() } = $emr_line->sys_time() if $nct eq IBEX::EMR::NCT_DIG_SIG();
+
+    $HPI{$nct} = 1 if $CHART eq IBEX::EMR::NCT_PHYSICAL_EXAM();
+
+    # We may be dealing with a Chart entry whose name was changed in a
+    # TRV update.  In order to display the name from the Chart and not from
+    # the NCT table, store the name from the Chart and use it to override
+    # the NCT table tname later.
+    $names_from_chart{ $nct . '|' . $emr_line->sys_time() } = $emr_line->section();
+
+    if ($PART =~ /\S/ or $MED =~ /\S/) {
+      next if $emr_line->sys_time() ne $TIMESTAMP;
+      next if defined($LINE_NUMBER) && $LINE_NUMBER ne $emr_line->_line_number();
+      next if $nct ne $CHART || ($emr_line->user() ne $USER && !$STEAL_ENTRY);
+    }
+    else {
+      next if $nct < 400 || $nct > 999;
+
+      my $part = $emr_line->part();
+      # localization issues abound!
+      #next if $part ne 'ASSOCIATED WITH' &&
+      #        $part ne 'ASSOCIATED WITH FEMALE' &&
+      #        $part ne 'CHIEF COMPLAINT';
+    }
+
+    if ($CHART eq IBEX::EMR::NCT_ROS()) {
+      foreach my $entry (@{$emr_line->data()}) {
+        my $markup = IBEX::EMR::parse_data_markup($entry);
+        my $value = uc $entry->value();
+        $value =~ s/ASSOCIATED WITH //g;
+        $value =~ s/(DENIES|NO ASSOCIATED) /NO /g;
+        my $transferrable_entries = IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX()
+                                  . IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN();
+        $HPIROS{$value} = 1 if $entry->chart_writer() =~ /[$transferrable_entries]/i;
+        if (my $clinical_id = $entry->clinical_id()) {
+          push @CARRYOVER, $clinical_id;
+        }
+      }
+    }
+
+    push @DATS, $emr_line;
+  }
+}
+
+my @onloadjs;
+# If chart is locked, switch onload javascript to chart lock alert.
+# Only do this if the user is trying to load the right side of the Chart with
+# a template
+my $past_lock_period = IBEX::CHARTING::chart_lock($ORG->get_field('chart_lk_period'), $PAT->{'exitdate'});
+if ($ARCHIVE_PATIENT &&
+    $past_lock_period &&
+    $ADDENDUM_MODE ne 'o' &&
+    $CHART         ne IBEX::EMR::NCT_ADDENDUM() &&
+    $CHART         ne IBEX::EMR::NCT_PHYSICIAN_ADDENDUM() &&
+    $CHART         ne IBEX::EMR::NCT_CALL_BACK() &&
+    $WHAT eq 'w') {
+  $CHART_LOCK = 1;
+  $chart_hash{'chart_num'} = ($user_is_a_doctor) ? IBEX::EMR::NCT_PHYSICIAN_ADDENDUM() : IBEX::EMR::NCT_ADDENDUM();
+} else {
+  push(@onloadjs, 'resizeContent()');
+  push(@onloadjs, "refreshLeft($IBEX)") if $load_left;
+}
+
+my $risk_vendor_stylesheet = $OPTS->get_option(IBEX::OrgOptions::RISK_VENDOR_STYLE());
+my $risk_css = ($risk_vendor_stylesheet eq 'X' ? '1' : $risk_vendor_stylesheet);
+
+my @css = (
+  '/stylesheet/Charting.css',
+  "/risk0$risk_css.css",
+);
+if (substr($DRS->get_field('shw'), 4, 1) eq 'Y') {
+  unshift(@css, '/touchscreen.css');
+}
+
+if ($WHAT ne 'w') {
+  $MP->javascript({'javascript/page_search.js' => 'load'});
+  push(@onloadjs, "PageSearch('searcher', {'matchCount':'search_results','selectors':'A.ibexlist','matchType':'show','afterSearch':function(){updateGroupDisplay();},'beforeSearch':function(){accordian_all(false)}});");
+}
+# These two must be loaded in this order, since they each have accordian_all()
+# functions but the two are slightly different and we want to use the one from
+# chart_menu.js.
+$MP->javascript({'javascript/charting.js' => 'load'});
+$MP->javascript({'javascript/chart_menu.js' => 'load'});
+$MP->set_all_params(
+  'screen_name'     => 'Charting',
+  'no_fixed_header' => 1,
+  'calendar'        => 1,
+  'javascript'      => ['javascript/template.js'],
+  'onload'          => \@onloadjs,
+  'stylesheets'     => \@css,
+);
+print $MP->get_display();
+
+end() if ($CHART_LOCK);
+
+if ($IBEX && !$POPUP) {
+  # When clicking a template, force the expand icon to display
+  my $expcol = !($WHAT2 && $CHART);
+  $chart_hash{'show_menu'} = IBEX::CHARTING::menu($ROOT, $USER, $SITE, $IBEX, $GRID, $PAT, $ORG->get_all_fields(), $expcol);
+}
+
+## display menu
+if ($WHAT ne 'w') {
+  $chart_hash{'display_menu'} = 1;
+  my ($subgrp, $id, $name, $re, %grouping, $sql);
+
+  my $doctype = $WHAT;
+  my $idxres = $IDB->select_row("SELECT id,name,misc2 FROM idx WHERE id=? AND type=? AND site=?", $doctype, 'Y', $ORG->get_field('nctcs'));
+  ($subgrp, $re) = (split /\|/, $idxres->{'misc2'})[ 4, 5 ];
+  $id   = uc($idxres->{'id'});
+  $name = $idxres->{'name'};
+
+  my $file = $ROOT . 'inc' . $IBEX::DIR . $ORG->get_field('nctcs') . $IBEX::DIR . $doctype . '.templategrp';
+  if (-e $file) {
+    %grouping = parse_template_group::read_group_file($file);
+  }
+
+  my $sql = "SELECT DISTINCT tname,num,gender,age FROM nct
+             WHERE doctype=? AND site=? AND readonly<>? AND
+                   status=? AND fname > ' '";
+  my @params = ($doctype, $ORG->get_field('nctcs'), 'Y', 'A');
+  if (IBEX::Patient::is_male($PAT->{'gender'}) || IBEX::Patient::is_female($PAT->{'gender'})) {
+    $sql .= " AND (gender <= ' ' OR gender=?)";
+    push(@params, IBEX::Patient::is_male($PAT->{'gender'}) ? IBEX::OrgOptions::NCT_MALE : IBEX::OrgOptions::NCT_FEMALE);
+  }
+  $sql .= " ORDER BY tname";
+
+  my (@templates, %seen_templates);
+  while (my $res = $IDB->select_rows($sql, @params)) {
+    next if $seen_templates{$res->{'num'}}++;
+
+    # whether to skip or not if a doctype has a subgroup depends on the case
+    # of the parameter passed
+    if ($subgrp) {
+      my $loc = index($res->{'tname'}, $subgrp);
+      next
+        if ($WHAT eq $id && $loc > -1) ||
+        ($WHAT eq lc($id) && $loc < 0);
+    }
+    if ($PAT->{'age'}) {
+      require 'lib20.ibx';
+      my $org_days_old = IBEX::Age::daysold($ORG->get_field('pedage'), 'Y');
+      my $pat_days_old = IBEX::Age::daysold($PAT->{'age'},    $PAT->{'ageunits'});
+      next
+        if ($res->{'age'} eq 'P' && $pat_days_old > $org_days_old) ||
+        ($res->{'age'} eq 'A' && $pat_days_old <= $org_days_old);
+    }
+    push(@templates, $res);
+  }
+
+  # which hyperlink to display depends on the case of the paramter passed
+  $chart_hash{'title'}      = $name;
+  if ($subgrp) {
+    $chart_hash{'sub_grp'} = 1;
+    $chart_hash{'title'}   = capitalization(lc($name));
+    $chart_hash{'what_lc'} = lc($WHAT);
+    $chart_hash{'what_uc'} = uc($WHAT);
+    $chart_hash{'alt'}     = ucfirst(lc($subgrp));
+    if ($WHAT eq $id) {
+      $chart_hash{'id_uc'} = 1;
+    } elsif ($WHAT eq lc($id)) {
+      $chart_hash{'id_lc'} = 1;
+    }
+  }
+  $ETG = substr($DRS->get_field('shw'), 2, 1);
+  my $wording = 'Expand All';
+  my $img   = 'up';
+  my $class = 'HIDE';
+
+  if ($ETG) {
+    $wording = 'Collapse All';
+    $img   = 'down';
+    $class = 'SHOW';
+  }
+  $chart_hash{'grouping_cond'} = (%grouping);
+  $chart_hash{'group_wording'} = $wording;
+  my $RE;
+  $RE = qr/$re/ if $re;
+
+  $chart_hash{'list'} =
+    sequence_items((%grouping) ? \%grouping : undef, \@templates,
+                   {'cols' => 2,    'class' => $class,
+                    'icon' => $img, 're'    => $RE,    'what'   => $WHAT});
+}
+
+end() unless $CHART;
+
+my ($total, @ALLROWS, $HQRY, $JSNEXT);
+
+$HQRY = "AND hname='$PART'" if $PART =~ /\S/;
+
+my $sql = "SELECT num,tname,hname,fname,gender,age,lvl,
+         doctype,nextnum,chartview,readonly,lvlpts,rwx,triageview FROM nct WHERE
+         num=? $HQRY AND status=? AND site=? ORDER BY hseq";
+while (my $res = $IDB->select_rows($sql, $CHART, 'A', $ORG->get_field('nctcs'))) {
+  $total += $res->{'lvlpts'};
+  if ($CHART == IBEX::EMR::NCT_EVENTS && !$user_is_a_doctor) {
+    $res->{'readonly'} = 'Y';
+  }
+  push(@ALLROWS, $res);
+}
+
+# Bunny error if the user somehow got to parts that they do not have write
+# permission for.
+if (ref $ALLROWS[0] && $ALLROWS[0]->{'rwx'} ne '' && !$GRID->is_write($ALLROWS[0]->{'rwx'})) {
+  IBEX::Utils::wlr('G');
+}
+
+## display html form
+if ($PART !~ /\S/ && !$past_lock_period && $user_is_a_doctor) {    #DR chart navigation after entry for doctor users only
+  my $jsfirst = '';
+  my $col     = lc($DRS->get_field('type')) . 'seq';
+  my $myseq   = $IDB->select_row("SELECT $col FROM nct WHERE num=? AND site=?", $CHART, $ORG->get_field('nctcs'))->{$col};
+  my $sql     = "SELECT DISTINCT num,$col FROM nct WHERE doctype=? AND
+             $col > 0 AND fname > ' ' AND (rwx = '0' OR num=3) AND
+             readonly <> ? AND status=? AND site=? ORDER BY $col,num";
+  while (my $res = $IDB->select_rows($sql, 'CORE', 'Y', 'A', $ORG->get_field('nctcs'))) {
+    $jsfirst = $res->{'num'} unless $jsfirst;
+    if ($res->{$col} > $myseq) {
+      $JSNEXT = $res->{'num'};
+      last;
+    }
+  }
+  if (!$JSNEXT && $jsfirst && $CHART > 399 && $CHART < 1000) {
+    $JSNEXT = $jsfirst;
+  }
+}
+
+if ($JSNEXT) {
+  $JSNEXT = '' unless user_can_access_part($JSNEXT);
+}
+
+$TEMPLATE_TABS = $TABALL ? 0 : substr($DRS->get_field('shw'), 5, 1);
+
+# Might need to shut off tabbed charting if there are level points and the site
+# does not have E/Point.  (Turning on E/Point means level points are ignored.)
+if ($TEMPLATE_TABS && !$GOTEPOINT) {
+  $TEMPLATE_TABS = 0 if $total;
+}
+$TABFINISH = $JSNEXT if $TEMPLATE_TABS && $JSNEXT;
+
+#DR chart navigation if working on PE
+if ($CHART eq IBEX::EMR::NCT_PHYSICAL_EXAM() && scalar %HPI) {
+  my $hpi = "'" . (join "','", keys %HPI) . "'";
+  my $sql = "SELECT name,misc2 FROM idx WHERE type=? AND site=? AND misc=? AND id IN ($hpi)";
+  while (my $res = $IDB->select_rows($sql, '3', $ORG->get_field('nctcs'), $CHART)) {
+    $HPI{ $res->{'name'} } = $res->{'misc2'};
+  }
+}
+
+#RN chart navigation after entry
+if ($WHAT2) {
+  my $sql = "SELECT id,misc FROM idx WHERE type=? AND site=?";
+  while (my $res = $IDB->select_rows($sql, 'Y', $ORG->get_field('nctcs'))) {
+    $DOCTYPERN{ $res->{'id'} } = 1
+      if substr($res->{'misc'}, 0, 1) eq 'N';
+  }
+}
+
+my @PARTROWS;
+foreach my $arow (@ALLROWS) {
+
+  # possible unless selecting a specific part from the left pane of the chart
+  # set to filter if the age and gender criteria for this part does not match
+  # the age and gender of the patient
+  if ($PART !~ /\S/) {
+    my $NCTGENDER = $arow->{'gender'};
+    my $NCTAGE    = $arow->{'age'};
+    my $FILTER    = 'N';
+    if ($PAT->{'age'}) {
+      require 'lib20.ibx';
+      my $org_days_old = IBEX::Age::daysold($ORG->get_field('pedage'), 'Y');
+      my $pat_days_old = IBEX::Age::daysold($PAT->{'age'},    $PAT->{'ageunits'});
+      $FILTER = 'Y'
+        if ($NCTAGE eq 'P' && $pat_days_old > $org_days_old) ||
+        ($NCTAGE eq 'A' && $pat_days_old <= $org_days_old);
+    }
+
+    if ((!$arow->{'fname'} || $arow->{'readonly'} eq 'Y') ||
+        ($NCTGENDER =~ /\S/ && ((IBEX::Patient::is_male($PAT->{'gender'})   && $NCTGENDER ne IBEX::OrgOptions::NCT_MALE()) ||
+                                (IBEX::Patient::is_female($PAT->{'gender'}) && $NCTGENDER ne IBEX::OrgOptions::NCT_FEMALE()))) ||
+        # If the site does not use Doctor Extenders, do not show 'DOCTOR EXTENDER'
+        # in EVENTS
+        (!$DREXTENDERS && ($CHART == IBEX::EMR::NCT_EVENTS && $arow->{'hname'} eq 'DOCTOR EXTENDER')) ||
+        # Do not load Triage parts set to only display on one of the triage screens
+        ($arow->{'num'} == 1 && ($arow->{'triageview'} eq 'Y' || $arow->{'triageview'} eq '2')) ||
+        # Don't load Care Coordinator parts that are not set to chart
+        ($arow->{'doctype'} eq 'CC' && !(hex($arow->{'triageview'}) & 1))
+        ) {
+      $FILTER = 'Y';
+    }
+
+    # only filter if the to-be-filtered part is not already in the chart
+    if ($FILTER eq 'Y' && $CHART ne IBEX::EMR::NCT_MED_SVC()) {
+      my $found_line;
+      foreach (@DATS) {
+        if ($CHART eq $_->nct() && $HNAME eq $_->part()) {
+          $found_line = 1;
+          last;
+        }
+      }
+      next unless $found_line;
+    }
+  }
+
+  # Override the tname for this row with the tname from the Chart file if
+  # a tname was stored previously and we're doing a repopulate.
+  if ($names_from_chart{ $arow->{'num'} . '|' . $TIMESTAMP } =~ /\S/) {
+    $arow->{'tname'} = $names_from_chart{ $arow->{'num'} . '|' . $TIMESTAMP };
+  }
+  push(@PARTROWS, $arow);
+}
+
+# If we don't have partrows, this is some kind of an orphan section, which
+# still needs to repopulate on the right side of the Chart.  So mock up a
+# row for it.
+if (!@PARTROWS) {
+  push(@PARTROWS, {
+         'num'      => $CHART,
+         'tname'    => $names_from_chart{ $CHART . '|' . $TIMESTAMP },
+         'hname'    => $PART,
+         'fname'    => '',
+         'status'   => 'A',
+         'readonly' => 'N',
+       }
+  );
+}
+
+my ($count, $LASTPART) = (0, 1);
+
+# tabs aren't necessary unless there is more than one part in the template
+$TEMPLATE_TABS = 0 if scalar(@PARTROWS < 2);
+if ($TEMPLATE_TABS) {
+  $chart_hash{'template_tabs'} = $TEMPLATE_TABS;
+
+  # tab mode: only show one part at a time, JSNEXT to next part on entry
+  if ($TABNEXT < scalar(@PARTROWS) - 1) {
+    $JSNEXT = 'w&n=' . $CHART . '&tabnext=' . ($TABNEXT + 1);
+    $LASTPART = 0;
+  }
+  my $order = 0;
+  my $all = { 'hname' => 'ALL', 'all' => 1, 'fname' => 1 };
+  my @h;
+  foreach (@PARTROWS, $all) {
+    next unless defined $_;
+
+    my $class      = 'chart_tab_link';
+    my $span_class = 'chart_tab';
+    my $submit;
+
+    #don't let submit if there is an associated permission and their value
+    #is not W for write
+    unless ($_->{'rwx'} ne '' && !$GRID->is_write($_->{'rwx'})) {
+      $submit = 'ONCLICK="forms.newchart.submit();tabRedirect(this.href,\'' . $chart_hash{'template_tabs'} . '\')"';
+    }
+
+    if ((!$TABALL && $TABNEXT == $order) || ($TABALL && $_->{'all'})) {
+      $submit = '';
+      $span_class .= ' chart_tab_selected';
+      $THISTABNEXT = $TABNEXT;
+    }
+    my $next = '&tabnext=' . $order++;
+    $next = '&taball=1' if $_->{'all'};
+
+    my $hname      = '&h2=' . uc($_->{'hname'});
+    my $hname_disp = capitalization($_->{'hname'});
+    $hname_disp =~ s/\s/\&nbsp;/g;
+    push @h, {
+      'span_class'    => $span_class,
+      'part_submit'   => $submit,
+      'part_class'    => $class,
+      'part_next'     => $next,
+      'part_hname'    => $hname,
+      'hname_display' => $hname_disp,
+      'part_patchart' => $CHART,
+    };
+  }
+  $chart_hash{'part_tab'} = \@h;
+}
+
+my (@h, $NCTCOUNT, $ENTERED_TIME, %REDS);
+
+# create the table header information
+$chart_hash{'tname'} = (@PARTROWS)[0]->{'tname'} if @PARTROWS;
+$chart_hash{'whole_name'} = $chart_hash{'tname'};
+$chart_hash{'whole_name'} =~ tr/ //d;
+$chart_hash{'whole_name'} = IBEX::Escape::html_escape($chart_hash{'whole_name'});
+$chart_hash{'part_pat'}   = IBEX::Escape::html_escape($PART);
+$chart_hash{'med_pat'}    = IBEX::Escape::html_escape($MED);
+$chart_hash{'pat_age'}    = $PAT->{'age'};
+$chart_hash{'pat_ageu'}   = $PAT->{'ageunits'};
+$chart_hash{'time_stamp'} = $TIMESTAMP;
+$chart_hash{'line'}       = $LINE_NUMBER if defined($LINE_NUMBER);
+$chart_hash{'pat_losecs'} = $LOSECS if ($LOSECS =~ /\S/);
+
+if ($CHART eq IBEX::EMR::NCT_MED_SVC() && $chart_hash{'pat_losecs'}) {
+  require IBEX::Medication;
+  my $med_obj = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $chart_hash{'pat_losecs'});
+  if ($med_obj->{'give_date'}) {
+    $chart_hash{'limit_date'} = $med_obj->{'give_date'};
+  }
+  unless($chart_hash{'med_pat'} && !$med_obj->{'discontinued_date'}){
+    my $discontinued_med = "(DISCONTINUED) ".$med_obj->get_name();
+    $chart_hash{'med_pat'} = IBEX::Escape::html_escape($discontinued_med);
+    $MED = $chart_hash{'med_pat'};
+    $chart_hash{'time_stamp'} = $med_obj->{'order_date'};
+  }
+
+  $chart_hash{'iv_site'} = $med_obj->{'iv_site'};
+}
+
+our $org_stop_time = (); ## used to compare the submitted stop time has changed in order to display alert
+foreach my $arow (@PARTROWS) {
+  my %h;
+  $NCTCOUNT++;
+  next if $TEMPLATE_TABS && $TABNEXT != ($NCTCOUNT - 1);
+  unless ($past_lock_period) {
+    if ($LASTPART) {
+      if ($NCTCOUNT == 1 &&
+          $WHAT2 &&
+          exists $DOCTYPERN{ $arow->{'doctype'} }) {
+        $JSNEXT = $WHAT2 if user_can_access_part($WHAT2);
+      }
+      if (!$JSNEXT && $arow->{'nextnum'} > 0) {
+        $JSNEXT = $arow->{'nextnum'} if user_can_access_part($arow->{'nextnum'});
+      }
+    } elsif ($TEMPLATE_TABS) {
+      $TABFINISH = $arow->{'nextnum'}
+        if !$TABFINISH && $arow->{'nextnum'} > 0;
+    }
+  }
+  my $FNAME = $arow->{'fname'};
+  $HNAME        = $arow->{'hname'};
+  $HNAME        = $MED if $MED;
+  $NCTLVL       = $arow->{'lvl'};
+  $h{'fname'}   = $FNAME;
+  $h{'nct_lvl'} = $NCTLVL;
+  $h{'hname'}   = $HNAME;
+  $h{'cnt'}     = $count;
+
+  #have to string compare for physician charts perm, which is location 0
+  #If the chartview is not set to collapse, expand it
+  my $display = ($PART =~ /\S/ or $arow->{'chartview'} ne 'C') ? 1 : 0;
+  my $MATCH = 'N';
+  $DATALVL = '';
+  my %widgets;
+
+  my $can_edit_signed = $GRID->is_write(IBEX::Permission::CHART_EDIT_POST_SIGN());
+
+  foreach my $emr_line (@DATS) {
+    if ($CHART eq $emr_line->nct() && uc $HNAME eq uc $emr_line->part()) {
+      $DATALVL = $emr_line->level();
+      my $is_user = $USER eq $emr_line->user();
+
+      # special case for Med Services on Medication Orders (enter a follow-up
+      # to the med) vs. edit of Follow-Ups (re-eval, change, or delete)
+      $is_user = 0 if $emr_line->nct() eq IBEX::EMR::NCT_MED_SVC() && $emr_line->chart_xref() !~ /\S/;
+      my $not_signed = 1;
+
+      # Only populate $ENTERED_TIME when the "Re-Eval" button is going to appear,
+      # so this uses the same logic as the display of that button.  Also make sure
+      # that user_time doesn't contain non-digits
+      if (($is_user && $PART ne 'FOLLOW UP') &&
+          $PART =~ /\S/ &&
+          $emr_line->user_time() !~ /\D/ &&
+          $TIMESTAMP =~ /\S/
+      ) {
+        $ENTERED_TIME = $TIMESTAMP eq $emr_line->sys_time() ? $emr_line->user_time() : $TIMESTAMP;
+      }
+
+      # if stealing entries, don't consider whether stolen part is signed to
+      # allow for re-population on right side of screen
+
+      unless ($STEAL_ENTRY) {
+        $not_signed = $SIGNS{$USER} lt $emr_line->sys_time();
+      }
+
+      if ($TIMESTAMP eq $emr_line->sys_time() && ($is_user || $STEAL_ENTRY) && ($not_signed || $can_edit_signed)) {
+        $MATCH = 'Y';
+        $REDO = 'Y' if $is_user;
+        $chart_hash{'is_signed'} = !$not_signed;
+        foreach my $segment (@{$emr_line->data()}) {
+          if ($segment->javascript() =~ /^stop_date/) {
+            if ($segment->type() eq IBEX::EMR::Line::DataSegment::TYPE_META() && $segment->value()) {
+              my $key = '^' . $segment->chart_writer() . '^' . $segment->javascript();
+              $key =~ s/_val$//;
+              $widgets{$key} = $segment->value();
+            }
+            next;
+          }
+        }
+        last;
+      }
+    }
+  }
+
+  if ($DATALVL eq 'Y' || $BUTTONLVL eq 'Y' || exists $HPI{$HNAME}) {
+    if ($HPI{$HNAME} =~ /\S/) {
+      $FNAME      = $HPI{$HNAME};
+      $ALREADYLVL = 1;
+    } elsif ($NCTLVL =~ /\S/) {
+      $FNAME            = $NCTLVL;
+      $h{'already_lvl'} = 1;
+      $ALREADYLVL       = 1;
+    }
+  }
+  $h{'steal_entry'} = 1 if $STEAL_ENTRY;
+
+  my $TNAME = $FNAME;
+
+  my $has_data;
+
+  # the name is suspect... part name can not be guaranteed, code share of
+  # callback can not be guaranteed to have this template
+  my $codeshare = ($TNAME eq 'FOLLOWUP.0') ? $ORG->get_field('callbackcs') : $ORG->get_field('mdtplsite');
+
+  my ($replace_hname, $replace_documentation, $replace_documentation_esc, $replace_message, $replace_format);
+  my $file_path = $ROOT . 'htdocs' . $IBEX::DIR . $codeshare . $IBEX::DIR . 'parts' . $IBEX::DIR;
+
+  # EVENTS section doctor-specific parts have a special part file that only Picis knows about.
+  # Fancy! And guaranteed to break in a future release.
+  my @template_extra;
+  if ($CHART == IBEX::EMR::NCT_EVENTS() && exists IBEX::EMR::EVENTS()->{$HNAME}) {
+    $file_path .= 'seen_time.prt';
+    $replace_hname = $HNAME;
+    $replace_hname =~ tr/ //d;
+
+    # If repopulating an entry, pull the formatting string and entered
+    # documentation from the appropriate chart line.
+    if ($TIMESTAMP) {
+      my ($match) = grep { $_->part() eq $HNAME && $_->sys_time() eq $TIMESTAMP } @DATS;
+      if ($match) {
+        my ($fmt, $doc);
+        foreach my $segment (@{$match->data()}) {
+          my $type = $segment->type();
+          my $js = $segment->javascript();
+          if ($type eq IBEX::EMR::Line::DataSegment::TYPE_META() && $js =~ /^fmt\w+/) {
+            $fmt = $segment;
+          }
+          elsif ($type eq IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX() && $js =~ /^seen\w+/) {
+            $doc = $segment;
+          }
+          last if $fmt && $doc;
+        }
+        $replace_documentation = $doc->value();
+        $replace_format = $fmt->value();
+      }
+
+    # Otherwise pull them from appropriate site setting
+    } else {
+      $replace_documentation = 'I saw the patient';
+      my $col = IBEX::EMR::EVENTS()->{$HNAME} . '_seen_text';
+      my $text = $ORG->get_field($col);
+      if ($text =~ /\S/) {
+        $replace_format = $replace_documentation = $text;
+      }
+
+      # Add code to default the "I saw the patient" checkbbox to checked
+      # when not repopulating documentation, if the user bringing up the template
+      # is signed up for the patient.
+      if ($PAT->{IBEX::EMR::EVENTS()->{$HNAME}} == $USER) {
+        push(@template_extra, '<script type="text/javascript">fireClick(document.getElementById(\'seen<HNAME>grp_0.wgt_0\'))</script>');
+      }
+    }
+
+    # Do the placeholder replacements, set time message if using time placeholder
+    if ($replace_format =~ /\$\$TIME\$\$/i) {
+      my $replace_time = IBEX::Time::date2str(IBEX::Time::timestamp());
+      $replace_documentation =~ s/\$\$TIME\$\$/$replace_time/gi;
+      $replace_message = '<b>Note: </b>Time in documentation will be updated to reflect user-entered time.';
+    }
+    if ($replace_format =~ /\$\$USER\$\$/i) {
+      my $user_name = $DRS->get_field('last') . ', ' . $DRS->get_field('first');
+      $replace_documentation =~ s/\$\$USER\$\$/$user_name/gi;
+    }
+
+    $replace_format = IBEX::Escape::html_escape($replace_format);
+    $replace_documentation_esc = $replace_documentation;
+
+  } else {
+    $file_path .= $TNAME . '.txt';
+  }
+
+  open my $PARTFH, '<', $file_path;
+  my @template = <$PARTFH>;
+  close $PARTFH;
+  push(@template, @template_extra) if @template_extra;
+
+  my $skip = 1;
+  my ($skip_ep, $skip_given);
+
+  $h{'fname'} = $FNAME;
+
+  # pre-process the template information before doing the chart data fill
+  foreach (@template) {
+    # does the line have a '^H' that is not part of a '^^H'
+    next if ($skip && $_ !~ /(=|=")\^H/);
+    $skip = 0;
+
+    if ($GOTEPOINT) {
+      if ($skip_ep && $_ !~ /<\/no_epoint>/i) {
+        $_ = undef;
+        next;
+      } elsif (/<no_epoint>/i) {
+        $skip_ep = 1;
+        $_ = undef;
+        next;
+      } elsif (/<\/no_epoint>/i) {
+        $skip_ep = 0;
+        $_ = undef;
+        next;
+      }
+    }
+
+    if ($CHART == IBEX::EMR::NCT_EVENTS()) {
+      s/<HNAME>/$replace_hname/gi;
+      s/<DOCUMENTATION>/$replace_documentation/gi;
+      s/<DOCUMENTATION_ESC>/$replace_documentation_esc/gi;
+      s/<MESSAGE>/$replace_message/gi;
+      s/<FMT>/$replace_format/gi;
+    }
+
+    unless ($chart_hash{'limit_date'}) {
+      if ($skip_given && $_ !~ /<\/given>/i) {
+        $_ = undef;
+        next;
+      } elsif (/<given>/i) {
+        $skip_given = 1;
+        $_ = undef;
+        next;
+      } elsif (/<\/given>/i) {
+        $skip_given = 0;
+        $_ = undef;
+        next;
+      }
+    }
+
+    # Remove free text time input field in vitals part if present
+    if (index($_, '^VVE') > -1) {
+      $HASVITAL = 1;
+    }
+
+    # Generate calendar widgets
+    if (/<calendar name="(.+)">/i) {
+      my $widget_prefix = $1;
+      my $params = {
+        'prefix'            => $widget_prefix,
+        'type'              => 'F',
+        'beg_year'          => substr($chart_hash{'limit_date'}, 0, 4),
+        'split_time'        => 1,
+        'no_blanks'         => 1,
+        'min'               => $chart_hash{'limit_date'},
+        'allow_blank_entry' => 1,
+        'expand_ymd'        => IBEX::LocalizedDateTimeEntry::ALWAYS(),
+        'finish_func'       => 'hoursAndMinutes',
+      };
+
+      # If we have a matching widget already, repopulate it with the previous
+      # time
+      my $repopulation_prefix = $widget_prefix;
+      $repopulation_prefix =~ s/^\^./^m/;
+
+      if ($widgets{$repopulation_prefix}) {
+        $params->{'datetime'} = $widgets{$repopulation_prefix};
+        $org_stop_time = $params->{'datetime'} . $params->{'prefix'} . '_val';
+
+      # Otherwise the time is blank, but set the latest allowable date to the
+      # patient's hst.exitdate value if this is an archive patient
+      } elsif ($ARCHIVE_PATIENT) {
+        $params->{'max'} = $PAT->{'exitdate'} . '59';
+      }
+
+      # Render the calendar widget and replace the <calendar> tag with the
+      # new calendar widget content
+      my $widget = IBEX::LocalizedDateTimeEntry::long_widget($params);
+      $widget .= '<INPUT TYPE="HIDDEN" NAME="' . $widget_prefix . '_val_h' . '" VALUE="">' . "\n";
+      s/<calendar name="\Q$widget_prefix\E">/$widget/;
+    }
+
+    # substitute age/gender specific information
+    while ($_ =~ /%%([a-z]+)%%/igm) {
+      my $o = $1;
+      next if (index($o, ' ') > -1);
+      my $key = lc($o);
+      if (exists $PAT->{$key}) {
+        my $replace = $PAT->{$key};
+        if ($key eq 'gender') {
+          $replace = $MP->pat->get_gender(1);
+          $replace = lc $replace; # expect lowercase
+        }
+        $_ =~ s/%%$o%%/$replace/g;
+      }
+    }
+
+    s/ onClick=window.location="#PMH";//;    #localization problem
+    $has_data++ if (/\S/);
+
+    if ($_ =~ /(=|=")\^H/) {
+      $h{'ix_cond'} = 1;
+
+      # Do the expand/collapse mode only if no part is selected ( multiple parts are possible )
+      $h{'nopart_cond'} = ($PART !~ /\w/ && $MED !~ /\w/);
+      $h{'display_cond'} = ($display || $TEMPLATE_TABS);
+      $h{'ts_cond'}      = ($TIMESTAMP =~ /\S/);
+      last if ($inactive eq IBEX::EMR::INACTIVE());
+    }
+
+    if ($_ =~ /<INPUT\s+TYPE\s*=\s*CHECKBOX\sNAME\s*=\s*"([^"]+)"\s+VALUE\s*=\s*"([^"]+)"/i ||
+        $_ =~ /<SELECT\s+NAME\s*=\s*"([^"]+)"/i) {
+      my $NAME = (split /\^/, $1)[4];
+      $REDS{$NAME} = 1 if ($NAME =~ /\S/ && $NAME !~ /\D/);
+    }
+    # For Template Builder parts.
+    elsif ($_ =~ /^RiskLights\[.*\] = (\d+);/) {
+        $REDS{$1} = 1;
+    }
+  }
+
+  $h{'part_html'} = lib48_template_fill($CHART, $TNAME, $HNAME, \@template, \@DATS, $MATCH, \%HPIROS, $ORG->get_field('vscs'));
+  $h{'part_pat'}  = IBEX::Escape::html_escape($PART);
+  $h{'has_data'}  = $has_data;
+  $count++;
+  push @h, \%h;
+}    #end @PARTROWS
+
+$chart_hash{'part_data'} = \@h;
+
+my $REDS = join ',', keys %REDS;
+$chart_hash{'reds_cond'} = ($REDS =~ /\S/);
+$chart_hash{'reds'} = $REDS;
+
+if (@PARTROWS) {
+  #don't want to do the footer if users don't have write permissions
+  my $req_perm = (@PARTROWS)[0]->{'rwx'};
+
+  # We need to let the user change documentation on inactive parts
+  if ($req_perm eq '') {
+    $req_perm = $IDB->select_row( "SELECT rwx FROM nct WHERE num=? AND hname=? AND status=? AND site=? ORDER BY hseq", $CHART, $PART, 'I', $ORG->get_field('nctcs'))->{'rwx'};
+  }
+  $req_perm = ''
+    if (!(@PARTROWS)[0]->{'fname'} &&
+        !$STEAL_ENTRY &&
+        $SIGNS{$USER} ge $TIMESTAMP);
+
+  if ($GRID->is_exclude($req_perm)) {
+    IBEX::Utils::wlr('G');
+  } elsif ($req_perm ne '' && $GRID->is_write($req_perm)) {
+    $chart_hash{'footer'} = 1;
+  }
+
+  if ($ORG->get_field('gotmail') ne 'N' &&
+      $GRID->is_write(IBEX::Permission::MAIL()) &&
+      grep { $_ > 0 } keys %PATSTAFF) {
+    $chart_hash{'notify_label'} = 'NOTIFY';
+    my @h = grep { $_->{'name'} =~ /\S/ } map { { name => drs($IDB, $_), val => $_ } } (grep { $_ > 0 && $_ != $USER } keys(%PATSTAFF));
+    $chart_hash{'mail_data'} = \@h if @h;
+  }
+
+  ## If chart is locked and not entering addendums
+  if ($inactive ne IBEX::EMR::INACTIVE() || ($CHART_LOCK && $ADDENDUM_MODE ne 'o')) {
+    $chart_hash{'write_perm'}    = ($GRID->is_write(IBEX::Permission::PHYSICIAN_CHART) || $GRID->is_write(IBEX::Permission::NURSE_CHART) || $GRID->is_write(IBEX::Permission::CARE_COORD_CHART));
+    $chart_hash{'is_active'}     = 1;
+    $chart_hash{'enter_label'}   = 'Enter';
+    $chart_hash{'delete_label'}  = 'Delete';
+    $chart_hash{'re-eval_label'} = 'Re-Eval';
+    $chart_hash{'change_label'}  = 'Change';
+    $chart_hash{'finish_label'}  = 'Finish';
+    if ($REDO eq 'Y') {
+      $chart_hash{'redo'}      = 1;
+      $chart_hash{'part_cond'} = ($PART ne 'FOLLOW UP' && $CHART != IBEX::EMR::NCT_EVENTS());##localization problem
+      $chart_hash{'no_vital'}  = (!$HASVITAL);
+    }
+    else {
+      $chart_hash{'tab_finish'} = $TABFINISH;
+      $chart_hash{'finish_redirect'} = user_can_access_part($TABFINISH);
+      my $gonext = 'ibex4b.mpex?si=1&p=' . $IBEX . '&w=';
+      $gonext .= "w&n=$JSNEXT" if ($JSNEXT && $JSNEXT !~ /\D/);
+      $gonext .= $JSNEXT if ($JSNEXT && $JSNEXT =~ /[a-z]/i);
+      my $button = 'Enter';
+      if ($TEMPLATE_TABS && !$LASTPART) {
+        $button = 'Next' . ' >>';
+      }
+      $chart_hash{'button'}  = $button;
+      $chart_hash{'js_next'} = $JSNEXT;
+      $chart_hash{'go_next'} = $gonext;
+    }
+
+    # Time loaded into structured time fields.  First choice is the time
+    # that was passed in from the a part file (used in tabbed charting to
+    # preserve time from one tab to the next), second choice is time found
+    # in the chart, and third choice is the current time.
+    my $datetime = $PREVTIME || $ENTERED_TIME || IBEX::Time::timestamp();
+    $chart_hash{'widget'} =
+      IBEX::LocalizedDateTimeEntry::long_widget({
+        'prefix'     => 'time',
+        'datetime'   => $datetime,
+        'type'       => 'F',
+        'beg_year'   => substr($IBEX, 0, 4),
+        'split_time' => 1,
+        'no_blanks'  => 1,
+        'min'        => $IBEX,
+        'expand_ymd' => ($SEENTIME ? 1 : 0),
+      });
+  }
+
+  if (!$ALREADYLVL && @PARTROWS == 1 && $NCTLVL =~ /\S/ && $DATALVL   ne 'Y' &&
+      $BUTTONLVL ne 'Y') {
+    $chart_hash{'lvl2_label'} = 'LEVEL II';
+    $chart_hash{'tab_next'} = (($THISTABNEXT) ? '&tabnext=' . $THISTABNEXT : '');
+    $chart_hash{'lvl_part'} = (($THISTABNEXT) ? 'H2=' . $PART2 : 'H=' . $PART);
+  }
+}
+end();
+
+sub capitalization {
+  my $val = shift;
+
+  return (length($val) < 4) ? uc($val) : ucfirst(lc($val));
+}
+
+sub drs {
+  my ($db, $num) = @_;
+
+  my $res = $db->select_row("SELECT num,last,first FROM drs WHERE num=? AND site=?", $num, $SITE);
+
+  return $res->{'num'} ? ($res->{'last'} . ', ' . $res->{'first'}) : '';
+}
+
+sub edt {
+  my $val = shift;
+
+  $val =~ s/\\/\\\\/g;
+  $val =~ tr/"//d;
+  $val =~ tr/ / /s;
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+
+  return $val;
+}
+
+sub end {
+
+  # Start Template
+  if ($chart_hash{'chart_num'}) {
+    my $element = ($POPUP ? 'this' : 'parent.frames["right"]');
+    print <<EOTMPL;
+<script type="text/javascript">
+  var addendum_loc = "ibex4b.mpex?w=w&n=" + $chart_hash{'chart_num'} + "&cl=o&p=" + $chart_hash{'pat_num'} + "&popup=$POPUP&epoint=$FROM_EPOINT";
+  alert('Chart is locked per hospital policy. All edits to this chart must be performed in the Addendum section.');
+  $element.location = addendum_loc;
+</script>
+EOTMPL
+  }
+  else {
+unless($SEENTIME) {
+    print <<EOTMPL;
+<div class="fixed_header" id="fixed_header">
+  <span id="menuSpan">$chart_hash{'show_menu'}</span>
+</div>
+<div id="fixed_content" style="overflow-y:scroll">
+EOTMPL
+}
+
+    if ($chart_hash{'display_menu'}) {
+      print <<EOTMPL;
+<FORM METHOD="POST" ACTION="ibex4b.mpex" TARGET="right">
+<table width="100%" border="1" bordercolor="#AAACAE" class="border_stl Content_table">
+<tr>
+<td style="padding-left:4px;padding-right:4px">
+  <INPUT TYPE=HIDDEN NAME="p" VALUE="$chart_hash{'pat_num'}">
+  <INPUT TYPE=HIDDEN NAME="w" VALUE="$chart_hash{'what'}">
+  <span class="margin5" id="titleSpan">
+    <table border="0" width="100%" style="margin-left:-1px;border-collapse:collapse;margin-bottom:-3px;">
+      <tr>
+        <td valign="bottom">
+EOTMPL
+      if ($chart_hash{'id_lc'}) {
+        print '<span class="chart_tab"><a class="chart_tab_link" href="ibex4b.mpex?w='.$chart_hash{'what_uc'}.'&p='.$chart_hash{'pat_num'}.'" target="right">'.$chart_hash{'title'}.'</a></span>';
+      }
+      else {
+        print '<SPAN CLASS="chart_tab chart_tab_selected">' . $chart_hash{'title'} . '</SPAN>';
+      }
+      if ($chart_hash{'sub_grp'}) {
+        if ($chart_hash{'id_uc'}) {
+          print '<span class="chart_tab"><a class="chart_tab_link" href="ibex4b.mpex?w='.$chart_hash{'what_lc'}.'&p='.$chart_hash{'pat_num'}.'" target="right">'.$chart_hash{'alt'}.'</a></span>';
+        }
+        else {
+          print '<SPAN CLASS="chart_tab chart_tab_selected">' . $chart_hash{'alt'} . '</SPAN>';
+        }
+      }
+      print <<EOTMPL;
+        </td>
+        <td align="right" valign="bottom">
+          <input id="searcher" type="text" style="height:19px;border:1px solid #999999;margin-bottom:3px;margin-right:-1px" size="20" placeholder="-- Enter Search --" tabindex="1">
+        </td>
+      </tr>
+    </table>
+  </span>
+  <div id="contentSpan" class="margin5" style="overflow:auto;height:100%;">
+  <span id="search_results" style="font-weight:bold"></span>
+  <table width="100%" class="border_stl">
+  <TR>
+EOTMPL
+      foreach my $list_data (@{ $chart_hash{'list'} }) {
+        print '<TD CLASS="ibexlist">';
+        foreach my $item (@{ $list_data->{'list_data'} }) {
+          print '<DIV><A class="ibexlist" href="ibex70.mpex?f=d&p=' . $item->{'num'} . '" target="_top">' . $item->{'nam'} . '</A></DIV>'
+            if ($item->{'display_pat'});
+          if (!$item->{'search_txt'} && $item->{'lst_id'}) {
+            print <<EOTMPL;
+          <DIV CLASS="SECTION padding" ONCLICK="accordian(getElementById('$item->{'lst_id'}_img'),'$item->{'lst_id'}');">
+            <IMG CLASS="icon" NAME="lst" id="$item->{'lst_id'}_img" src="/rmi/images/$item->{'lst_img'}.gif">
+            <span CLASS="title_info txt_color">
+EOTMPL
+
+          print IBEX::Escape::html_escape($item->{'lst_nam'}) , '</span>', "\n";
+          print <<EOTMPL;
+          </DIV>
+          <DIV class="$item->{'lst_class'} CT_bg" style="padding-left:18px;" id="$item->{'lst_id'}">
+EOTMPL
+          }
+          foreach my $data (@{ $item->{'ele_data'} }) {
+            print '<DIV ';
+            print 'class="CT_bg"' unless ($data->{'ele_grp'});
+            print ' style="padding-left:6px';
+            print ';border:1px solid #FFFFFF' unless ($data->{'ele_grp'});
+            print '"><A class="ibexlist" href="ibex4b.mpex?w=w&w2=' . $data->{'what2'} . '&p=' . $data->{'pat'} . '&n=' . $data->{'ele_1'} . '" target="right">' . IBEX::Escape::html_escape($data->{'ele_0'}) . '</A><BR></DIV>';
+          }
+          if (!$item->{'search_txt'} && $item->{'lst_id'}) {
+            print '</DIV>';
+          }
+        }
+        print '</TD>';
+      }
+      print '</TR></TABLE></div></td></tr></table></form>';
+    }
+
+    if ( !$chart_hash{'pat_chart'} ) {
+      print '<script type="text/javascript">var expcol = true;</script>';
+      print '<a name="end"></a></div></body></html>';
+      exit 0;
+    }
+
+    foreach my $part_tab (@{ $chart_hash{'part_tab'} }) {
+      print <<EOTMPL;
+  <span class="$part_tab->{'span_class'}">
+    <a $part_tab->{'part_submit'} class="$part_tab->{'part_class'}" href="ibex4b.mpex?p=$chart_hash{'pat_num'}&w=w&n=$part_tab->{'part_patchart'}$part_tab->{'part_next'}$part_tab->{'part_hname'}">$part_tab->{'hname_display'}</a>
+  </span>
+EOTMPL
+    }
+
+    my $target = $POPUP ? '_self' : 'left';
+    my $onSubmit;
+    $onSubmit = 'stopTimeChange(newchart); ' if $GOTEPOINT;
+    $onSubmit .= 'return doSubmit();';
+    $chart_hash{'tname_html'} = IBEX::Escape::html_escape($chart_hash{'tname'});
+    print <<EOTMPL;
+<center>
+<FORM METHOD="POST" ACTION="ibex4c.mpex" TARGET="$target" NAME="newchart" onSubmit="$onSubmit" style="padding-top:0px;margin-top:0px;padding-bottom:0px;margin-bottom:0px">
+<INPUT TYPE="HIDDEN" NAME="p" VALUE="$chart_hash{'pat_num'}">
+<INPUT TYPE="HIDDEN" NAME="n" VALUE="$chart_hash{'pat_chart'}">
+<INPUT TYPE="HIDDEN" NAME="usertype" VALUE="$USERTYPE">
+<INPUT TYPE="HIDDEN" NAME="H" VALUE="$chart_hash{'part_pat'}">
+<INPUT TYPE="HIDDEN" NAME="otn" VALUE="$chart_hash{'tname_html'}">
+<INPUT TYPE="HIDDEN" NAME="M" VALUE="$chart_hash{'med_pat'}">
+<INPUT TYPE="HIDDEN" NAME="jsage" VALUE="$chart_hash{'pat_age'}">
+<INPUT TYPE="HIDDEN" NAME="jsageunits" VALUE="$chart_hash{'pat_ageu'}">
+<INPUT TYPE="HIDDEN" NAME="scrollto" VALUE="$chart_hash{'whole_name'}">
+<INPUT TYPE="HIDDEN" NAME="popup" VALUE="$POPUP">
+<INPUT TYPE="HIDDEN" NAME="epoint" VALUE="$FROM_EPOINT">
+<INPUT TYPE="HIDDEN" NAME="seentime" VALUE="$SEENTIME">
+<INPUT TYPE="HIDDEN" NAME="org_stop_time" VALUE="$org_stop_time">
+<TABLE CLASS="client_template" WIDTH="100%">
+EOTMPL
+
+    print '<INPUT TYPE="HIDDEN" NAME="ts" VALUE="' . $chart_hash{'time_stamp'} . '">' . "\n" if ($chart_hash{'time_stamp'});
+    print '<INPUT TYPE="HIDDEN" NAME="losecs" VALUE="' . $chart_hash{'pat_losecs'} . '">' . "\n" if ($chart_hash{'pat_losecs'});
+    print '<INPUT TYPE="HIDDEN" NAME="line" VALUE="' . $chart_hash{'line'} . '">' . "\n" if ($chart_hash{'line'});
+    print '<INPUT TYPE="HIDDEN" NAME="limit_date" VALUE="' . $chart_hash{'limit_date'} . '">' . "\n" if ($chart_hash{'limit_date'});
+    print qq[<TR CLASS="bigtitle"><TD COLSPAN=$chart_hash{'max_colspan'}>], ($SEENTIME ? $patient_name : $chart_hash{'tname_html'}), "\n", '</TD></TR></TABLE>', "\n";
+
+    if ($chart_hash{'is_active'}) {
+      print <<EOTMPL;
+<TABLE CLASS="client_template" WIDTH="100%" BORDER="0">
+  <TR CLASS="TEMPLATE">
+    <td class="title">
+      $chart_hash{'widget'}
+    </td>
+  </tr>
+</table>
+EOTMPL
+    }
+
+    foreach my $part_data (@{ $chart_hash{'part_data'} }) {
+      print '<TABLE CLASS="client_template">';
+      print '<INPUT TYPE="HIDDEN" NAME="lvl" VALUE="Y">'
+        if ($part_data->{'already_lvl'});
+      print '<INPUT TYPE="HIDDEN" NAME="steal" VALUE="1">'
+        if ($part_data->{'steal_entry'});
+
+      if ($part_data->{'ix_cond'} || $part_data->{'trn_cond'}) {
+        print '<TR CLASS="TEMPLATE"><TD CLASS="title" COLSPAN=' . $chart_hash{'max_colspan'} . '><TABLE width="100%"><TR';
+        if ($part_data->{'nopart_cond'}) {
+          print ' ONCLICK="accordian(getElementById(\'acc_' . $part_data->{'cnt'} . '_img\'),\'acc_' . $part_data->{'cnt'} . '\');"';
+        }
+        print '>';
+
+        print '<TD class="title" style="border:0">';
+        if ($part_data->{'nopart_cond'}) {
+          print '<IMG NAME="lst" ID="acc_' . $part_data->{'cnt'} . '_img" SRC="/rmi/images/', $part_data->{'display_cond'} ? 'down' : 'up', '.gif">&nbsp;';
+        }
+        print IBEX::Escape::html_escape($part_data->{'hname'}), '</TD></TR></TABLE>';
+        unless ($part_data->{'ts_cond'}) {
+          print '<DIV CLASS="', $part_data->{'display_cond'} ? 'SHOW' : 'HIDE', '" ID="acc_' . $part_data->{'cnt'} . '">';
+        }
+      }
+      if ($part_data->{'has_data'}) {
+        print '<TABLE CLASS="client_template"><TR CLASS="TEMPLATE">' . $part_data->{'part_html'} . '</TABLE>';
+      } else {
+        print '<INPUT TYPE=HIDDEN NAME="^H" VALUE="' . $part_data->{'part_pat'} . '">' . $part_data->{'part_html'};
+      }
+      unless ($part_data->{'ts_cond'}) {
+        print '</DIV>';
+      }
+      print '</TD></TR></TABLE>', "\n";
+    }
+
+    print '<script>var CarryOver = ["'.join('","', @CARRYOVER).'"];</script>'."\n" if @CARRYOVER;
+
+    print '<INPUT TYPE="HIDDEN" NAME="r" VALUE="' . $chart_hash{'reds'} . '">' if ($chart_hash{'reds_cond'});
+
+    if ($chart_hash{'part_data'}) {
+      if ($chart_hash{'footer'}) {
+        print '<TABLE CLASS="client_template" WIDTH="100%"><TR CLASS=bigtitle><TD ALIGN=CENTER COLSPAN=' . $chart_hash{'max_colspan'} . '>';
+        if ($chart_hash{'mail_data'}) {
+          print "$chart_hash{'notify_label'}:";
+          foreach my $mail_data (@{ $chart_hash{'mail_data'} }) {
+            print '<INPUT TYPE=CHECKBOX NAME=nty VALUE=' . $mail_data->{'val'} . '> ' . $mail_data->{'name'} . '&nbsp;&nbsp;'
+              if ($mail_data->{'name'});
+          }
+          print '<BR>';
+        }
+      }
+      if ($chart_hash{'is_active'}) {
+        print '<table border="0" cellpadding="2" cellspacing="1" width="100%">';
+        print '<tr class="bigtitle"><td align="center">';
+        if ($chart_hash{'write_perm'}) {
+          my $onclick_js = "if(checkVitals()) {disableSubmits()}else{return false};";
+          if ($chart_hash{'redo'}) {
+            if ($chart_hash{'is_signed'}) {
+              print qq[<input type="submit" name="change" value="$chart_hash{'change_label'} Signed Entry" onclick="$onclick_js">];
+              print qq[<input type="submit" name="erase" value="$chart_hash{'delete_label'} Signed Entry" onclick="$onclick_js">];;
+            }
+            else {
+              if ($chart_hash{'part_cond'}) {
+                print qq[<input type="submit" name="add" value="$chart_hash{'re-eval_label'}" onclick="$onclick_js">];
+              }
+              if ($chart_hash{'no_vital'}) {
+                print qq[<input type="submit" name="change" value="$chart_hash{'change_label'}" onclick="$onclick_js">];
+              }
+              print qq[<input type="submit" name="erase" value="$chart_hash{'delete_label'}" onclick="$onclick_js">];
+            }
+          }
+          else {
+            print qq[<input type="submit" name="add" value="$chart_hash{'button'}" ONCLICK="$onclick_js];
+            print qq[gotoNext('$chart_hash{'template_tabs'}','$chart_hash{'go_next'}');] if $chart_hash{'js_next'};
+            print q[">];
+            if ($chart_hash{'tab_finish'}) {
+              print
+                '&nbsp;<INPUT TYPE="SUBMIT" NAME="add" VALUE="' . $chart_hash{'finish_label'} . '" ONCLICK="if(formSubmittable && checkVitals()){',
+                ($chart_hash{'finish_redirect'} ?
+                  'javascript:window.location=\'ibex4b.mpex?si=1&p=' . $chart_hash{'pat_num'} . '&w=w&n=' . $chart_hash{'tab_finish'} . '\'' :
+                  'disableSubmits()}else{return false'
+                ),
+                ';}">';
+            }
+          }
+        }
+        print '</td></tr></table>';
+      }
+      if ($chart_hash{'lvl2_label'}) {
+        print '<A CLASS="level2template" HREF="ibex4b.mpex?w=w&bl=y&p=' . $chart_hash{'pat_num'} . '>&n=' . $chart_hash{'pat_chart'} . '&' . $chart_hash{'lvl_part'} . '&ts=' . $chart_hash{'pat_timestamp'} . $chart_hash{'tab_next'} .
+          '" TARGET=right>' . $chart_hash{'lvl2_label'} . '</A>'
+      }
+
+      print '</TD></TR></TABLE>';
+    }
+
+    if ($SEENTIME) {
+      print <<EOTMPL;
+      <script type="text/javascript">
+        var img = document.getElementsByName('time_calpic').item(0);
+        if (img) {
+          if (typeof popup == 'undefined') {
+            loadJS('javascript/popup_iframe.js');
+          }
+          jQuery(img).on('click', function() {
+            parent.seenTimeIFrame.resize('250');
+            window.calendar.showAt(20,20);
+          });
+        }
+      </script>
+EOTMPL
+
+    }
+
+    # Check and expand IV site selection if set
+    if ($chart_hash{'iv_site'}) {
+      print <<EOTMPL;
+      <script type="text/javascript">
+        var cbxName = ivSiteCheckBoxName + $chart_hash{'iv_site'};
+        var cbx = document.getElementsByName(cbxName).item(0);
+        if (cbx) {
+          cbx.checked = true;
+          cbx.onclick();
+        }
+      </script>
+EOTMPL
+
+    }
+  }
+
+  print '</form></center>',"\n";
+  print '<a name="end"></a></div>' unless($SEENTIME);
+  print '</body></html>';
+
+  exit 0;
+}
+
+sub list_item {
+  my ($name, $number, $grouping, $pat, $params) = @_;
+
+  $name =~ s/$params->{'re'}// if $params->{'re'};
+
+  return {
+    'pat'        => $pat,
+    'ele_0'      => $name,
+    'ele_1'      => $number,
+    'ele_grp'    => $grouping,
+    'what2'      => $params->{'what'},
+  };
+}
+
+sub sequence_items {
+  my ($grouping, $templates, $params) = @_;
+
+  my (@results, %remove_tnums, $i);
+  if (ref $grouping eq ref {}) {
+    foreach my $group (sort { lc $a cmp lc $b } keys(%{$grouping})) {
+      my @ele_data;
+      $i++;
+      foreach my $item (@{$grouping->{$group}}) {
+        my $tnum;
+        foreach (@{$templates}) {
+          if ($_->{'tname'} eq $item) {
+            $tnum = $_->{'num'};
+            $remove_tnums{$tnum}++;
+            last;
+          }
+        }
+        push(@ele_data, list_item($item, $tnum, 1, $IBEX, $params)) if $tnum;
+      }
+
+      if (@ele_data) {
+        push(@results, {'ele_data'  => \@ele_data,
+                        'lst_img'   => $params->{'icon'},
+                        'lst_nam'   => $group,
+                        'lst_id'    => 'lst' . $i,
+                        'lst_class' => $params->{'class'}
+                       }
+        );
+      }
+    }
+  }
+
+  foreach my $tmpl (@{$templates}) {
+    next if $remove_tnums{$tmpl->{'num'}};
+
+    push(@results,
+      {'ele_data' =>
+        [
+          list_item($tmpl->{'tname'},
+                    $tmpl->{'num'},
+                    0,
+                    $IBEX,
+                    $params
+                   ),
+        ]
+      }
+    );
+  }
+
+  my @final_list;
+  my $per_col = int(@results / $params->{'cols'});
+  my $start = 0;
+  my $end = $per_col;
+  foreach(1 .. $params->{'cols'}) {
+    push(@final_list, {'list_data' => [@results[$start..$end]]});
+    $start += $per_col + 1;
+    $end += $per_col + 1;
+  }
+
+  return \@final_list;
+}
+
+sub user_can_access_part {
+  my $nct_num = shift;
+
+  unless(exists $permissions{$nct_num}) {
+    $permissions{$nct_num} = $IDB->select_row('SELECT rwx FROM nct WHERE num=? AND site=?', $nct_num, $ORG->get_field('nctcs'))->{'rwx'};
+  }
+
+  return $permissions{$nct_num} !~ /\S/ ? 1 : $GRID->is_write($permissions{$nct_num});
+}

@@ -1,0 +1,206 @@
+use strict;
+
+#work with the permission grid field
+package IBEX::Print_settings;
+use base 'IBEX::Grid_field';
+
+use constant PRT_SET_GRID_SIZE => 133;
+
+use constant {
+               YES     => 'Y',
+               NO      => 'N',
+               NOT_SET => 'X',
+             };
+
+use constant {
+  FAX    => 'f',
+  INF1   => 'i',
+  INF2   => 'i2',
+  INF3   => 'i3',
+  INF4   => 'i4',
+  PRINT1 => 's1',
+  PRINT2 => 's2',
+  PRINT3 => 's3',
+  PRINT4 => 's4',
+  PRINT5 => 's5',
+  PRINT6 => 's6',
+  PRINT7 => 's7',
+  PRINT8 => 's8',
+
+  FAX_BOLDING    => 26,
+  INF1_BOLDING   => 22,
+  INF2_BOLDING   => 25,
+  INF3_BOLDING   => 61,
+  INF4_BOLDING   => 62,
+  PRINT1_BOLDING => 0,
+  PRINT2_BOLDING => 6,
+  PRINT3_BOLDING => 12,
+  PRINT4_BOLDING => 31,
+  PRINT5_BOLDING => 38,
+  PRINT6_BOLDING => 97,
+  PRINT7_BOLDING => 109,
+  PRINT8_BOLDING => 121,
+
+  FAX_CHRONOLOGICAL    => 53,
+  INF1_CHRONOLOGICAL   => 54,
+  INF2_CHRONOLOGICAL   => 55,
+  INF3_CHRONOLOGICAL   => 63,
+  INF4_CHRONOLOGICAL   => 64,
+  PRINT1_CHRONOLOGICAL => 48,
+  PRINT2_CHRONOLOGICAL => 49,
+  PRINT3_CHRONOLOGICAL => 50,
+  PRINT4_CHRONOLOGICAL => 51,
+  PRINT5_CHRONOLOGICAL => 52,
+  PRINT6_CHRONOLOGICAL => 98,
+  PRINT7_CHRONOLOGICAL => 110,
+  PRINT8_CHRONOLOGICAL => 122,
+
+  PRINT1_EN_DCI => 46,
+  PRINT2_EN_DCI => 4,
+  PRINT3_EN_DCI => 10,
+  PRINT4_EN_DCI => 35,
+  PRINT5_EN_DCI => 42,
+  PRINT6_EN_DCI => 99,
+  PRINT7_EN_DCI => 111,
+  PRINT8_EN_DCI => 123,
+
+  PRINT1_EN_MULTI => 47,
+  PRINT2_EN_MULTI => 5,
+  PRINT3_EN_MULTI => 11,
+  PRINT4_EN_MULTI => 36,
+  PRINT5_EN_MULTI => 43,
+  PRINT6_EN_MULTI => 100,
+  PRINT7_EN_MULTI => 112,
+  PRINT8_EN_MULTI => 124,
+
+  INF1_EXCL_HDR_FTR => 30,
+  INF2_EXCL_HDR_FTR => 56,
+  INF3_EXCL_HDR_FTR => 65,
+  INF4_EXCL_HDR_FTR => 66,
+
+  PRINT1_FLOWSHEET => 19,
+
+  FAX_GROUP_BY_USER    => 29,
+  INF1_GROUP_BY_USER   => 21,
+  INF2_GROUP_BY_USER   => 24,
+  INF3_GROUP_BY_USER   => 69,
+  INF4_GROUP_BY_USER   => 70,
+  PRINT1_GROUP_BY_USER => 16,
+  PRINT2_GROUP_BY_USER => 17,
+  PRINT3_GROUP_BY_USER => 18,
+  PRINT4_GROUP_BY_USER => 37,
+  PRINT5_GROUP_BY_USER => 44,
+  PRINT6_GROUP_BY_USER => 101,
+  PRINT7_GROUP_BY_USER => 113,
+  PRINT8_GROUP_BY_USER => 125,
+
+  PRINT1_IMAGES => 15,
+
+  PRINT1_INC_IN_STD => 45,
+  PRINT2_INC_IN_STD => 3,
+  PRINT3_INC_IN_STD => 9,
+  PRINT4_INC_IN_STD => 34,
+  PRINT5_INC_IN_STD => 41,
+  PRINT6_INC_IN_STD => 102,
+  PRINT7_INC_IN_STD => 114,
+  PRINT8_INC_IN_STD => 126,
+
+  PRINT1_INDIVIDUAL => 77,
+  PRINT2_INDIVIDUAL => 78,
+  PRINT3_INDIVIDUAL => 79,
+  PRINT4_INDIVIDUAL => 80,
+  PRINT5_INDIVIDUAL => 81,
+  PRINT6_INDIVIDUAL => 103,
+  PRINT7_INDIVIDUAL => 115,
+  PRINT8_INDIVIDUAL => 127,
+
+  FAX_MED_RECON    => 76,
+  INF1_MED_RECON   => 57,
+  INF2_MED_RECON   => 58,
+  INF3_MED_RECON   => 59,
+  INF4_MED_RECON   => 60,
+  PRINT1_MED_RECON => 71,
+  PRINT2_MED_RECON => 72,
+  PRINT3_MED_RECON => 73,
+  PRINT4_MED_RECON => 74,
+  PRINT5_MED_RECON => 75,
+  PRINT6_MED_RECON => 104,
+  PRINT7_MED_RECON => 116,
+  PRINT8_MED_RECON => 128,
+
+  FAX_SHOW_DELETED    => 28,
+  PRINT1_SHOW_DELETED => 2,
+  PRINT2_SHOW_DELETED => 8,
+  PRINT3_SHOW_DELETED => 14,
+  PRINT4_SHOW_DELETED => 33,
+  PRINT5_SHOW_DELETED => 40,
+  PRINT6_SHOW_DELETED => 105,
+  PRINT7_SHOW_DELETED => 117,
+  PRINT8_SHOW_DELETED => 129,
+
+  FAX_TIME_PERSON    => 27,
+  INF1_TIME_PERSON   => 20,
+  INF2_TIME_PERSON   => 23,
+  INF3_TIME_PERSON   => 67,
+  INF4_TIME_PERSON   => 68,
+  PRINT1_TIME_PERSON => 1,
+  PRINT2_TIME_PERSON => 7,
+  PRINT3_TIME_PERSON => 13,
+  PRINT4_TIME_PERSON => 32,
+  PRINT5_TIME_PERSON => 39,
+  PRINT6_TIME_PERSON => 106,
+  PRINT7_TIME_PERSON => 118,
+  PRINT8_TIME_PERSON => 130,
+  
+  FAX_SUMMARY_OF_CARE    => 92,
+  INF1_SUMMARY_OF_CARE   => 93,
+  INF2_SUMMARY_OF_CARE   => 94,
+  INF3_SUMMARY_OF_CARE   => 95,
+  INF4_SUMMARY_OF_CARE   => 96,
+  PRINT1_SUMMARY_OF_CARE => 87,
+  PRINT2_SUMMARY_OF_CARE => 88,
+  PRINT3_SUMMARY_OF_CARE => 89,
+  PRINT4_SUMMARY_OF_CARE => 90,
+  PRINT5_SUMMARY_OF_CARE => 91,
+  PRINT6_SUMMARY_OF_CARE => 107,
+  PRINT7_SUMMARY_OF_CARE => 119,
+  PRINT8_SUMMARY_OF_CARE => 131,
+
+  PRINT1_ENABLE_FAX => 82,
+  PRINT2_ENABLE_FAX => 83,
+  PRINT3_ENABLE_FAX => 84,
+  PRINT4_ENABLE_FAX => 85,
+  PRINT5_ENABLE_FAX => 86,
+  PRINT6_ENABLE_FAX => 108,
+  PRINT7_ENABLE_FAX => 120,
+  PRINT8_ENABLE_FAX => 132,
+};
+
+use constant {
+               SYS_TIME  => 'Y',
+               USER_TIME => 'E',
+             };
+
+use constant DEFAULT_PRT_SET_GRID =>
+  IBEX::Grid_field::DEFAULT_VALUE x PRT_SET_GRID_SIZE;
+
+sub new {
+  my ( $class, $current_prt_set_grid ) = @_;
+  $class->SUPER::new( $current_prt_set_grid || DEFAULT_PRT_SET_GRID,
+                      PRT_SET_GRID_SIZE );
+}
+
+sub get_print_setting {
+  my $self = shift;
+  my $idx  = shift;
+  $self->get_index( $idx );
+}
+
+sub is_selected {
+  my $self   = shift;
+  my $prtset = shift;
+
+  return $prtset =~ /^\d+$/ && $self->get_index( $prtset ) eq YES;
+}
+
+1;

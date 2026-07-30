@@ -1,0 +1,813 @@
+{
+  my @areas = ('ward','holding','greet','ambulance');
+  my @staff = ('doctor','nurse','doctor extender','nurse extender','resident');
+
+  my $bed_sub = sub {
+    my ($d,$local) = @_;
+    return ($d,0) if $d eq 'greet' || $d eq 'ambulance';
+    return (0,0) if $local->{'fatal'};
+    my @ret = ();
+    my $dept = $local->{'nest_info'}->{$local->{'nest_level'}}->{'department_filter'};
+    my ($ret_code, $id,$type) = IBEX::DEPT_GRAMMAR::HANDLER->get_from_bed_by_description($local->{'site'}, $d, $dept);
+    if( $ret_code > 1 ){
+      $local->{'fatal'} = "Ward or area description ($d) exists in multiple departments";
+    } elsif( $ret_code == 0 ){
+      $local->{'fatal'} = "Ward or area not found ($d)";
+    } else {
+      my %type_conv = ('A'=>'ward', 'H'=>'holding');
+      $ret[0] = $id;
+      $ret[1] = $type_conv{$type};
+    }
+    @ret;
+  };
+  my $area_sub = sub {
+    my ($c,$local) = @_;
+    return 0 if $local->{'fatal'};
+    foreach ( @areas ) {
+      return $c if $c =~ /^q\[$_\]/;
+    }
+    $local->{'fatal'} = "Invalid occupancy identifier '$c' (" . join(',', @areas).'): '. $c;
+    0;
+  };
+}
+
+ibex_rule:
+  directive |
+  linking(?) department_filter conditions(s) scoring(?) {
+    $thisparser->{'local'}->{'nest_info'}->{0}->{'department_filter'} = '';
+    $thisparser->{'local'}->{'fatal'} = 'Mismatched Parenthesis' if $thisparser->{'local'}->{'nest_level'} > 0;
+    my $code = '(' . join ( '', @{$item[3]} ) . ');';
+    $code =~ s/~~depts~~/$item[2]/g;
+    if ( $item[4][0] ) {
+      # substitute logical OR operators for binary OR operators IF scoring
+      # so that ALL conditions will be evaluated and scored.
+      $code =~ s/\|\|/\|/g;
+      # attach the code that evaluates the sum of score values for the true evaluations
+      $code .= ' if($RULE > -1){unless($self->{score} '.$item[4][0].'){$RULE=0; }}';
+    }
+    # prepend fatal/error message, comment out rest of generated code
+    if ( scalar @{$thisparser->{'errors'}} > 0 ) {
+      return ( $text );
+    } elsif ( $thisparser->{'local'}->{'fatal'} ) {
+      return ( $code );
+    }
+    return ( '$RULE = ' . $item[1][0] . $code );
+  } |
+  { return $text; }
+
+
+linking:
+  ('EXTENDS' | 'OVERRIDES') <commit> RULE_name ',' {
+    my $rule = $thisparser->{'local'}->{'this_rule'}->{'parent'}->get_rule_by_name($item[3]);
+    if($rule) {
+      my $ret = q[$self->sub_rule(0,'] . $rule->{'id'} . "','" . substr( $item[1], 0, 1 ) . q[',$rule,'D') && ];
+      $ret;
+    } else {
+      $thisparser->{'local'}->{'fatal'} = "Rule '".$item[3]."' specified in ". $item[1] .' clause does not exist or is inactive';
+      '';
+    }
+  } |
+  <error?>
+
+RULE_name:
+  "'" /[A-Z0-9 ]+/ "'" { lc($item[2]); }
+
+directive:
+  'SLEEP' <commit> /\d+/ { 'sleep('.int($item[2]).'); $RULE = 1;'; } |
+  'RETURN' <commit> boolean { '$RULE='.$item[3].';'; } |
+  <error?>
+
+scoring:
+  'WITH' <commit> ('SCORING' | 'A SCORE') numeric_single_operator positive_or_negative_decimal {
+    $thisparser->{'local'}->{'fatal'} = 'No scoring values assigned.' unless $thisparser->{'local'}->{'scoring'};
+    $item[4] . ' ' . $item[5];
+  } |
+  <error?>
+
+department_filter:
+  'IN DEPARTMENT' <commit> optional_plural department_listing(s) {
+    my $dl = "'".join("', '", @{$item[4]})."'";
+    $thisparser->{'local'}->{'nest_info'}->{$thisparser->{'local'}->{'nest_level'}}->{'department_filter'} = $dl;
+    $dl;
+  } |
+  '' { '' } |
+  <error>
+
+department_listing:
+  <skip: '[, ]*'> department_val { $item[2]; }
+
+department_val:
+  "'" /[A-Z0-9 ]+/ "'" {
+    my $dept = IBEX::DEPT_GRAMMAR::HANDLER->get_department_id_from_description($item[2],$thisparser->{'local'}->{'site'});
+    if(! $dept){$thisparser->{'local'}->{'fatal'} = "Department '$item[2]' does not exist"; $dept='undef'; }
+    $dept;
+  }
+
+conditions:
+  'NOT' { ' ! ' } |
+  'AND' { ' && ' } |
+  'OR'  { ' || ' } |
+  '('   {
+    $thisparser->{'local'}->{'nest_info'}->{$thisparser->{'local'}->{'nest_level'}+1} = $thisparser->{'local'}->{'nest_info'}->{$thisparser->{'local'}->{'nest_level'}};
+    $thisparser->{'local'}->{'nest_level'}++;
+    '(';
+  } |
+  ')'   {
+    delete $thisparser->{'local'}->{'nest_info'}->{$thisparser->{'local'}->{'nest_level'}};
+    $thisparser->{'local'}->{'nest_level'}--;
+    $thisparser->{'local'}->{'fatal'} = 'Mismatched Parenthesis' if $thisparser->{'local'}->{'nest_level'} < 0;
+    ')';
+  } |
+  nested_condition an_operator(?) { my $op = $item[2][0]; join('', $item[1],$op); } |
+  <error>
+
+an_operator:
+  'AND NOT' ...nested_condition { ' && ! ' } |
+  'AND' ...nested_condition { ' && ' } |
+  'OR NOT' ...nested_condition { ' || ! '; } |
+  'OR' ...nested_condition { ' || '} |
+  <error>
+
+nested_condition:
+  condition trend(?) score(?) {
+    my $score = $item[3][0] || '0';
+    my $trend = $item[2][0] || 0;
+
+    if ( $item[1] ) {
+      if(index($item[1],'~~scoredivide~~') > -1){
+        my $count_score = 0;
+        while($item[1] =~ /~~scoredivide~~/mg){
+          $count_score++;
+        }
+        if($count_score > 0){
+          $score = $score / $count_score;
+        }
+        $item[1] =~ s/~~scoredivide~~/$score/g;
+      }
+      $item[1] =~ s/~~trend~~/$trend/g;
+      $item[1] =~ s/~~score~~/$score/g;
+      if ( index($item[1],'$self->rule_compare') == -1 && index($item[1], '$self->sub_rule' ) == -1 ) {
+        $item[1] = ' $self->rule_compare('.$trend.','.$score.',[~~depts~~],' . $item[1] . ') ';
+      }
+    }
+    $item[1];
+  } |
+  <error>
+
+
+score:
+  '{' <commit> positive_or_negative_decimal '}' {
+    $thisparser->{'local'}->{'scoring'} = 1;
+    $item[3];
+  } |
+  <error?>
+
+trend:
+  ('WITHIN THE LAST' | 'IN THE LAST' | 'WITHIN' | 'OVER THE LAST' | 'OVER THE PAST') <commit> trend_time_value {
+    $item[3] * 60;
+  } |
+  <error?>
+
+trend_time_value:
+  hours_mins  |
+  positive_decimal time_unit { $item[1] * $item[2]; }
+
+time_unit:
+  'MINUTES' { 1; } |
+  'HOURS' { 60; } |
+  'SECONDS' { .01666; }
+
+condition:
+  'TRUE'  { IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call(0,'true',0,$item[1],0,undef); } |
+  'FALSE' { IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call(0,'false',0,$item[0],0,undef); } |
+  
+  'TIME BETWEEN' <commit> time_period {
+    $item[3];
+  } |
+  
+  optional_the ('TOTAL PATIENTS' | 'TOTAL NUMBER OF PATIENTS') <commit> total_patients {
+    'q[total patients],' . $item[4]
+  } |
+  
+  'EMERGENCY' <commit> emergency_level {
+    'q[state],' . $item[3];
+  } |
+  
+  optional_the ('LONGEST STAY' | 'LONGEST PATIENT STAY') <commit> longest_stay {
+    'q[longest stay],' . $item[4];
+  } |
+  
+  optional_the 'EDWIN' <commit> edwin_score {
+    'q[edwin-r],' . $item[4];
+  } |
+  
+#  'PATIENT RULE' <commit> PATIENT_RULE_name 'WITH COUNT' evaluation PATIENT_RULE_count {
+#    my $rule = $thisparser->{'local'}->{'this_rule'}->{'parent'}->get_rule_by_name($item[3]);
+#    'q[patient_rules],'.IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('patient_rules',$rule->{'id'},$item[5],$item[6],0,undef);
+#  } |
+
+# ward _field selections
+  
+  # THE NUMBER OF BEDS ........
+  optional_the number_of_beds <commit> ( beds_in_ward ) {
+    $item[4] =~ s/common/beds/;
+    $item[4];
+  } |
+  optional_the 'TOTAL' number_of_beds <commit> ( beds_in_ward  ) {
+    $item[5] =~ s/common/total/;
+    $item[5];
+  } |
+  
+# ward_field & staff_field selections
+
+  # THE NUMBER OF WARD PATIENTS ........
+  optional_the number_of_ward_patients <commit> ( patients_in_ward | patients_of_staff | patients_staff | without_staff ) {
+    $item[4] =~ s/common/patients/;
+    $item[4];
+  } |
+  optional_the 'TOTAL' number_of_ward_patients <commit> ( patients_in_ward | patients_of_staff | patients_staff ) {
+    $item[5] =~ s/common/total/;
+    $item[5];
+  } |
+  
+  # THE AVERAGE LENGTH OF STAY OF PATIENTS ........
+  optional_the patient_average_stay <commit> ( avgstay_in_ward | avgstay_of_staff | avgstay_staff ) {
+    $item[4] =~ s/common/avgstay/;
+    $item[4];
+  } |
+  optional_the 'TOTAL' patient_average_stay <commit> ( avgstay_in_ward | avgstay_of_staff | avgstay_staff ) {
+    $item[5] =~ s/common/total/;
+    $item[5];
+  } |
+  
+  # THE PERCENT OF PATIENTS ........
+  optional_the percent_of_patients <commit> ( pct_in_ward | pct_of_staff | pct_staff ) {
+    $item[4] =~ s/common/percent/;
+    $item[4];
+  } |
+  
+# staff_field selections
+
+  # THE AVERAGE LENGTH OF STAY OF PATIENTS FOR DOCTOR INITIALS('DB') IS > 4
+  optional_the staff_field 
+  # THE TOTAL LENGTH OF PATIENT STAY FOR DOCTORS IS > 4
+  optional_the 'TOTAL' <commit> staff_field optional_for staff_type optional_plural optional_is numeric_single_operator staff_value   {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('total',$item[4],$item[9],$item[10],0,$item[6],1);
+  } |
+  # THE AVERAGE LENGTH OF STAY OF ANY DOCTOR > 4
+  optional_the staff_field staff_item_identifier <commit> staff_type optional_plural optional_is numeric_single_operator staff_value {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[3],$item[2],$item[8],$item[9],$item[3],$item[5],1);
+  } |
+  # THE TOTAL DOCTOR LENGTH OF STAY IS > 4
+  optional_the 'TOTAL' staff_type <commit> staff_field optional_is numeric_single_operator staff_value  {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('total',$item[5],$item[7],$item[8],0,$item[3],1);
+  } |
+  
+
+  item_identifier required_ward ward_field <commit> numeric_single_operator ward_value {
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[1],$item[3],$item[5],$item[6],$item[1],($item[1] eq '3' || $item[1] eq '4') ? 'holding' : 'ward' );
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+  item_identifier ward_field <commit> required_ward numeric_single_operator ward_value {
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[1],$item[3],$item[5],$item[6],$item[1],($item[1] eq '3' || $item[1] eq '4') ? 'holding' : 'ward' );
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+
+  
+  # THE 'MAIN ED' IS > 4% FULL
+  optional_the ward_description optional_ward optional_is numeric_single_operator percent_of_total_beds_value ('FULL' | 'OCCUPIED') <commit> {
+    my ($wd,$type) = &$bed_sub($item[2],$thisparser->{'local'});
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($wd,'percent',$item[5],$item[6],0,$type || $item[3],1);
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+  # THE TOTAL WARD NUMBER OF PATIENTS > 3
+  item_identifier optional_ward ward_field optional_ward numeric_single_operator ward_value {
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[1],$item[3],$item[5],$item[6],$item[1],($item[1] eq '3' || $item[1] eq '4') ? 'holding' : 'ward' );
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+  # ANY WARD IS > 3% FULL
+  item_identifier numeric_single_operator percent_of_total_beds_value ('FULL' | 'OCCUPIED') {
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[1],'percent',$item[2],$item[3],$item[1],($item[1] eq '3' || $item[1] eq '4') ? 'holding' : 'ward' );
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+  # THE NUMBER OF BEDS IN ANY WARD IS > 4
+  optional_the ward_field optional_in item_identifier optional_is numeric_single_operator ward_value {
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[4],$item[2],$item[6],$item[7],$item[4],($item[4] eq '3' || $item[4] eq '4') ? 'holding' : 'ward' );
+    return &$area_sub ( $out, $thisparser->{'local'} );
+  } |
+  
+
+  # THE EVENT 'TIME TO REGISTRATION' COUNT > 2
+  optional_the 'EVENT' <commit> event_description (event_count | event_time) optional_is numeric_single_operator event_value {
+    if($item[4] < 0){ $thisparser->{'local'}->{'fatal'} = "Event not found"; }
+    'q[event],' . IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[4],$item[5],$item[7],$item[8],0,undef,1);
+  } |
+  # THE 'TIME TO REGISTRATION' EVENT COUNT > 2
+  optional_the event_description 'EVENT' <commit> (event_count | event_time) optional_is numeric_single_operator event_value  {
+    if($item[2] < 0){ $thisparser->{'local'}->{'fatal'} = "Event not found"; }
+    'q[event],' . IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[2],$item[5],$item[7],$item[8],0,undef,1);
+  } |
+  # THE AVERAGE 'TIME TO REGISTRATION' > 2
+  optional_the event_time <commit> event_description optional_is numeric_single_operator event_value {
+    if($item[4] < 0){ $thisparser->{'local'}->{'fatal'} = "Event not found"; }
+    'q[event],' . IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[4],$item[2],$item[6],$item[7],0,undef,1);
+  } |
+  
+  
+  staff_type 'RATIO' numeric_single_operator positive_decimal ward_description optional_ward {
+    my ($ward,$type) = &$bed_sub($item[5],$thisparser->{'local'});
+    my $field = $item[1] . '_ratio';
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($ward,$field,$item[3],$item[4],0,'ward');
+  } |
+  staff_type 'RATIO' <commit> numeric_single_operator positive_decimal {
+    my $item = $item[1] . ' ratio';
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item,'count',$item[4],$item[5],0,$item);
+  } |
+  optional_the 'RATIO OF PATIENTS TO' <commit> staff_type 'S' optional_is (numeric_single_operator | '') positive_decimal {
+    my $op = $item[7] || '==';
+    my $item = $item[4] . ' ratio';
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item,'count',$op,$item[8],0,$item);
+  } |
+
+  
+  # > 4 'URGENT' PATIENTS
+  optional_thereare default_numeric_single_operator patient_count_value optional_percent urgency_code <commit> 'PATIENTS' {
+    if(! $item[5]){ $thisparser->{'local'}->{'fatal'} = 'Invalid urgency'; }
+    my $field = 'patients'; if($item[4]){ $field = 'percent'; }
+    'q[urgency],' . IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[5],$field,$item[2],$item[3],0,undef);
+  } |
+
+  # > 4 PATIENTS ARE ( 'URGENT'
+  optional_thereare default_numeric_single_operator patient_count_value optional_percent 'PATIENTS' <commit> ( urgent_patients | patients_without_staff ) {
+    my ( $field, $override );
+    if ( $item[7]->[0] == 0 ) {
+      $field = $item[4] ? 'percent' : 'patients';
+      $override = 'urgency';
+    } else {
+      $field = 'count';
+      $override = $item[7]->[1];
+    }
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[7]->[1],$field,$item[2],$item[3],0,$override);
+  } |
+
+
+  'RULE' <commit> ( RULE_status | RULE_elapsed_time ) {
+    $item[3];
+  } |
+  'CONDITION' <commit> ( CONDITION_status ) {
+    $item[3];
+  } |
+
+
+  # this is probably not the best way to do this... it's trying to fail intelligently on invalid condition statements yet still allow a trailing WITH SCORING statement (which is not a condition)
+  <reject: ($text ne '' && $text !~ /^\s*WITH\s/)> { '' } |
+  <error?>
+  <error: Unknown 'condition' - Found '$text'>
+
+
+
+#  Option extenders
+
+beds_in_ward:
+  common_in_ward
+avgstay_in_ward:
+  common_in_ward
+patients_in_ward:
+  common_in_ward
+pct_in_ward:
+  common_in_ward
+common_in_ward:
+  ward_description optional_ward numeric_single_operator ward_value {
+    my ($wd,$type) = &$bed_sub($item[1],$thisparser->{'local'});
+    my $out = IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($wd,'common',$item[3],$item[4],0,$type || $item[2],1);
+    if($wd eq 'greet' || $wd eq 'ambulance'){ $out = 'q[' . $wd . '],' . $out; }
+    $out;
+  }
+beds_staff:
+  common_staff
+patients_staff:
+  common_staff
+avgstay_staff:
+  common_staff
+pct_staff:
+  common_staff
+common_staff:
+  optional_for staff_type staff_lookup optional_is numeric_single_operator staff_value {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[3],'common',$item[5],$item[6],0,$item[2],1);
+  }
+
+beds_of_staff:
+  common_of_staff
+patients_of_staff:
+  common_of_staff
+avgstay_of_staff:
+  common_of_staff
+pct_of_staff:
+  common_of_staff
+common_of_staff:
+  staff_item_identifier staff_type optional_plural optional_is numeric_single_operator staff_value {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item[1],'common',$item[5],$item[6],$item[1],$item[2],1);
+  }
+
+without_staff:
+  'WITHOUT' optional_a staff_type default_numeric_single_operator staff_missing_value optional_percent {
+    my $item = 'patients without ' . $item[3];
+    my $field = $item[6] ? 'percent' : 'count';
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call($item,$field,$item[4],$item[5],0,$item);
+  } |
+
+
+urgent_patients:
+  optional_are urgency_code {
+    [ 0, $item[2] ];
+  }
+
+patients_without_staff:
+  optional_are 'WITHOUT' optional_a staff_type {
+    [ 1, 'patients without ' . $item[4] ];
+  }
+
+
+
+# parameter definitions
+
+numeric_single_operator:
+  ('HAS INCREASED' | 'HAVE INCREASED' | 'INCREASED') optional_by { '~<'; } |
+  ('HAS DECREASED' | 'HAVE DECREASED' | 'DECREASED') optional_by { '~>'; } |
+  ('GREATER THAN OR EQUAL TO' | '>=') { '>='; } |
+  ('LESS THAN OR EQUAL TO' | '<=') { '<='; } |
+  ('GREATER THAN' | '>' | 'MORE THAN') { '>' } |
+  ('LESS THAN' | '<') { '<' } |
+  ('EQUALS' | '==' | '=' | 'IS' | 'OF') { '==' } |
+  <error>
+
+numeric_between_operator:
+  <matchrule: positive_$arg[1]> 'AND' <commit> <matchrule: positive_$arg[1]> {
+    my ($digit1,$digit2) = @item[1,4];
+    if($arg[1] ne 'clock'){ if($digit1 > $digit2){ ($digit1,$digit2) = ($digit2,$digit1); } } #don't swap the between if this is used for time periods crossing a day
+    my ($opt1,$opt2) = ('>=','<=');
+    '(' . IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call_dividescore($arg[0],$arg[0],$arg[0],$opt1,$digit1) .' && '.IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call_dividescore($arg[0],$arg[0],$arg[0],$opt2,$digit2) . ')';
+  } |
+  <error?>
+
+positive_integer:
+  /[0-9]+/
+
+positive_decimal:
+  positive_integer <commit> decimal_point(?) positive_integer(?) { $item[1] . $item[3][0] . $item[4][0]; } |
+  <error?>
+
+positive_or_negative_integer:
+  optional_dash positive_integer { $item[1] . $item[2]; }
+
+positive_or_negative_decimal:
+  optional_dash positive_decimal { $item[1] . $item[2]; }
+
+positive_clock:
+  /\d{0,2}/ ':' /\d\d/ ('AM' | 'PM') {
+    if($item[1] > 12 || $item[3] > 59){ $thisparser->{'local'}->{'fatal'} = "Invalid time value"; }
+    if($item[4] eq 'PM' && $item[1] < 12){ $item[1] += 12; }
+    ($item[1] * 60) + $item[3];
+  } |
+  /\d{0,2}/ ':' /\d\d/ {
+    if($item[1] > 23 || $item[3] > 59){ $thisparser->{'local'}->{'fatal'} = "Invalid time value"; }
+    ($item[1] * 60) + $item[3];
+  }
+
+decimal_point:
+  '.'
+
+optional_the:
+  'THE' |
+  ''
+
+optional_is:
+  'IS' |
+  ''
+
+optional_by:
+  'BY' |
+  ''
+
+optional_plural:
+  'S' |
+  ''
+
+optional_percent:
+  '% OF' { '%' } |
+  '%' |
+  'PERCENT OF' { '%' } |
+  'PERCENT' {'%'} |
+  ''
+
+optional_inthe:
+  'IN THE' |
+  ''
+
+optional_in:
+  'IN' |
+  ''
+
+optional_event:
+  'EVENT' |
+  ''
+
+optional_for:
+  'FOR' |
+  ''
+
+optional_are:
+  'ARE' |
+  ''
+
+optional_a:
+  'A' |
+  ''
+
+optional_dash:
+  '-' |
+  ''
+
+required_ward:
+  ('WARD' | 'IN WARDS' | 'IN THE WARD' | 'IN ALL WARDS') { 'ward' } |
+  ('AREA' | 'IN AREAS' | 'IN THE AREA' | 'IN ALL AREAS') {'holding'} |
+  greet_area |
+  ambulance_area
+  
+optional_ward:
+  ('WARD' | 'IN WARDS' | 'IN THE WARD' | 'IN ALL WARDS') { 'ward' } |
+  ('AREA' | 'IN AREAS' | 'IN THE AREA' | 'IN ALL AREAS') {'holding'} |
+  greet_area |
+  ambulance_area |
+  ''
+
+optional_thereare:
+  'THERE ARE' |
+  'THERE' |
+  ''
+
+optional_score:
+  'SCORE' |
+  '-R SCORE' |
+  'R SCORE' |
+  ''
+
+edwin_score:
+  optional_score numeric_single_operator positive_decimal {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('edwin-r','count',$item[2],$item[3],0,undef);
+  }
+
+longest_stay:
+  # LONGEST STAY > 5:45
+  numeric_single_operator patient_average_stay_value {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('longest stay','longest_stay',$item[1],$item[2],0,undef);
+  }
+
+total_patients:
+  # THE TOTAL NUMBER OF PATIENTS IS 4
+  numeric_single_operator percent_of_patients_value {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('total patients','count',$item[1],$item[2],0,undef);
+  }
+
+emergency_level:
+  # EMERGENCY LEVEL 4
+  level_state emergency_operator (emergency_trend_value | emergency_value) {
+    IBEX::DEPT_GRAMMAR::HANDLER->make_sub_call('','em_level',$item[2],$item[3],1,undef);
+  }
+
+level_state:
+  'LEVELS' |
+  'STATES' |
+  'LEVEL' |
+  'STATE'
+
+emergency_value:
+  'BYPASS' { 9; } |
+  '1' { 3; } |
+  '2' { 2; } |
+  '3' { 1; } |
+  '4' { 0; }
+
+emergency_trend_value:
+  positive_integer level_state { $item[1]; }
+
+emergency_operator:
+  numeric_single_operator |
+  '' { '==' }
+
+staff_missing_value:
+  positive_decimal
+
+doctor_or_nurse:
+  ('DOCTOR' | 'NURSE') { lc($item[1]); }
+
+
+urgency_value:
+  patient_count_value
+
+urgency_code:
+  ('WITHOUT URGENCY' | 'DO NOT HAVE AN URGENCY' | 'HAVE A BLANK URGENCY' | 'WITHOUT AN URGENCY' | 'BLANK URGENCY') { -1 } |
+  "'" /[A-Z0-9 ]+/ "'" {
+    my $urgency = IBEX::DEPT_GRAMMAR::HANDLER->get_urgency_id_by_description($thisparser->{'local'}->{'urgcs_site'},$item[2]);
+    $thisparser->{'local'}->{'fatal'} = "Invalid urgency" unless $urgency;
+    $urgency;
+  }
+
+default_numeric_single_operator:
+  numeric_single_operator |
+  '' { '==' }
+
+staff_type:
+  'DOCTOR EXTENDER' {'doctor extender'} |
+  'NURSE EXTENDER' { 'nurse extender' } |
+  'DOCTOR' {'doctor'} |
+  'RESIDENT' {'resident'} |
+  'NURSE' {'nurse'}
+
+staff_lookup:
+  /\d+/ |
+  'INITIALS' '(' "'" /.{1,4}/ "'" ')' {
+    my $inits = IBEX::DEPT_GRAMMAR::HANDLER->get_num_by_initials($thisparser->{'local'}->{'site'},$item[4]);
+    unless ( $inits ) {
+      $thisparser->{'local'}->{'fatal'} = "Staff Initials '$item[4]' not found";
+    }
+    $inits;
+  }
+
+staff_field:
+  'NUMBER OF PATIENTS' {'patients'} |
+  'PATIENT COUNT' {'patients'} |
+  percent_of_patients {'percent'} |
+  patient_average_stay { 'avgstay' }
+
+staff_value:
+  patient_average_stay_value
+
+staff_item_identifier:
+  ('FOR ANY' | 'OF ANY') { 1; } |
+  ('FOR ALL' | 'OF ALL') { 2; }
+
+event_description:
+  /\d{1,2}/ { $item[1]; } |
+  optional_is "'" /[A-Z0-9 -]+/ "'"  { IBEX::DEPT_GRAMMAR::HANDLER->get_event_id_from_description($item[3]); }
+
+event_count:
+  'COUNT' { 'count' }
+
+event_time:
+  ('AVERAGE TIME' | 'TIME' | 'AVERAGE') { 'avgtime' }
+
+event_value:
+  patient_average_stay_value
+
+patient_count_value:
+  /\d+/ { $item[1]; }
+
+patient_average_stay_value:
+  hours_mins |
+  positive_decimal '%' { $item[1] . $item[2] } |
+  positive_decimal
+
+hours_mins:
+  /\d{0,3}/ ':' /\d{1,2}/ { ($item[1] * 60) + $item[3]; }
+
+percent_of_patients_value:
+  positive_decimal optional_percent { $item[1] }
+
+percent_of_total_beds_value:
+  positive_decimal optional_percent { $item[1] }
+
+percent_of_patients:
+  'PERCENT OF PATIENTS' |
+  '% OF PATIENTS'
+
+number_of_beds:
+  'NUMBER OF BEDS'
+
+number_of_ward_patients:
+  ( 'NUMBER OF WARD PATIENTS' | 'NUMBER OF PATIENTS' | 'PATIENT COUNT')
+
+number_of_area_patients:
+  ('NUMBER OF AREA PATIENTS' | 'NUMBER OF PATIENTS' | 'PATIENT COUNT')
+
+patient_count:
+( 'PATIENT COUNT' | 'NUMBER OF PATIENTS' )
+
+patient_average_stay:
+  'AVERAGE STAY OF PATIENTS' |
+  'AVERAGE STAY' |
+  'AVERAGE LENGTH OF STAY OF PATIENTS' |
+  'AVERAGE LENGTH OF STAY FOR PATIENTS' |
+  'AVERAGE LENGTH OF STAY' |
+  'LENGTH OF STAY OF PATIENTS' |
+  'LENGTH OF PATIENT STAY' |
+  'LENGTH OF STAY'
+
+item_total:
+  optional_the 'TOTAL' {'total'}
+
+item_identifier:
+  item_total |
+  ('ANY WARD IS' | 'ANY WARD') { 1; } |
+  ('ALL WARDS ARE' | 'ALL WARDS') { 2; } |
+  ('ANY AREA IS' | 'ANY AREA') { 3; } |
+  ('ALL AREAS ARE' | 'ALL AREAS') { 4; }
+
+ward_description:
+  greet_area |
+  ambulance_area |
+  optional_inthe optional_ward "'" /[A-Z0-9 -]+/ "'" { $item[4]; }
+
+greet_area:
+  ('GREET' | 'IN GREET' | 'IN THE GREET AREA') { 'greet' }
+
+ambulance_area:
+  ('AMBULANCE' | 'IN AMBULANCE' | 'IN THE AMBULANCE AREA') { 'ambulance' }
+
+ward_field:
+  number_of_beds {'beds'} |
+  number_of_ward_patients {'patients'} |
+  patient_average_stay { 'avgstay' } |
+  percent_of_patients {'percent'}
+
+ward_value:
+  patient_average_stay_value |
+  patient_count_value |
+  percent_of_patients_value
+
+time_period:
+  numeric_between_operator['runtime','clock'] { $item[1]; }
+
+PATIENT_RULE_name:
+  "'" /[A-Z0-9 _-]+/ "'" { $item[1]; }
+PATIENT_RULE_count:
+  /\d+/ { $item[1]; }
+
+RULE_elapsed_time:
+  RULE_name 'WITH ELAPSED TIME' evaluation TIMER_value {
+    my $rule = $thisparser->{'local'}->{'this_rule'}->{'parent'}->get_rule_by_name($item[1]);
+    my $ret = '';
+    if ( $rule ) {
+      if ( $rule->{'status'} eq 'C' ) {
+        $thisparser->{'local'}->{'fatal'} = "Rule Condition '$item[1]' cannot be used for 'elapsed time'";
+      } else {
+        $ret = &IBEX::PATIENT_GRAMMAR::HANDLER::make_sub_rule_time($rule->{'id'},'D',$item[3], $item[4]);
+      }
+    } else {
+      $thisparser->{'local'}->{'fatal'} = "Rule '$item[1]' does not exist or is inactive";
+    }
+    $ret;
+  }
+RULE_status:
+  RULE_name 'IS' RULE_state {
+    my $rule = $thisparser->{'local'}->{'this_rule'}->{'parent'}->get_rule_by_name($item[1]);
+    my $ret = '';
+    if ( $rule ) {
+      if ( $rule->{'status'} eq 'C' ) {
+        $thisparser->{'local'}->{'fatal'} = "CONDITION '$item[1]' cannot be used for a RULE check";
+      } else {
+        $ret = q[$self->sub_rule(~~score~~,'] . $rule->{'id'} . "','" . $item[3] . q[',$rule,'D')];
+      }
+    } else {
+      $thisparser->{'local'}->{'fatal'} = "RULE '$item[1]' does not exist or is inactive";
+    }
+    $ret;
+  }
+CONDITION_status:
+  CONDITION_name 'IS' CONDITION_state {
+    my $rule = $thisparser->{'local'}->{'this_rule'}->{'parent'}->get_rule_by_name($item[1]);
+    my $ret = '';
+    if ( $rule ) {
+      if ( $rule->{'status'} eq 'A' ) {
+        $thisparser->{'local'}->{'fatal'} = "RULE '$item[1]' cannot be used for a CONDITION check";
+      } else {
+        $ret = q[$self->sub_rule(~~score~~,'] . $rule->{'id'} . "','" . $item[3] . q[',$rule,'D')];
+      }
+    } else {
+      $thisparser->{'local'}->{'fatal'} = "CONDITION '$item[1]' does not exist or is inactive";
+    }
+    $ret;
+  }
+TIMER_value:
+  /\d*/ ':' /\d{2,}/ { ( ($item[1]*60) + $item[3] ) } |
+  /\d+/ { $item[1] }
+RULE_state:
+  'TRUE' { 'T' } |
+  ( 'NOT TRUE' | 'FALSE' ) { 'F' } |
+  'ACTIVE' { 'A' } |
+  'NOT ACTIVE' { 'I' }
+CONDITION_name:
+  RULE_name
+CONDITION_state:
+  'TRUE' { 'T' } |
+  ( 'NOT TRUE' | 'FALSE' ) { 'F' }
+
+evaluation:
+  ( '>' | 'IS >' | 'GREATER THAN ' | 'IS GREATER THAN ' ) { '>' } |
+  ( '<' | 'IS <' | 'LESS THAN ' | 'IS LESS THAN ' ) { '<' } |
+  ( '=' | 'EQUALS ' | 'IS ' ) { '==' }
+
+boolean:
+  ('TRUE' | 'ON' | '1' | 'YES') { 1; } |
+  ('FALSE' | 'OFF' | '0' | 'NO') { 0; }
+

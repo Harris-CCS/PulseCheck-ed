@@ -1,0 +1,378 @@
+## Date of Birth ROUTINE
+#
+# This routine calculates age given the date of birth and an optional relative date
+# Both of these parameters are expect to be in the following format: YYYYMMDD
+#
+# It will return the age and the appropriate units based upon the following rules:
+#
+# If the age is between 1 and 28 days, the units are days (D)
+# If the age is between 29 and 91 days, the units are weeks (W) and the age is converted to weeks (rounding down)
+# If the age is between 92 days and 36 months, the units are months (M) and the age is converted to months (rounding down)
+# Otherwise the units are years and the age is converted to years (rounding down)
+#
+# TESTS:
+#big_lib20dob.t
+#big_walking_lib20_01.t
+#big_walking_lib20_02.t
+#big_walking_lib20_03.t
+#big_walking_lib20_04.t
+#big_walking_lib20_05.t
+#big_walking_lib20_06.t
+#big_walking_lib20_07.t
+#big_walking_lib20_08.t
+#big_walking_lib20_09.t
+#big_walking_lib20_10.t
+#big_walking_lib20_11.t
+#lib20_ibex_age.t
+#lib20_ibex_age_agesql.t
+#lib20_ibex_age_daysold.t
+use IBEX::die_handler;
+1;
+
+##Exporter-like statements so that files that are looking for lib20_(subroutine) can find something
+*lib20agesql    = *IBEX::Age::agesql;
+*lib20dob       = *IBEX::Age::dob;
+*lib20daysold   = *IBEX::Age::daysold;
+*adjust_for_dst = *IBEX::Age::adjust_for_dst;
+
+package IBEX::Age;
+use strict;
+
+use IBEX::Time;
+use Time::Local;
+
+use constant SECS_IN_HOUR => 60 * 60;
+use constant SECS_IN_DAY  => 24 * SECS_IN_HOUR;
+
+# Date of Birth
+
+sub dob {
+  my $dob = shift;
+  my ( $doby, $dobm, $dobd );
+  return 0, ''
+    unless ( ( $doby, $dobm, $dobd ) =
+             ( $dob =~ /^(\d{4})(\d\d)(\d\d)/ ) );
+  $dob = $doby . $dobm . $dobd;
+  return 0, '' unless IBEX::Time::is_sane_date( $dob );
+
+  my $dateforage;
+  my ( $dfay, $dfam, $dfad );
+  if ( @_ ) {
+    $dateforage = shift;
+    return 0, ''
+      unless ( ( $dfay, $dfam, $dfad ) =
+               ( $dateforage =~ /^(\d{4})(\d\d)(\d\d)/ ) );
+    $dateforage = $dfay . $dfam . $dfad;
+    return 0, '' unless IBEX::Time::is_sane_date( $dateforage );
+  }
+  else {
+    ( $dfad, $dfam, $dfay ) = ( localtime )[ 3 .. 5 ];
+    $dfay += 1900;
+    $dfam++;
+    $dateforage = sprintf '%4d%02d%02d', $dfay, $dfam, $dfad;
+  }
+
+  return 0, '' if $dob > $dateforage;
+
+  # First check for years
+  my $deltay =
+    $dfay - $doby -
+    (
+     ( $dfam < $dobm or ( $dfam == $dobm and $dfad < $dobd ) ) ? 1 : 0 )
+    ;    # Correct for partial years
+  return $deltay, 'Y' if $deltay > 2;
+
+  # Now check for weeks or days
+  # Convert dates to seconds since epoch
+  # Wrapped in eval since timelocal will die if given bad input
+  # Also account for daylight savings time
+  eval { $dob = timelocal( 0, 0, 0, $dobd, $dobm - 1, $doby - 1900 ) };
+  return 0, '' if $@;
+  ###$dob = adjust_for_dst( $dob );
+  eval {
+    $dateforage =
+      timelocal( 0, 0, 0, $dfad, $dfam - 1, $dfay - 1900 )
+  };
+  return 0, '' if $@;
+  ###$dateforage = adjust_for_dst( $dateforage );
+  my $age = sprintf '%.0f', ( ( $dateforage - $dob ) / SECS_IN_DAY );
+  $age++ unless $age; # Guarantee that a patient is at least one day old
+  if ( $age > 28 and $age < 92 ) {
+    return +( sprintf '%.0f', ( $age / 7 ) ), 'W';
+  }
+  elsif ( $age <= 28 ) {
+    return $age, 'D';
+  }
+
+  # Now check for months
+  my $deltam =
+    ( $dfay - $doby ) * 12 +
+    $dfam - $dobm -
+    ( ( $dfad < $dobd ) ? 1 : 0 );    # Correct for partial months
+  return $deltam, 'M' if $deltam > 2;
+  return 0, '';
+}
+
+sub adjust_for_dst {
+  my $date = shift;
+  return 0 unless $date;
+  return $date + ( ( localtime $date )[8] ? SECS_IN_HOUR : 0 );
+}
+
+#
+# This routine will construct the appropriate SQL clause given an age, age units, and comparison operator
+#   The valid age units are Y, M, W, and D
+#   The valid comparison operators are '>', '<', and '='
+#   Age is expected to be an integer
+#
+# Note that the resulting SQL clause will account for all combinations of year, month, week and day
+# regardless if they make sense with regard to the current age calculation algorithm.  Some consideration
+# must be made for the largest possible integer that the datatype for age in the database can represent
+# so those clauses that would exceed this limitation are excluded appropriately.
+#
+# Special processing is done for the '<' operator since all age units must be included in the SQL clause.
+# Here the current and previous age calculation algorithms are kept in mind to determine the maximum values
+# that can be generated for all the age units other than 'Y'.
+#
+# Some conversions are naive.  In particular, it is assumed that there are 365 days in a year.
+# Therefore accuracy is not guaranteed.
+#
+
+use constant MONTHS_IN_YEAR => 12;
+use constant WEEKS_IN_YEAR  => 52;
+use constant DAYS_IN_YEAR   => 365;    # Naive assumption
+use constant WEEKS_PER_MONTH => WEEKS_IN_YEAR / MONTHS_IN_YEAR;
+use constant DAYS_PER_MONTH  => DAYS_IN_YEAR / MONTHS_IN_YEAR;
+use constant DAYS_IN_WEEK    => 7;
+use constant MAX_INT =>
+  255;    # Maximum integer representable by a tinyint
+use constant MAX_DAYS   => 30;
+use constant MAX_WEEKS  => 15;
+use constant MAX_MONTHS => 36;
+
+sub agesql {
+  return unless @_ == 3;
+  my ( $age, $units, $oper ) = @_;
+  return unless $age =~ /^\d+$/;
+
+  my %units = map { $_ => 1; } ( 'Y', 'M', 'W', 'D' );
+  return unless exists $units{ $units };
+
+  my %operators = map { $_ => 1; } ( '=', '<', '>' );
+  return unless exists $operators{ $oper };
+
+  my $sql = "((age $oper $age and ageunits = '$units')";
+  if ( $oper eq '<' ) {
+    if ( $units eq 'Y' ) {
+      $sql .= " or (age $oper "
+        . (
+            $age * MONTHS_IN_YEAR > MAX_INT
+            ? MAX_MONTHS
+            : $age * MONTHS_IN_YEAR
+          ) . " and ageunits = 'M')";
+      $sql .= " or (age $oper "
+        . (
+            $age * WEEKS_IN_YEAR > MAX_INT
+            ? MAX_WEEKS
+            : $age * WEEKS_IN_YEAR
+          ) . " and ageunits = 'W')";
+      $sql .= " or (age $oper " . MAX_DAYS . " and ageunits = 'D')";
+    }
+    elsif ( $units eq 'M' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / MONTHS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / MONTHS_IN_YEAR ) == 0;
+      $sql .= " or (age $oper "
+        . (
+            $age * WEEKS_PER_MONTH > MAX_INT
+            ? MAX_WEEKS
+            : int( $age * WEEKS_PER_MONTH )
+          ) . " and ageunits = 'W')";
+      $sql .= " or (age $oper "
+        . (
+            $age * DAYS_PER_MONTH > MAX_INT
+            ? MAX_DAYS
+            : int( $age * DAYS_PER_MONTH )
+          ) . " and ageunits = 'D')";    # Naive conversion
+    }
+    elsif ( $units eq 'W' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / WEEKS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / WEEKS_IN_YEAR ) == 0;
+      $sql .=
+          " or (age $oper "
+        . int( $age / WEEKS_PER_MONTH )
+        . " and ageunits = 'M')"
+        unless int( $age / WEEKS_PER_MONTH ) == 0;
+      $sql .=
+        " or (age $oper "
+        . (
+        $age * DAYS_IN_WEEK > MAX_INT ? MAX_DAYS : $age * DAYS_IN_WEEK )
+        . " and ageunits = 'D')";
+    }
+    elsif ( $units eq 'D' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / DAYS_IN_YEAR ) == 0;    # Naive conversion
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_PER_MONTH )
+        . " and ageunits = 'M')"
+        unless int( $age / DAYS_PER_MONTH ) == 0;    # Naive conversion
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_IN_WEEK )
+        . " and ageunits = 'W')"
+        unless int( $age / DAYS_IN_WEEK ) == 0;
+    }
+  }
+  else {
+    if ( $units eq 'Y' ) {
+      $sql .=
+          " or (age $oper "
+        . $age * MONTHS_IN_YEAR
+        . " and ageunits = 'M')"
+        unless $age * MONTHS_IN_YEAR > MAX_INT;
+      $sql .=
+          " or (age $oper "
+        . $age * WEEKS_IN_YEAR
+        . " and ageunits = 'W')"
+        unless $age * WEEKS_IN_YEAR > MAX_INT;
+
+# No days clause because it will always cause an arithmetic overflow error for tinyint data type
+#$sql .= " or (age $oper " . $age * DAYS_IN_YEAR         . " and ageunits = 'D')" unless $age * DAYS_IN_YEAR > MAX_INT;
+    }
+    elsif ( $units eq 'M' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / MONTHS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / MONTHS_IN_YEAR ) == 0 and $oper ne '>';
+      $sql .=
+          " or (age $oper "
+        . int( $age * WEEKS_PER_MONTH )
+        . " and ageunits = 'W')"
+        unless $age * WEEKS_PER_MONTH > MAX_INT;
+      $sql .=
+          " or (age $oper "
+        . int( $age * DAYS_PER_MONTH )
+        . " and ageunits = 'D')"
+        unless $age * DAYS_PER_MONTH > MAX_INT;    # Naive conversion
+    }
+    elsif ( $units eq 'W' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / WEEKS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / WEEKS_IN_YEAR ) == 0 and $oper ne '>';
+      $sql .=
+          " or (age $oper "
+        . int( $age / WEEKS_PER_MONTH )
+        . " and ageunits = 'M')"
+        unless int( $age / WEEKS_PER_MONTH ) == 0 and $oper ne '>';
+      $sql .=
+        " or (age $oper " . $age * DAYS_IN_WEEK . " and ageunits = 'D')"
+        unless $age * DAYS_IN_WEEK > MAX_INT;
+    }
+    elsif ( $units eq 'D' ) {
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_IN_YEAR )
+        . " and ageunits = 'Y')"
+        unless int( $age / DAYS_IN_YEAR ) == 0
+          and $oper ne '>';    # Naive conversion
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_PER_MONTH )
+        . " and ageunits = 'M')"
+        unless int( $age / DAYS_PER_MONTH ) == 0
+          and $oper ne '>';    # Naive conversion
+      $sql .=
+          " or (age $oper "
+        . int( $age / DAYS_IN_WEEK )
+        . " and ageunits = 'W')"
+        unless int( $age / DAYS_IN_WEEK ) == 0 and $oper ne '>';
+    }
+  }
+  $sql .= ')';
+
+  return $sql;
+}
+
+# This routine will return a patient's age in days.  Certain assumptions are
+# made, which make these calculations slightly inaccurate.  First, there are
+# ~30.416 days in a month (365/12).  Second, there are no leap years.  Third,
+# fractions of an ageunit are ignored.
+#
+# If ageunits is not provided, it is assumed to be 'Y' (Years)
+# The calculated number of days is rounded down (only a non-integer when
+#   ageunits are 'M'.
+#
+sub daysold {
+  my $age = shift;
+  my $ageunits = shift || 'Y';
+  my %multipliers = (
+                      'D' => 1,
+                      'W' => DAYS_IN_WEEK,
+                      'M' => DAYS_PER_MONTH,
+                      'Y' => DAYS_IN_YEAR
+                    );
+  return int( $age * $multipliers{ $ageunits } );
+}
+
+# Method:  check_dob
+#
+# Purpose: Given a DOB string (YYYYMMDD), make sure it's valid according to
+#          PulseCheck standards.  Return appropriate error messages if not.
+#
+# Params:  0: DOB
+#          1: Options hashref
+#               'max_date' => Latest date allowable.  Defaults to current time.
+#               'adt'      => ADT flag, used to generate a different message if
+#                             the DOB is being checked by ADT.
+#
+# Returns: A list of error messages if the DOB is not valid
+sub check_dob {
+  my ($DOB, $options) = @_;
+
+  $options->{'max_date'} ||= IBEX::Time::timestamp();
+
+  my @errors;
+  if ($DOB =~ /\S/) {
+    require 'lib54.pm';
+
+    my $current_year = (localtime)[5] + 1900;
+    my @ADT_errors = (
+      "ADT birthdate is not valid ($DOB)",
+      'Send a valid birthdate from the main hospital system',
+      'or enter the ADT information into PulseCheck using Patient Data',
+    );
+
+    if ($DOB !~ /^\d{8}$/ ||
+        (int($DOB) && (
+          !IBEX::Time::is_sane_date($DOB) ||
+          substr($DOB, 0, 4) < ($current_year - $IBEX::LocalizedDateTimeEntry::YEARS_BACK)
+        )
+       )) {
+      if ($options->{'adt'}) {
+        push(@errors, @ADT_errors);
+      } else {
+        push(@errors, "Not a valid birthdate ($DOB)");
+      }
+    } elsif (substr($options->{'max_date'}, 0, 8) < $DOB) {
+      if ($options->{'adt'}) {
+        push(@errors, @ADT_errors);
+      } else {
+        push(@errors, 'Birthdate cannot be after triage date');
+      }
+    }
+  }
+
+  return @errors;
+}

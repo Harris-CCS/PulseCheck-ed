@@ -1,0 +1,400 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Patient;
+use IBEX::Print_settings;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep11' );
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+my $GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'G' ) if substr( $GRID, 45, 1 ) !~ /[WR]/;
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT       = $ORG->{ 'root' };
+my $EXTF       = substr( $ORG->{ 'opts' }, 58, 1 );
+my $GREETINLOS = substr( $ORG->{ 'opts' }, 147, 1 );
+my $SQLLIMIT   = $ORG->{ 'sqllimit' };
+my $LIMIT      = $SQLLIMIT;
+$LIMIT =~ tr/0-9//dc;
+my ( $FROMDATE, $THRUDATE, $REP, $DOGRID );
+
+my $params = IBEX::Utils::get_params();
+
+my $XT = $ROOT . 'temp' . $IBEX::DIR . 'rep11$' . $USER . '.txt';
+if ( !$params ) {
+  open( my $LST, $XT );
+  $params = <$LST>;
+  close $LST;
+  chomp $params;
+  $params =~ s/&?dogrid=.?//g;
+}
+else {
+  open my $LST, ">$XT";
+  print $LST $params, "\n";
+  close $LST;
+}
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'reporttype' ) {
+    $REP = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = $VAL;
+  }
+}
+
+my ( %DRNAM, %EXNAM, %EXTYPENAM );
+my $sql =
+  "SELECT num,init FROM drs WHERE type IN ('D','N') AND site = $SITE";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $DRNAM{ $res->{ 'num' } } = $res->{ 'init' };
+}
+
+$sql = "SELECT id,name FROM idx WHERE type='E' AND site = $ORG->{exitcs}";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $EXNAM{ $res->{ 'id' } } = $res->{ 'name' };
+}
+
+$sql = "SELECT id,name FROM idx WHERE type='ET' AND site = $ORG->{exitcs}";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $EXTYPENAM{ $res->{ 'id' } } = $res->{ 'name' };
+}
+
+$MP->screen_name('Multiple Chart print');
+
+if (length($FROMDATE) != 14 || !IBEX::Time::is_sane_date($FROMDATE)) {
+  $MP->editchecks('Not a valid from date: ' . (IBEX::Time::date2str($FROMDATE) || $FROMDATE));
+}
+if (length($THRUDATE) != 14 || !IBEX::Time::is_sane_date($THRUDATE)) {
+  $MP->editchecks('Not a valid through date: ' . (IBEX::Time::date2str($THRUDATE) || $THRUDATE));
+}
+
+if ($MP->editchecks()) {
+  print $MP->get_display();
+  exit;
+}
+
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE gt $THRUDATE);
+
+print $MP->get_display();
+
+if ( $ORG->{ 'altrepdb' } ) {
+  require 'lib25.ibx';
+  &altrepdb( $ORG->{ 'altrepdb' } );
+}
+print $PROXYERROR;
+
+print <<JS;
+<script type="text/javascript">
+function SelectPatient(submitBtn) {
+  var gcheck=false;var df=document.forms["forma"];
+  if(df.elements["lastField"].value==1) {
+    df.i.checked=true;gcheck=true;
+  }
+  for(var i = 0; i < df.elements["i"].length; i++) {
+    if(df.i[i].checked) {
+      gcheck=true;
+    }
+  }
+  if(gcheck) {
+    setTimeout(function(){submitBtn.disabled=true}, 150);
+    return true;
+  } else {
+    alert('Please select a patient');
+    return false;
+  }
+}
+function SelectAll() {
+  var i;
+  var j=0;
+  var df=document.forms["forma"];
+  for(i = 0; i < df.elements.length; i++) {
+    if(df.elements[i].name=="i") {
+      df.elements[i].checked=true;
+      j++;
+    }
+    if(j > 199) {
+      break;
+    }
+  }
+}
+function SelectNone() {
+  var i;
+  var df=document.forms["forma"];
+  for(i = 0; i < df.elements.length; i++) {
+    if(df.elements[i].name=="i") {
+      df.elements[i].checked=false;
+    }
+  }
+}
+</script>
+JS
+
+require 'lib19.ibx';
+my $GRIDFILE =
+  $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep11' . $REP . '.grid';
+my $BASEURL =
+  "rep11.ibx?dogrid=rep11&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&reporttype=$REP";
+
+my %CHDONE;
+$sql =
+  "SELECT ibex,service,alienkey FROM trx WHERE ibex BETWEEN '$FROMDATE'  AND '$THRUDATE' AND site = $SITE AND status='A' AND type='I' AND service > 299";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  my $ak   = $res->{ 'alienkey' };
+  my $ibex = $res->{ 'ibex' };
+  if ( $res->{ 'service' } == 302 && $CHDONE{ $ibex } !~ /S/ ) {
+    $CHDONE{ $ibex } .= 'S';
+  }
+  elsif (    $res->{ 'service' } > 399
+          && $res->{ 'service' } < 1000
+          && $CHDONE{ $ibex } !~ /C/ )
+  {
+    $CHDONE{ $ibex } .= 'C';
+  }
+  elsif (    $res->{ 'service' } > 999
+          && $res->{ 'service' } < 2000
+          && $CHDONE{ $ibex } !~ /$ak/ )
+  {
+    $CHDONE{ $ibex } .= $ak;
+  }
+}
+my %SIGNDOC;
+my $SELECTOR;
+if ( $REP eq 'c' ) {
+  $SELECTOR = "ibex BETWEEN '$FROMDATE' AND '$THRUDATE'";
+}
+else {
+  my $TYPE = $REP eq 'sign' ? 'D' : 'K';
+  my %SCANF;
+  my $sql =
+    "SELECT ibex,alienkey from trx where type='$TYPE' AND status='A'  AND site = $SITE AND ibex IN (SELECT ibex FROM hst WHERE ibex BETWEEN '$FROMDATE' AND '$THRUDATE' AND site = $SITE)";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    if ( $REP eq 'sign' ) {
+      $SIGNDOC{ $res->{ 'ibex' } }++;
+    }
+    else {
+      $SCANF{ $res->{ 'ibex' } } =
+        ( $SCANF{ $res->{ 'ibex' } } + $res->{ 'alienkey' } );
+    }
+  }
+  $SELECTOR =
+    join( "','", ( $REP eq 'sign' ) ? keys %SIGNDOC : keys %SCANF );
+  $SELECTOR = "ibex IN ('$SELECTOR')";
+}
+
+my $count;
+if ( $DOGRID ) {
+  lib19qs_extract( $GRIDFILE, $params );
+  $count = $IBEXGRID->row_count();
+}
+else {
+  $IBEXGRID = IBEX::GRID->new();
+  my @FLDNAMES = (
+                   'Patient',     $gender_system_label,
+                   'Age',         'Flag',
+                   'Complaint',   'MD',
+                   'RN',          'Triage',
+                   'Disposition Type',
+                   'Disposition', 'Medical Record',
+                   'Account',     'Done',
+                   'Admit Flr/Rm'
+                 );
+  push( @FLDNAMES, "# of Documents" ) if $REP eq 'sign';
+  push( @FLDNAMES, "LOS", "ibex" );
+  $IBEXGRID->set_header( \@FLDNAMES );
+
+  my $SQL_QRY =
+    "SELECT $SQLLIMIT ibex,age,ageunits,gender,gender_system,lname,fname,mname,suffix,doctor,primarynurse,
+        complaint,flag,admitday,losmins,exittype,exitcode,admitarea,admitroom,medrec,acctnum,gtime
+        FROM hst WHERE site = $SITE AND $SELECTOR ORDER BY ibex";
+  $IBEXGRID->set_sqlquery( $SQL_QRY );
+
+  while ( my $data = $IDB->select_rows( $SQL_QRY ) ) {
+    my $patient = IBEX::Patient->new({'ibex' => $data});
+
+    my $IBEX = $data->{ 'ibex' };
+    $count++;
+
+    my @FLDS = (
+      $patient->get_name(),
+      ucfirst($patient->get_gender(1)),
+      $patient->get_age(1),
+      $data->{ 'flag' },
+      $data->{ 'complaint' },
+      $DRNAM{ $data->{ 'doctor' } },
+      $DRNAM{ $data->{ 'primarynurse' } },
+      $IBEX,
+      $EXTYPENAM{ $data->{ 'exittype' } },
+      $EXNAM{ $data->{ 'exitcode' } },
+      $data->{ 'medrec' },
+      $data->{ 'acctnum' },
+      $CHDONE{ $IBEX },
+      $data->{ 'admitarea' } . ' ' . $data->{ 'admitroom' },
+    );
+    push( @FLDS, $SIGNDOC{ $IBEX } ) if ( $REP eq 'sign' );
+
+    my $MINS = $GREETINLOS eq 'Y' ? $data->{ 'gtime' } : $data->{ 'losmins' };
+    push( @FLDS, ( IBEX::Time::minutes_to_los( $MINS ), $IBEX ) );
+
+    my $new_row = $IBEXGRID->add_row( @FLDS );
+    $new_row->get_cell( 0 )
+      ->set_html_prefix(
+                   '<INPUT TYPE=CHECKBOX NAME=i VALUE=' . $IBEX . '>' );
+
+    my $style = "grid_num";
+    if ( $MINS >= $ORG->{ staylong } ) {
+      $style = "grid_staylong";
+    }
+    elsif ( $MINS >= $ORG->{ staymed } ) {
+      $style = "grid_staymed";
+    }
+    $new_row->get_cell_by_name( "LOS" )->set_html_style( $style );
+  }
+  if ( $REP eq 'sign' ) {
+    my @FOOTR = ( "Total" );
+    for ( my $x = 1; $x <= $#FLDNAMES - 1; $x++ ) {
+      push( @FOOTR, "" );
+    }
+    my $new_foot = $IBEXGRID->add_footer( @FOOTR );
+    $new_foot->get_cell( $#FOOTR - 1 )
+      ->set_calculation( $IBEX::GRID::SUM );
+  }
+}    # ! $DOGRID
+
+print '<CENTER>', IBEX::Time::date2str( $FROMDATE ), ' - ';
+print IBEX::Time::date2str( $THRUDATE ), "\n";
+
+my %printed;
+  print
+  '<BR>';
+foreach (values %CHDONE) {
+ unless($printed{$_}) {
+  if ($_ eq 'C') {
+   print 'C=MD chart ';
+   $printed{$_}=1;
+  }
+  elsif ($_ eq 'P') {
+   print 'P=RN Procedure ';
+   $printed{$_}=1;
+  }
+  elsif ($_ eq 'A') {
+   print 'A=RN Assessment ';
+   $printed{$_}=1;
+  }
+  elsif ($_ eq 'S') {
+   print 'S=Signature ';
+   $printed{$_}=1;
+  }
+  elsif ($_ eq 'R') {
+    print 'R= RN Re-Assessment';
+    $printed{$_}=1;
+  }
+ }
+
+}
+
+
+print '<TABLE CLASS="grid highlightable">', "\n";
+if ( $count ) {
+  if ( $REP eq 'c' ) {
+    pst( 'ibex4h.mpex' );
+  }
+  elsif ( $REP eq 'sign' ) {
+    pst( 'ibex4i.ibx' );
+    hid( 'print ', 'Y' );
+  }
+  else {
+    pst( 'ibex3n.ibx' );
+    hid( 'scan', 'Y' );
+  }
+}
+print "<!--Output Start-->\n";
+print "<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>\n";
+lib19html_render( $GRIDFILE, $BASEURL );
+
+print "<!--Output Stop-->\n";
+
+print '<TR CLASS="entry_row"><TD CLASS="grid" COLSPAN="', $IBEXGRID->column_count(), '">', "\n";
+if ( $count ) {
+  print '<INPUT TYPE=HIDDEN NAME=lastField';
+  print ' VALUE=', $IBEXGRID->row_count()
+    if $IBEXGRID->row_count() == 1;
+  print '>', "\n";
+}
+
+##make sure we have chart views enabled for multi chart print or
+## the buttons shouldn't display
+if ( $ORG->{ 'nctcs' } != $SITE ) {
+  $ORG->{ 'prtset' } = $IDB->select_row(
+                 "select prtset from org where site = $ORG->{'nctcs'}" )
+    ->{ 'prtset' }
+}
+
+my $print_settings = IBEX::Print_settings->new( $ORG->{ 'prtset' } );
+my $have_multi_chart = $print_settings->is_selected( IBEX::Print_settings::PRINT1_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT2_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT3_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT4_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT5_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT6_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT7_EN_MULTI() )
+                    || $print_settings->is_selected( IBEX::Print_settings::PRINT8_EN_MULTI() );
+
+if (    ( substr( $GRID, 0, 1 ) ne 'X' || substr( $GRID, 1, 1 ) ne 'X' )
+     && $count
+     && $have_multi_chart )
+{
+  print
+    '<INPUT TYPE=SUBMIT VALUE=Print onclick="return SelectPatient(this)">',
+    "\n";
+  if ( $IBEXGRID->row_count() > 1 ) {
+    my $lab = ( $IBEXGRID->row_count() < 200 ) ? 'All' : 'first 200';
+    print
+      qq[<INPUT TYPE="BUTTON" NAME="selall" VALUE="Select $lab" onClick="SelectAll();">\n];
+  }
+  print
+    '<INPUT TYPE=BUTTON NAME=selnone VALUE="Select None" onClick="SelectNone();"><BR>',
+    "\n";
+  if ( $REP eq 'c' && substr( $ORG->{ 'opts' }, 118, 1 ) eq 'Y' ) {
+    hid( 'qprintonly', 1 );
+  }
+}
+print '</TD>', $count ? '</FORM>' : '', '</TR></TABLE>', "\n";
+if ( $SQLLIMIT && $count >= $LIMIT ) {
+  print
+    qq[<SPAN CLASS="moderate_info">Only $SQLLIMIT rows displayed</SPAN>];
+}
+if ( $IBEXGRID->row_count() > 0 && substr( $GRID, 62, 1 ) ne 'X' ) {
+  lib19_form( 'rep11.ibx', undef, $EXTF, 'rep11' . $REP );
+}
+
+print $MP->bottom();
+
+sub hid {
+  print '<INPUT TYPE=HIDDEN NAME="', $_[0], '" VALUE="', $_[1], '">',
+    "\n";
+}
+
+sub pst {
+  print '<FORM ACTION="', $_[0], '" NAME="forma" METHOD="POST">', "\n";
+}

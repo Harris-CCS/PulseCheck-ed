@@ -1,0 +1,1031 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use Text::Soundex;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Disposition;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::Interfaces::Trigger;
+use IBEX::OrgOptions;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+require 'lib34.ibx';
+
+use constant {
+  BLANK_VALUE_TEXT => '(none)',
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex38');
+
+# Fields listed here will be substringed to this maximum length by make_max_length
+my %max_length = (
+  'complaint' => 80,
+);
+
+my ($IBEX, %INP, %CHGINFO, $QCODE, $HCPCS25, @FAX, $MDLIDX, $RNLIDX, $NOTES);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( substr( $NAM, 0, 2 ) eq '^Q' ) {
+    $CHGINFO{ substr( $NAM, 3 ) } = $VAL;
+    $QCODE = $VAL;
+  }
+  elsif ( $NAM eq 'medicare' ) {
+    $HCPCS25 = $QCODE;
+  }
+  elsif ( $NAM eq 'fax' ) {
+    IBEX::Utils::wlr('K') if ( $VAL =~ /\D/ );
+    push( @FAX, $VAL );
+  }
+  elsif ( $NAM eq 'mdvis' ) {
+    $MDLIDX = $VAL;
+  }
+  elsif ( $NAM eq 'rnvis' ) {
+    $RNLIDX = $VAL;
+  }
+  elsif ( $NAM eq 'notestxt' ) {
+    $NOTES = $VAL;
+  }
+  elsif ( $NAM eq 'ibex' ) {
+    $IBEX = $VAL;
+    $IBEX =~ tr/0-9//dc;
+  }
+  else {
+    $INP{$NAM} = make_max_length( $NAM, $VAL );
+  }
+}
+
+IBEX::Utils::wlr('K') unless $IBEX =~ /^\d{14}$/;
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('G') unless $PERM->is_write( IBEX::Permission::DISPOSITION() );
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $ROOT = $ORG->get_field('root');
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $PAT = $MP->pat($IBEX);
+
+# Handle final diagnosis input processing
+my $diagnoses = IBEX::FinalDiagnosis->process_params(\%INP);
+foreach my $id (@{IBEX::FinalDiagnosis->get_primary_ids()}) {
+  if ($INP{$id} =~ /\S/) {
+    $INP{'diagnosis'} = $INP{$id};
+    last;
+  }
+}
+
+my $STAY = ( $INP{'inptype'} eq 'dexit' ) ? 'N' : 'Y';
+
+###   Build a hashref of data item names and their values   ###
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::DISPOSITION()});
+my $data_items = $di_obj->get_hash();
+
+my $NEWCHART = IBEX::EMR->new($SITE, $IBEX);
+
+my $WHERE     = "WHERE ibex='$IBEX' AND site=$SITE";
+my $GOTORDNEW = substr( $ORG->get_field('orderentry'), 1, 1 );
+my $ORDTABLE  = ( $GOTORDNEW eq 'Y' ) ? 'ord_info' : 'ord';
+
+my $EXITDAY = (localtime)[6];
+my $DT      = IBEX::Time::timestamp_no_seconds();
+my $SYSDATE = IBEX::Time::timestamp();
+
+my %STOP_TIMERS;
+if ( $STAY eq 'N' ) {
+  my $timercs = $ORG->get_field('timercs');
+  my $sql = "SELECT num FROM cde WHERE type='W' AND site=? AND status='A' AND altcode like 'Y%'";
+  while ( my $res = $IDB->select_rows($sql, $timercs) ) {
+    $STOP_TIMERS{ $res->{'num'} } = 1;
+  }
+}
+
+my $MDSIGS    = 0;
+my $RNSIGS    = 0;
+my $CNTCHG    = 0;
+my $GREETTIME = 0;
+my %BEDS;
+my %MTIMERS;
+my $sql = "SELECT service,type,status,name,mins,trxdate,thrudate,losecs,alienkey,svctype,riskgreen FROM trx $WHERE AND type IN ('B','I','Q','S','T') order by trxdate";
+while ( my $res = $IDB->select_rows($sql) ) {
+  my $type = $res->{'type'};
+  my $service = $res->{'service'};
+  my $status = $res->{'status'};
+  if ($type eq 'I') {
+    if ($service == 300) {
+      $MDSIGS++;
+    }
+    elsif ($service == 301) {
+      $RNSIGS++;
+    }
+  }
+  elsif ($type eq 'Q' && ( $service == 210 || $service == 220 ) && $status ne 'I') {
+    $CNTCHG++;
+  }
+  elsif ( $type eq 'S' && $service == 1 && $status eq 'A' ) {
+    $GREETTIME = $res->{'mins'};
+  }
+  elsif ( $type eq 'B' && !$res->{'thrudate'} ) {
+    $BEDS{ $res->{'losecs'} } = $res->{'trxdate'};
+  }
+  elsif ( $type eq 'T' && !$res->{'thrudate'} && $res->{'trxdate'} && $STOP_TIMERS{$service} ) {
+    $MTIMERS{ $res->{'losecs'} } = $res->{'trxdate'};
+  }
+}
+
+my $XT = ' is required<BR>';
+
+if ( $PAT->archived() ) {
+  editcheck('This patient has been discharged');
+}
+my $message;
+if ( $PAT->get_field('fname') !~ /\S/ ) {
+  $message .= 'First name' . $XT;
+}
+if ( $PAT->get_field('lname') !~ /\S/ ) {
+  $message .= 'Last name' . $XT;
+}
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+
+if ( $STAY eq 'N' ) {
+  $message .= opt('dob',        'Date of Birth');
+  $message .= opt('gender',     $GENDER_SYSTEM_LABEL);
+  $message .= opt('acuity',     'Acuity');
+  $message .= opt('exitcode',   'Disposition');
+  $message .= opt('concode',    'Condition');
+  $message .= opt('language',   'Preferred Language');
+  $message .= opt('race',       'Race');
+  $message .= opt('zip',        $ORG->get_field('ziplabel'));
+  $message .= opt('ssn',        $ORG->get_field('ssnlabel'));
+  $message .= opt('paycode',    'Payment', IBEX::DataItems::PAYMENT());
+  $message .= opt('eun',        $ORG->get_field('urglabel'), IBEX::DataItems::URGENCY());
+  $message .= opt('admitcode',  'Source', IBEX::DataItems::SOURCE());
+  $message .= opt('medrec',     'Medical Record Number');
+  $message .= opt('acctnum',    'Account Number');
+  $message .= opt('phone',      'Phone');
+  $message .= opt('dtranscode', 'Discharge Transport', IBEX::DataItems::DISPO_TRANSPORT());
+  $message .= opt('person',     'Person ID', IBEX::DataItems::PERSON_ID());
+  $message .= opt('ttranscode', 'Triage Transport', IBEX::DataItems::TRIAGE_TRANSPORT());
+  $message .= equ('weight',       'KG Weight');
+  $message .= equ('triagenurse',  'Triage Nurse');
+  $message .= equ('primarynurse', 'Primary Nurse');
+  $message .= equ('chargenurse',  'Charge Nurse');
+  $message .= equ('extender',     'Nurse Extender', IBEX::DataItems::NURSE_EXTEND());
+  $message .= equ('doctor',       'ER Doctor', IBEX::DataItems::ATTDOC());
+  $message .= equ('resident',     'Resident');
+  $message .= equ('drextender',   'Doctor Extender', IBEX::DataItems::EXTENDER());
+  $message .= equ('care_coordinator', IBEX::DataItems::CARE_COORD());
+  $message .= opt('follow',    'Call Back Status', IBEX::DataItems::CALLBACK());
+  $message .= opt('cbreason',  'Call Back Reason', IBEX::DataItems::CALLBACK());
+  $message .= opt('ethnicity', 'Ethnicity');
+  $message .= opt('diagnosis', 'Primary Diagnosis');
+
+  foreach my $ind (sort {$ci_vals->{$a}->{'position'} <=> $ci_vals->{$b}->{'position'}} keys %{$ci_vals}) {
+    $message .= cir($ind);
+  }
+
+  my $CUSTOM_INSURANCE_ID_LABEL = $ORG->get_field('custom_insurance_id_label');
+  if ($CUSTOM_INSURANCE_ID_LABEL && $OPTS->is_YES(IBEX::OrgOptions::CANADIAN())) {
+    $message .= opt('custom_insurance_id', $CUSTOM_INSURANCE_ID_LABEL);
+  }
+
+  if ( $data_items->{IBEX::DataItems::COMPLAINT()} eq 'R' && $INP{'complaint'} !~ /\S/ ) {
+    $message .= 'Complaint' . $XT;
+  }
+  if ( $data_items->{IBEX::DataItems::ALLERGY()} eq 'R' ) {
+    my $res = $IDB->select_row("SELECT ibex FROM alg $WHERE");
+    if ( !$res->{'ibex'} ) {
+      $message .= 'Allergy Entry' . $XT;
+    }
+  }
+  if ( $data_items->{IBEX::DataItems::SIGNATURE_MD()} eq 'R' || $data_items->{IBEX::DataItems::SIGNATURE_RN()} eq 'R' ) {
+    my %userenter;
+    my %usersig;
+    my $line = 1;
+    foreach my $chartline ( @{$NEWCHART->get_emr_lines} ) {
+      next if ( $chartline->{'section'} eq IBEX::EMR::SECT_ADMIN() && $chartline->{'nct'} ne IBEX::EMR::NCT_DIG_SIG() );
+      $line++;
+      # get_emr_lines returns 'empty_label" lines (e.g. 'No recorded medications') in addition to actual chart entries; ignore those.
+      next if ( !exists $chartline->{'user'} || $chartline->{'user'} eq '0' );
+      if ( $chartline->{'nct'} eq IBEX::EMR::NCT_DIG_SIG() ) {
+        push @{ $usersig{ $chartline->{'user'} } }, $line;
+      }
+      else {
+        push @{ $userenter{ $chartline->{'user'} } }, $line;
+      }
+    }
+    my $IX  = 0;
+    my $NAM = '';
+    foreach my $user ( keys %userenter ) {
+      foreach $line ( @{ $userenter{$user} } ) {
+        if ( grep { $_ > $line } @{ $usersig{$user} } ) {
+          $line = 0;
+        }
+        else {
+          $IX++;
+          $NAM .= $IX . ') ' . doc($user) . '<BR>';
+          last;
+        }
+      }
+    }
+    if ( $IX > 0 ) {
+      $message .= 'Users with entries unsigned on this medical record:<BR>' . $NAM;
+    }
+  }
+  if ( $data_items->{IBEX::DataItems::CHARGES()} eq 'R' && $CNTCHG == 0 ) {
+    $message .= 'Charges are required<BR>';
+  }
+  if ( $data_items->{IBEX::DataItems::ORDERS()} eq 'R'
+    && ( $ORG->get_field('gotord') eq 'S' || $ORG->get_field('gotrad') eq 'S' ) )
+  {
+    my $res = $IDB->select_row("SELECT ibex FROM $ORDTABLE $WHERE AND status<'19'");
+    if ( $res->{'ibex'} ne '' ) {
+      $message .= 'Orders have not been sent<BR>';
+    }
+  }
+}
+
+if ( $INP{'exittype'} =~ /\S/ && $INP{'exitcode'} =~ /\S/ ) {
+  my $dispo = IBEX::Disposition->new( $ORG->get_all_fields(), $DRS->get_all_fields() );
+  if ( $dispo->mapping_count() ) {
+    unless ( $IDB->select_row('SELECT site FROM dispo_type_mapping WHERE site=?  AND dispo_type=?  AND dispo=?', $ORG->get_field('exitcs'), $INP{'exittype'}, $INP{'exitcode'})->{'site'}) {
+      $message .= 'Selected Disposition is not mapped to the selected Disposition Type';
+    }
+  }
+}
+
+if ($message) {
+  editcheck($message);
+}
+
+my $EXITPRINT = $ORG->get_field('drcopy');
+my $EXITNAME;
+if ( $STAY eq 'N' && $INP{'exitcode'} =~ /\S/ ) {
+  my $res = $IDB->select_row( 'SELECT name,misc FROM idx WHERE type=? AND id=? AND site=?', 'E', $INP{'exitcode'}, $ORG->get_field('exitcs') );
+  $EXITNAME = substr( $res->{'name'}, 0, 40 );
+  $EXITNAME =~ s/\'/''/g;
+  $EXITPRINT = ( split /\|/, $res->{'misc'} )[1];
+  $EXITPRINT = 0 if ( $EXITPRINT eq 'N' );
+  if ( $EXITPRINT =~ /\D/ || $EXITPRINT eq '' ) {
+    $EXITPRINT = $ORG->get_field('drcopy');
+  }
+}
+my $BEDSTATUS = ($ORG->get_field('housekeep') eq 'Y') ? IBEX::Bed::ENVIRONMENTAL_SERVICES() : IBEX::Bed::EMPTY();
+my $LOSMINS   = IBEX::Time::diff_minutes($IBEX);
+my $LOSECS    = IBEX::Time::diff_seconds($IBEX);
+
+my $PATRNTIMER = ( $PAT->get_field('rntimerset') > 0 ) ? $PAT->get_field('rntimerset') : $ORG->get_field('rntimer');
+my $res = $IDB->select_row( 'SELECT misc2 FROM idx WHERE type=? AND id=? AND site=?', 'Z', $PAT->get_field('eun'), $ORG->get_field('urgcs') );
+my $RNTIMER = ( split /\|/, $res->{'misc2'} )[0];
+my $RNTIMERSET = ( $RNTIMER > 0 ) ? $RNTIMER : 0;
+
+# set up custom indicator hash for update/insert late
+my $ci_hash = {};
+foreach my $type (keys %{$ci_vals}) {
+  $ci_hash->{$type} = $INP{'ci_'.$type} if $INP{'ci_'.$type} =~ /\S/;
+}
+
+my $pat_indicators = IBEX::PatientIndicators::get_customindicators({'ibex' => $IBEX, 'site' => $SITE});
+if (keys %{$pat_indicators}) {
+  foreach my $indicators (values %{$pat_indicators}) {
+    $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} if $data_items->{'ci_'.$indicators->{'type'}} eq 'A' ## set ci_hash for absent
+                                                              || !$ci_vals->{$indicators->{'type'}};               ## set ci_hash for non current codes
+  }
+}
+
+if ( $STAY eq 'Y' ) {
+  ## Ensure that existing values are not wiped out
+  ## Uncertain if even necessary since %INP appears to be always set? complaint?
+  foreach (
+    qw(acuity exitcode exittype concode flag dtranscode follow cbreason)
+    )
+  {
+    $INP{$_} = $PAT->get_field($_) unless exists $INP{$_};
+  }
+  
+  foreach my $indicators (values %{$pat_indicators}) {
+    unless ( exists $INP{'ci_' . $indicators->{'type'}} ) {
+      $INP{'ci_' . $indicators->{'type'}} = $indicators->{'code'};
+    }
+  }
+
+
+  my $sql = "UPDATE pat SET complaint=?,rntimerset=?, acuity=?,
+            exitcode=?, exittype=?, concode=?,
+            flag=?, dtranscode=?, follow=?, cbreason=?";
+
+  $sql .= ",readytogo='Y'" if ( ( $INP{'exittype'} =~ /\S/ || $INP{'exitcode'} =~ /\S/ ) && !$PAT->get_field('exitcode') && !$PAT->get_field('exittype') );
+
+  $sql .= ",carebridge_doc_change='Y'" if ( $PAT->get_field('exittype') ne $INP{'exittype'} || @{$diagnoses} );
+
+  $IDB->execute(
+    "$sql $WHERE",                       $INP{'complaint'},                   $RNTIMERSET,
+    $INP{'acuity'},                      $INP{'exitcode'},                    $INP{'exittype'},
+    $INP{'concode'},                     $INP{'flag'},                        $INP{'dtranscode'},
+    $INP{'follow'},                      $INP{'cbreason'}
+  );
+  
+  # update custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB},{'type'=>$ci_hash});
+}
+else {
+  $LOSMINS = 1 if ( $LOSMINS == 0 );
+  $GREETTIME += $LOSMINS;
+  my $regperson     = $PAT->get_field('regperson')        || 0;
+  my $facilitycoder = $PAT->get_field('facilitycoder')    || 0;
+  my $profeecoder   = $PAT->get_field('profeecoder')      || 0;
+  my $SOUNDEX              = soundex( $PAT->get_field('lname') ) || 'Z000';
+
+  $NEWCHART->move_chart_on_dispo(); # Throws a dtfl if unable to move chart from active table to archive.
+
+  $IDB->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+  $IDB->execute( $IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION' );
+  
+  my $dept = $PAT->get_field('dept');
+  my $ward = $PAT->get_field('ward');
+  my $bed = $PAT->get_field('bed');
+  
+  # If this patient was in a bed, update the bed status unless there is another
+  # patient in the bed.
+  if ($bed =~ /\S/) {
+    my $occupied = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE, 'dept' => $dept, 'ward' => $ward, 'bed' => $bed});
+    my $key = join('|', $dept, $ward, $bed);
+    if (exists $occupied->{$key} && @{$occupied->{$key}} == 1) {
+      IBEX::Bed::update_bed({'site' => $SITE, 'dept' => $dept, 'ward' => $ward, 'bed' => $bed, 'new_status' => $BEDSTATUS});
+    }
+  }
+  if ( $ORG->get_field('ptrackip') && $ORG->get_field('ptrackport') > 0 ) {
+    $IDB->execute("UPDATE idx SET misc='' WHERE type='Q' AND site=$SITE AND misc='$IBEX'");
+  }
+
+  my $feun = $IDB->select_row("Select eun from etl_paturgency_audit where site='$SITE' and ibex='$IBEX' and eun!='' order by time")->{'eun'};
+
+  my $sql = 'SELECT doctor,resident,drextender FROM trx WHERE ibex=? AND site=? AND type=? and service=?';
+  my $service = {
+    'doctor'     => 20,
+    'drextender' => 21,
+    'resident'   => 22,
+  };
+  my $first_doctors = {};
+  foreach my $doc (keys %{$service}) {
+    $first_doctors->{$doc} = $PAT->get_field('first'.$doc) || $IDB->select_row($sql,$IBEX,$SITE,'S',$service->{$doc})->{$doc} || 0;
+  }
+
+  my $height = $PAT->get_field('height') || 0;
+
+  # Make sure that all fields that use data from user input actually exist before inserting into hst.
+  # If not use data from pat or set it to empty string
+  for (qw/exitcode exittype acuity concode dtranscode follow cbreason/) {
+    unless ( exists $INP{$_} ) {
+      $INP{$_} = $PAT->get_field($_) || '';
+    }
+  }
+  
+  # Make sure the custom indicators that use data from user input actually exist before inserting into hst
+  # If not use data from pat_indicators or set it to empty string
+  foreach my $indicators (values %{$pat_indicators}) {
+    unless ( exists $INP{'ci_' . $indicators->{'type'}} ) {
+      $INP{'ci_' . $indicators->{'type'}} = $indicators->{'code'};
+    }
+  }
+
+  # Convert the ibex and exitdate strings to the appropriate formats.
+  my $ibex_dt      = IBEX::Time::sql_datetime($IBEX);
+  my $exitdate_sdt = IBEX::Time::sql_datetime($DT);
+
+  my %params;
+  @params{'ibex','exitcode','exittype','exitdate','complaint','acuity','site','losmins','exitday','concode','soundex','height','bill','dtranscode','hstresult','extranet',
+          'gtime','follow','regperson','firstdoctor','firstresident','firstdrextender','etlflag','facilitycoder','profeecoder',
+          'patnotes','cbreason','feun','ibex_dt','exitdate_sdt'} =
+         ($IBEX,$INP{'exitcode'},$INP{'exittype'},$DT,$INP{'complaint'},$INP{'acuity'},$SITE,$LOSMINS,$EXITDAY,$INP{'concode'},$SOUNDEX,$height,'N',$INP{'dtranscode'},'','',
+          $GREETTIME,$INP{'follow'},$regperson,$first_doctors->{'doctor'},$first_doctors->{'resident'},$first_doctors->{'drextender'},'N',$facilitycoder,$profeecoder,
+          $PAT->get_field('ord45'),$INP{'cbreason'},$feun,$ibex_dt,$exitdate_sdt);
+  foreach my $field ( qw(medrec unit age ageunits admitcode lname fname mname suffix
+                         resident drextender doctor dob primarynurse triagenurse chargenurse
+                         extender eun admitday paycode zip language race ssn acctnum admitarea
+                         admitroom weight phone diagnosis admid attid refid flag ttranscode
+                         survey person withdraw bilstatus admdoc attdoc refdoc cms bilstatus2
+                         dept ward bilstatusnotes bilstatusnotes2 id_image present_prob_1
+                         present_prob_2 present_prob_3 present_prob_4 present_prob_5 carebridge
+                         carebridge_doc_change ccd_confirmation medrecon_needed ethnicity bmi
+                         pharmacy insurance rcopia_drug_history rcopia epcs_addr_ok scribe_status
+                         scribe erx_med_hst_consent care_coordinator care_coordinator_status
+                         custom_insurance_id vsmap vsmaplevel vsendtidal vsendtidallevel) ) {
+    $params{$field} = $PAT->get_field($field);
+    @params{IBEX::Patient::GENDER(), IBEX::Patient::GENDER_SYSTEM()} = @{$PAT->get_gender_map()}{'gender', 'system'};
+  }
+
+  my $sql = 'INSERT INTO hst(' . join(',', keys %params) . ') VALUES (' . join(',',(('?') x keys %params)) . ')';
+  $IDB->execute($sql, values(%params));
+
+  my $ERR = $IDB->error();
+  if ( $ERR->num() > 0 ) {
+    $IDB->execute('ROLLBACK');
+    IBEX::Utils::dtfl( $sql, $ERR->text(), $ROOT, $SITE );
+    IBEX::Utils::wlr('F');
+  }
+  $IDB->execute("DELETE FROM pat $WHERE");
+  # update custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB},{'type'=>$ci_hash});
+  if ( $ret ) {
+    $IDB->execute('ROLLBACK');
+    IBEX::Utils::dtfl( 'IBEX::PatientIndicators::set_customindicators', $IDB->error()->text() . ".  Parameters: '" . "$IBEX, $SITE, $USER" . "'", $ROOT, $SITE );
+    IBEX::Utils::wlr('F');
+  }
+  $IDB->execute('COMMIT');
+  $PAT->set_fields('exitdate'=>$DT);
+  foreach my $losecs ( keys %BEDS ) {
+    my $IMN = IBEX::Time::diff_minutes( $BEDS{$losecs} );
+    $IDB->execute( "UPDATE trx SET mins=?,thrudate=? $WHERE AND losecs=?", $IMN, $DT, $losecs );
+  }
+  trx(
+    'B', 30, $LOSMINS, {
+      'name' => "Discharge $EXITNAME",
+      'cpt'  => $INP{'exitcode'}
+    }
+  );
+}
+
+if ( !$INP{'override_stamp'} && ( $INP{'ovr_reason'} || $INP{'override_reason'} ) ) {
+  require IBEX::CareBridge;
+  my $cb = IBEX::CareBridge->new( { 'idb' => $IDB, 'pat' => $PAT->get_all_fields(), 'site' => $SITE } );
+  my $reason = $INP{'override_reason'} || $INP{'ovr_reason'};    ##if the text area has a value, use that first
+  $cb->override($reason);
+}
+
+require 'lib57.ibx';
+my $chartcoding = IBEX::Coding->new( $SITE, $IBEX );
+my $visit_lvl_svc = $ORG->get_field('visitsvc');
+my (@CHGDESC, @CHGNAM);
+foreach my $CHGID ( keys %CHGINFO ) {
+  my $CHGKEY = substr( $CHGINFO{$CHGID}, 0, 1 );
+  my $TRXKEY = substr( $CHGINFO{$CHGID}, 1 );
+  my $TRXNAME = '';
+  my ( $ST, $TRXNUM );
+
+  # If the key starts with a 'G', this is a MD Level Service that uses grp entries instead of only svc entries
+  if ( $CHGKEY eq 'G' ) {
+    $ST     = 'MD';
+    $CHGKEY = substr( $TRXKEY, 0, 1 );
+    $TRXKEY = substr( $TRXKEY, 1 );
+  }
+
+  my $res = {};
+  if ( $CHGKEY eq 'I' ) {
+    $TRXNUM = 200;
+    $res    = $IDB->select_row("SELECT name FROM icd WHERE code='$TRXKEY'");
+  }
+  elsif ( $CHGKEY eq 'P' ) {
+    $TRXNUM = 201;
+    $res    = $IDB->select_row("SELECT name FROM icd WHERE code='$TRXKEY'");
+  }
+  elsif ( $CHGKEY eq 'S' ) {
+    $TRXNUM = 210;
+    $res    = $IDB->select_row('SELECT name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE code=? AND site=?', $TRXKEY, $ORG->get_field('svccs'));
+    ## Visit levels should use the triage date for the charge date
+    if ($res->{'svctype'} == $visit_lvl_svc) {
+      $res->{'trxdate'} = $IBEX;
+    }
+  }
+  elsif ( $CHGKEY eq 'C' ) {
+    $TRXNUM = 220;
+    $res    = $IDB->select_row("SELECT name,apc,lvlpts,rvu FROM cpt WHERE code='$TRXKEY'");
+  }
+
+  my %TRX = %{$res};
+  next if ( !$TRX{'name'} =~ /\S/ );
+
+  if ( $CHGINFO{$CHGID} eq $HCPCS25 ) {
+    $TRX{'tid'} = '25';
+    $HCPCS25 = '';
+  }
+
+  if ( $CHGKEY eq 'S' || $ST eq 'MD' ) {
+    $TRX{'svctype'} = $ORG->get_field('mdvisitsvc') if ( $ST eq 'MD' );
+    foreach ($visit_lvl_svc , $ORG->get_field('mdvisitsvc')) {
+      if ( $_ > 0 && $_ == $TRX{'svctype'} ) {
+        $IDB->execute("DELETE FROM trx $WHERE AND svctype='$_' AND type='Q' AND (cr <> 'Y' AND cr <> 'R')");
+      }
+    }
+  }
+
+  # Enter in chart if not RN or MD levels
+  unless ( $CHGID eq $RNLIDX or $CHGID eq $MDLIDX ) {
+    push @CHGDESC, $TRX{'name'};
+    push @CHGNAM,  $CHGID;
+  }
+
+  $TRX{'name'} = substr $TRX{'name'}, 0, 80;
+  $TRX{'alienkey'} = $TRXKEY;
+  trx( 'Q', $TRXNUM, 0, \%TRX );
+
+  # Store the suggested and selected level charges when appropriate
+  if ( $CHGID eq $RNLIDX
+    && $INP{'rnlvlsuggest'}
+    && $CHGINFO{$RNLIDX}
+    && $CHGINFO{$RNLIDX} ne $INP{'rnlvlsuggest'} )
+  {
+    $chartcoding->set_suggested_level( $INP{'rnlvlsuggest'} );    ##the suggested level could be different if using Lynx
+    $chartcoding->store_diff_level( $CHGINFO{$RNLIDX}, $USER, $PAT->get_all_fields() );
+  }
+}
+
+my $default_problem_status_info;
+if ( @{$diagnoses} > 0 ) {
+  my $FD = IBEX::FinalDiagnosis->new('pat'=>$PAT,'org'=>$ORG,'drs'=>$DRS);
+  my $final_diag = $FD->save_diagnoses($diagnoses);
+  if ($final_diag =~ /\S/) {
+    IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG->get_all_fields());
+  }  
+}
+
+if ( $STAY eq 'N' && $INP{'panic'} ) {
+  my $ordvals;
+  $ordvals .= 'B' if ( $PAT->get_field('ord11') > 0 );
+  $ordvals .= 'P' if ( $PAT->get_field('ord12') > 0 );
+  $ordvals .= 'R' if ( $PAT->get_field('ord13') > 0 );
+  $ordvals .= 'T' if ( $PAT->get_field('ord14') > 0 );
+  $ordvals .= 'A' if ( $PAT->get_field('ord15') > 0 );
+  if ( $ordvals ne '' ) {
+    trx( 'V', 210, 0, { 'name' => 'Vital Sign Override', 'alienkey' => $ordvals } );
+  }
+}
+
+if ( $STAY eq 'N'
+  && $OPTS->is_YES(IBEX::OrgOptions::ADV_ADM_RISK_CHART())    ## gotrisk
+  && $OPTS->is_YES(IBEX::OrgOptions::ADV_ADM_RN_CHART())      ## got rn
+  && $PATRNTIMER > 0 ) {
+  my $rntimer = $PAT->get_field('rntimer') || time();
+  my $threshold = $PATRNTIMER * 60;
+  $rntimer = time() if ( $rntimer == 0 );
+
+  my $left = $threshold - ( time - $rntimer );
+  $left = int( $left / 60 );
+  $left = -1 if ( $left == 0 );
+  if ( $left < 0 ) {
+    trx( 'R', 210, 0, { 'name' => 'RN Timer', 'alienkey' => $left } );
+  }
+}
+
+my ( @dispo_data, @dispo_notes );
+oan( 'exittype',   'ET', 'exitcs', 'Disposition Type' );
+oan( 'exitcode',   'E', 'exitcs', 'Disposition' );
+oan( 'dtranscode', 5, 'dtrancs', 'Disposition Transport' );
+oan( 'concode',    'D', 'concs', 'Condition' );
+oan( 'follow',     'AQ', 'callbackcs', 'Call Back Status' );
+oan( 'cbreason',   'AP', 'callbackcs', 'Call Back Reason' );
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+foreach my $type (keys %{$ci_vals}) {
+  if ($INP{'ci_'.$type} ne $pat_indicators->{$type}->{'code'}) {
+    my $label = $ci_vals->{$type}->{'description'};
+    my $old_template = $ci_obj->get_code_data($type, $pat_indicators->{$type}->{'code'});
+    my $old_desc = $old_template->{'description'};
+    my $new_template = $ci_obj->get_code_data($type, $INP{'ci_'.$type});
+    my $new_desc = $new_template->{'description'};
+    rep($old_desc, $new_desc, $label);
+  }
+}
+
+my $suppress_audit = 1;
+my ( $section_changes, @replace_lines, @add_lines, @data_changes, @inactives, @complaint_lines );
+
+if ( $PAT->get_field('complaint') ne $INP{'complaint'} ) {
+  require 'lib06.ibx';
+  $section_changes = IBEX::LIB06::on_data_change( $PAT->get_all_fields(), { 'site' => $SITE, 'ibex' => $IBEX, 'complaint' => $INP{'complaint'} }, $USER );
+  @data_changes    = @{ $section_changes->{ IBEX::LIB06::DATA_CHANGES() }->{ IBEX::LIB06::COMPLAINT_IDENTIFIER() } };
+  @replace_lines   = @{ $section_changes->{ IBEX::LIB06::LINES_REPLACED_IN_CHART() }->{ IBEX::LIB06::COMPLAINT_IDENTIFIER() } };
+  @add_lines       = @{ $section_changes->{ IBEX::LIB06::LINES_ADDED_TO_CHART() }->{ IBEX::LIB06::COMPLAINT_IDENTIFIER() } };
+  @inactives       = @{ $section_changes->{ IBEX::LIB06::LINES_INACTIVATED_IN_CHART() }->{ IBEX::LIB06::COMPLAINT_IDENTIFIER() } };
+  
+  push(@complaint_lines, reverse(@inactives), @replace_lines, @add_lines);
+  if (@data_changes) {
+    $suppress_audit = 0;
+    push(@complaint_lines, IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'nct'      => IBEX::EMR::NCT_TRIAGE(),
+        'section'  => IBEX::EMR::SECT_TRIAGE(),
+        'part'     => 'COMPLAINT',
+        'data'     => \@data_changes,
+      }),
+    );
+  }
+}
+
+rep( $PAT->get_field('acuity'), $INP{'acuity'}, 'Acuity' );
+
+foreach my $cnt (0 .. $#CHGDESC) {
+  push @dispo_data, $CHGNAM[$cnt] . ': ' . $CHGDESC[$cnt];
+}
+
+my $NOTEFILE = $ROOT . 'temp' . $IBEX::DIR . 'disnotes' . $IBEX;
+my $OLDNOTES;
+if ( -e $NOTEFILE ) {
+  open my $TX, '<', $NOTEFILE;
+  $OLDNOTES = <$TX>;
+  close $TX;
+}
+
+unless ( $data_items->{IBEX::DataItems::NOTES()} eq 'A' ) {
+  if ( $NOTES ne $OLDNOTES ) {
+    $NOTES = IBEX::Escape::chart_escape($NOTES);
+    push @dispo_notes, 'NOTES CHANGED' if($OLDNOTES =~ /\S/);
+    push @dispo_notes, $NOTES;
+  }
+}
+else {    ###   If notes set to 'Absent', save any previously entered notes   ###
+  $NOTES = $OLDNOTES
+}
+
+my @dispo;
+# Gather all the notes entries
+foreach ( grep { $_ =~ /\S/ } @dispo_notes) {
+  push(@dispo, IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+          'value' => $_,
+      }));
+}
+
+# Build Line objects that contain notes entries to be written for the Disposition section of the chart
+my @dispo_lines;
+if (@dispo) {
+  $suppress_audit = 0;
+  push(@dispo_lines, IBEX::EMR::Line->new({
+      'sys_time' => $SYSDATE,
+      'user'     => $USER,
+      'nct'      => IBEX::EMR::NCT_DISPOSITION(),
+      'section'  => IBEX::EMR::SECT_DISPOSITION(),
+      'part'     => 'NOTES',
+      'data'     => \@dispo,
+    }),
+  );
+}
+
+push @dispo_data, $ORG->get_field('removal_text') if $STAY eq 'N';
+
+# Build multiple DataSegment objects that contain the dispo data
+my @dispo_entry;
+foreach ( grep { $_ =~ /\S/ } @dispo_data) {
+  push(@dispo_entry, IBEX::EMR::Line::DataSegment->new({
+            'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+            'value' => $_,
+      }));  
+      
+  $suppress_audit = 0 if ($_ ne $ORG->get_field('removal_text'));
+}
+
+# Build Line objects that contain patient entries to be written for the Disposition section of the chart
+my @data_entry;
+if (@dispo_entry) {
+  push(@data_entry, IBEX::EMR::Line->new({
+      'sys_time' => $SYSDATE,
+      'user'     => $USER,
+      'nct'      => IBEX::EMR::NCT_DISPOSITION(),
+      'section'  => IBEX::EMR::SECT_DISPOSITION(),
+      'part'     => 'PATIENT',
+      'data'     => \@dispo_entry,
+    }),
+  );
+}
+
+if (@data_entry || @dispo_lines) { 
+  if ( $STAY eq 'N' ) {
+    my %bed_move = (
+      'site'     => $SITE,
+      'user'     => $USER,
+      'remove'   => 'Disposition',
+      'olddept'  => $PAT->get_field('dept'),
+      'oldward'  => $PAT->get_field('ward'),
+      'oldbed'   => $PAT->get_field('bed'),
+    );
+    push(@dispo_lines, IBEX::Bed::transfer_event(\%bed_move));
+  }
+}
+
+if (@complaint_lines || @data_entry || @dispo_lines) {
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB, 'for_writing' => 1});
+  $EMR->write_lines(@complaint_lines, @data_entry, @dispo_lines);
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG->get_all_fields() ) if (!$suppress_audit);
+}
+
+if ( $STAY eq 'Y' ) {
+  open my $NF, '>', $NOTEFILE;
+  print $NF $NOTES;
+  close $NF;
+
+  if ( $ORG->get_field('gottriadt') eq 'Y' && $INP{'exitcode'} =~ /\S/ ) {
+    my $gottri = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . '38_D_' . $IBEX;
+    open my $TX, '>', $gottri;
+    print $TX $USER;
+    close $TX;
+  }
+}
+else {
+  if ( $ORG->get_field('gothie') eq 'Y' && $OPTS->is_YES(IBEX::OrgOptions::CCD_QUE_REMOVAL()) ) {
+    my $DRS_TYPE = $DRS->get_field('type') eq 'D' ? 'D' : 'A';
+    ## create CCD document trigger
+    ## format of content is pipe delimited with the following values
+    ## program name with ibex removed and extension|'D'(Doctor) or 'A'(all other users)|usr id
+    open my $hie, '>', join( $IBEX::DIR, $ROOT, 'link', 'hie', $SITE, $IBEX );
+    print $hie "38|$DRS_TYPE|$USER";
+    close $hie;
+  }
+
+  unlink( $ROOT . 'temp' . $IBEX::DIR . 'disnotes' . $IBEX );
+  unlink( $ROOT . 'hist' . $IBEX::DIR . $SITE . $IBEX::DIR . $IBEX );
+  unlink( $ROOT . 'link' . $IBEX::DIR . 'mon' . $IBEX::DIR . $IBEX );
+
+  if ( $OPTS->is_MEDITECH(IBEX::OrgOptions::HIS()) ) {
+    unlink( $ROOT . 'link' . $IBEX::DIR . 'mtc' . $IBEX::DIR . $IBEX );
+  }
+
+  tgr('extranet');
+}
+
+my $LOC;
+if ( $INP{'inptype'} eq 'di' ) {
+  $LOC = 'ibex93.ibx?';
+}
+elsif ( $INP{'inptype'} eq 'cc' ) {
+  $LOC = 'ibex70.mpex?f=c&';
+}
+elsif ( $INP{'inptype'} eq 'rx' ) {
+  $LOC = 'ibex07.ibx?';
+}
+elsif ( $INP{'inptype'} eq 'fi' ) {
+  $LOC = 'ibex4d.ibx?frdg=y&';
+}
+elsif ( $INP{'inptype'} eq 'fx' ) {
+  $LOC = 'ibex21.ibx?t=d&x=x&';
+}
+elsif ( $INP{'inptype'} eq 'sg' ) {
+  $LOC = 'ibex70.mpex?f=d&w=s&';
+}
+elsif ( $INP{'inptype'} eq 'recon' ) {
+  $LOC = 'ibex1s.ibx?aorm=R&';
+}
+elsif ( $INP{'inptype'} eq 'cb' ) {
+  $LOC = 'ibex70.mpex?f=d&w=cb&';
+}
+
+# If this patient is being removed and this site is using Core Admission
+# Request, look to see if this patient has a pending admission request.  If so,
+# set the status of the request to 'A' for admitted.
+if ( $STAY eq 'N' && $OPTS->get_option(IBEX::OrgOptions::ADMISSION_REQ()) =~ /[CI]/ ) {
+  my $res = $IDB->select_row("SELECT id FROM admission_request WHERE ibex='$IBEX' AND site=$SITE AND status='P'");
+  my $id = $res->{'id'};
+  if ($id) {
+    $IDB->execute( "UPDATE admission_request SET status='A' WHERE id=?",           $id );
+    $IDB->execute( "UPDATE admission_request_diagnosis SET status='A' WHERE id=?", $id );
+  }
+}
+
+# The dispo column in the PAT table should be updated only if user is entering
+# dispo type or dispo code and the dispo timer has not been triggered.
+# This will take care of the 24hr re-admit patients also as the dispo column is reset for re-admit patients
+if ( ($INP{'exittype'} =~ /\S/ || $INP{'exitcode'} =~ /\S/) && !$PAT->get_field('dispo') ) {
+  $IDB->execute( "UPDATE pat SET dispo=? $WHERE", time() ) if $STAY eq 'Y';
+
+  # The Time to Disposition auto timer needs to be created only the first time
+  # a dispo type or dispo code is entered for a patient
+  if ( !$PAT->get_field('exitcode') && !$PAT->get_field('exittype') ) {
+    IBEX::Timers::create_auto_timer( {
+        'db'      => $IDB,
+        'patient' => $PAT->get_all_fields(),
+        'timer'   => IBEX::Timers::DISPO(),
+        'user'    => $DRS->get_all_fields(),
+      }
+    );
+  }
+}
+
+if ($LOC) {
+  $DRS->set_fields('home'=>'ibex11.ibx');
+  IBEX::Utils::loc($LOC.'p='.$IBEX);
+}
+
+if ( $STAY eq 'Y' ) {
+  $LOC = $DRS->get_field('home');
+  if ( $ENV{HTTP_REFERER} =~ /\/hand\w\w\.ibx/i ) {
+    $LOC = 'hand.ibx';
+  }
+  IBEX::Utils::loc($LOC);
+}
+foreach my $losecs ( keys %MTIMERS ) {
+  my $IMN = IBEX::Time::diff_minutes( $MTIMERS{$losecs} );
+  $IMN = $IMN ? $IMN : 1;
+  $IDB->execute( "UPDATE trx SET mins=?, thrudate=?, usrchg=?, datechg=? $WHERE AND losecs=?", $IMN, $DT, $USER, $DT, $losecs );
+}
+
+if ( $STAY eq 'N' ) {
+  $IDB->execute("DELETE FROM trx $WHERE AND type='N' AND service=10");
+  $IDB->execute("DELETE FROM trx $WHERE AND type='T' AND thrudate <= ' '");    #discard any manual timers that have not been stopped
+}
+
+if ( $ORG->get_field('gottriadt') eq 'Y' ) {
+  my $gottri = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . 'A11' . $IBEX;
+  open my $TX, '>', $gottri;
+  print $TX $USER;
+  close $TX;
+  if ( $STAY eq 'N' ) {
+    $gottri = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . '38_R_' . $IBEX;
+    open my $TX, '>', $gottri;
+    print $TX $USER;
+    close $TX;
+  }
+}
+
+tgr('chg') if ( $OPTS->is_YES(IBEX::OrgOptions::CHG_INF_REMOVE_ED()) );
+tgr('txt') if ( $OPTS->is_YES(IBEX::OrgOptions::TEXT_INF_REMOVE_ED()) );
+tgr('bil') if ( $OPTS->is_YES(IBEX::OrgOptions::BIL_INF_REMOVE_ED()) );
+tgr('ecd') if ( $OPTS->is_YES(IBEX::OrgOptions::ECODE_INF_QUE_REMOVAL()) );
+tgr('cln') if ( $OPTS->is_YES(IBEX::OrgOptions::HL7_INF_QUE_DISCHARGE()) && $STAY eq 'N' );
+tgr('pvw') if ( $STAY eq 'N' );
+
+#if from dispo, don't redirect back there
+$LOC = $DRS->get_field('home');
+$LOC = 'index.mpex' if $LOC =~ /ibex11/;
+if ( @FAX || $EXITPRINT > 0 ) {
+  my $tfs;
+  foreach (@FAX) {
+    $tfs .= "&faxto=$_";
+  }
+  $LOC = "ibex4h.mpex?fromdis=yes&w=B&p=$IBEX$tfs&exitprint=$EXITPRINT";
+}
+IBEX::Utils::loc($LOC);
+
+sub tgr {
+  my $interface = shift;
+  
+  # Write to new trigger file
+  my $error = IBEX::Interfaces::Trigger::create(
+    interface => $interface,
+    ibex      => $IBEX,
+    userid    => $DRS->get_field('num'),
+    source    => '38',
+    text      => '38',
+    org       => $ORG
+  );
+  die $error if ($error);
+  
+}
+
+sub trx {
+  my ( $type, $service, $mins, $trxdata ) = @_;
+
+  # Define the default values for key entries that may be passed in $trxdata
+  my %TRX = (
+    'name'      => '',
+    'amt'       => 0,
+    'svctype'   => 0,
+    'face'      => '',
+    'apc'       => '',
+    'rvu'       => 0,
+    'lvlpts'    => 0,
+    'cpt'       => '',
+    'riskred'   => '',
+    'riskgreen' => '',
+    'tid'       => '',
+    'alienkey'  => '',
+    'trxdate'   => '',
+    'thrudate'  => '',
+    'service'   => $service,
+    'type'      => $type,
+    'mins'      => $mins,
+    'qty'       => 1
+  );
+
+  # Load the passed values to store them in place of the default values
+  foreach ( keys %{$trxdata} ) {
+    $TRX{$_} = $trxdata->{$_};
+  }
+
+  # if the rvu does not exist and the charge code is service, try to get the rvu
+  if ( $service == 210 and $TRX{'rvu'} == 0 ) {
+    if ( $TRX{'cpt'} =~ /\S/ ) {
+      $TRX{'rvu'} = $IDB->select_row("SELECT rvu FROM cpt WHERE code='$TRX{cpt}'")->{'rvu'};
+    }
+
+    # one more try to get the rvu
+    elsif ( $TRX{'alienkey'} =~ /\S/ ) {
+      $TRX{'rvu'} = $IDB->select_row("SELECT rvu FROM svc INNER JOIN cpt ON svc.cpt=cpt.code WHERE svc.code='$TRX{alienkey}'")->{'rvu'};
+    }
+  }
+
+  $LOSECS = IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT->get_all_fields(), \%TRX );
+}
+
+sub rep {
+  my ( $OLD, $NEW, $LK ) = @_;
+
+  return if ( $OLD eq $NEW || ( $OLD !~ /\S/ && $NEW !~ /\S/ ) );
+  push @dispo_data, $LK . ': ' . str($NEW);
+  return;
+}
+
+sub str {
+  my $value = shift;
+
+  $value = BLANK_VALUE_TEXT if ( $value !~ /\S/ );
+  return $value;
+}
+
+sub cde {
+  my ( $ID, $CS, $TYPE ) = @_;
+
+  my $LK;
+  if ( $ID =~ /\S/ ) {
+    my $res = $IDB->select_row("SELECT name FROM idx WHERE type='$TYPE' AND id='$ID' AND site=$CS");
+    $LK  = $res->{'name'};
+  }
+  return $LK;
+}
+
+sub doc {
+  my $num = shift;
+
+  my $res = $IDB->select_row("SELECT first,last FROM drs WHERE num=$num");
+  my $LK = $res->{'last'} . ', ' . $res->{'first'};
+  return $LK;
+}
+
+sub editcheck {
+  my $message = shift;
+
+  $MP->editchecks($message);
+  print $MP->get_display();
+  exit 0;
+}
+
+sub make_max_length {
+  my ( $nam, $val ) = @_;
+
+  if ( exists $max_length{$nam} ) {
+    $val = substr( $val, 0, $max_length{$nam} );
+  }
+  return $val;
+}
+
+sub opt {
+  my $field = shift;
+  my $label = shift;
+  my $data_item = shift || $field;
+
+  if ( $data_items->{$data_item} eq 'R' && $PAT->get_field($field) !~ /\S/ && $INP{ $field } !~ /\S/ ) {
+    return $label . $XT;
+  }
+}
+
+sub equ {
+  my $field = shift;
+  my $label = shift;
+  my $data_item = shift || $field;
+
+  if ( $data_items->{$data_item} eq 'R' && !$PAT->get_field($field) ) {
+    return $label . $XT;
+  }
+}
+
+sub cir {
+  my $type = shift;
+  
+  if ( $data_items->{$type} eq 'R' && $INP{'ci_'.$type} !~ /\S/ ) {
+    return $ci_vals->{$type}->{'description'} . $XT;  
+  }
+}
+
+sub oan {
+  my ( $FLD, $TYPE, $CS, $LBL ) = @_;
+
+  if ( $PAT->get_field($FLD) ne $INP{$FLD} ) {
+    my $site = $ORG->get_field($CS);
+    my $OLD = cde( $PAT->get_field($FLD), $site, $TYPE );
+    my $NEW = cde( $INP{$FLD}, $site, $TYPE );
+    return ( rep( $OLD, $NEW, $LBL ) );
+  }
+  return;
+}

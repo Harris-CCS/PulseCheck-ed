@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2013.1.1 (Build 501U)" ts="2014-01-28 12:10:42">
+<Class name="PICIS.EDPC.BPL.OutPhyBilBatchBplRtr">
+<Description>
+Routing for physician billing in real time mode</Description>
+<CompileAfter>PICIS.EDPC.VDOC.TriggerSearchTable</CompileAfter>
+<Super>Ens.BusinessProcessBPL</Super>
+<TimeChanged>63215,43842.406718</TimeChanged>
+<TimeCreated>63132,48629.392568</TimeCreated>
+
+<XData name="BPL">
+<Description>
+BPL Definition</Description>
+<XMLNamespace>http://www.intersystems.com/bpl</XMLNamespace>
+<Data><![CDATA[
+<process language='objectscript' request='PICIS.EDPC.Messages.BatchRequest' response='Ens.Response' height='2000' width='2000' >
+<context>
+<property name='EDPCOperation' type='Ens.DataType.ConfigName' instantiate='0' >
+<annotation>Operation to retrieve information from ED PulseCheck&#39;s REST API</annotation>
+</property>
+<property name='BillingRuleRouter' type='Ens.DataType.ConfigName' instantiate='0' >
+</property>
+<property name='EventType' type='Ens.DataType.ConfigName' initialexpression='"P03"' instantiate='0' >
+</property>
+<property name='IncludeDayLog' type='%Boolean' instantiate='0' >
+</property>
+</context>
+<sequence xend='200' yend='750' >
+<assign name="Set EDPCOperation" property="context.EDPCOperation" value="..%Process.ToEDPCOperation" action="set" xpos='200' ypos='250' >
+<annotation><![CDATA[Sets the context variable EDPCOperation to the Business Process setting ToEDPCOperation]]]]><![CDATA[></annotation>
+</assign>
+<assign name="Set BillingRouter" property="context.BillingRuleRouter" value="..%Process.ToBillingRouter" action="set" xpos='200' ypos='350' >
+<annotation><![CDATA[Sets billing rule router]]]]><![CDATA[></annotation>
+</assign>
+<assign name="Set Event Type" property="context.EventType" value="..%Process.EventType" action="set" xpos='200' ypos='450' >
+<annotation><![CDATA[Assign the event type for billing]]]]><![CDATA[></annotation>
+</assign>
+<assign name="Set IncludeDayLog" property="context.IncludeDayLog" value="..%Process.IncludeDayLog" action="set" xpos='200' ypos='550' >
+<annotation><![CDATA[Assign DayLog (24 Hour Log) boolean]]]]><![CDATA[></annotation>
+</assign>
+<code name='Process Batch List' xpos='200' ypos='650' >
+<annotation>Validate properties then query list to process and dispatch each one to business rule</annotation>
+<![CDATA[ // Make sure the following properties have have and if not throw exception
+ // InterfaceId
+ // TriggerType
+ // BatchStartDate
+ // BatchEndDate
+
+ // Is there value in the properties and if so do query and start process
+ if ( (request.TriggerType]  "") && (request.BatchStartDate] "") && (request.InterfaceId] "") && (request.BatchEndDate] "")  ) {
+   Set ResultSet=##class(%ResultSet).%New("PICIS.EDPC.BPL.OutPhyBilBatchBplRtr:BillingBatchList")
+  
+   Set sc = ResultSet.Execute($ZCONVERT(request.TriggerType,"L"), request.BatchStartDate, request.BatchEndDate)
+   If $$$ISERR(sc) Return sc
+   
+   // create array to avoid duplicate processing from query
+   Set ibexArray = ##class(%Library.ArrayOfDataTypes).%New()
+   
+   // prototype local variables 
+   #dim patientInfo As PICIS.EDPC.Messages.GetPatientInfoResponse;
+   #dim chartResponse As %Stream.GlobalBinary;
+   #dim patientBillingInfo As PICIS.EDPC.EDI.XML.Document;
+   
+   // Iterate through list of PICIS.EDPC.Message.Trigger object ids
+   while ResultSet.%Next() {
+     set trigger = ##class(PICIS.EDPC.Messages.Trigger).%OpenId(ResultSet.ID)
+     set patientIbex = trigger.GetValueAt("/Trigger/Patient/IBEX")
+     set patientSite = trigger.GetValueAt("/Trigger/@Site")
+
+     if ( ' ibexArray.IsDefined(patientIbex) ) {
+       // call GetPatientInfo request 
+       set patientInfoRequest = ##class(PICIS.EDPC.Messages.GetPatientInfoRequest).%New()
+       set patientInfoRequest.RetrieveRegistrationMessage = 1
+       set patientInfoRequest.IBEX = patientIbex
+
+       set patinfoSC = process.SendRequestSync( context.EDPCOperation, patientInfoRequest, .patientInfo )
+	   If $$$ISERR(patinfoSC) Return patinfoSC
+
+	   // Add property values to patientInfo i.e. GetPatientInfoResponse 
+	   set patientInfo.Trigger     = trigger
+       set patientInfo.Router      = context.BillingRuleRouter 
+	   set patientInfo.EventType   = context.EventType
+       set patientInfo.InterfaceId = request.InterfaceId 
+   	   set patientInfo.Trigger.InterfaceId = request.InterfaceId
+       
+	   // Get Patients Formatted Chart i.e. ASCII, PCL, PDF, TIFF, POSTSCRIPT, HL7
+       set includeChart = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("IncludeChart",patientSite,request.InterfaceId)
+
+   	   if ( includeChart '= "DoNotInclude" ) {
+	         set chartRequest           = ##class(PICIS.EDPC.Messages.GetPatientChartRequest).%New()
+    	     set chartRequest.IBEX      = patientIbex
+   		     set chartRequest.ChartView = includeChart
+        	 set chartRequest.Format    = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("ChartFormat",patientSite,request.InterfaceId)
+         	 set chartSC                = process.SendRequestSync( context.EDPCOperation, chartRequest, .chartResponse )
+         	 If $$$ISERR(chartSC) Return chartSC
+       		 set patientInfo.Chart = chartResponse
+       	}
+
+		// Create Billing Request object
+		set patientBillingRequest = ##class(PICIS.EDPC.Messages.GetPatientBillingRequest).%New()
+		       
+		// Set billing request object CPTs property 
+		set cptSegment = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("CPTSegment",patientSite,request.InterfaceId)
+		if ( cptSegment = "DoNotInclude" ) {
+		    set patientBillingRequest.CPTs = 0
+		}
+
+		// set billing request object Services ( SVC's ) property and BillTo property
+	    set includeServices = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("IncludeServices",patientSite,request.InterfaceId)
+		if ( includeServices '= "DoNotInclude" ) {
+		   set billTo = ##class(PICIS.EDPC.Messages.GetPatientBillingRequest.BillTo).%New()
+		   if ( includeServices = "Physician" ) {
+		        set billTo.Facility = 0
+		   } 
+		   if ( includeServices = "Facility" ) {
+		       set billTo.Physician = 0
+		   }
+		         
+		   // assign billTo object to request property
+		   set patientBillingRequest.BillTo = billTo
+		} else {
+		       set patientBillingRequest.Services = 0
+		}
+  
+  		// send billing request and assign to Billing property
+  		if ( ( patientBillingRequest.Services = 1 ) || ( patientBillingRequest.CPTs = 1 ) ) {
+		     set patientBillingRequest.IBEX = patientIbex
+		     set patbillSC = process.SendRequestSync( context.EDPCOperation, patientBillingRequest, .patientBillingInfo )
+             If $$$ISERR(patbillSC) Return patbillSC
+	         	 
+		     // assign billing info response to GetPatientInfoResponse Billing property
+		     set patientInfo.Billing = patientBillingInfo
+		}
+		 
+		//Send to billing rule router
+		set sraSC = process.SendRequestAsync( context.BillingRuleRouter, patientInfo, .pResponse )
+		If $$$ISERR(sraSC) Return sraSC
+		       
+		// set the new ibex in the collection to avoid duplicate processing
+		do ibexArray.SetAt(1,patientIbex)
+	  }	     
+   }
+   // Generate 24 Hour Log if necessary
+  If ( context.IncludeDayLog ) {
+	  Set my24HourLog = ##class(PICIS.EDPC.Messages.Get24HourLogRequest).%New()
+	  Set my24HourLog.StartDate = request.BatchStartDate
+	  Set my24HourLog.EndDate = request.BatchEndDate
+	  Set my24HourLogSC = process.SendRequestSync( context.EDPCOperation, my24HourLog, .pResponse )
+	  
+	  If $$$ISERR(my24HourLogSC) Return my24HourLogSC
+	  
+	  // Now transform the XML to the required output format
+	  Set my24HourLogSC = ##class("PICIS.EDPC.DTL.OutPhysicianBilling.Transform24HrLogXmlToOutputTextFormat").Transform(pResponse,.outputTextStream)
+	  
+	  If $$$ISERR(my24HourLogSC) Return my24HourLogSC
+	  
+	  // at this point, the local variable outputTextStream contains the 24 Hour Log information formatted as "DOS = yyyymmddhhmmss MRN = " etc.
+	  // may want to create a BPL property to hold this information rather than a local variable when we have an operation to which to send it
+
+}	  
+  	
+   
+   kill ResultSet
+
+ } else {
+     $$$ThrowOnError($$$EnsError("Invalid property values from PICIS.EDPC.Messages.BatchRequest - TriggerType: "_request.TriggerType_" - InterfaceId: "_request.InterfaceId_" - BatchStartDate: "_request.BatchStartDate_" - BatchEndDate: "_request.BatchEndDate))
+ } 
+ 
+ ]]]]><![CDATA[>
+</code>
+</sequence>
+</process>
+]]></Data>
+</XData>
+
+<Property name="ToEDPCOperation">
+<Description>
+Operation to retrieve information from ED PulseCheck's REST API</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"ToEdpcOpr"</InitialExpression>
+</Property>
+
+<Property name="ToBillingRouter">
+<Description>
+Operation to retrieve information from ED PulseCheck's REST API</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutPhyBilRtr"</InitialExpression>
+</Property>
+
+<Property name="EventType">
+<Description>
+Used for setting EventType property in GetPatientInfoResponse</Description>
+<Type>%String</Type>
+<Final>1</Final>
+<InitialExpression>"DFT"</InitialExpression>
+<Required>1</Required>
+<Parameter name="MAXLEN" value="3"/>
+<Parameter name="MINLEN" value="3"/>
+<Parameter name="SELECTIVITY"/>
+</Property>
+
+<Parameter name="SETTINGS">
+<Type>%String</Type>
+<Default>EventType,ToEDPCOperation,ToBillingRouter,IncludeDayLog</Default>
+</Parameter>
+
+<Property name="IncludeDayLog">
+<Type>%Boolean</Type>
+<InitialExpression>0</InitialExpression>
+</Property>
+
+<UDLText name="T">
+<Content><![CDATA[
+/* This query will return a result set of trigger object ids
+  Parameters
+    TriggerType    - type attribute from Trigger:Trigger
+    BatchStartDate - Date string for query start
+    BatchEndDate   - Date string for query end
+  Returns - %SQL.StatementResult Instance  
+*/
+]]></Content>
+</UDLText>
+
+<Query name="BillingBatchList">
+<Type>%SQLQuery</Type>
+<FormalSpec>TriggerType:%String,BatchStartDate:%String,BatchEndDate:%String</FormalSpec>
+<SqlQuery>  SELECT imt.ID FROM Picis_EDPC_Messages.Trigger AS imt 
+    LEFT JOIN PICIS_EDPC_VDOC.TriggerSearchTable AS tst 
+    ON imt.ID = tst.DocId 
+  WHERE tst.PropValue = :TriggerType
+    AND ( imt.TimeCreated BETWEEN :BatchStartDate AND :BatchEndDate ) 
+  ORDER BY imt.ID ASC</SqlQuery>
+</Query>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>OutPhyBilBatchBplRtrDefaultData</DefaultData>
+<Data name="OutPhyBilBatchBplRtrDefaultData">
+<Subscript>"OutPhyBilBatchBplRtr"</Subscript>
+<Value name="1">
+<Value>EventType</Value>
+</Value>
+<Value name="2">
+<Value>ToEDPCOperation</Value>
+</Value>
+<Value name="3">
+<Value>ToBillingRouter</Value>
+</Value>
+<Value name="4">
+<Value>IncludeDayLog</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

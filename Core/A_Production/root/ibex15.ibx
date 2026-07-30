@@ -1,0 +1,424 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::SuperSearch;
+use IBEX::Utils;
+use IBEX::Ward;
+
+require 'lib26.ibx';
+
+use constant {
+  # Various bits of text that appear on the screen
+  DESCRIPTION_TEXT => 'Description',
+  FUNCTION_TEXT    => 'Function',
+  IP_DIR_TEXT      => 'IP/Directory',
+  PRINT_QUEUE_TEXT => 'Print Queue',
+  RESOLUTION_TEXT  => 'Resolution',
+  TYPE_TEXT        => 'Type',
+
+  # Device descriptions
+  DIRECTORY_FILE_DEVICE => 'To File (directory)',
+  IP_PRINTER_DEVICE     => 'Printer - IP Printer',
+  PDF_DELIVERY_DEVICE   => 'PDF Delivery',
+  SERVER_PRINTER_DEVICE => 'Printer - Server Printer',
+
+  # Device types
+  AVERY_LABEL     => 'A',
+  AXIS_SCANNER    => 'S',
+  DIRECTORY_FILE  => 'W',
+  ELTRON_LABEL    => 'E',
+  IP_PRINTER      => 'I',
+  PDF_DELIVERY    => 'D',
+  SERVER_PRINTER  => 'P',
+  WRIST_BADGE_46  => '2',
+  WRIST_BADGE_48  => 'L',
+  ZEBRA_LABEL     => 'Z',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex15');
+my ($margin_flag, $DEV_NUM, %LOCS);
+
+our (%options_cache) = ();
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'f') {
+    $margin_flag = $VAL;
+  }
+}
+
+# Correlates to tray column in the dvc table
+my %TRAY = (
+  'D' => 'Default',
+  'M' => 'Main',
+  'P' => 'Multi-Purpose',
+  'C' => 'Cassette 1',
+  'S' => 'Cassette 2',
+);
+
+# Correlates to the pfunction column in the dvc table
+my %FUNC = (
+  'X' => 'Default',
+  'P' => 'Rx',
+  'F' => 'Form',
+  'D' => 'Instruction',
+  'O' => 'Orders',
+  'M' => 'Medication',
+  'R' => 'Results',
+  'A' => 'Admission Request',
+);
+
+# Correlates to ptype column in the dvc table. Scanner-specific
+# options may replace these depending on device type.
+my %PCPS = (
+  'C' => 'PCL',
+  'P' => 'PS',
+  'X' => 'XML',
+);
+
+# Correlates to the type column in the dvc table
+my %DEVV = (
+  IP_PRINTER()     => IP_PRINTER_DEVICE(),
+  DIRECTORY_FILE() => DIRECTORY_FILE_DEVICE(),
+  SERVER_PRINTER() => SERVER_PRINTER_DEVICE(),
+  PDF_DELIVERY()   => PDF_DELIVERY_DEVICE(),
+);
+
+# Correlates to the type column in the dvc table
+my %DEVC = (
+  'C'               => 'Camera',
+  DIRECTORY_FILE()  => DIRECTORY_FILE_DEVICE(),
+  IP_PRINTER()      => IP_PRINTER_DEVICE(),
+  AVERY_LABEL()     => 'Label - Avery 5160',
+  ELTRON_LABEL()    => 'Label - Eltron',
+  'M'               => 'Label - Mini (1x2)',
+  WRIST_BADGE_46()  => 'Label - Wrist Badge (4x6)',
+  WRIST_BADGE_48()  => 'Label - Wrist Badge (4x8)',
+  ZEBRA_LABEL()     => 'Label - Zebra',
+  'N'               => 'Label - Zebra-Mini (1x2)',
+  PDF_DELIVERY()    => PDF_DELIVERY_DEVICE(),
+  AXIS_SCANNER()    => 'Scanner (Axis)',
+  SERVER_PRINTER()  => SERVER_PRINTER_DEVICE(),
+);
+
+# Correlates to ptype column in the dvc table
+my %ELTRON_LABEL = (
+  'N' => 'Std',
+  'S' => 'Sml',
+);
+
+my $DRS = $MP->drs();
+my $SITE         = $DRS->get_field('site');
+my $SHOWINACTIVE = substr($DRS->get_field('shw'), 8, 1) ne 'A';
+
+my $permission = $DRS->permissions()->get_perm(IBEX::Permission::DEVICES());
+if ($permission eq IBEX::Permission::EXCLUDE_PERM()) {
+  IBEX::Utils::wlr('G');
+}
+
+my $write_mode = ($permission eq IBEX::Permission::WRITE_PERM());
+my $virtual_ok = $MP->org()->org_options->is_YES(IBEX::OrgOptions::PRINT_QUEUE());
+
+my $dept_info = IBEX::Department::get_dept({'site' => $SITE});
+my $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'status' => IBEX::Ward::ACTIVE(), 'inactive_dept' => 1, 'type' => IBEX::Ward::AREA()});
+
+$LOCS{' '} = ' ';
+foreach my $ward (keys %{$ward_info}) {
+  my $info = $ward_info->{$ward};
+  next unless exists $dept_info->{$info->{'dept'}};
+  $LOCS{$info->{'dept'} . '/' . $info->{'ward'}} = $dept_info->{$info->{'dept'}}->{'name'} . ' / ' . $info->{'name'};
+}
+
+$MP->screen_name($margin_flag ? 'Chart Margins' : 'Devices');
+unless ($margin_flag) {
+  $MP->javascript({
+    '/javascript/devices.js'      => 'load',
+    '/javascript/super_search.js' => 'load',
+  });
+  $MP->onload("defaultValues('cv')") if $write_mode;
+}
+
+my $status_name = 'Show Active';
+my $status_param = 'active';
+if (!$SHOWINACTIVE) {
+  $status_name  = "Show All";
+  $status_param = 'inactive';
+}
+
+# Common template parameters
+my %params = (
+  'ACTION_TXT'     => 'Action',
+  'CHART_LINK'     => 'Chart Margins',
+  'DEV_LINK'       => 'Devices',
+  'FUNCTION_TXT'   => FUNCTION_TEXT(),
+  'margin_flag'    => $margin_flag,
+  'OUTPUT_TXT'     => 'Output',
+  'RESOLUTION_TXT' => RESOLUTION_TEXT(),
+  'TRAY_TXT'       => 'Tray',
+  'WRITE_MODE'     => $write_mode,
+);
+
+my (%DEVICE_OPTS, $template);
+if ($margin_flag) {
+  $template = IBEX::HTML::TEMPLATE::create('ibex15_chart_margins.tmpl');
+  $template->param(
+    'ENGLISH_INSTR' => 'These settings only affect Chart Printing - Instruction, Discharge, etc., printing is not affected',
+    'PRINTER_TXT'   => 'Printer',
+    'TOP_LINE'      => 'Top Lines',
+    'BOTTOM_LINE'   => 'Bottom Lines',
+    'LEFT_CHAR'     => 'Left Chars',
+    'RIGHT_CHAR'    => 'Right Chars',
+  );
+
+  my ($TX, @display_array);
+  my @types = keys %DEVV;
+  my $sql = "SELECT num,descrip,address,ptype,tray,pfunction,charthem FROM
+          dvc WHERE site=? AND type IN (" . join(',', (('?') x @types)) . ") AND ptype<>?
+          AND status=? ORDER BY descrip";
+  while (my $res = $IDB->select_rows($sql, $SITE, @types, 'X', 'Y')) {
+    my $disp_hash = {
+      'ROW_NUM'    => ($TX++ % 2),
+      'PRINTER'    => $res->{'descrip'},
+      'OUTPUT'     => $PCPS{$res->{'ptype'}},
+      'TRAY'       => $TRAY{$res->{'tray'}},
+      'FUNCTION'   => $FUNC{$res->{'pfunction'}},
+      'DEV_NUM'    => $res->{'num'},
+      'enter_txt'  => 'Enter',
+      'write_mode' => $write_mode,
+    };
+    for (0, 2, 4, 6) {
+      my $XT = substr($res->{'charthem'}, $_, 2);
+      if (substr($XT, 0, 1) eq '0') {
+        $XT = substr($XT, 1);
+      }
+      my $column_num = sprintf "DATA%d", $_;
+      $disp_hash->{ $column_num } = $XT;
+    }
+    push @display_array, $disp_hash;
+  }
+  $template->param(DEVICE_LOOP => \@display_array);
+} else {
+  $template = IBEX::HTML::TEMPLATE::create('ibex15_devices.tmpl');
+  $template->param(
+    'add_txt'       => 'Add',
+    'DESCRIP_TXT'   => DESCRIPTION_TEXT(),
+    'IP_DIR_TXT'    => IP_DIR_TEXT(),
+    'PRINT_Q_TXT'   => PRINT_QUEUE_TEXT(),
+    'TYPE_TXT'      => TYPE_TEXT(),
+    'DEPT_AREA_TXT' => 'Dept/Area',
+    'ENABLE_TXT'    => 'Enable',
+    'status_name'   => $status_name,
+    'status_param'  => $status_param,
+  );
+
+  my %searcher_params = (
+    'name'          => 'address_0',
+    'value'         => '',
+    'size'          => 20,
+    'maxlength'     => 30,
+    'cache_results' => 1,
+    'results_only'  => 0,
+    'display'       => IP_DIR_TEXT(),
+    'results_class' => 'pcp_search bold',
+    'search_url'    => 'ibex16.ibx?',
+  );
+
+  if ($write_mode) {
+    my %s_params = %searcher_params;
+    $s_params{'onkeyup'} = "filterBy(this, 'devicesTable');";
+    my $searcher = IBEX::SuperSearch->new(\%s_params);
+    $template->param(
+      'TYPE_OPTS'      => options_list(\%DEVC, IP_PRINTER),
+      'LOCATION_OPTS'  => options_list(\%LOCS, ' '),
+      'OUTPUT_OPTS'    => options_list(\%PCPS, 'P'),
+      'TRAY_OPTS'      => options_list(\%TRAY, 'D'),
+      'FUNCTION_OPTS'  => options_list(\%FUNC, 'X'),
+      'address_search' => $searcher->get_display(),
+    );
+  }
+
+  my (%VIRTUAL, %VTYPE);
+  if ($virtual_ok) {
+    my $sql = "SELECT num,descrip,ptype FROM dvc WHERE type IN ('I','W','P','D') AND vdevice <=? AND status=? AND site=? ORDER BY descrip";
+    while (my $res = $IDB->select_rows($sql, ' ', 'Y', $SITE)) {
+      $VIRTUAL{$res->{'num'}} = $res->{'descrip'};
+      $VTYPE{$res->{'num'}}   = $res->{'ptype'};
+      if ($res->{'ptype'} eq 'P' || $res->{'ptype'} eq 'C') {
+        push(@{$DEVICE_OPTS{$res->{'ptype'}}}, {'name' => $res->{'descrip'}, 'value' => $res->{'num'}});
+      }
+    }
+  }
+
+  # Gather the numbers of devices defined as used by a Virtual device
+  my %VDEV;
+  my $sql = "SELECT vdevice,descrip FROM dvc WHERE site=? AND status=? ORDER BY descrip";
+  while (my $res = $IDB->select_rows($sql, $SITE, 'Y')) {
+    foreach (split ',', $res->{'vdevice'}) {
+      push(@{$VDEV{$_}}, $res->{'descrip'});
+    }
+  }
+
+  my @device_display;
+  # Start of Device display loop block
+  $sql = "SELECT num,type,status,descrip,vdevice,address,dname,ptype,tray,pfunction,location,dpi FROM dvc WHERE site=? ORDER BY descrip";
+  while (my $res = $IDB->select_rows($sql, $SITE)) {
+    my $TYPE     = $res->{'type'};
+    my $row_data = '0';
+    if ($res->{'status'} ne 'Y') {
+      next unless $SHOWINACTIVE;
+      $row_data = '_inactive';
+    }
+
+    my $disp_hash = {
+      'change_txt'         => 'Change',
+      'DEV_STATUS'         => $row_data,
+      'DEV_NUM'            => $res->{'num'},
+      'DESCRIP'            => $res->{'descrip'},
+      'DESCRIP_TXT'        => DESCRIPTION_TEXT(),
+      'FUNCTION_TXT'       => FUNCTION_TEXT(),
+      'IP_DIR_TXT'         => IP_DIR_TEXT(),
+      'PRINT_Q_TXT'        => PRINT_QUEUE_TEXT(),
+      'RESOLUTION_TXT'     => RESOLUTION_TEXT(),
+      'TYPE_TXT'           => TYPE_TEXT(),
+      'VIRTUAL_TXT'        => "Select more than 1 printer to configure.\nClear all selections to disable Virtual Printing.",
+      'VIRTUAL_TOGGLE_TXT' => 'Toggle virtual printer device selections',
+      'WRITE_MODE'         => $write_mode,
+    };
+
+    # If the 'print queue' is enabled, the device can be Virtual if it is type of IP Addr (I)
+    my (@virt_array, $ISVIRTUAL);
+
+    $searcher_params{'name'} = 'address_' . $res->{'num'};
+    $searcher_params{'value'} = $res->{'address'};
+    my $searcher = IBEX::SuperSearch->new(\%searcher_params);
+    my $display = $searcher->get_display();
+
+    if ($virtual_ok && $TYPE eq IP_PRINTER && ($res->{'vdevice'} =~ /\S/ || $DEV_NUM == $res->{'num'})) {
+      $disp_hash->{'IP_ADDR'} = $res->{'address'} || 'na';
+      $ISVIRTUAL = 1;
+      my @virtual = grep { !/\D/ } (split(/\,/, $res->{'vdevice'}));
+      $disp_hash->{'VIRTUAL_DEV'} = 1;
+
+      foreach my $av (sort { lc $VIRTUAL{lc($a)} cmp lc $VIRTUAL{lc($b)} } keys %VIRTUAL) {
+        next if ($av == $res->{'num'} || $res->{'ptype'} ne $VTYPE{$av});
+        push(@virt_array, {
+          'val'      => $av,
+          'text'     => IBEX::Escape::html_escape($VIRTUAL{$av}),
+          'selected' => ((grep { $av == $_ } @virtual) ? ' SELECTED' : ''),
+        });
+      }
+      $disp_hash->{'VIRT_OPTS'} = options_string(\@virt_array);
+      $display =~ s/>$/ style="display:none">/i;
+    }
+    $disp_hash->{'address_search'} = $display;
+
+    my $AVIRTUAL = (exists $VDEV{$res->{'num'}});
+    if ($AVIRTUAL) {
+      $disp_hash->{'VIRTUAL_PART_TXT'} = 'This device is part of a virtual printer (' . join(', ', @{$VDEV{$res->{'num'}}}) . ')';
+    }
+    $disp_hash->{'DEV_MATCH'} = ((!$AVIRTUAL) && $virtual_ok && $TYPE eq IP_PRINTER);
+
+    # Display Print Queue
+    $disp_hash->{'PRINT_Q'} = $res->{'dname'};
+
+    # Display Device Types
+    $disp_hash->{'DEVICE_OPTS'}  = options_list(($AVIRTUAL ? \%DEVV : \%DEVC), 'type', $res);
+    $disp_hash->{'HIDE_DEVICES'} = $ISVIRTUAL;
+
+    # Display Locations for Device
+    $disp_hash->{'LOC_OPTS'}  = options_list(\%LOCS, 'location', $res);
+    $disp_hash->{'HIDE_LOCS'} = !exists $DEVV{$TYPE};
+
+    # Display Output Type
+    if ($TYPE eq IP_PRINTER || $TYPE eq DIRECTORY_FILE || $TYPE eq PDF_DELIVERY) {
+      my %disp_output = %PCPS;
+      if ($TYPE eq PDF_DELIVERY) {
+        delete $disp_output{'C'};
+        delete $disp_output{'X'};
+      }
+      delete $disp_output{'X'} if $ISVIRTUAL;
+
+      $disp_hash->{'AVIRTUAL'} = $AVIRTUAL;
+      $disp_hash->{'OUT_OPTS'} = options_list(\%disp_output, 'ptype', $res);
+    } elsif ($TYPE eq AXIS_SCANNER) {
+      my %disp_output = ('I' => 'Single');
+      $disp_hash->{'OUT_OPTS'} = options_list(\%disp_output, 'ptype', $res);
+    } elsif ($TYPE eq ELTRON_LABEL || $TYPE eq ZEBRA_LABEL) {
+      $disp_hash->{'OUT_OPTS'} = options_list(\%ELTRON_LABEL, 'ptype', $res);
+    } else {
+      $disp_hash->{'HIDE_OUTS'} = 1;
+      $disp_hash->{'OUT_OPTS'} = options_list(\%PCPS, 'ptype', $res);
+    }
+
+    # Display Device Tray Type
+    $disp_hash->{'TRAY_OPTS'}  = options_list(\%TRAY, 'tray', $res);
+    $disp_hash->{'HIDE_TRAYS'} = !(!$ISVIRTUAL && ($TYPE eq IP_PRINTER || $TYPE eq WRIST_BADGE_48 || $TYPE eq WRIST_BADGE_46 || $TYPE eq AVERY_LABEL));
+
+    # Display Location of Device
+    $disp_hash->{'FUNC_OPTS'}  = options_list(\%FUNC, 'pfunction', $res);
+    $disp_hash->{'HIDE_FUNCS'} = !exists $DEVV{$TYPE};
+
+    $disp_hash->{'DEVICE_STATUS'} = ($res->{'status'} eq 'Y');
+
+    push @device_display, $disp_hash;
+  }
+
+  $template->param(DEVICES => \@device_display);
+}
+
+$template->param(%params);
+print
+  $MP->get_display(),
+  '<style type="text/css">
+    #fixed_content A:link, A:visited {
+      color: blue;
+      text-decoration: none;
+      cursor:pointer;
+    }
+  </style><center>',
+  $template->output,
+  '<script type="text/javascript">var deviceOptions = ', IBEX::AJAX::build_json_list(\%DEVICE_OPTS), ';</script>',
+  '</center>',
+  $MP->bottom();
+
+# Return a reference to a list of drop down options generated from a provided
+# hash reference, match value, and current data hash reference.
+sub options_list {
+  my ($hashref, $match_value, $data_ref) = @_;
+
+  $match_value = $data_ref->{$match_value} if (ref($data_ref) eq ref {});
+  my $key = "$hashref|$match_value";
+  unless(exists $options_cache{$key}) {
+    my @line_array;
+    foreach my $key (sort {lc $hashref->{$a} cmp lc $hashref->{$b} } keys %{$hashref}) {
+      push(@line_array, {
+        'val'      => $key,
+        'text'     => IBEX::Escape::html_escape($hashref->{$key}),
+        'selected' => (($key eq $match_value) ? ' SELECTED' : ''),
+      });
+    }
+
+    $options_cache{$key} = \@line_array;
+  }
+
+  return options_string($options_cache{$key});
+}
+
+# Build a string of drop down options from a reference to a list of drop down
+# hash references, (eg, what is created by the options_list subroutine)
+sub options_string {
+  my $options_ref = shift;
+
+  return join('', map { qq[<option value="$_->{'val'}"$_->{'selected'}>$_->{'text'}</option>] } @{$options_ref});
+}

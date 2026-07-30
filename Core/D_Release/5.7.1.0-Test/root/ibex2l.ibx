@@ -1,0 +1,222 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+if ( $ENV{ 'REQUEST_METHOD' } eq 'GET' ) { close( STDIN ); }
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Utils;
+our ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit( 'ibex2l' );
+use Digest::SHA1 qw(sha1_hex);
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,init FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ 'site' };
+$GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 56, 1 ) ne 'W' );
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,root,mdtplsite,gotmail
+	    FROM org WHERE site=$SITE" );
+$ROOT = $ORG->{ root };
+
+#parse multi-part form input
+$JPGTEMP      = $ROOT . 'temp' . $IBEX::DIR . 'upload' . $USER . '.prn';
+$DIDMULTIPART = 0;
+if ( $ENV{ REQUEST_METHOD } eq 'POST' ) {
+  binmode STDIN;
+  $POST = <STDIN>;
+  if ( $POST !~ /\=/ ) {
+    my $open = 0;
+    $POST =~ s/(\015?\012)$//;
+    my $boundary = $POST;
+    $POST = '';
+    my $doheaders = 1;
+    my %head;
+    my $data;
+    while ( <STDIN> ) {
+
+      if ( substr( $_, 0, length( $boundary ) ) eq $boundary ) {
+        $doheaders = 1;
+        %head      = ();
+        my $amp = '';
+        if ( $POST ) { $amp  = '&'; }
+        if ( $data ) { $POST = $POST . $amp . $data; }
+        $data = '';
+        next;
+      }
+      elsif ( $_ eq chr( 13 ) . chr( 10 ) && $doheaders ) {
+        $doheaders = 0;
+        next;
+      }
+      elsif ( $doheaders ) {
+        my $colon = index( $_, ':', 0 );
+        my ( $key, $val ) =
+          ( substr( $_, 0, $colon ), substr( $_, $colon + 1 ) );
+        foreach my $asub ( split /\;/, $val ) {
+          $asub =~ tr/"//d;
+          $asub =~ s/^\s+//g;
+          $asub =~ s/\s+$//g;
+          my $eq = index( $asub, '=' );
+          if ( $eq != -1 ) {
+            $head{ lc( $key ) }{ lc( substr( $asub, 0, $eq ) ) } =
+              substr( $asub, $eq + 1 );
+          }
+          else { $head{ lc( $key ) }{ lc( $val ) } = 1; }
+        }
+      }
+      elsif (   !$doheaders
+              && $head{ 'content-disposition' }{ 'filename' } gt '' )
+      {
+        $DIDMULTIPART    = 1;
+        $UPLOADFILEMNAME = $head{ 'content-disposition' }{ 'filename' };
+        if ( !$open ) {
+          open JPG, '>' . $JPGTEMP;
+          binmode JPG;
+          $open = 1;
+        }
+        print JPG $_;
+      }
+      elsif (    !$doheaders
+              && !exists $head{ 'content-disposition' }{ 'filename' } )
+      {
+        s/(\015?\012)$//;
+        $data = $head{ 'content-disposition' }{ 'name' } . '=' . $_;
+        $OUT .= $data;
+      }
+    }
+    close( JPG );
+  }
+  $ENV{ 'CONTENT_LENGTH' } = 0;
+}
+else { $POST = ''; }
+
+my $params = ( $POST ) ? $POST : IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'del' ) { push( @DEL, $VAL ); }
+  if ( $NAM eq 'd' ) {
+    $VAL =~ s/[^A-Za-z0-9]/\_/g;
+    $DESC = lc( $VAL );
+  }
+}
+
+$DIR =
+    $ROOT
+  . 'htdocs'
+  . $IBEX::DIR
+  . $ORG->{ mdtplsite }
+  . $IBEX::DIR . 'copys'
+  . $IBEX::DIR . '';
+if ( scalar @DEL > 0 ) {
+  foreach ( @DEL ) { unlink( $DIR . $_ ); }
+  $LOC = 'ibex2l.ibx';
+  IBEX::Utils::loc();
+}
+
+if ( $DIDMULTIPART ) {
+  $SER  = '';
+  $DATA = '';
+  my $pcl_check = chr( 27 ) . 'E';
+  my $size = int( ( stat( $JPGTEMP ) )[7] / 1024 );
+  if ( $size == 0 ) { $SER .= 'This file is corrupt<BR>'; }
+  if ( $size > 2048 ) {
+    $SER .=
+      'This file is too large. File size must be less than 2048KB<BR>';
+  }
+  if ( !open( PCL, $JPGTEMP ) ) { $SER .= 'File upload failed<BR>'; }
+  binmode PCL;
+  read( PCL, $DATA, 2 );
+  if ( $DATA ne $pcl_check ) {
+    $SER .=
+      "This file ($UPLOADFILEMNAME) is not a PCL printer file<BR>";
+  }
+  if ( $SER ) {
+
+    close PCL;
+    unlink $JPGTEMP;
+    require 'lib14.ibx';
+    push( @ED_MESSAGES, $SER );
+    IBEX::HEADER::editcheck( $DRS, $ORG, 1, \@ED_MESSAGES );
+    exit 0;
+  }
+  my $buf;
+  while ( read( PCL, $buf, 2048 ) ) { $DATA .= $buf; }
+  close PCL;
+  open OUT, '>' . $DIR . $DESC;
+  binmode OUT;
+  print OUT $DATA;
+  close OUT;
+  $LOC = 'ibex2l.ibx';
+  IBEX::Utils::loc();
+}
+
+require 'lib14.ibx';
+IBEX::HEADER::top( $DRS, 'Copies', $ORG );
+print '<CENTER>';
+
+opendir( DIR, $DIR );
+
+{
+  use locale;
+  @FILES = sort grep /[^.]/, readdir DIR;
+  close DIR;
+}
+if ( scalar @FILES > 0 ) {
+  print '<TABLE CLASS="template"><FORM METHOD=POST ACTION=ibex2l.ibx>',
+    "\n";
+  $CX = int( @FILES / 2 );
+  if ( @FILES % 2 != 0 ) { $CX++; }
+  for ( $IX = 0; $IX < $CX; $IX++ ) {
+    print '<TR CLASS="data_row0">', "\n";
+    $MX = $IX;
+    for ( $AX = $IX; $AX < ( $IX + 2 ); $AX++ ) {
+      if ( $FILES[$MX] =~ /\S/ ) {
+        print
+          '<TD CLASS="template"><INPUT TYPE=CHECKBOX NAME=del VALUE="',
+          $FILES[$MX], '">';
+        $FILES[$MX] =~ tr/_/ /;
+        print $FILES[$MX], '</TD>', "\n";
+      }
+      else { print '<TD CLASS="template">&nbsp</TD>'; }
+      $MX += $CX;
+    }
+    print '</TR>', "\n";
+  }
+  print '<TR CLASS="template_footer">', "\n",
+    '<TD CLASS="template_footer" COLSPAN=2><INPUT TYPE=SUBMIT NAME=del_but VALUE=Remove></TD></TR></FORM></TABLE>',
+    "\n";
+}
+
+print
+  '<BR>Note: When the Triage Order Sheet is set for printing(Admin/Sites), the copy that is named "triage" will print.';
+
+print '<TABLE CLASS="template">', "\n",
+  '<FORM METHOD=POST ACTION=ibex2l.ibx NAME="uform" OnSubmit="return checkupload();" ENCTYPE="multipart/form-data">',
+  "\n",
+  '<TR CLASS="template_row">',          "\n",
+  '<TD CLASS="rowlabel">PCL File</TD>', "\n",
+  '<TD CLASS="template_row"><INPUT TYPE=FILE NAME=filename></TD></TR>',
+  "\n",
+  '<TR CLASS="template_row">',             "\n",
+  '<TD CLASS="rowlabel">Description</TD>', "\n",
+  '<TD CLASS="template_row"><INPUT TYPE=TEXT NAME=d SIZE=40 MAXLENGTH=40></TD></TR>',
+  '<TR CLASS="template_footer"><TD CLASS="template_footer" COLSPAN=2><INPUT TYPE=SUBMIT NAME="file_but" VALUE=Upload></TD>',
+  "\n",
+  '</TR></FORM></TABLE>', "\n";
+
+print IBEX::HEADER::bottom();
+
+print <<JS;
+<SCRIPT LANGUAGE=JAVASCRIPT>
+function checkupload()
+ {var dfe=document.forms["uform"].elements;
+  if(dfe["filename"].value=="" || dfe["d"].value==""){alert("File and description are required");return(false);}
+  return(true);}
+</SCRIPT>
+JS
+print '<A NAME=end></A></BODY></HTML>';

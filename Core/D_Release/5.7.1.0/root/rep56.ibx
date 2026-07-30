@@ -1,0 +1,330 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Medication;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep56');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS = $MP->drs();
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? q[onClick="reportLocationEnd()"] : '';
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+my $can_add_stop_time =
+  (($GRID->is_write(IBEX::Permission::PHYSICIAN_CHART()) || $GRID->is_write(IBEX::Permission::NURSE_CHART())) &&
+   $GRID->is_write(IBEX::Permission::MEDICATION_SVC()) && $GRID->is_write(IBEX::Permission::CHART_CODING()));
+
+
+my $ORG = $MP->org();
+my ($FROMDATE, $THRUDATE, $DOGRID, $STATUS, $UPDATE, %new_excludes, %SITES, $GOTLYNX, $GOT_I_AND_I, $calculator);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE           = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE           = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID             = $VAL; }
+  elsif ($NAM eq 'm')                 { $STATUS             = $VAL; }
+  elsif ($NAM eq 'update')            { $UPDATE             = $VAL; }
+  elsif ($NAM eq 'refresh_flag')      { $UPDATE             = $VAL; }
+  elsif ($NAM eq 'exclude')           { $new_excludes{$VAL} = 1;    }
+  elsif ($NAM eq 'site' && $VAL)      { $SITES{$VAL}        = 1;    }
+  elsif ($NAM =~ /site(\d+)/ && $VAL) { $SITES{$1}          = 1;    }
+}
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE > $THRUDATE);
+
+my $site_criteria = (%SITES) ? 'IN (' . join(',', keys(%SITES)) . ')' : '>0';
+my $GRIDFILE      = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep56.grid';
+my $BASEURL       = "rep56.ibx?dogrid=rep56&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&m=$STATUS&" . join('&', map { "site$_=1" } keys(%SITES));
+my @header = ('Patient', 'Medication', 'Route Type', 'Order Date', 'Ordered By', 'Ordered For', 'Start Date', 'Start User', 'Stop Date', 'RN', 'NE', 'Medical Record', 'Account Number', 'Triage', 'Discharge', 'Excluded');
+
+my $REPORT = IBEX::Report->new($GRIDFILE);
+if ($DOGRID && !$UPDATE) {
+  $REPORT->extract($params);
+} else {
+  require IBEX::Patient;
+  $REPORT->set_header(\@header);
+  $REPORT->set_column_type('Medical Record', IBEX::Report::CHAR);
+  $REPORT->set_column_type('Account Number', IBEX::Report::CHAR);
+
+  if ($can_add_stop_time) {
+    $GOTLYNX     = $ORG->org_options->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+    $GOT_I_AND_I = $ORG->org_options->is_I_AND_I(IBEX::OrgOptions::CHARGE_CALCULATOR());
+    $calculator = $GOTLYNX ? 'ibex6r' : 'i_and_i';
+  }
+
+  # Get site names
+  if (%SITES) {
+    my $sql = "SELECT name FROM org WHERE site $site_criteria ORDER BY site";
+    my @sites;
+    while(my $res = $IDB->select_rows($sql)) {
+      push(@sites, $res->{'name'});
+    }
+    $REPORT->{'sites_label'} = join(', ', @sites);
+  } else {
+    $REPORT->{'sites_label'} = 'All Sites';
+  }
+
+  # Get list of meds within range
+  my (%meds, %users, %current_excludes);
+  my $sql = "SELECT med.ibex,med.losecs,med.site,med.stop_date,
+                    med.exclude_usr,med.order_usr,med.order_for_usr,med.give_usr,
+                    hst.primarynurse,hst.extender
+             FROM med
+             INNER JOIN hst ON med.ibex=hst.ibex AND med.site=hst.site
+             WHERE hst.ibex BETWEEN '$FROMDATE' AND '$THRUDATE' AND
+                   hst.site $site_criteria AND
+                   iv_type IN ('Infusion','Hydration') AND
+                   status='A' AND
+                   give_usr>0 AND
+                   (stop_usr IS NULL OR stop_usr=0 OR stop_date='Unknown')";
+  while (my $res = $IDB->select_rows($sql)) {
+    # Do exclusion/inclusion here (instead of in SQL), so that rows change
+    # in report when their status is changed.
+    $res->{'excluded'} = 1 if (int($res->{'exclude_usr'}) > 0);
+    next if (($STATUS eq 'i' && $res->{'excluded'}) || ($STATUS eq 'e' && !$res->{'excluded'}));
+
+    @users{ $res->{'order_usr'},
+            $res->{'order_for_usr'},
+            $res->{'give_usr'},
+            $res->{'primarynurse'},
+            $res->{'extender'}
+          } = {};
+
+    $meds{ $res->{'ibex'} }->{ $res->{'losecs'} } = $res;
+    $current_excludes{ $res->{'ibex'} . '_' . $res->{'losecs'} } = 1 if $res->{'excluded'};
+  }
+
+  get_user_info(\%users);
+  update_exclusions(\%meds, \%current_excludes, \%new_excludes) if $UPDATE;
+  make_medication_objects(\%meds);
+
+  $sql = "SELECT ibex,lname,fname,mname,suffix,primarynurse,extender,medrec,
+                 acctnum,exitdate,site
+          FROM hst
+          WHERE ibex IN('" . join("','", keys(%meds)) . "')
+          ORDER BY ibex";
+
+  my ($i, %rn_counts, %ne_counts);
+  while (my $res = $IDB->select_rows($sql)) {
+    my $style = 'data_row' . ((++$i % 2) ? '0' : '1');
+    my $on_current_site = ($res->{'site'} == $SITE);
+    foreach (keys %{ $meds{ $res->{'ibex'} } }) {
+      my $med         = $meds{ $res->{'ibex'} }->{$_}->{'med'};
+      next unless $med;
+      my $med_name    = $med->get_name();
+      my $excluded    = $meds{ $res->{'ibex'} }->{$_}->{'excluded'};
+      my $exclude_key = $res->{'ibex'} . '_' . $_;
+      my $patient = IBEX::Patient->new({'ibex' => $res, 'site' => $ORG});
+      my $link_text = ($can_add_stop_time && $on_current_site) ? ( $med->{'stop_date'} eq 'Unknown' ? 'Unknown' : 'Missing' ) : '';
+      my $row = $REPORT->add_row(
+        IBEX::Escape::html_escape($patient->get_name()),
+        $med_name,
+        $med->{'iv_type'},
+        $med->{'order_date'},
+        $users{ $med->{'order_usr'} }->{'init'},
+        $users{ $med->{'order_for_usr'} }->{'init'},
+        $med->{'give_date'},
+        $users{ $med->{'give_usr'} }->{'init'},
+        $link_text,
+        $users{ $res->{'primarynurse'} }->{'init'},
+        $users{ $res->{'extender'} }->{'init'},
+        $res->{'medrec'},
+        $res->{'acctnum'},
+        $res->{'ibex'},
+        $res->{'exitdate'},
+        ($excluded ? 'Yes' : 'No'),
+      );
+
+      if ($on_current_site) {
+        $row->get_cell(0)->set_html_prefix(qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$res->{'ibex'}" $AUTOSCROLL>]);
+        if ($can_add_stop_time) {
+          $row->get_cell(8)->set_html_href("\" class=\"standard_link\" onclick=\"visitCalc('" . $calculator . "','" . $res->{'ibex'} . "');return false");
+        }
+      }
+      my $exclude_cell = $row->get_cell($#header);
+      $exclude_cell->set_html_prefix('<input type="checkbox" name="exclude" ' . ($excluded ? 'checked' : '') . ' value="' . $exclude_key . '">');
+      $exclude_cell->set_html_class('centered');
+      $row->set_class($excluded ? 'data_row_inactive' : $style);
+
+      $rn_counts{ $res->{'primarynurse'} }++;
+      $ne_counts{ $res->{'extender'} }++;
+    }
+  }
+
+  if (%rn_counts || %ne_counts) {
+    set_report_legend($REPORT, \%users,
+      ['Primary Nurse (RN)', \%rn_counts], ['Nurse Extender (NE)', \%ne_counts]);
+  }
+}
+
+
+$MP->set_all_params(
+  'screen_name' => 'Missing Stop Times',
+  'javascript'  => ['javascript/chart_menu.js'],
+);
+
+print $MP->get_display();
+
+print <<EOJS;
+  <style type="text/css">
+    .centered {
+      text-align:center;
+    }
+  </style>
+
+  <script type="text/javascript">
+    function closeCalculator() {
+      document.getElementById('refresh_flag').value = '1';
+      clearRadios();
+      document.forms['forma'].submit();
+    }
+
+    // Clear out ibex radio button selection to avoid errors from redirector
+    function clearRadios() {
+      var radioList = document.getElementsByName('ibex');
+      if (radioList.length > 0) {
+        for(var i=0; i<radioList.length; i++) {
+          radioList[i].checked = false;
+        }
+      }
+    }
+  </script>
+EOJS
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+my $calculator = $GOTLYNX ? 'Charge Calculator' : 'I & I Service';
+print
+  '<center>',
+  $REPORT->{'sites_label'},'<br>',
+  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), '<br><br>',
+  ($row_count ? '<span class="pat_note">After adding stop times to medications, please (re)calculate the infusion and injection CPTs<br>by running the ' . $calculator . ' to ensure that the appropriate charges are assigned.</span>' : ''),
+  "<!--Output Start-->\n",
+  '<form name=forma action="rep56.ibx" method="POST">',
+  '<input type="hidden" name="refresh_flag" value="">',
+  '<table class="grid highlightable">', "\n";
+
+$REPORT->html_render($BASEURL);
+if ($row_count && !$REPORT->has_filters()) {
+  my @columns = $REPORT->get_header();
+  if ($columns[-1]->get_value() eq $header[-1]) {
+    print '<TR CLASS="grid_footer">', ('<TD CLASS="grid"></TD>' x ($#columns)), '<TD CLASS="grid"><input type="submit" name="update" onclick="clearRadios()" value="Change"></TD></TR>';
+  }
+}
+print "<!--Output Stop-->\n";
+if ($REPORT && $row_count) {
+  print '<tr class="entry_row"><td colspan="20" class="grid">';
+  print IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG->get_all_fields()), '</td></tr>';
+}
+
+print '</form></table><div class="select_info">', "\n";
+if ($row_count) {
+  print $row_count . ' case' . ($row_count > 1 ? 's' : '');
+} else {
+  print 'No cases found';
+}
+print '</div>';
+
+if ($row_count && $GRID->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep56.ibx', undef, substr($ORG->get_field('opts'), 58, 1), 'rep56');
+}
+
+print $REPORT->{'legend'} unless $REPORT->has_filters();
+print $MP->bottom();
+
+sub get_user_info {
+  my $users = shift;
+  my $sql = "SELECT num,init,last,first FROM drs WHERE num IN (" . (join ',', keys %{$users}) . ')';
+  while (my $res = $IDB->select_rows($sql)) {
+    $users->{ $res->{'num'} } = {
+      'init' => $res->{'init'},
+      'name' => $res->{'last'} . ', ' . $res->{'first'},
+    };
+  }
+
+  return;
+}
+
+sub make_medication_objects {
+  my $meds = shift;
+
+  foreach (values %{$meds}) {
+    foreach (values %{$_}) {
+      if ($_->{'ibex'} && $_->{'losecs'}) {
+        $meds->{ $_->{'ibex'} }->{ $_->{'losecs'} }->{'med'} = IBEX::Medication->load_from_patient($IDB, $USER, $_->{'ibex'}, $_->{'site'}, $_->{'losecs'});
+      } else {
+        delete $meds->{ $_->{'ibex'} }->{ $_->{'losecs'} };
+      }
+    }
+  }
+
+  return;
+}
+
+sub set_report_legend {
+  my ($REPORT, $users, @legend_info) = @_;
+  my @tables;
+  foreach(@legend_info) {
+    my ($title, $counts) = @{$_};
+    my $title_part = $title;
+    $title_part =~ s/\s*\(.+$//;
+    my @parts = ('<td>&nbsp;</td><td valign=top><table class="grid"><th colspan=3>',$title,'</th>');
+    my $i;
+    foreach (sort { lc $users->{$a}->{'name'} cmp lc $users->{$b}->{'name'} } keys(%{$counts})) {
+      push(@parts,
+        '<tr class="data_row', ((++$i % 2) ? '0' : '1'), '">',
+          '<td class="grid">',     ($users->{$_}->{'init'} || '****'), '</td>',
+          '<td class="grid">',     ($users->{$_}->{'name'} || 'No ' . $title_part), '</td>',
+          '<td class="grid_num">', $counts->{$_},   '</td>',
+        '</tr>',
+      );
+    }
+    push(@tables, join('', @parts, '</table></td>'));
+  }
+  $REPORT->{'legend'} = join('', '<table><tr>', @tables, '</tr></table>');
+
+  return;
+}
+
+sub update_exclusions {
+  my ($meds, $current_excludes, $new_excludes) = @_;
+  foreach (keys(%{$current_excludes})) {
+    _update_exclusion($meds, $_, 0) unless $new_excludes->{$_};
+  }
+
+  foreach (keys(%{$new_excludes})) {
+    _update_exclusion($meds, $_, 1) unless $current_excludes->{$_};
+  }
+
+  return;
+}
+
+sub _update_exclusion {
+  my ($meds, $key, $exclude) = @_;
+  my ($ibex, $losecs) = split(/_/, $key);
+  my $usr = ($exclude ? $USER : 0);
+  $IDB->execute("UPDATE med SET exclude_usr=$usr WHERE ibex='$ibex' AND losecs='$losecs'");
+  if (($STATUS eq 'i' && $usr > 0) || ($STATUS eq 'e' && $usr < 1)) {
+    delete $meds->{$ibex}->{$losecs};
+  } else {
+    $meds->{$ibex}->{$losecs}->{'excluded'} = ($usr > 0);
+  }
+
+  return;
+}

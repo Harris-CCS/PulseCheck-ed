@@ -1,0 +1,211 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Reauthentication;
+use IBEX::OrgOptions;
+use IBEX::Constants;
+use IBEX::Biometrics;
+use IBEX::UserPreferences;
+
+my ($USER, undef, $DB, $MP) = IBEX::AUTH::ibexinit('ibex7t');
+
+my ($auth_method, $auth_method_used, $token_type, $content, $action, $password, $biometrics, $printer, $wants_mail);
+foreach my $param (IBEX::Utils::get_params()) {
+  my $name  = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'auth_method') {
+    $auth_method = $value;
+  }
+  elsif ($name eq 'auth_method_used') {
+    $auth_method_used = $value;
+  }
+  elsif ($name eq 'token_type') {
+    $token_type = $value;
+  }
+  elsif ($name eq 'content') {
+    $content = $value;
+  }
+  elsif ($name eq 'action') {
+    $action = $value;
+  }
+  elsif ($name eq 'password') {
+    $password = $value;
+  }
+  elsif ($name eq 'biometrics') {
+    $biometrics = $value;
+  }
+}
+
+if (!$auth_method_used) {
+  if ($biometrics && $password) {
+    $auth_method_used = 'A';
+  }
+  elsif ($biometrics) {
+    $auth_method_used = 'B';
+  }
+  elsif ($password) {
+    $auth_method_used = 'P';
+  }
+  else {
+    $auth_method_used = 'N';
+  }
+}
+
+validate_params();
+$action = $action || 'show';
+if ($action eq 'show') {
+  show_form();
+}
+elsif ($action eq 'auth') {
+  my ($token, $errors) = authenticate();
+  if ($errors) {
+    show_form($errors);
+  }
+  else {
+    $MP->set_all_params({
+      'no_pulsecheck_header' => 1,
+      'no_fixed_header'      => 1,
+      'javascript' => {
+        'javascript/ibex7t.js' => 'load'
+      },
+      'onload' => ["triggerAuthSuccess('$token->{'token'}', '$auth_method_used')"]
+    });
+    $MP->screen_name('Reauthentication');
+    print $MP->get_display();
+    $MP->bottom;
+  }
+}
+
+sub show_form {
+  my $errors = shift;
+
+  $MP->set_all_params({
+    'no_pulsecheck_header' => 1,
+    'no_fixed_header'      => 1,
+    'javascript' => {
+      'javascript/ibex7t.js' => 'load'
+    },
+    'onload' => [
+                  "parent.jQuery('#reauthPopup', parent.document).trigger('resize')",
+                  "loadPrinters()"
+                ]
+  });
+  $MP->screen_name('Reauthentication');
+  print $MP->get_display();
+  print <<"END";
+<div style="text-align:center" id="authenticationSection">
+  <span class="strong_info">Authentication required.</span>
+  <form action="ibex7t.ibx" method="POST" id="loginForm">
+    <input type="hidden" name="action" value="auth"/>
+    <input type="hidden" name="biometrics" id="biometrics"/>
+    <input type="hidden" name="auth_method" value="$auth_method"/>
+    <input type="hidden" name="token_type" value="$token_type"/>
+    <input type="hidden" name="content" value="$content"/>
+END
+    if ($auth_method ne IBEX::OrgOptions::BIO_AUTH()) {
+      print 'Password:<br/><input name="password" id="password" type="password" size="15" maxlength="', IBEX::Constants::PASSWORD_MAXLENGTH(), '"/>';
+      unless ($auth_method eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()) {
+          print '&nbsp;<button type="submit" name="password_button" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this);">',
+                '<span class="btn_text">Enter</span></button>';
+      }
+    }
+    print '</form>';
+    if ($auth_method ne IBEX::OrgOptions::PWD_AUTH()) {
+      if ($auth_method eq IBEX::OrgOptions::BIO_AND_PWD_AUTH() || $auth_method eq IBEX::OrgOptions::BIO_OR_PWD_AUTH()) {
+        my $conjunction = $auth_method eq IBEX::OrgOptions::BIO_AND_PWD_AUTH() ? 'AND' : 'OR';
+        print $conjunction . '<br><br>';
+
+
+        if ($auth_method eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()) {
+          print <<JS;
+          <script>
+            jQuery(function() {
+              jQuery('#password').keypress(function(event) {
+                if (event.keyCode == 13) {
+                  scanBiometrics();
+                  return false;
+                }
+              });
+            });
+          </script>
+JS
+        }
+      }
+      my (undef, $session_id) = IBEX::AUTH::cookietype();
+      my $bio = IBEX::Biometrics->new(
+        'cookie'        => $session_id,
+        'done_function' => 'submitBiometrics',
+        'site'          => $MP->site,
+        'user'          => $USER
+      );
+      print $bio->get_display();
+    }
+    my $fail_over_class;
+    if ($errors) {
+      $fail_over_class = '';
+    }
+    else {
+      $fail_over_class = 'class="cloaked"';
+      print q[<img class="hand left" title="Fail over to print option" onclick="showFailOver()" id="failOverArrow" src="/rmi/images/up.gif">];
+    }
+    print qq[<span class="strong_info">$errors</span>];
+    print get_fail_over($fail_over_class);
+    print '</div>';
+}
+
+sub authenticate {
+  my (undef, $session_id) = IBEX::AUTH::cookietype();
+  my $reauth = IBEX::Reauthentication->new({
+    'dbh' => $DB,
+    'org' => $MP->org()
+  });
+  my $token = $reauth->reauthenticate({
+    'auth_method' => $auth_method,
+    'session_id'  => $session_id,
+    'token_type'  => $token_type,
+    'content'     => $content,
+    'biometrics'  => $biometrics,
+    'user_id'     => $USER,
+    'password'    => $password
+  });
+  my $errors = $reauth->errors();
+  return $token, $errors;
+}
+
+sub validate_params {
+  unless (IBEX::Reauthentication::VALID_AUTH_METHODS()->{$auth_method}) {
+    IBEX::Utils::wlr('K');
+  }
+  unless ($token_type =~ /\S/) {
+    IBEX::Utils::wlr('K');
+  }
+  unless ($content =~ /\S/) {
+    IBEX::Utils::wlr('K');
+  }
+}
+
+sub get_fail_over {
+  my $fail_over_class = shift;
+
+  my $prefs = IBEX::UserPreferences->new($DB, $USER);
+  my $wants_mail_pref = $prefs->get(IBEX::UserPreferences::MED_SVC_AUTH_PULSEMAIL());
+  unless ($wants_mail_pref =~ /\S/) {
+    $wants_mail_pref = 1;
+  }
+  my @fail_over;
+  push @fail_over, qq[<div id="failOver" $fail_over_class><br/><form action="ibex7t.ibx" method="POST">],
+              qq[<input type="hidden" name="action" value="fail_over"/>],
+              qq[<input type="checkbox" name="wants_mail" id="wants_mail"] . ($wants_mail_pref ? 'checked' : '') . q[/>Mail notification<br/>];
+
+  push @fail_over, 'Print to:&nbsp;<select name="printer" id="printer">';
+  push @fail_over, '</select>';
+
+  push @fail_over, qq[&nbsp;<input type="button" onclick="triggerAuthFailure();" class="btn size_med printer_btn_normal" style="text-align:left;padding-left:28px" value="Print" title="Print"/>];
+  push @fail_over, '</form></div>';
+
+  return @fail_over;
+}
+
+sub get_printers {
+
+}

@@ -1,0 +1,698 @@
+use strict;
+
+## Package: IBEX::VITALS
+##
+## Purpose: Vitals signs compare and trigger file routines
+##
+## Methods: vscompare
+##          vs_triggers
+##          vs_trigger_prep
+##          vs_units
+##          _each_range
+##          _trigger_file
+##          _trigger_file_key_data
+##          _vscheck
+##          _vsranges
+##          _zero_results
+##
+## Tests: lib04_t1__each_range.t
+##        lib04_t2__zero_results.t
+##        lib04_t3__vscheck.t
+##        lib04_t4__vsranges.t
+##        lib04_t5_vscompare.t
+##        lib04_t6_vs_triggers.t
+
+package IBEX::VITALS;
+
+use IBEX::OrgOptions;
+use IBEX::EMR::XML;
+use IBEX::EMR::Line;
+
+use constant {
+  # Number of days in each unit of time measurement. These are not used in this
+  # module and may not be needed at all
+  WEEK  => 7,
+  MONTH => 30,
+  YEAR  => 365,
+
+  # Vital type identifiers
+  VS_SYS   => 'vssys',
+  VS_DIA   => 'vsdia',
+  VS_MAP   => 'vsmap',
+  VS_PULSE => 'vspulse',
+  VS_RESP  => 'vsresp',
+  VS_TEMP  => 'vstemp',
+  VS_PAIN  => 'vspain',
+  VS_O21   => 'vso21',
+  VS_BP    => 'vsbp',
+  VS_O22   => 'vso22',
+  VS_O2    => 'vsO2',
+  VS_END_TIDAL => 'vsendtidal',
+  VS_DATE => 'vsdate',
+
+  # Vital range constants
+  NORMAL       => 0,
+  BELOW_NORMAL => 'Normal low',
+  LOW_PANIC    => 'Panic low',
+  ABOVE_NORMAL => 'Normal high',
+  HIGH_PANIC   => 'Panic high',
+  OOR_NORMAL   => 5,
+  OOR_PANIC    => 6,
+};
+
+# List of vital signs identifiers, for other programs to use
+# These are so far exclusively used to create the trigger file (vs_triggers), so
+# order is not important; if you need ordering, get it from the vital_signs table
+# in the db, do _not_ rely on a list like this
+use constant VS_INPUT_LIST => [keys %{IBEX::EMR::XML::VS_INFO()}];
+
+use constant VS_INPUT_MAP => {
+  'BP' => VS_BP(),
+  'BPS' => VS_SYS(),
+  'BPD' => VS_DIA(),
+  'O2' => VS_O2(),
+  'O21' => VS_O2(),
+  'Pain' => VS_PAIN(),
+  'Pulse' => VS_PULSE(),
+  'Resp' => VS_RESP(),
+  'Temp' => VS_TEMP(),
+  'MAP' => VS_MAP(),
+  'EndTidal' => VS_END_TIDAL(),
+  'Time_val' => VS_DATE(),
+  'time' => VS_DATE(),
+};
+
+# Trigger file tags
+use constant {
+  FIELD_SIZE      => 8,
+  FIELD_START_POS => 6,
+};
+
+## Method: vscompare
+##
+## Purpose: Compare vitals and determine status
+##
+## Params:  0 - $age         - number of $ageunits
+##          1 - $ageunits    - $age in (D)ays, (W)eeks, (M)onths or Years
+##          2 - $new_vs      - Hash pointer to the new vital signs, for compare
+##                             as '<val>' if previous, '-<val>-' if current
+##          3 - $current_vs  - Hash pointer to current vital signs
+##          4 - $rrange      - Hash Pointer to the <min>-<max> normal ranges
+##          5 - $root        - location of the Ibex Root Directory
+##          6 - $p_vscs      - Code Share Site to lookup the base Visal Sign info
+##
+## Returns:  %<status> - Hash containing the status of the vital signs
+sub vscompare {
+  my ($age, $ageunits, $new_vs, $current_vs, $rrange, $root, $p_vscs) = @_;
+
+  require 'lib14.ibx';
+  require 'lib20.ibx';
+  require IBEX::Vital_signs;
+
+  my $vscs = $p_vscs || $main::VSCS || $main::SITEORG{'vscs'};
+
+  my $vital_ranges;
+
+  $age = IBEX::Age::daysold($age, $ageunits);
+
+  if ($age > 0) {
+
+    $vital_ranges = IBEX::Vital_signs::get_vs_range_for_age($vscs,$age);
+
+    unless ($vital_ranges) {
+      IBEX::HEADER::editcheck(undef, undef, 1, ['Vital sign range not found for age ' . $age . ' days'])
+    }
+
+  }
+
+  unless ($current_vs) {
+    $current_vs = {
+      VS_SYS()   => '',
+      VS_DIA()   => '',
+      VS_MAP()   => '',
+      VS_PULSE() => '',
+      VS_RESP()  => '',
+      VS_TEMP()  => '',
+      VS_PAIN()  => '',
+      VS_O21()   => '',
+      VS_END_TIDAL() => '',
+    };
+  }
+
+  foreach (keys %{$current_vs}) {
+    unless (exists $new_vs->{$_} && $new_vs->{$_} =~ /\S/) {
+      if ($current_vs->{$_} =~ /\S/) {
+        $new_vs->{$_} = '-' . $current_vs->{$_} . '-';
+        $new_vs->{$_} =~ tr/-/-/s;
+      } else {
+        $new_vs->{$_} = '';
+      }
+    }
+  }
+
+  if ($new_vs->{VS_O21()} =~ /\S/ || $new_vs->{VS_O22()} =~ /\S/) {
+    if ($new_vs->{VS_O22()} =~ /\S/) {
+      $new_vs->{VS_O22()} =~ s/^\s*on:? //i;
+
+      if ($new_vs->{VS_O21()} eq '- -' || $new_vs->{VS_O21()} eq '') {
+        if ($new_vs->{VS_O21()} eq '- -') {
+          $new_vs->{VS_O2()} = "-on $new_vs->{VS_O22()}-";
+        } elsif ($new_vs->{VS_O22()} =~ /^-on/) {
+          $new_vs->{VS_O2()} = $new_vs->{VS_O22()};
+        } else {
+          $new_vs->{VS_O2()} = "on $new_vs->{VS_O22()}";
+        }
+      } else {
+        $new_vs->{VS_O2()} = $new_vs->{VS_O21()};
+
+        if (substr($new_vs->{VS_O2()}, -1, 1) eq '-') {
+          my $O22 = $new_vs->{VS_O22()};
+          $O22 =~ s/^-//;
+          $O22 =~ s/^\s*on\s*//;
+          $new_vs->{VS_O2()} =~ s/\-$/ on $O22/;
+        } else {
+          $new_vs->{VS_O2()} .= ' on ' . $new_vs->{VS_O22()};
+        }
+      }
+    } else {
+      $new_vs->{VS_O2()} = $new_vs->{VS_O21()};
+    }
+  }
+
+  if ($new_vs->{VS_SYS()} =~ /\S/ && $new_vs->{VS_DIA()} =~ /\S/) {
+    my $sys = $new_vs->{VS_SYS()};
+    $sys =~ s/\-$//;
+    my $dia = $new_vs->{VS_DIA()};
+    $dia =~ s/^\-//;
+    $new_vs->{VS_BP()} = "$sys/$dia";
+  }
+
+  %{$rrange} = _vsranges($vital_ranges);
+
+  return ($age == 0) ? _zero_results() : _vscheck($vital_ranges, $new_vs);
+}
+
+## Method: vs_triggers
+##
+## Purpose: Write changed vital signs information out to a trigger file
+##          if necessary, based on site settings.
+##
+## Params:  0 - VS information hash ref. Keys are uppercase versions of VS_INPUT_LIST,
+##              and values are a hash ref with the following:
+##              - attr:  The vital sign attribute description (if present)
+##              - time:  The user-entered time value for the vital
+##                       (system time if not provided)
+##              - units: The vital sign units of measurement. Will be
+##                       looked up if not provided.
+##              - value: The vital sign value
+##          1 - Patient information. Hash ref or IBEX::Patient object. Needs:
+##              - ibex: Patient's ibex number
+##          2 - Org information. Hash ref or IBEX::Org object. Needs:
+##              - root: $ROOT directory
+##              - opts: Site options
+##              - vscs: Vital signs code sharing site (defaults to
+##                      current site if not provided)
+##              - additional columns from org that may contain vitals units
+##                in the future. For now these are hard coded.
+##          3 - User information. Hash ref or IBEX::Drs object. Needs:
+##              - hospid: The user's hospital ID
+##              - last:   The user's last name
+##              - first:  The user's first name
+##          4 - Inactive flag
+##
+## Returns: None
+sub vs_triggers {
+  my ($vs_info, $pat, $org, $drs, $inact) = @_;
+
+  $org = $org->get_all_fields() if (ref $org eq 'IBEX::Org');
+  $org->{'vscs'} = $org->{'site'} unless $org->{'vscs'};
+
+  $pat = $pat->get_all_fields() if (ref $pat eq 'IBEX::Patient');
+  $drs = $drs->get_all_fields() if (ref $drs eq 'IBEX::Drs');
+
+  require IBEX::DB;
+  require IBEX::Time;
+  require IBEX::EMR;
+
+  my $attr_sql = <<EOSQL;
+SELECT vsa.code FROM vital_signs vs
+LEFT JOIN vital_sign_attributes vsa ON vs.id = vsa.parentId WHERE vs.name=? AND vs.site=? AND vsa.name=? AND vsa.status<>?
+EOSQL
+
+  my $db = IBEX::DB->allocate();
+  my @lines;
+  my $timestamp = IBEX::Time::timestamp();
+  my $entry_time;
+  foreach my $vital (map {uc} @{VS_INPUT_LIST()}) {
+    next unless exists $vs_info->{$vital};
+    $entry_time = $vs_info->{$vital}->{'time'};
+    last if $entry_time;
+  }
+  return unless $entry_time;
+
+  # Manually create the xml lines
+  # Be careful as the line order is important - changes here may result
+  # in changes in constants, _trigger_file(), and _trigger_file_key_data().
+  # Potential future change: use XML::Simple to create xml data
+  push @lines, '<' . ($inact ? IBEX::EMR::XML::INACTIVE_ENTRY() : IBEX::EMR::XML::ENTRY()) . ' num="' . IBEX::EMR::NCT_FLOWSHEET_VS() . '">';
+  push @lines, '<timestamp>' . $timestamp . '</timestamp>';
+  my $user_info = join(' ', map {IBEX::EMR::XML::DRS_FIELDS()->{$_}.'="'.$drs->{$_}.'"' } keys %{ IBEX::EMR::XML::DRS_FIELDS() });
+  push @lines, "<user $user_info>" . join(', ', @{$drs}{'last','first'}) . '</user>';
+  push @lines, '<entry_timestamp>' . ($entry_time ? $entry_time : $timestamp) . '</entry_timestamp>';
+  push @lines, '<losecs />';
+  push @lines, '<' . IBEX::EMR::XML::FIELD_GROUP() . ' ' . IBEX::EMR::XML::NAME() . '="' . IBEX::EMR::SECT_VITAL_SIGNS() . '">';
+
+  foreach my $vs (@{VS_INPUT_LIST()}) {
+    next unless exists $vs_info->{uc $vs};
+    my $info = $vs_info->{uc $vs};
+
+    unless ($info->{'units'} =~ /\S/) {
+      $info->{'units'} = vs_units($vs, $org);
+    }
+
+    # Need to find code for attribute
+    if ($info->{'attr'} =~ /\S/) {
+      # Attribute inputs are sometimes wrapped in parens. Remove them.
+      $info->{'attr'} =~ s/^\(//;
+      $info->{'attr'} =~ s/\)$//;
+      if ($vs eq 'O2') {
+        $info->{'attr'} =~ s/^on //;
+      }
+      # handle multiple attributes for a single vital
+      # currently use comma separated list for codes
+      if ($info->{'attr'} =~ /, /) {
+        my @attr_vals = split /, /, $info->{'attr'};
+        my @attr_codes;
+        foreach my $attr_val (@attr_vals) {
+          my $code = $db->select_row($attr_sql, IBEX::EMR::XML::VS_INFO()->{$vs}->{'db'},
+            $org->{'vscs'}, $attr_val, 'I')->{'code'};
+          push @attr_codes, $code if $code =~ /\S/;			
+        }
+        $info->{'attr_code'} = join ', ', @attr_codes;
+      } else {
+        $info->{'attr_code'} = $db->select_row($attr_sql, IBEX::EMR::XML::VS_INFO()->{$vs}->{'db'},
+          $org->{'vscs'}, $info->{'attr'}, 'I')->{'code'};
+      }
+    }
+
+    push @lines, '<' . IBEX::EMR::XML::FIELD() . '>';
+    push @lines, '<' . IBEX::EMR::XML::NAME() . '>' . uc($vs) . '</' . IBEX::EMR::XML::NAME() . '>';
+    push @lines, '<desc>' . IBEX::EMR::XML::VS_INFO()->{$vs}->{'desc'} . '</desc>';
+    push @lines, '<' . IBEX::EMR::XML::VALUE() . '>' . $info->{'value'} . '</' . IBEX::EMR::XML::VALUE() . '>';
+    push @lines, '<' . IBEX::EMR::XML::ATTRIBUTE_NAME() . '>' . $info->{'attr'} . '</' . IBEX::EMR::XML::ATTRIBUTE_NAME() . '>';
+    push @lines, '<' . IBEX::EMR::XML::ATTRIBUTE_ID() . '>' . $info->{'attr_code'} . '</' . IBEX::EMR::XML::ATTRIBUTE_ID() . '>';
+    push @lines, '<unit>' . $info->{'units'} . '</unit>';
+    push @lines, '</' . IBEX::EMR::XML::FIELD() . '>';
+  }
+
+  push @lines, '</' . IBEX::EMR::XML::FIELD_GROUP() . '>';
+  push @lines, '</' . ($inact ? IBEX::EMR::XML::INACTIVE_ENTRY() : IBEX::EMR::XML::ENTRY()) . '>';
+
+  # Outbound ADT trigger file
+  if ($org->{'gottriadt'} eq 'Y') {
+    my $file = join($IBEX::DIR, $org->{'root'}, 'link', 'tri', 'vs_' . $pat->{'ibex'});
+    unless (-e $file) {
+      # prepend the flowsheet tag line and append the related closing tag
+      unshift @lines, '<' . IBEX::EMR::XML::FLOWSHEET() . '>';
+      push @lines, '</' . IBEX::EMR::XML::FLOWSHEET() . '>';
+    }
+    _trigger_file($file, \@lines);
+  }
+
+  return;
+}
+
+## Method: vs_trigger_prep
+##
+## Purpose: Prepare the vitals hashref for use in the vs_triggers() call.
+##
+## Params:  0 - array ref of two flowsheet lines
+##
+## Returns: vitals hashref structured for use with vs_triggers()
+sub vs_trigger_prep {
+  my $lines = shift;
+
+  return {} if (ref $lines ne ref [] || @{$lines} != 2);
+
+  my ($BP, $Pulse, $Resp, $Temp, $Pain, $O2, $time, $MAP, $EndTidal) = @{IBEX::EMR::Line->new($lines->[0])->data()};
+  my %vits = ('BP' => $BP, 'Pulse' => $Pulse, 'Resp' => $Resp, 'Temp' => $Temp, 'Pain' => $Pain, 'O2' => $O2, 'MAP' => $MAP, 'EndTidal' => $EndTidal);
+  my ($bpa, $pua, $rea, $tea, $paa, $o2a, $timea, $mapa, $eta) = @{IBEX::EMR::Line->new($lines->[1])->data()};
+  my %vitas = ('BP' => $bpa, 'Pulse' => $pua, 'Resp' => $rea, 'Temp' => $tea, 'Pain' => $paa, 'O2' => $o2a, 'MAP' => $mapa, 'EndTidal' => $eta);
+  my %vitals;
+  foreach my $type (@{VS_INPUT_LIST()}) {
+    next unless $vits{$type} =~ /\S/;
+    $vitals{uc $type} = {'attr' => $vitas{$type}, 'value' => $vits{$type}, 'time' => $lines->[0]->{'user_time'}};
+  }
+  return \%vitals;
+}
+
+## Method: vs_units
+##
+## Purpose: Determine the units of measurement for a particular type of vital
+##
+## Params:  0 - Vital type
+##          1 - Reference to a hash of org information. Currently only needs the
+##              'opts' column, but more may be used in the future.
+##
+## Returns: A scalar for the units of measurement.
+sub vs_units {
+  my ($type, $org) = @_;
+
+  if (uc($type) eq 'TEMP') {
+    return substr($org->{'opts'}, IBEX::OrgOptions::VITAL_TEMP_UNIT(), 1);
+  }
+
+  return IBEX::EMR::XML::VS_INFO()->{$type}->{'unit'};
+}
+
+## Method: _each_range
+##
+## Purpose: Determine the range file positions for each type of vital
+##
+## Params:  0 - Vital type
+##
+## Returns: An array of positions, or a single-element -1 if the provided
+##          type cannot be found.
+sub _each_range {
+  my $type = shift;
+
+  # There is no limit value pertaining to NORMAL, so set the array entry at
+  # its offset to 'undef'. There is no meaningful 'low' values for pain or
+  # 'high values for O2, so they are set to 'undef'
+  if ($type eq VS_SYS)   { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_DIA)   { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_MAP)   { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_PULSE) { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_RESP)  { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_TEMP)  { return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_PAIN)  { return (undef, undef,          undef,       ABOVE_NORMAL(), HIGH_PANIC()); }
+  if ($type eq VS_O21)   { return (undef, BELOW_NORMAL(), LOW_PANIC(), undef,          undef); }
+  if ($type eq VS_END_TIDAL()){ return (undef, BELOW_NORMAL(), LOW_PANIC(), ABOVE_NORMAL(), HIGH_PANIC()); }
+  return (-1);
+}
+
+## Method: _trigger_file
+##
+## Purpose: Write provided content to a trigger file.
+##
+## Params:  0 - Path to trigger file
+##          1 - Reference to an array of lines to write to the file
+##
+## Returns: None
+sub _trigger_file {
+  my ($trigger_file, $new_content) = @_;
+
+  # Add current trigger file content to provided trigger file content
+  my ($qf, $file_len, @lines);
+  if (-e $trigger_file) {
+    $file_len = -s $trigger_file;
+    open $qf, '+<', $trigger_file;
+    while (<$qf>) {
+      chomp $_;
+      push @lines, $_;
+    }
+  } else {
+    # Write out new queue file
+    open $qf, '>', $trigger_file;
+  }
+
+  # In case the file was deleted between the initial read and now,
+  # recreate it
+  unless(-e $trigger_file) {
+    open $qf, '>', $trigger_file;
+    $file_len = 0;
+  }
+
+  require 'lib34.ibx';
+  IBEX::CHART::file_lock($qf);
+
+  my (@entry, @new_entry);
+  # Use the original file content to get data for comparison
+  _trigger_file_key_data(\@entry,\@lines);
+  # Use the new file content to get data for comparison
+  _trigger_file_key_data(\@new_entry,$new_content);
+
+  # Compare the data for similarities (less the timestamps)
+  # When the data is the same, do not include it in the resulting file
+  my ($added_line,$write);
+  # If there is an existing xml file, process as insert as new 'entry' tag data
+  if (@lines) {
+    my ($same, $pos, $next_diff);
+    foreach my $new_data (@new_entry) {
+      foreach my $data (@entry) {
+        next if grep {$data->{$_} ne $new_data->{$_}} keys %{$data};
+        $same = 1;
+        last;
+      }
+      # If the field data or user is not the same, append it to the string to
+      #  be written out. If it is the first time, need to get the non-field
+      #  entry data (like timestamp, user, entry_timestamp, losecs, and
+      #  field_group) and add it. Otherwise, just get the field data and add it.
+      unless ($same) {
+        $write = 1;
+        if ($next_diff) {
+          $added_line .= $_ . "\n" foreach (@{$new_content}[$pos .. ($pos + FIELD_SIZE - 1)]);
+        } else {
+          $next_diff = 1;
+          $pos = FIELD_START_POS;
+          $added_line .= $_ . "\n" foreach (@{$new_content}[0 .. (FIELD_START_POS + FIELD_SIZE - 1)]);
+        }
+      } else {
+        # If the field data and user is the same, check if it is the first time
+        #  a field is compared. If it is the first time, add the non-field
+        #  entry data.
+        $same = 0;
+        unless ($next_diff) {
+          $next_diff = 1;
+          $pos = FIELD_START_POS;
+          $added_line .= $_ . "\n" foreach (@{$new_content}[0 .. (FIELD_START_POS - 1)]);
+        }
+      }
+      $pos += FIELD_SIZE;
+    }
+    if ($pos) {
+      $added_line .= $_ . "\n" foreach (@{$new_content}[-2,-1]);
+      $added_line .= '</' . IBEX::EMR::XML::FLOWSHEET() . '>';
+    }
+    # if there's nothing new to write, just return now
+    unless ($write) {
+      close $qf;
+      return;
+    }
+  } else {
+    # No existing xml file. Just copy the data over line by line.
+    foreach my $line (@{$new_content}) {
+      $added_line .= $line . "\n";
+    }
+    chomp($added_line);
+  }
+
+  # Find the position to where the lines are to be added.
+  unless ( $file_len ) {
+    seek($qf, 0, 2);
+  } else {
+    # Calculate the position by subtracting from the end of the file.
+    # Should be added immediately before last line.
+    my $tag_len = length('</' . IBEX::EMR::XML::FLOWSHEET() . '>') + 1;
+    seek($qf, $file_len - $tag_len - 1, 0);
+  }
+  # Add the data to the file.
+  print $qf ($file_len ? "\n" : '') . $added_line;
+  close $qf;
+
+  return;
+}
+
+## Method: _trigger_file_key_data
+##
+## Purpose: Given a trigger file line, add it to a hash ref that is used for
+##          duplicate checking in the trigger file content.
+##          This is done because if we have multiple fields in the trigger
+##          file where the only difference is the system time or user-entered
+##          time, we don't care to duplicate the field data.
+##
+## Params: 0 - Scalar used to store array ref of hash ref data for comparison
+##         1 - Scalar of array refs of trigger file lines
+##
+## Returns: A scalar of the same information, lacking user-entered and system time
+sub _trigger_file_key_data {
+  my $entry = shift;
+  my $lines = shift;
+
+  my ($data, $entry_tag);
+  # repeat for each line
+  foreach my $cnt (0 .. $#{$lines}) {
+    my $tag = $lines->[$cnt];
+    # skip end tags
+    next if (substr($tag,0,2) eq '</');
+    # get the tag name
+    $tag =~ s/^<(\w+).+$/$1/;
+    # Order of lines is important - expect to match the vs_triggers() order
+    for ($tag){
+      # case: entry tag then clear out data
+      CORE::when ('entry')          { $entry_tag = 'entry';
+                                      $data = {'entry'=>$entry_tag}; }
+      # case: inactive entry tag then clear out data
+      CORE::when ('inactive_entry') { $entry_tag = 'inactive_entry';
+                                      $data = {'entry'=>$entry_tag}; }
+      # case: user tag then add user number to data
+      CORE::when ('user')           { $lines->[$cnt]=~/num=\"(\d+)\"/;
+                                      $data->{'user'}=$1; }
+      # case: field tag then add field elements to data
+      CORE::when ('field')          { $lines->[$cnt+1]=~/>([^<]*)</;
+                                      $data->{'name'}=$1;
+                                      $lines->[$cnt+3]=~/>([^<]*)</;
+                                      $data->{'value'}=$1;
+                                      $lines->[$cnt+4]=~/>([^<]*)</;
+                                      $data->{'attr_name'}=$1;
+                                      $lines->[$cnt+5]=~/>([^<]*)</;
+                                      $data->{'attr_id'}=$1;
+                                      $lines->[$cnt+6]=~/>([^<]*)</;
+                                      $data->{'unit'}=$1;
+                                      push @{$entry}, $data;
+                                      $data = {'user'=>$data->{'user'},'entry'=>$entry_tag}; }
+      # case: default then skip to next line
+      CORE::default                 { next }
+    }
+  }
+
+  return $entry;
+}
+
+
+sub _normalize_vital_type_name {
+  my $vital_constant = shift;
+
+  return {
+    VS_SYS()    => 'BP Systolic',
+    VS_DIA()    => 'BP Diastolic',
+    VS_MAP()    => 'MAP',
+    VS_PULSE()  => 'Pulse',
+    VS_RESP()   => 'Respiration',
+    VS_TEMP()   => 'Temperature',
+    VS_PAIN()   => 'Pain',
+    VS_O21()    => 'O2 Saturation',
+    VS_END_TIDAL() => 'End-Tidal CO2',
+  }->{$vital_constant};
+}
+
+## Method: _vscheck
+##
+## Purpose: Determine the range type for a vital value
+##
+## Params: 0 - Reference to an array of lines from the vitals ranges table
+##         1 - The vitals
+##
+## Returns: A hash with vitals types as keys, and values for each that are one
+## of the range constants defined in this package
+sub _vscheck {
+  my ($vital_ranges, $new_vs) = @_;
+
+  my %vs;
+  my $on    = 0;
+  my $panic = 0;
+
+  for my $vital_type (keys %$new_vs) {
+    next if (_each_range($vital_type))[0] == -1;
+    my $avs = $$new_vs{$vital_type};
+    $avs =~ s/P|D/0/ if $vital_type eq VS_DIA;
+    $avs =~ tr/0-9.//dc;
+
+    if ($avs !~ /\d/) {
+      $vs{$vital_type} = NORMAL;
+      next;
+    }
+
+    my $vital_type_name = _normalize_vital_type_name($vital_type);
+
+    if (
+        defined((_each_range($vital_type))[ 1 ])
+          && $avs < $vital_ranges->{$vital_type_name}->{BELOW_NORMAL()}) {
+
+        if (defined((_each_range($vital_type))[ 2 ]) && $avs <= $vital_ranges->{$vital_type_name}->{LOW_PANIC()}) {
+            $vs{$vital_type} = 2; # Panic low
+        } else {
+            $vs{$vital_type} = 1; # Normal low
+        }
+
+    } elsif (defined((_each_range($vital_type))[ 3 ]) && $avs > $vital_ranges->{$vital_type_name}->{ABOVE_NORMAL()}) {
+
+        if (defined((_each_range($vital_type))[ 4 ]) && $avs >= $vital_ranges->{$vital_type_name}->{HIGH_PANIC()}) {
+            $vs{$vital_type} = 4; # Panic high
+        } else {
+            $vs{$vital_type} = 3; # Normal high
+        }
+
+    } else {
+        $vs{$vital_type} = 0; # Normal range
+    }
+  }
+
+  if (exists $vs{VS_DIA()} || exists $vs{VS_SYS()}) {
+    $vs{(VS_BP())} = NORMAL;
+    if ($vs{VS_DIA()} == 1 || $vs{VS_SYS()} == 1) {
+      $vs{VS_BP()} = OOR_NORMAL;
+    }
+    if ($vs{VS_DIA()} == 3 || $vs{VS_SYS()} == 3) {
+      $vs{VS_BP()} = OOR_NORMAL;
+    }
+    if ($vs{VS_DIA()} == 2 || $vs{VS_SYS()} == 2) {
+      $vs{VS_BP()} = OOR_PANIC;
+    }
+    if ($vs{VS_DIA()} == 4 || $vs{VS_SYS()} == 4) {
+      $vs{VS_BP()} = OOR_PANIC;
+    }
+  }
+
+  return %vs;
+}
+
+## Method: _vsranges
+##
+## Purpose: Retrieve a hash of vital range information
+##
+## Params:  0 - Reference to an array of position information from the ranges table
+##
+##
+## Returns: Hash of ranges, where the key is the vital type and the value is
+##          the range
+sub _vsranges {
+  my ($vital_ranges) = @_;
+
+  return (
+    VS_SYS()   => $vital_ranges->{'BP Systolic'}->{'Normal low'} . '-' . $vital_ranges->{'BP Systolic'}->{'Normal high'},
+    VS_DIA()   => $vital_ranges->{'BP Diastolic'}->{'Normal low'} . '-' . $vital_ranges->{'BP Diastolic'}->{'Normal high'},
+    VS_MAP()   => $vital_ranges->{'MAP'}->{'Normal low'} . '-' . $vital_ranges->{'MAP'}->{'Normal high'},
+    VS_PULSE() => $vital_ranges->{'Pulse'}->{'Normal low'} . '-' . $vital_ranges->{'Pulse'}->{'Normal high'},
+    VS_RESP()  => $vital_ranges->{'Respiration'}->{'Normal low'} . '-' . $vital_ranges->{'Respiration'}->{'Normal high'},
+    VS_TEMP()  => $vital_ranges->{'Temperature'}->{'Normal low'} . '-' . $vital_ranges->{'Temperature'}->{'Normal high'},
+    VS_PAIN()  => $vital_ranges->{'Pain'}->{'Normal low'} . '-' . $vital_ranges->{'Pain'}->{'Normal high'},
+    VS_O21()   => $vital_ranges->{'O2 Saturation'}->{'Normal low'} . '-' . $vital_ranges->{'O2 Saturation'}->{'Normal high'},
+    VS_END_TIDAL()   => $vital_ranges->{'End-Tidal CO2'}->{'Normal low'} . '-' . $vital_ranges->{'End-Tidal CO2'}->{'Normal high'},
+  );
+}
+
+## Method: _zero_results
+##
+## Purpose: Retrieve a hash of vitals where all values are 0.
+##
+## Params:  None
+##
+## Returns: Hash of vitals, where the key is the vital type and the value is 0
+sub _zero_results {
+  return (
+    VS_SYS()   => 0,
+    VS_DIA()   => 0,
+    VS_MAP()   => 0,
+    VS_PULSE() => 0,
+    VS_RESP()  => 0,
+    VS_TEMP()  => 0,
+    VS_PAIN()  => 0,
+    VS_O21()   => 0,
+    VS_BP()    => 0,
+    VS_O2()    => 0,
+    VS_END_TIDAL() => 0,
+  );
+}
+
+1;

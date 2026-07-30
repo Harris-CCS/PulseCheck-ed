@@ -1,0 +1,1469 @@
+## install.ibx - ED Drug Database install program
+##
+## For Multum/FDB drug database updates in PulseCheck
+##
+## Copyright: Picis, Inc.
+##
+
+use strict;
+use Tk;
+use Tk::ProgressBar;
+
+use Socket;
+
+my $obj = ED::DRUGS->new();
+
+if (! ref($obj)) {
+  print 'Failed to initiate ED::DRUGS->new()'."\n";
+  exit 0;
+}
+
+if (! $obj->init_mainwindow()) {
+  print join "\n",@{$obj->{'errors'}};
+  exit 0;
+}
+
+if (! $obj->initialize()) {
+  close $obj->{'log'};
+  print join "\n", @{$obj->{'errors'}};
+  exit 0;
+}
+
+MainLoop;
+
+## Package: ED::DRUGS
+##
+## Purpose: Have an object-oriented class to facilitate updating a drug database
+##
+## Methods: new
+##          init_mainwindow
+##          initialize
+##          Tk::Error
+##          _bcp
+##          _build_error_string
+##          _build_errors
+##          _calc_elasptime
+##          _change_display
+##          _check_md5
+##          _check_sql_server_version
+##          _copy_leaflets
+##          _disp_popup
+##          _execute_script
+##          _execute_sql
+##          _format_display
+##          _format_path
+##          _get_db
+##          _get_runtime
+##          _get_table_bcp_file
+##          _pad_zero
+##          _remove_attributes
+##          _reset_attributes
+##          _script_check
+##          _select_sql
+##          _service_get_status
+##          _service_start
+##          _service_stop
+##          _set_labels
+##          _set_msgout
+##          _set_script_labels
+##          _set_mwll_labels
+##          _shutdown
+##          _write_msgout
+##          _update
+##          _update_errlog_buttons
+##          _update_finished_labels
+##          _update
+##
+
+package ED::DRUGS;
+
+use DBI;
+use Cwd;
+use Config;
+use File::Copy;
+use Digest::MD5;
+use LWP::UserAgent;
+use Win32::Process;
+use Win32::File qw/GetAttributes SetAttributes/;
+use Win32::TieRegistry( Delimiter=>"/", ArrayValues=>0 );
+use Win32::Service qw/StartService StopService GetStatus GetServices/;
+
+
+use constant MULTUM_SCHEMA => 'DBO';
+
+use constant DDS_SQL_MIN_VSN => 9;
+use constant DDS_UPDATE_DIR => 'dds_tables\\';
+use constant DDS_SCHEMA     => 'MDS';
+use constant DDS_DB         => 'dosing_decision_support';
+use constant DDS_SERVICE    => 'World Wide Web Publishing Service';
+use constant DDS_TABLES => qw(CTS_BUILDINFO
+                              CTS_TERMDOMAIN
+                              CTS_TERMSOURCE
+                              CTS_SEARCHTERMTYPE
+                              CTS_USAGETYPE
+                              CTS_TERMTYPE
+                              CTS_TERM
+                              CTS_TERMSEARCH
+                              CTS_TERMUSAGE
+                              CTS_PRODUCT_TERM_LINK
+                              CDS_MODULE
+                              CDS_UNIT
+                              CDS_UNIT_MAPPING
+                              MUL_DOSE_SINGLE
+                              MUL_DOSE_SUMMARY
+                              FDB_DOSE_SINGLE
+                              FDB_DOSE_SUMMARY
+                             );
+
+sub new {
+  my $value = shift;
+  my $self  = {};
+  my $class = ref($value) || $value;
+  bless $self,$class;
+
+  ## Initialize variables and arrays ##
+
+  @{$self->{'errors'}}     = ();
+  @{$self->{'warnings'}}   = ();
+  @{$self->{'leafcnt'}}    = ();
+  @{$self->{'scripterrs'}} = ();
+
+  $self->{'idb'} = $self->_get_db('ibex');
+  if ( ! ref($self->{'idb'}) ) {
+   push @{$self->{'errors'}}, "Database handle not set for 'PulseCheck'";
+  }
+
+  $self->{'db'} = $self->_get_db('ibex');
+  if ( ! ref($self->{'db'}) ) {
+    push @{$self->{'errors'}}, "Database handle not set for 'Drug Database'";
+  }
+
+  if ( my $href = $self->_select_sql ( 'idb', 'SELECT root,mversion,version FROM org where site=1' ) ) {
+    $self->{'root'}     = $href->{'root'};
+    $self->{'mversion'} = $href->{'mversion'};
+    $self->{'version'}  = $href->{'version'};
+  }
+  else {
+    push @{$self->{'errors'}}, "Cannot read database for 'ibex' root directory location";
+  }
+
+  $self->{'cd'}         = $self->_format_path(getcwd());
+  $self->{'host'}       = $ENV{'COMPUTERNAME'} || 'localhost';
+  $self->{'docroot'}    = $self->_format_path($self->{'root'});
+  $self->{'width'}      = 30;
+  $self->{'leafdir'}    = $self->{'docroot'}.'exit\\leaflets';
+  $self->{'perlexe'}    = $Config{'perlpath'}; # i.e c:\\perl\\bin\\perl.exe #
+  $self->{'percenttxt'} = '0% Complete';
+
+  if ( open my $fp, 'updater.vsn' ) {
+    my $version_info = <$fp>;
+    close $fp;
+    chomp $version_info;
+    ( $self->{'updater_version'}, $self->{'vendor'}, $self->{'version'}, $self->{'domain'} ) = split ' - ', $version_info;
+    print "VENDOR = '$self->{'vendor'}'\n";
+  }
+
+  my ($SS,$MN,$HH,$DD,$MM,$YY,,,) = localtime(time);
+  $self->{'logdate'} = sprintf ( '%04d%02d%02d%02d%02d%02d', ($YY+1900), ($MM+1), $DD, $HH, $MN, $SS );
+  $self->{'logname'} = sprintf ( $self->{'logdate'}.'.log' );
+  mkdir "$self->{'docroot'}\\logs" unless -d "$self->{'docroot'}\\logs";
+  $self->{'logroot'} = $self->_format_path( "$self->{'docroot'}\\logs\\$self->{'vendor'} Update" );
+  mkdir $self->{'logroot'} unless -d $self->{'logroot'};
+  if ( open my $log, ">$self->{'logroot'}\\$self->{'logname'}" ) {
+    $self->{'log'} = $log;
+  }
+  else {
+    push @{$self->{'errors'}}, "ERROR: Cannot write to '$self->{'docroot'}' - probably due to user permissions";
+  }
+  open my $errlog, '>', $self->{'logname'};
+  $self->{'errlog'} = $errlog;
+
+  return (ref($self)) ? $self : undef;
+}
+
+sub init_mainwindow {
+  my $self = shift;
+
+  print "init_mainwindow\n";
+  $self->{'mw'} = MainWindow->new;
+  $self->{'mw'}->title("Drug Database Install - ".$self->{'version'});
+  $self->{'mw'}->configure(-height=>425, -width=>380);
+  $self->{'mw'}->geometry("+20+100");
+  $self->{'mw'}->resizable(0,0);
+
+  $self->{'mwllstatuslabel'} = $self->{'mw'}->Label(-font=>'Helvetic -16 bold');
+  $self->{'mwllstatuslabel'}->place(-x=>40, -y=>85, -width=>300, -height=>20);
+
+  $self->{'mw'}->protocol('WM_DELETE_WINDOW' => sub {});
+
+  $self->{'mwupdatebutton'} = $self->{'mw'}->Button(-text => 'Load',-font=>'Helvetic -12 bold', -command => sub{$self->_update();});
+  $self->{'mwupdatebutton'}->place(-x=>56, -y=>160, -width=>81, -height=>25);
+
+  $self->{'mwexitbutton'} = $self->{'mw'}->Button(-text => "Cancel", -font=>'Helvetic -12 bold', -command => sub{$self->_shutdown();});
+  $self->{'mwexitbutton'}->place(-x=>152, -y=>160, -width=>81, -height=>25);
+
+  $self->{'mwerrorlog'} = $self->{'mw'}->Button(-text => "Error Log", -font=>'Helvetic -12 bold', -command => sub{$self->_disp_popup();});
+  $self->{'mwerrorlog'}->place(-x=>8,-y=>364, -width=>113, -height=>33);
+
+  $self->{'mwlogoimage'} = $self->{'mw'}->Photo(-file => 'multumdb.gif');
+  $self->{'mwstopimage'} = $self->{'mw'}->Photo(-file => 'stop.gif');
+  $self->{'mwredyimage'} = $self->{'mw'}->Photo(-file => 'ready.gif');
+
+  $self->{'mw'}->Label(-image=>$self->{'mwlogoimage'})->place(-x=>95,-y=>0,-width=>205,-height=>62);
+
+  $self->{'mwstatuslabel'} = $self->{'mw'}->Label();
+  $self->{'mwstatuslabel'}->place(-x=>352, -y=>0, -width=>22, -height=>29);
+
+  $self->{'mwprogresslabel'} = $self->{'mw'}->Label(-font=>'Helvetic -16 bold');
+  $self->{'mwprogresslabel'}->place(-x=>40,-y=>110,-width=>($self->{'width'} * 10),-height=>35);
+
+  $self->{'mwdisplaybutton'} = $self->{'mw'}->Button(-text => "Display >>", -font=>'Helvetic -12 bold', -command=> sub{$self->_change_display;});
+  $self->{'mwdisplaybutton'}->place(-x=>248, -y=>160, -width=>81, -height=>25);
+
+  $self->{'mwsbary'} = $self->{'mw'}->Scrollbar();
+  $self->{'mwsbarx'} = $self->{'mw'}->Scrollbar(-orient=>'horizontal');
+  $self->{'mwtext'} = $self->{'mw'}->Text(qw/-width 361 -height 134/,
+      -xscrollcommand=>['set' => $self->{'mwsbarx'}],
+      -yscrollcommand => ['set' => $self->{'mwsbary'}],-wrap=>'none')
+      ->place(-x=>8,-y=>200, -width=>341, -height=>134);
+  $self->{'mwsbarx'}->configure(-command => ['xview' => $self->{'mwtext'}]);
+  $self->{'mwsbary'}->configure(-command => ['yview' => $self->{'mwtext'}]);
+  $self->{'mwsbary'}->place(-x=>343, -y=>200, -width=>20, -height=>134);
+  $self->{'mwsbarx'}->place(-x=>8, -y=>334, -width=>341, -height=>20);
+
+  $self->{'mwprogress'} = $self->{'mw'}->ProgressBar(-width => 30, -from => 0, -to => 100, -blocks => 50,
+      -colors => [0, 'blue'], -gap => 0, -variable => \$self->{'percentdone'});
+  $self->{'mwprogress'}->place(-x=>40, -y=>85, -width=>300 , -height=>20);
+}
+
+sub initialize {
+  my $self = shift;
+
+  $self->_set_msgout('Drug Database Updater Version: '.$self->{'updater_version'});
+  $self->_set_msgout('Drug Database Vendor - Version: '.$self->{'version'});
+  $self->_set_msgout('PERL Version: '.(sprintf "%vd",$^V));
+
+  ( $self->{'has_good_sql_server'}, $self->{'has_good_bcp_version'}, $self->{'server_bcp_match'} ) = $self->_check_sql_server_version();
+  
+  if ( -d 'tables' ) {
+    for ( 'fdb', 'fdb_ca', 'vantagerx', 'vantagerx_ca', 'multum' ) {
+      $self->{'db_name'} = $_ if -e 'tables/'.$_;
+    }
+    unless ( $self->{'db_name'} ) {
+      push @{$self->{'errors'}}, "No table data found for a supported database";
+    }
+
+    if ( ! -e "tables\\install.ini" ) {
+      push(@{$self->{'errors'}},"Missing config file 'tables\install.ini'");
+    }
+    else {
+      if ( open my $ini_fh, '<', 'tables\install.ini' ) {
+        while( <$ini_fh> ) {
+          chomp;
+          my ( $table_name, $table_size ) = split '=';
+          next unless $table_name =~ /^\w+\.\w+\.\w+$/;## skip information not involving fully-qualified tables
+          $self->{'tables'}->{$table_name} = $table_size;
+        }
+        close $ini_fh;
+      }
+      else {
+        push @{$self->{'errors'}}, "Failed to access 'tables\\install.ini'";
+      }
+      $self->_set_msgout( "OK - config file 'tables\\install.ini'" ) unless @{$self->{'errors'}};
+    }
+  }
+  else {
+    push @{$self->{'errors'}}, "'tables' for database info not found";
+  }
+  
+  if ( my $href = $self->_select_sql ( 'idb', 'SELECT @@servername AS servername' ) ) {
+    $self->{'servername'} = lc $href->{'servername'};
+    $self->{'bcp_hostparm'} = '-S"'.$self->{'servername'}.'"';
+    my $v1 = int substr ( $self->{'mversion'}, 0, 2 );
+    my $v2 = int substr ( $self->{'mversion'}, 2, 2 );
+    $self->_set_msgout( "PulseCheck Version: $v1.$v2.$self->{'version'}" );
+
+    if ( $self->{'mversion'} le '0306' ) {
+       push @{$self->{'errors'}}, 'PulseCheck must be 3.7 or newer';
+    }
+    else {
+      if ( $self->{'mversion'} gt '0500' ) {
+        unless ( $self->{'has_good_sql_server'} ) {;
+          push @{$self->{'errors'}}, 'SQL Server 2005 or greater is required.';
+        }
+        unless ( $self->{'has_good_bcp_version'} ) {
+          push @{$self->{'errors'}}, "Incorrect 'bcp' version for SQL Server 2005 or greater.";
+        }
+      }
+      else {
+        if ( $self->{'has_good_sql_server'} && ! $self->{'has_good_bcp_version'} ) {
+          $self->_set_msgout( "NOTICE: Dosing Decision Support data will not be loaded." );
+          $self->{'has_good_sql_server'} = 0;
+        }
+        if ( ! $self->{'server_bcp_match'} ) {
+          push @{$self->{'errors'}}, "'bcp' version does not match Sql Server version";
+        }
+      }
+
+      if ( $self->{'db_name'} eq 'multum' && $self->{'mversion'} gt '0504' ) {
+        push @{$self->{'errors'}}, "This Drug Database Updater is only valid for PulseCheck up to version 5.4";
+      }
+      elsif ( $self->{'db_name'} ne 'multum' && $self->{'mversion'} lt '0505' ) {
+        # allow the versions to run the updater if the database versions match
+        my $href = $self->_select_sql ( 'db', 'SELECT data_version,change_date FROM multum..database_info' );
+        $self->{'no_cvshortupd'} = 1;
+        if ( ( $self->{'vendor'} eq 'FDB' && $self->{'version'} ne $href->{'change_date'} ) ||
+             ( $self->{'vendor'} ne 'FDB' && $self->{'version'} ne $href->{'data_version'} ) ) {
+          push @{$self->{'errors'}}, "The currently used database must be '$self->{'version'}'";
+        }
+      }
+    }
+  }
+  else {
+    push @{$self->{'errors'}}, "Unable to read Sql database name";
+  }
+
+  if ( $self->{'docroot'} ) {
+    $self->_set_msgout("IBEX ROOT: ".$self->_format_path($self->{'docroot'}));
+    $self->_set_msgout("WORKING DIRECTORY: ".$self->_format_path($self->{'cd'}));
+  } else {
+    if ($self->{'mapdrive'}) {
+      push @{$self->{'errors'}}, "Do not run over a map drive, copy to local system drive";
+    } else {
+      push @{$self->{'errors'}}, "IBEX root not found";
+    }
+  }
+
+  if ( $ENV{'IBEX_DB_SERVER'} ) {
+    $self->{'bcp_hostparm'} = '-S"'.$ENV{'IBEX_DB_SERVER'}.'"';
+    print "Using IBEX_DB_SERVER '$ENV{'IBEX_DB_SERVER'}'\n";
+  } elsif ( $self->{'root'} =~ /^[\\\/]+([^\\\/]*)/ ) {
+    my $by_root_name = (gethostbyname($1))[0];
+    my $by_localhost = (gethostbyname('localhost'))[0];
+    my $by_cluster_name;
+    my $by_sql_network_name;
+    my $err_msg;
+    if ( $self->{'servername'} ne lc $by_localhost && lc $by_root_name ne lc $by_localhost ) {
+      eval { system 'cluster res > cluster.dat'; };
+      if ( ! $@ ) {
+        open my $fp, 'cluster.dat';
+        while ( <$fp> ) {
+          if ( $_ =~ /Cluster Name\s+Cluster Group\s*([^\s]+)/ ) {
+            $by_cluster_name = $1;
+          }
+          if ( $_ =~ /SQL Network Name\s*[(]([^)]+)/ ) {
+            $by_sql_network_name = $1;
+          }
+        }
+        close $fp;
+        if ( $by_root_name =~ /^([^.]+)/ ) {
+          $self->_set_msgout("IBEX ROOT: Strip domain for Cluster Verification");
+          $by_root_name = $1;
+        }
+        unless ( lc $by_cluster_name eq lc $by_root_name || lc $by_sql_network_name eq lc $by_root_name ) {
+          $err_msg = "Must be run from database server: $by_root_name";
+        }
+      } else {
+        $err_msg = "Cannot do 'update' from a workstation";
+      }
+    }
+    $self->_set_msgout( "Sql Servername     : $self->{'servername'}" );
+    $self->_set_msgout( "Cluster Servername : $by_cluster_name" ) if $by_cluster_name;
+    $self->_set_msgout( "SQL Network Name   : $by_sql_network_name" ) if $by_sql_network_name;
+    $self->_set_msgout( "IBEX 'host'        : $by_localhost\n$err_msg" );
+    if ( $err_msg ) {
+      push @{$self->{'errors'}}, $err_msg;
+    }
+
+  }
+
+  if ( ! scalar @{$self->{'errors'}} ) {
+    # if the database can't be used, but it can be created and then used, treat it as new.
+    unless ( $self->_execute_sql( 'USE ' . $self->{'db_name'} ) ) {
+      $self->{'new_vendor_db'} = 1;
+    }
+    my @db_list = ( $self->{'db_name'} );
+    push @db_list, 'dosing_decision_support' if $self ->{'has_good_sql_server'};
+    foreach ( @db_list ) {
+      $self->_execute_sql(
+        "IF NOT EXISTS (SELECT dbid FROM master..sysdatabases WHERE name='$_')
+          BEGIN
+            CREATE DATABASE $_;
+          END"
+      );
+      unless ( $self->_execute_sql("USE $_") ) {
+        push @{$self->{'errors'}}, "Failure creating '$_' database\n--- it must be manually created";
+      }
+    }
+
+    # The create statements are used in the create temporary load_info validation table.
+    $self->_execute_sql( 'USE ' . $self->{'db_name'} );
+  }
+
+  # Gather the Sql to be processed and find the Sql to create the database_info table for testing.
+  use Data::Dumper;
+  if ( ! @{$self->{'errors'}} ) {
+    my @sql_files = ( 'install' );
+    push @sql_files, 'install_dds' if $self->{'has_good_sql_server'} && $self->{'db_name'} !~ /_ca$/;
+    foreach my $sel ( @sql_files ) {
+      if ( ! -e "$self->{'cd'}\\tables\\$sel.sql" ) {
+        push(@{$self->{'errors'}},"Missing config file 'tables\\$sel.sql'");
+      } elsif ( open ( my $FI, "$self->{'cd'}\\tables\\$sel.sql") ) {
+        my $multum_sql = join '', <$FI>;
+        close $FI;
+        my $VAR1;
+        eval ( $multum_sql );
+        my $ctr = scalar @{$VAR1};
+        for my $sql_cmd ( @{$VAR1} ) {
+          push @{$self->{'sql'}}, $sql_cmd;
+          if ( ! $self->{'create_database_info'} && $sel eq 'install' && $sql_cmd->[0] =~ /^CREATE TABLE/ ) {
+            if ( $sql_cmd->[0] =~ /database_info/ ) {
+              $self->{'create_database_info'} = $sql_cmd->[0];
+            }
+          }
+        }
+        $self->_set_msgout("OK - SQL file 'tables\\$sel.sql' - $ctr statements");
+        $self->{'sqlcnt'} += $ctr;
+      } else {
+        push @{$self->{'errors'}}, "Failed to access 'tables\\$sel.sql'";
+      }
+    }
+    unless ( $self->{'create_database_info'} ) {
+      push @{$self->{'errors'}}, "Failed to find Sql for create of 'database_info'";
+    }
+  }
+
+  if ( ! @{$self->{'errors'}} && ref($self->{'db'}) ) {
+    # Check for the existence of the database_info table
+    # Create and load it if it doesn't exist or is empty.
+    unless ( $self->_select_sql ( 'db', 'SELECT * FROM database_info' ) ) {
+      $self->_execute_sql( $self->{'create_database_info'} );
+      system ( "bcp $self->{'db_name'}.dbo.database_info in tables\\$self->{'db_name'}\\dbo\\database_info.dat -T -n -E $self->{'bcp_hostparm'} > .\\bcp.log" );
+      open my $log, ".\\bcp.log";
+      unless ( grep { $_ =~ /^1 rows copied/ } <$log> ) {
+        push @{$self->{'errors'}}, "Failure of bcp to load initial datbase_info table";
+      }
+    }
+  }
+
+  my ( $db_info, $load_info );
+  if ( ! @{$self->{'errors'}} && ref($self->{'db'}) ) {
+    # Verify that the execution is occuring on the proper machine.
+    #  1) Create a temporary table matching the 'database_info' table in the database
+    #  2) Attempt to 'bcp' the test data to the temporary table
+    #  3) Mark the succes/failure status of the 'bcp' operation to allow/not allow the load
+    #  4) Do not allow downgrading of the database to an earlier version
+    #  5) Remove the temporary table
+
+    $self->_execute_sql('DROP TABLE dbo.load_info');
+    my $create_sql;
+    my $create_load_info = $self->{'create_database_info'};
+    $create_load_info =~ s/database_info/load_info/;
+    if ( $self->_execute_sql( $create_load_info ) ) {
+      system ( "bcp $self->{'db_name'}.dbo.load_info in tables\\$self->{'db_name'}\\dbo\\database_info.dat -T -n -E $self->{'bcp_hostparm'} > .\\bcp.log" );
+      open my $log, ".\\bcp.log";
+      if ( grep { $_ =~ /^1 rows copied/ } <$log> ) {
+        $load_info = $self->_select_sql ( 'db', 'SELECT * FROM load_info' );
+        $self->_execute_sql( 'DROP TABLE dbo.load_info' );
+        if ( $self->{'db_name'} eq 'multum' ) {
+          if ( $load_info->{'data_version'} =~ /^\d+$/ ) {
+            $load_info->{'vendor'} = 'Multum';
+          }
+          else {
+            $load_info->{'vendor'} = $load_info->{'data_version'};
+            $load_info->{'data_version'} =  $load_info->{'change_date'};
+          }
+        }
+      }
+      else{
+        push @{$self->{'errors'}}, "Access failure for bcp to Drug Database", "See the 'bcp.log' for failure information";
+      }
+    }
+    else {
+      push @{$self->{'errors'}}, "Access failure for '$self->{'vendor'}' Database";
+    }
+
+    if ( ! @{$self->{'errors'}} && ! $self->{'new_vendor_db'} ) {
+      if ( $db_info = $self->_select_sql ( 'db', 'SELECT * FROM database_info' ) ) {
+        if ( $self->{'db_name'} eq 'multum' ) {
+          if ( $db_info->{'data_version'} =~ /^\d+$/ ) {
+            $db_info->{'vendor'} = 'Multum';
+          }
+          else {
+            $db_info->{'vendor'} = $db_info->{'data_version'};
+            $db_info->{'data_version'} =  $db_info->{'change_date'};
+          }
+        }
+
+        # Do not allow loading of drug database if dabase info do not match.
+        if ( $db_info->{'vendor'} ne $load_info->{'vendor'} ) {
+          # Check for vendor mismatch
+          push @{$self->{'errors'}}, "Vendor mismatch:  Current vendor: '$db_info->{'vendor'}'.  Update vendor: '$load_info->{'vendor'}'.";
+          $self->{'msgout'} = '';
+        }
+        else {
+          # check for proper versions and domain/country
+          if ( $db_info->{'data_version'} > $load_info->{'data_version'} ) {
+            push @{$self->{'errors'}}, "Cannot load '$db_info->{'vendor'}' information older than the current version.";
+            push @{$self->{'errors'}}, " - Current = $db_info->{'data_version'}, Update = $load_info->{'data_version'}";
+          } else {
+            $self->_set_msgout( "Update $db_info->{'vendor'} from vsn $db_info->{'data_version'} to $load_info->{'data_version'}" );
+          }
+          if ( $db_info->{'domain_name'} ne $load_info->{'domain_name'} ) {
+            push @{$self->{'errors'}}, "Current $db_info->{'vendor'} database is of a different domain than the update being loaded ($db_info->{'domain_name'}). This is not allowed.";
+          }
+        }
+      } else {
+        push @{$self->{'errors'}}, "Access failure for current PulseCheck Drug Database version information";
+      }
+    }
+  }
+
+  if ( ! -e "$self->{'cd'}\\cvshortupd.ibx" ) {
+    push(@{$self->{'errors'}},"Missing conversion script 'cvshortupd.ibx'");
+  } else {
+    $self->_set_msgout("OK - conversion script 'cvshortupd.ibx'");
+  }
+
+  # Perform the Leaflet folder checks when a surce or destination exists
+  # When neither exists, it is a normal condition (e.g. Canadian Multum)
+  if ( -d "$self->{'cd'}\\leaflets" || -d $self->{'leafdir'} ) {
+    if ( ! -d "$self->{'cd'}\\leaflets" ) {
+      push @{$self->{'warnings'}}, "WARNING: NO SOURCE LEAFLET DIRECTORY IN $self->{'cd'}";
+    } else {
+      $self->_set_msgout("OK - new leaflets source ".$self->_format_path( "$self->{'cd'}\\leaflets") );
+    }
+    if ( ! -d $self->{'leafdir'} ) {
+      push @{$self->{'warnings'}},
+        "WARNING: NO PRODUCTION LEAFLET DIRECTORY IN $self->{'docroot'}\\exit",
+        ' -- Leaflets will not be loaded unless the folder is manually created';
+    } else {
+      $self->_set_msgout( "OK - production leaflets ".$self->_format_path( $self->{'leafdir'} ) );
+    }
+  }
+
+  if ( opendir ( my $DIR,"$self->{'cd'}\\leaflets") ) {
+    @{$self->{'leafcnt'}} = grep { $_ !~ /^\.+$/ } readdir $DIR;
+    closedir $DIR;
+    $self->_set_msgout("Leaflet total: ".@{$self->{'leafcnt'}}.' files');
+  }
+
+  $self->{'exec_lock_file'} = $self->{'root'}.'temp\\shortupd_execution.lck';
+  unlink $self->{'exec_lock_file'};
+  push @{$self->{'errors'}}, "Failed to delete '$self->{'exec_lock_file'}'" if -f $self->{'exec_lock_file'};
+
+  unless ( @{$self->{'errors'}} ) {
+    # Compare the version info in the update against the version info currently in use.
+    # If they are different, copy currently used tables to be used  as the previous version in the cvshortupd.
+    # If a reload is being performed, copy the current tables if there are no previous store of the tables.
+    #
+    # These actions must be performed before the load of the current tables from the update package.
+    #
+    my $delete_previous;
+    my $create_previous;
+    if ( $self->{'mversion'} ge '0505' ) {
+        $delete_previous = 1;    
+    }
+    elsif ( $self->{'new_vendor_db'} ) {
+      $self->_set_msgout( "New vendor: $load_info->{'data_version'} / $load_info->{'change_date'}" );
+    }
+    elsif ( $db_info->{'data_version'} eq $load_info->{'data_version'} && $db_info->{'change_date'} eq $load_info->{'change_date'} ) {
+      # Reloading the current version
+      $self->_set_msgout( "Reloading: $db_info->{'data_version'} / $db_info->{'change_date'}" );
+      unless ( my $href = $self->_select_sql ( 'db', 'SELECT * FROM previous_info' ) ) {
+        $delete_previous = 1;
+        $create_previous = 1;
+      }
+    }
+    else {
+      $self->_set_msgout( "Loading: $load_info->{'data_version'} / $load_info->{'change_date'}" );
+      $delete_previous = 1;
+      $create_previous = 1;
+    }
+    
+    if ( $delete_previous ) {
+      # make a copy of tables for use by cvshortupd.ibx
+      $self->_execute_sql( 'DROP TABLE previous_db_info' );
+      $self->_execute_sql( 'DROP TABLE previous_multum_denorm' );
+      $self->_execute_sql( 'DROP TABLE previous_ndc_codes' );
+    }
+    if ( $create_previous ) {
+      $self->_execute_sql( 'SELECT * INTO previous_db_info FROM database_info' );
+      $self->_execute_sql( 'SELECT * INTO previous_denorm FROM multum_denorm' );
+      $self->_execute_sql( 'SELECT * INTO previous_ndc_codes FROM multum_ndc_codes' );
+    }
+  }
+
+  if ( @{$self->{'errors'}} ) {
+    my $errmsg = $self->_build_error_string();
+    $self->_set_msgout("\n-- FAILURE ERROR(S) --\n\n".$errmsg."\n-- END --\n");
+    $self->{'mwupdatebutton'}->configure( -text => 'Retry', -command => sub{$self->initialize()} );
+    $self->_update_errlog_buttons(1);
+    $self->_set_labels( 0, 'Initialization Failed' );
+  } else {
+    if ( @{$self->{'warnings'}} ) {
+      my $errmsg = $self->_build_error_string();
+      $self->_set_msgout("\n-- WARNING(S) --\n\n".$errmsg."\n-- END --\n");
+      $self->{'mwerrorlog'}->configure(  -state => 'active', -text => 'Warning Log' );
+    }
+    else {
+      $self->_update_errlog_buttons(0);
+    }
+
+    $self->_set_msgout("\n\t\t* READY TO LOAD *\n".('-' x 81));
+    $self->_set_labels(1,"Ready To Load");
+    $self->{'mwupdatebutton'}->configure( -text => 'Load', -command => sub{$self->_update()} );
+  }
+
+  $self->_write_msgout();
+  $self->{'msgout'} = '';
+
+  @{$self->{'errors'}} ? 0 : 1;
+}
+
+sub Tk::Error {
+  my $self = shift;
+  return;
+}
+
+sub _bcp {
+  my $self = shift;
+  my $table = shift;
+
+  my $bcp_file = _get_table_bcp_file($table);
+
+  $self->_set_msgout("Load table: '$table' - ($self->{'tables'}->{$table} entries)");
+  $self->_set_labels(1,"Load table \n'$table'");
+
+  my $success = 1;
+
+  if (-e "$self->{'cd'}\\$bcp_file") {
+    system ( "bcp $table in $bcp_file -T -n -E $self->{'bcp_hostparm'} > bcp_logs\\$table.log" );
+    my $href = $self->_select_sql ( 'db', 'SELECT count(*) AS cnt FROM ' . $table );
+    my $cnt = $href->{'cnt'} || 0;
+    if ( ! $cnt == $self->{'tables'}->{$table} ) {
+      $self->_set_msgout( "FAILED -- BCP STEP: $table\n - Size mismatch: expected = $self->{'tables'}->{$table}, loaded = $cnt" );
+      $self->_build_errors ( "FAILED BCP Load -- [ $table ]\n - Size mismatch: expected = $self->{'tables'}->{$table}, loaded = $cnt\n" );
+      $self->_write_msgout();
+      $self->_set_labels(1,"Failed BCP load: $table");
+      $self->_update_errlog_buttons(1);
+      $self->{'mwexitbutton'}->configure( -state=> 'active' );
+      $self->_set_labels(1,'BCP Error...');
+      $success = 0;
+    }
+
+    if ( $self->{'mversion'} ge '0501' && $self->{'mversion'} < '0505' ) {
+      my $field =
+        ( $table eq 'multum.dbo.multum_denorm' || $table eq 'multum.dbo.multum_dname' ) ? 'brand' :
+        ( $table eq 'multum.dbo.multum_alrlookup' ) ? 'name' : '';
+      if ( $field ) {
+        $self->_set_msgout("Use complete names - Update $table set ${field}=${field}_full\n");
+        $self->_write_msgout();
+        $self->_execute_sql ( "UPDATE $table SET ${field}=${field}_full" );
+      }
+    }
+
+    if ( $self->{'mversion'} lt '0503' &&  $table eq 'multum.dbo.multum_denorm' ) {
+      $self->_set_msgout("Clear non-ndc denorm entries for PulseCheck versions prior to 5.3\n");
+      $self->_write_msgout();
+      $self->_execute_sql ( "DELETE FROM multum.dbo.multum_denorm WHERE ndc=''" );
+    }
+
+  }
+  else {
+    print "Missing BCP file '$bcp_file'\n";
+    $self->_build_errors("Missing BCP file '$bcp_file'");
+    $success = 0;
+  }
+  return $success;
+}
+
+sub _build_errors {
+  my $self = shift;
+  push @{$self->{'errors'}}, @_;
+  return;
+}
+
+sub _build_error_string {
+  my $self = shift;
+  my $errmsg;
+  my $errlog = $self->{'errlog'};
+  if ( @{$self->{'errors'}} ) {
+    for (@{$self->{'errors'}}) {
+      $errmsg .= 'ERROR: '.$_."\n";
+      print $errlog 'ERROR: ', $_, "\n";
+    }
+  }
+  $self->{'errors'} = [];
+  if ( @{$self->{'warnings'}} ) {
+    $errmsg .= "\n" if $errmsg;
+    print $errlog "\n" if $errmsg;
+     for ( @{$self->{'warnings'}} ) {
+      $errmsg .= $_."\n";
+      print $errlog "$_\n";
+    }
+  }
+  $self->{'warnings'} = [];
+  $errmsg ? $errmsg : '';
+}
+
+sub _calc_elasptime {
+  my $self   = shift;
+  my $sample = shift;
+
+  my $dispval;
+  my $secs = (time() - $self->{'elaspstart'});
+  my $ratio = sprintf("%.0f",(($self->{'sqlcnt'} / $sample) * $secs));
+  if ($ratio > 3600 && $ratio < 86400) {
+    my($hrs,$tmins) = split(/\./,sprintf("%.2f",($ratio / 3600)),2);
+    my $mins = sprintf("%.0f",(($tmins/100) * 60));
+    $dispval = $hrs.'Hr '.$mins.'Min';
+  } elsif ($ratio < 3600) {
+    $dispval = sprintf("%.2f".' Minutes',($ratio / 60));
+  }
+
+  $self->{'esttime'} = "Est: $dispval";
+
+  return;
+}
+
+sub _change_display{
+  my $self = shift;
+  if ($self->{'mw'}->cget(-height) == 425){
+    $self->{'mw'}->configure(-height=>200);
+    $self->{'mwdisplaybutton'}->configure(-text=>"Display >>");
+  } else {
+    $self->{'mw'}->configure(-height=>425);
+    $self->{'mwdisplaybutton'}->configure(-text=>"Display <<");
+    }
+}
+
+sub _check_md5 {
+  my $self = shift;
+  my ($source,$destination) = @_;
+  my @md5;
+
+  for my $file ($source,$destination) {
+    open( my $FI, '<', $file );
+    binmode($FI);
+    my $md = Digest::MD5->new->addfile(*$FI)->hexdigest;
+    push(@md5,$md);
+    close($FI);
+  }
+
+  ($md5[0] eq $md5[1]) ? 1 : 0;
+}
+
+## DDS requires SQL Server 2005 or later, so we need to check it and the bcp before attempting DDS stuff
+sub _check_sql_server_version {
+  my $self = shift;
+
+  my $server_version;
+  my $check_sth = $self->{'db'}->prepare("SELECT SERVERPROPERTY('productversion') as ver");
+  $check_sth->execute();
+  my $res = $check_sth->fetchrow_hashref();
+  $self->_set_msgout("Sql Server product version - $res->{'ver'}");
+  my $good_server_version;
+  if ( $res->{'ver'} =~ /(\d+)/i ) {
+    $server_version = $1;
+    ##if it's version 9 (or greater), it means the Sql is the proper one for 2005 (or greater)
+    $good_server_version = ( $1 >= DDS_SQL_MIN_VSN );
+  }
+
+  # Sql server upgrade can leave the path to the bcp executable  selecting an older version.
+  my $bcp_version;
+  my $good_bcp_version;
+  $bcp_version = `bcp -v`;
+  if ($bcp_version =~ /Version:\s*(\d+)/i) {
+    $bcp_version = $1;
+    ##if it's version 9 (or greater), it means the bcp is the proper one for 2005 (or greater)
+    $good_bcp_version = ( $1 >= DDS_SQL_MIN_VSN );
+  }
+
+  return ( $good_server_version, $good_bcp_version, ( $server_version eq $bcp_version ) );
+}
+
+sub _copy_leaflets {
+  my $self = shift;
+  my $srcleafdir  = $self->{'cd'}."\\leaflets";
+  my $destleafdir = $self->{'leafdir'};
+  my $errflag;
+
+  my $ctr = 0;
+  $self->_reset_percents();
+
+  $self->{'diff'} = sprintf( "%.10f", ( $self->{'width'} / ( scalar @{$self->{'leafcnt'}} | 1 ) ) );
+  for my $file ( @{$self->{'leafcnt'}} ) {
+    $ctr++;
+    $self->_update_percents($ctr);
+    next if ($file =~ /^\.+$/);
+    my $sourcefile = "$srcleafdir\\$file";
+    my $destfile   = "$destleafdir\\$file";
+    if ( -e $sourcefile && -e $destfile ) {
+      next if ($self->_check_md5($sourcefile,$destfile));
+    }
+
+    my $attribs = $self->_remove_attributes($destfile);
+    if ( ! copy ( $sourcefile, $destfile ) ) {
+      $errflag = 1;
+      $self->_build_errors("FAILED LEAFLET FILE COPY $sourcefile $!");
+    } else {
+      if (length($sourcefile) >= 20) {
+        my $begin = substr($sourcefile,0,10);
+        my $end   = substr($sourcefile,(length($sourcefile)-(length($file)+1)),length($sourcefile));
+        $self->_set_script_labels($begin.'..\..'.$end);
+      } else {
+        $self->_set_script_labels($sourcefile);
+      }
+    }
+
+    $self->_reset_attributes($destfile,$attribs) if ($attribs);
+  }
+
+  $self->_set_script_labels("");
+
+  $errflag ? 0 : 1;
+}
+
+sub _disp_popup { ## only for log files ##
+  my $self = shift;
+  my $nw = MainWindow->new;
+  $nw->configure(-height=>375, -width=>620);
+  $nw->title( "$self->{'vendor'} error log" );
+  $nw->geometry("+425+100");
+  $nw->resizable(0,0);
+  $nw->protocol('WM_DELETE_WINDOW' => sub {});
+
+  my $scrolly = $nw->Scrollbar();
+  my $scrollx = $nw->Scrollbar(-orient => "horizontal");
+  my $nwtext = $nw->Text(-wrap=>'none', qw/-width 595 -height 150/,-font => 'Helvetic -12',
+    -yscrollcommand=>['set' => $scrolly],
+    -xscrollcommand=>['set' => $scrollx])
+    ->place(-x=>5, -y=>10, -height=>300, -width=>595);
+  $scrolly->configure(-command => ['yview' => $nwtext]);
+  $scrollx->configure(-command => ['xview' => $nwtext]);
+
+  $scrolly->place(-x=>596, -y=>10, -width=>20, -height=>300);
+  $scrollx->place(-x=>5, -y=>311, -width=>595, -height=>20);
+
+  my $nwbuttonexit = $nw->Button(-text=>'Exit', -font=>'Helvetic -12 bold', -command => sub{$nw->destroy();})
+      ->place(-x=>275, -y=>340, -height=>25, -width=>75);
+
+  my $insert;
+  close $self->{'errlog'};
+  open my $TD, $self->{'logname'};
+  while ( my $in = <$TD> ) {
+    $insert .= $in;
+  }
+  close $TD;
+  $nwtext->insert('end', $insert);
+  open $self->{'errlog'}, '>>', $self->{'logname'};
+
+  Tk::MainLoop;
+}
+
+
+sub _execute_script {
+  my $self = shift;
+  my $file = shift;
+  my $PID;
+  my $starttime = time();
+  my $path = $self->{'cd'}."\\$file";
+
+  use Fcntl qw(:DEFAULT :flock);
+
+  $self->_set_mwll_labels("Execute Script $file");
+  my $server_param = $ENV{'IBEX_DB_SERVER'} ? $ENV{'IBEX_DB_SERVER'} : $self->{'servername'};
+  if ( Win32::Process::Create($PID,"$self->{'perlexe'}", qq[perl "$path" $server_param >> $self->{'cd'}\\garbage], 0, CREATE_NO_WINDOW, "$self->{'cd'}") ) {
+    $PID->DETACHED_PROCESS;
+  } else {
+    return 0;
+  }
+
+  print "wait for lockfile\n";
+  for ( 1 .. 5 ) {
+    last if -f $self->{'exec_lock_file'};
+    $self->_set_script_labels("Run Time: ".$self->_get_runtime(time(),$starttime));
+    sleep 1;
+  }
+  unless ( -f $self->{'exec_lock_file'} ) {
+    push @{$self->{'scripterrs'}}, "Execution start not detected";
+    return 0
+  }
+  print "lockfile detected\n";
+  my $fp;
+  unless ( open $fp, $self->{'exec_lock_file'} ) {
+    push @{$self->{'scripterrs'}}, "Lockfile error";
+    return 0
+  }
+  print "lockfile opened\n";
+  while ( ! flock ( $fp, LOCK_EX | LOCK_NB ) ) {
+    $self->_set_script_labels("Run Time: ".$self->_get_runtime(time(),$starttime));
+    sleep 1;
+  }
+  $self->{'med_route_issues'} = 0;
+  for my $line ( <$fp> ) {
+    chomp $line;
+    if ( substr( $line, 0, 4 ) eq 'DDS:' ) {
+      $self->{'med_route_issues'} = 1;
+      my $err_msg = substr( $line, 4 );
+      $self->_set_msgout($err_msg);
+      $self->_build_errors($err_msg);
+    } elsif ( $line eq 'FAIL' ) {
+      my $err_msg = substr( $line, 4 );
+      my $err_msg = 'Quick List Update failed - see log for details';
+      $self->_set_msgout($err_msg);
+      $self->_build_errors($err_msg);
+      close $fp;
+      return 0;
+    } elsif ( $line eq 'DONE' ) {
+      close $fp;
+      return 1;
+    }
+  }
+    my $err_msg = 'No status returned by Quick List Update';
+    $self->_set_msgout($err_msg);
+    $self->_build_errors($err_msg);
+  close $fp;
+  return 0;
+}
+
+sub _execute_sql {
+  my $self = shift;
+  my $sql  = shift;
+  my @parms = @_;
+
+  if ( $sql =~ /^CREATE INDEX/ ) {
+    unless ( $self->{'has_good_bcp_version'} ) {
+      # only process an INDEX cereation with an INCLUDE on Sql Server 2005 or newer
+      # otherwise strip off the INCLUDE and any following data
+      $sql =~ s/ INCLUDE \([^)]*\)$//;
+    }
+  }
+  my $sth       = $self->{'db'}->prepare($sql);
+  my $resultval = $sth->execute(@parms);
+  $self->{'dbierr'} = $sth->errstr();
+  $sth->finish();
+  return $resultval;
+}
+
+sub _format_path {
+  my $self = shift;
+  my ($path) = @_;
+  $path =~ s/\//\\/g;
+  $path =~ s/\\+/\\/g;
+  $path =~ s/^\\/\\\\/g;
+
+  return uc($path);
+}
+
+sub _get_db {
+  my $self = shift;
+  my $db = DBI->connect('dbi:ODBC:'.shift(@_));
+  if (! ref($db)) {
+    push(@{$self->{'errors'}},"Error-> _init_vars(),\$DB setting failed, error = [$DBI::errstr]");
+    return '';
+  } else {
+    $db->{'ChopBlanks'}  = 1;
+    $db->{'AutoCommit'}  = 1;
+    $db->{'PrintError'}  = 0;
+    return $db;
+  }
+}
+
+sub _get_runtime {
+  my $self = shift;
+  my ($scripttime,$starttime) = @_;
+  my $tottime = ($scripttime - $starttime);
+  my $rettime;
+  if ($tottime > 3600) {
+    my ($hrs,$mins) = split(/\./,sprintf("%.2f",($tottime / 3600)),2);
+    $mins = sprintf("%.0f",((($mins * 3600) / 100) / 60));
+    $rettime = $hrs.' HR '.$mins.' MINS';
+  } elsif ( $tottime < 3600 && $tottime > 59 ) {
+    my ($mins,$secs) = split(/\./,sprintf("%.2f",($tottime / 60)),2);
+    $secs = sprintf("%.0f",(($secs * 60)/100));
+    $rettime = $mins.' MIN '.$secs.' SECS';
+  } else {
+    $rettime = $tottime.' SECS'; #secs
+    }
+
+  return $rettime;
+
+}
+
+## Method: _get_table_bcp_file
+##
+## Purpose: get the directory the table should be found in
+##
+## Parameters: 0 - fully-qualified table name (ex: multum.dbo.multum_denorm)
+##
+## Returns: File location of the table
+sub _get_table_bcp_file {
+  my $full_table = shift;
+
+  my ($database, $schema, $table) = split /\./, $full_table, 3;
+
+  return "tables\\$database\\$schema\\$table.dat";
+}
+
+sub _pad_zero {
+  my $self = shift;
+  my @ret;
+  for my $val (@_) {
+    if (length($val) == 1) {
+      push(@ret,'0'.$val);
+    }
+    else {
+      push(@ret,$val);
+    }
+  }
+
+  return @ret;
+}
+
+sub _remove_attributes {
+  my $self   = shift;
+  my ($file) = @_;
+  my $attribs;
+  GetAttributes($file, $attribs);
+  if ($attribs % 2 != 0) { ## is ro set ? ##
+    my $res = SetAttributes($file,0); ## removes all ##
+  }
+
+  $attribs < 0 ? 0 :$attribs;
+}
+
+sub _reset_attributes {
+  my $self            = shift;
+  my ($file,$attribs) = @_;
+  my $res = SetAttributes($file,$attribs); ## resets original Attributes ##
+
+  return;
+}
+
+sub _reset_percents {
+  my $self = shift;
+
+  $self->{'percentdone'}    = 0;
+  $self->{'percentdonetxt'} = sprintf("%.0f".'%', $self->{'percentdone'});
+  $self->_update_percents(0);
+  return;
+}
+
+sub _script_check {
+  my $self = shift;
+  my $file = shift;
+
+  my $path = "$self->{'cd'}\\$file";
+  my $retval = 0;
+  my $errmsg;
+  if ( open( my $FI, qq[$self->{'perlexe'} -c "$path" 2>&1 |] ) ) {
+    while( <$FI> ) {
+      $errmsg .= $_;
+      if ($_ =~ /syntax\s+ok/i) {
+        $retval = 1;
+      }
+    }
+    close $FI;
+  }
+
+  $retval ? 0 : $errmsg;
+}
+
+sub _select_sql {
+  my $self  = shift;
+  my $db    = shift;
+  my $sql   = shift;
+  my @parms = @_;
+
+  my $sth = $self->{$db}->prepare( $sql );
+  if ( $sth->execute() ) {
+    return $sth->fetchrow_hashref();
+  }
+  return undef;
+}
+
+sub _service_get_status {
+  my ( $self, $servicename )= @_;
+  my %STATUS;
+  GetStatus("",$servicename, \%STATUS);
+  return $STATUS{'CurrentState'};
+}
+
+sub _service_start {
+  my ( $self, $servicename )= @_;
+  StartService ( "", $servicename );
+  for ( 0 .. 9 ) {
+    last if $self->_service_get_status($servicename) == 4;
+    sleep(1);
+  }
+  if ( $self->_service_get_status($servicename) != 4 ) {
+    $self->_set_msgout( "FAILED TO START SERVICE: $servicename" );
+    return 0;
+  }
+  $self->_set_msgout( "STARTED SERVICE: $servicename" );
+  return 1;
+}
+
+sub _service_stop {
+  my ( $self, $servicename )= @_;
+  StopService ( "", $servicename );
+  for ( 0 .. 9 ) {
+    last if $self->_service_get_status($servicename) == 1;
+    sleep(1)
+  }
+  if ( $self->_service_get_status($servicename) != 1 ) {
+    $self->_set_msgout( "FAILED TO STOP SERVICE: $servicename" );
+    return 0;
+  }
+  $self->_set_msgout( "STOPPED SERVICE: $servicename" );
+  return 1;
+}
+
+sub _set_labels {
+  my $self = shift;
+  my ($redystop,$title) = @_;
+  if ($redystop) {
+    $self->{'mwstatuslabel'}->configure(-image=>$self->{'mwredyimage'});
+  } else {
+    $self->{'mwstatuslabel'}->configure(-image=>$self->{'mwstopimage'});
+    }
+
+  $self->{'mwprogresslabel'}->configure(-font=>'Helvetic 12 bold');
+  $self->{'mwprogresslabel'}->configure(-text=>$title);
+  $self->{'mwstatuslabel'}->update;
+  $self->{'mwprogresslabel'}->update;
+
+  return;
+}
+
+sub _set_msgout {
+  my $self = shift;
+  my $msg  = shift;
+  $self->{'msgout'} .= $msg."\n";
+  return;
+}
+
+sub _set_script_labels {
+  my $self  = shift;
+  my $title = shift;
+
+  $self->{'mwprogresslabel'}->configure(-font=>'Helvetic -12 bold');
+  $self->{'mwprogresslabel'}->configure(-text=>$title);
+  $self->{'mwprogresslabel'}->update;
+  return;
+}
+
+sub _set_mwll_labels {
+  my $self = shift;
+  my $msg  = shift;
+  $self->{'mwllstatuslabel'}->configure(-text=>$msg);
+  $self->{'mwllstatuslabel'}->update;
+
+  return;
+}
+
+sub _shutdown{
+  my $self = shift;
+  my $msg  = shift;
+  if ($msg) {
+    print $msg,"\n";
+  }
+
+  if (ref($self->{'mw'})) {
+    $self->{'mw'}->destroy;
+  }
+
+  exit 0;
+}
+
+sub _write_msglog {
+  my $self = shift;
+  my $msg = shift;
+
+  my $log = $self->{'log'};
+  print $log $msg;
+}
+
+sub _write_msgout {
+  my $self = shift;
+
+  my $log = $self->{'log'};
+  if ( $self->{'msgout'} ) {
+    $self->{'mwtext'}->insert( 'end', $self->{'msgout'} );
+    print $log $self->{'msgout'};
+  }
+  if ( @{$self->{'errors'}} ) {
+    my $errlog = $self->{'errlog'};
+    for my $err ( @{$self->{'errors'}} ) {
+      print $log "$err\n";
+      print $errlog "$err\n";
+    }
+  }
+
+  $self->{'msgout'}    = '';
+  @{$self->{'errors'}} = ();
+
+  return;
+}
+
+sub _update {
+  my $self = shift;
+  $self->{'mwupdatebutton'}->configure(-state=>'disabled');
+  $self->{'mwexitbutton'}->configure(-state=>'disabled');
+
+  my $rxholdfile = $self->{'docroot'} . 'temp/rxhold';
+  my $rxhold;
+  unless (open $rxhold, '>', $rxholdfile) {
+    $self->_set_msgout("FAILED -- Unable to create lock file");
+    $self->_build_errors("FAILED TO OPEN LOCK FILE $rxholdfile -- [ $! ]\n");
+    $self->_write_msgout();
+    $self->{'mwexitbutton'}->configure( -state=> 'active' );
+    return;
+  }
+  print $rxhold scalar localtime;
+  close $rxhold;
+
+  my $script = 'cvshortupd.ibx';
+  my $in;
+  my $ctr               = 0;
+  my $start             = time();
+  $self->{'elaspstart'} = $start;
+
+  my $prevtime          = 0;
+  my $success           = 1;
+  my $prevctr           = 0;
+  my $prevhrs           = 0;
+  my $elaspflag         = 0;
+  my $statement         = '';
+  my $dds_service_state;
+
+  if ( $self->{'has_good_sql_server'} ) {
+
+    # Create bcp output of the 2 custom dds tables if they exist
+    # If they don't exist, the empty files from the updater package are used.
+    if ( $success && $dds_service_state ) {
+      if ( $self->_execute_sql( 'USE dosing_decision_support' ) ) {
+        foreach my $table ( 'CUS_DOSE_SINGLE', 'CUS_DOSE_SUMMARY' ) {
+          my $cmd = "SELECT count(*) AS cnt FROM MDS.$table";
+          my $sth = $self->{'db'}->prepare($cmd);
+          if ( $sth ) {
+            if ( $sth->execute() ) {
+              my $res = $sth->fetchrow_hashref();
+              $sth->finish();
+              if ( $res->{'cnt'} > 0 ) {
+                $self->_set_msgout("BACKUP dds file '$table' ($res->{'cnt'} entries)");
+                $self->_write_msgout();
+                system ( "bcp dosing_decision_support.MDS.$table out \"$self->{'logroot'}/$self->{'logdate'}_${table}.bcp\" -T -n -E > NUL" );
+                $self->{'tables'}->{'dosing_decision_support.MDS.'.$table} = $res->{'cnt'};
+                # Replace the empty file in the update package with the bcp data file just created
+                copy "$self->{'logroot'}/$self->{'logdate'}_${table}.bcp", "tables/dosing_decision_support/mds/${table}.dat";
+              }
+            } else {
+              push @{$self->{'warnings'}}, "WARNING: cannot back up '$table'";
+            }
+          } else {
+            push @{$self->{'warnings'}}, "WARNING: cannot back up '$table'";
+          }
+        }
+      } else {
+        push @{$self->{'warnings'}}, "WARNING: dosing_decision_support database not accessible";
+      }
+      $self->_execute_sql( 'USE ' . $self->{'db_name'} )
+    }
+  }
+
+  if ( $success ) {
+    $self->{'diff'} = sprintf("%.10f",($self->{'width'} / $self->{'sqlcnt'}));
+    foreach my $sql_in ( @{$self->{'sql'}} ) {
+      $ctr++;
+      if ($ctr == 1000 || $ctr == 61000 || $ctr == 111000) { #three samples#
+        $self->_calc_elasptime(($ctr - $prevctr));
+        $prevctr = $ctr;
+        $self->{'elaspstart'} = time();
+        $elaspflag  = 1;
+      }
+
+      if( $elaspflag && (time() - $prevtime) >= 60) {
+        my $runtime = (time() - $start);
+        if ($runtime >= 3600) { ## hour & min update ##
+          my($hrs,$tmins) = split(/\./,sprintf("%.2f",($runtime / 3600)),2);
+          my $mins = sprintf("%.0f",(($tmins/100) * 60));
+          $hrs = sprintf("%.0f",($runtime / 3600));
+          $prevhrs = $hrs;
+          $self->{'mwtitle'} = $self->{'esttime'}.'    Elapsed: '.$hrs.'Hr '.$mins.'Min';
+        } else { # minute update #
+          my $mins = sprintf("%.0f",($runtime / 60));
+          $self->{'mwtitle'} = $self->{'esttime'}.'    Elapsed: '.$prevhrs.'Hr '.$mins.'Min';
+          }
+
+        $prevtime = time();
+        $self->{'mw'}->title($self->{'mwtitle'});
+      }
+
+      my ( $statement, @parms ) = @{$sql_in};
+      my $parms = '-- ' . join ( ', ', map { "'$_'" } @parms ) . "\n";
+      $self->_write_msglog ( "-- '$statement'\n== $parms\n\n" );
+      if ($self->_execute_sql($statement, @parms)) {
+        $self->_set_labels(1,"Statement number: $ctr");
+      } else {
+        $self->_set_msgout("FAILED -- SQL STEP: $ctr\n\t$statement\n\t -- $self->{'dbierr'}");
+        $self->_build_errors("ERROR: $self->{'dbierr'}");
+        $self->_write_msgout();
+        $self->_set_labels(1,"Failed SQL execution number: $ctr");
+        $self->_update_errlog_buttons(1);
+        $self->{'mwexitbutton'}->configure( -state=> 'active' );
+        $self->_set_labels(1,'SQL Error...');
+        $success = 0;
+        last;
+      }
+      $self->_update_percents($ctr);
+      $self->_write_msgout();
+
+    }
+    $self->_update_percents(($ctr + 1));
+  }
+
+  # BCP restore the individual tables
+  if ($success) {
+    mkdir 'bcp_logs' if ! -d 'bcp_logs';
+    $ctr = 0;
+    $self->_reset_percents();
+    my $bcp_files = scalar keys %{$self->{'tables'}};
+    print "$bcp_files bcp files\n";
+    $self->{'diff'} = sprintf( "%.10f",($self->{'width'} / $bcp_files) );
+
+    my $dds_database = DDS_DB;
+    foreach my $table (sort keys %{$self->{'tables'}}) {
+      $ctr++;
+      $self->_update_percents($ctr);
+      ## bcp in the tables, unless running SQL Server 2000 and it's a DDS table
+      unless ($table =~ /^$dds_database\./ && !$self->{'has_good_sql_server'}) {
+        $success = 0 unless $self->_bcp($table);
+      }
+    }
+  }
+  $self->_execute_sql( 'USE ' . $self->{'db_name'} );
+  $self->_execute_sql( 'UPDATE database_info SET date_loaded = current_timestamp' );
+
+  ## update the DDS tables if we have SQL Server > 2000
+  if ($self->{'has_good_sql_server'}) {
+    $self->_execute_sql('USE ' . DDS_DB);
+    $self->_execute_sql('UPDATE database_info SET date_loaded = current_timestamp');
+    $self->_execute_sql('INSERT INTO MDS.CTS_UPDATEHISTORY SELECT GETDATE(), (SELECT MAX(LASTBUILDDATE) FROM MDS.CTS_BUILDINFO)');
+  }
+  
+  # Run stored procedures when required
+  if ( $self->{'mversion'} ge '0505' ) {
+    if ( $self->{'db_name'} eq 'fdb' ) {
+      $self->_execute_sql( 'exec ibex..create_FDB_search' );
+    } elsif ( $self->{'db_name'} eq 'fdb_ca' ) {
+      $self->_execute_sql( 'exec ibex..create_FDB_Ca_search' );
+    } elsif ( $self->{'db_name'} eq 'vantagerx' ) {
+      $self->_execute_sql( 'exec ibex..create_VANTAGERX_search' );
+    }
+  }
+
+  $self->{'db'}->disconnect;
+
+  unless ( $self->{'no_cvshortupd'} ) {
+    ## Execute external perl programs ##
+    if ($success) {
+      $self->_set_msgout("Run PulseCheck update script");
+      $self->_set_labels(1,"Run PulseCheck update script");
+      my $resp = $self->_script_check($script);
+      if ($resp) {
+        $self->_build_errors("Program $script failed execution\n\tError: $resp");
+        $self->_set_msgout("PROGRAM ".uc($script)." FAILED\n\tERROR: $resp\n");
+        $success = 0;
+      } elsif ($self->_execute_script($script)) {
+        $self->_set_msgout("PROGRAM ".uc($script)." SUCCESSFUL");
+      } else {
+        $success = 0;
+        $self->_set_msgout("PROGRAM ".uc($script)." FAILED");
+        $self->_build_errors("Program $script execution errors");
+        for my $err (@{$self->{'scripterrs'}}) {
+          $self->_set_msgout("Error -- $err");
+          $self->_build_errors($err);
+        }
+      }
+    } else {
+      $self->_set_msgout("\nProgram '$script' not executed due to previous failures");
+    }
+    $self->_write_msgout();
+  }
+
+  if ($success) {
+    if ( -d "$self->{'cd'}\\leaflets" ) {
+      if ( -d $self->{'leafdir'} ) {
+        $self->_set_msgout("Copy Leaflets");
+        $self->_set_labels(1,"Copy Leaflets");
+        if ($self->_copy_leaflets()) {
+          $self->_set_msgout("LEAFLET FILES COPY SUCCESSFUL");
+        } else {
+          $self->_set_msgout("LEAFLET FILES COPY FAILED");
+          $self->_build_errors("LEAFLET FILES COPY FAILED");
+          $success = 0;
+        }
+      }
+    } else {
+      $self->_set_msgout("LEAFLET SOURCE DIRECTORY DOES NOT EXIST\n\tNO FILES COPIED");
+    }
+    $self->_set_mwll_labels("");
+  } else {
+    $self->_set_msgout("\nLeaflets not copied due to previous failures");
+  }
+  $self->_write_msgout();
+
+  # Remove lock file
+  unless (unlink $rxholdfile) {
+    $self->_set_msgout("Unable to remove lock file $rxholdfile.  This file must be removed in order to access the drug database.");
+    $self->_build_errors("FAILED TO DELETE LOCK FILE $rxholdfile -- [ $! ]\n");
+    $self->_write_msgout();
+  }
+
+  ## label updates ##
+  $self->{'mwexitbutton'}->configure( -text => "Done" );
+  $self->{'mwexitbutton'}->configure( -state=> 'active' );
+  $self->_write_msgout();
+
+  my $log = $self->{'log'};
+  print $log "Update Successful\n" if $success;
+  close $log;
+
+  $self->_update_finished_labels($success, $self->{'med_route_issues'} );
+  $self->_update_errlog_buttons();
+}
+
+sub _update_errlog_buttons {
+  my $self = shift;
+  my $active = shift;
+  $self->{'mwerrorlog'}->configure( -state=> ( -s $self->{'logname'} ? 'active' : 'disabled' ) );
+  return;
+}
+
+sub _update_finished_labels {
+  my ( $self, $success, $med_route_issues ) = @_;
+
+  my $extra = $med_route_issues ? "\nSee Log for Med Route issues" : '';
+  if ( $success ) {
+    $self->{'mw'}->title('FINISHED...');
+    $self->_set_labels(1,'FINISHED...'.$extra);
+  } else {
+    $self->{'mw'}->title('FAILURE...');
+    $self->_set_labels(0,'FAILURE...');
+  }
+
+  return;
+}
+
+sub _update_percents {
+  my $self = shift;
+  my $ctr  = shift;
+
+  $self->{'percentdone'} = (($ctr * $self->{'diff'} * 100) / 30);
+  $self->{'mwprogress'}->update;
+
+  return;
+}

@@ -1,0 +1,1319 @@
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Patient::Constants;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use POSIX qw(ceil);
+
+use lib54;
+
+use feature 'state';
+
+# column positional constants
+use constant {
+  ## Popup Window Labels/Links
+  DISPO_TTL  => 'Disposition Codes',
+  DISPO_LNK  => 'View Dispositions',
+  CLINID_TTL => 'Clinical Identifiers',
+  CLINID_LNK => 'View Clinical Identifiers',
+  ICD_TTL    => 'ICD codes from structured entry of diagnoses',
+  ICD_LNK    => 'View Preferred Diagnoses',
+  SVC_TTL    => 'Lab test charge codes as recorded in Service Code in Services Admin',
+  SVC_LNK    => 'View Services',
+  MED_TTL    => 'Drug Database sub-categories that classify medications',
+  MED_LNK    => 'View Medication Categories',
+  INST_TTL   => 'Instructions',
+  INST_LNK   => 'View Instructions',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit( 'rep91' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my $CR      = chr(13) . chr(10);
+
+##in an effort to save time these chart parts are skipped with readnext and not parsed for medical vocabulary codes
+my %SKIPNCT = (
+                5  => 'Chart View',
+                6  => 'Digital Signature',
+                7  => 'Chart Print',
+                8  => 'Chart Fax',
+                9  => 'Patient Data Change',
+                10 => 'Vital Sign Labels',
+                12 => 'Activate',
+                13 => 'ADT Match',
+                14 => 'Results',
+                15 => 'Prescription',
+                17 => 'Instruction',
+                20 => 'Form',
+                21 => 'Imaging'
+              );
+
+my( $PROXY, $DOGRID, $REP, $SUB_REP, $WHAT, $FROMDATE, $THRUDATE, $FROMDATE_DT, $THRUDATE_DT, %INP, $SQLDATE );
+
+my $BASEURL = 'rep91.ibx?dogrid=rep91';
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ( $NAM eq 'proxy' ) {
+    $PROXY = $VAL;
+    next;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+    next;
+  }
+  elsif ( $NAM eq 'r' ) {
+    $REP = $VAL;
+    bse( $NAM, $VAL );
+  }
+  elsif ($NAM eq 's' ) {
+    $SUB_REP = $VAL;
+	bse( $NAM, $VAL );
+  }
+  elsif ( $NAM eq 'w' ) {
+    $WHAT = $VAL;
+    bse( $NAM, $VAL );
+  }
+  elsif ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+	bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+	bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adfrom_dt') {
+    $FROMDATE_DT = $VAL;
+	bse( $NAM, $VAL);
+  } elsif ($NAM eq 'adthru_dt') {
+    $THRUDATE_DT = $VAL;
+	bse( $NAM, $VAL);
+  }
+
+  $VAL =~ s/$CR//g;
+  $VAL =~ tr/|//s;
+  $VAL =~ tr/;'"//d;##Let's make sure they did not put in a value that could break parsing
+  $INP{$NAM} = $VAL;
+}
+
+# if no subreport specified, set the default to All
+unless (defined $SUB_REP) {
+  $SUB_REP = 'a';
+  bse('s', 'a');
+}
+
+if ($FROMDATE gt $THRUDATE) {
+  ($FROMDATE,    $THRUDATE)    = ($THRUDATE,    $FROMDATE);
+  ($FROMDATE_DT, $THRUDATE_DT) = ($THRUDATE_DT, $FROMDATE_DT);
+}
+
+my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+my ($title, $config, $colspan);
+
+if ( $REP eq '55v5' ) {	# ED-1
+	$title   = 'CMS55v5 (2016)';
+    $config  = 'CMS55v5';
+    $colspan = 16;
+}
+elsif ( $REP eq '55v6' ) {	# ED-1
+	$title   = 'CMS55v6 (2017)';
+    $config  = 'CMS55v6';
+    $colspan = 16;
+}
+elsif ( $REP eq '55v7' ) {	# ED-1
+	$title   = 'CMS55v7 (2018)';
+    $config  = 'CMS55v7';
+    $colspan = 16;
+}
+elsif ( $REP eq '111v5' ) {	# ED-2
+    $title   = 'CMS111v5 (2016)';
+    $config  = 'CMS111v5';
+    $colspan = 18;
+}
+elsif ( $REP eq '111v6' ) {	# ED-2
+	$title   = 'CMS111v6 (2017)';
+    $config  = 'CMS111v6';
+    $colspan = 18;
+}
+elsif ( $REP eq '111v7' ) {
+	$title   = 'CMS111v7 (2018)';
+    $config  = 'CMS111v7';
+    $colspan = 18;
+}
+elsif ( $REP eq '111v8' ) {
+	$title   = 'CMS111v8 (2019)';
+    $config  = 'CMS111v8';
+    $colspan = 18;
+}
+elsif ( $REP eq '32v6' ) {	# ED-3
+	$title   = 'CMS32v6(2016)';
+    $config  = 'CMS32v6';
+    $colspan = 16;
+}
+elsif ( $REP eq '32v7' ) {	# ED-3
+	$title   = 'CMS32v7 (2017)';
+    $config  = 'CMS32v7';
+    $colspan = 16;
+}
+elsif ( $REP eq '147v6' ) {	# Influenza
+	$title   = 'Influenza IMM-2 (2016)';
+    $config  = 'CMS147v6';
+    $colspan = 18;
+}
+elsif ( $REP eq '147v7' ) {	# Influenza
+	$title   = 'Influenza IMM-2 (2017)';
+    $config  = 'CMS147v7';
+    $colspan = 18;
+}
+elsif ( $REP eq '147v8' ) {	# Influenza
+	$title   = 'Influenza IMM-2 (2018)';
+    $config  = 'CMS147v8';
+    $colspan = 18;
+}
+elsif ( $REP eq 'sep1v52' ) {	# Sepsis
+	$title   = 'SEP-1 v5.2 (2016)';
+    $config  = 'sep1v52';
+    $colspan = 24;
+}
+elsif ( $REP eq 'sep1v53' ) {	# Sepsis
+	$title   = 'SEP-1 v5.3 (2017)';
+    $config  = 'sep1v53';
+    $colspan = 24;
+}
+elsif ( $REP eq 'sep1v54' ) {	# Sepsis
+	$title   = 'SEP-1 v5.4 (2018)';
+    $config  = 'sep1v54';
+    $colspan = 24;
+}
+elsif ( $REP eq '91v6' ) {	# Stroke
+	$title   = 'CMS91v6 (2016)';
+    $config  = '91v6';
+    $colspan = 17;
+}
+elsif ( $REP eq '110v5' ) {	# VTE
+    $title   = 'CMS110v5';
+    $config  = '110v5';
+    $colspan = 17;
+}
+
+$MP->set_all_params(
+  'screen_name' => $title . ' Quality Measures',
+  'calendar'    => 1,
+  'javascript'  => {'javascript/popup_iframe.js' => 'load', 'javascript/core_measures.js' => 'load'}
+);
+
+my $SITE      = $MP->site;
+my $usr_perms = $MP->drs->permissions;
+my $cs_site = IBEX::CodeShare->new($IDB, $SITE)->get_cs_site(IBEX::CodeShare::PHARMACY_CATEGORY());
+my $can_edit = $cs_site == $SITE;
+
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user();
+IBEX::Utils::wlr('G') unless $usr_perms->is_at_least_read(IBEX::Permission::CORE_MEASURES_RPT());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $AUTOSCROLL;
+
+if ( $MP->drs->get_field('autoscroll') eq 'Y' ) {
+  $AUTOSCROLL = q[onClick="reportLocationEnd()"];
+}
+
+my $ORG = $MP->org;
+
+my $ROOT   = $ORG->get_field('root');
+my $OPTS   = $ORG->org_options();
+my $LOSSEL = ($OPTS->get_option(IBEX::OrgOptions::GREET_TIME_IN_LOS()) eq IBEX::OrgOptions::YES()) ? 'gtime' : 'losmins';
+my (%DRSINI, %EXITNAM, %PARMS);
+
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep91.grid';
+my $REPORT = IBEX::Report->new($GRIDFILE);
+
+if ( $FROMDATE && $THRUDATE ) {
+  $SQLDATE = "hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'";
+  rdr();
+
+  print $MP->get_display();
+  print '<CENTER><A class="tabbed_link" HREF=rep91.ibx?r=', $REP, '>', IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), '</A><BR>';
+  print '<table class="grid highlightable"><form name="forma" action="ibex37.mpex" method="POST"><!--Output Start-->';
+
+  if ($DOGRID) {
+    $REPORT->extract($params);
+    end($REPORT);
+  }
+
+  if ( $ORG->get_field('altrepdb') ) {
+    require 'lib25.ibx';
+    altrepdb( $ORG->get_field('altrepdb') );
+    print $PROXYERROR;
+  }
+
+  $DRSINI{0} = '';
+  my $SQL = "SELECT num, init FROM drs WHERE site=? AND type IN (?,?)";
+  while ( my $res = $IDB->select_rows($SQL, $SITE, 'D', 'N') ) {
+    $DRSINI{ $res->{'num'} } = $res->{'init'};
+  }
+
+  $SQL = "SELECT type, id, name FROM idx WHERE site=? AND type in(?, ?)";
+  while ( my $res = $IDB->select_rows($SQL, $ORG->get_field('exitcs'), 'E', 'ET' ) ) {
+    $EXITNAM{ $res->{'type'} }{ $res->{'id'} } = $res->{'name'};
+  }
+
+  if ($REP eq '55v5' || $REP eq '55v6' || $REP eq '55v7' || $REP eq '111v5' || $REP eq '111v6' || $REP eq '111v7' || $REP eq '111v8' || $REP eq '32v6' || $REP eq '32v7') {
+    ED123($REPORT, $REP);
+  }
+  elsif ($REP eq '147v6' || $REP eq '147v7' || $REP eq '147v8') {
+	Influenza($REPORT);
+  }
+  elsif ($REP eq 'sep1v52' || $REP eq 'sep1v53' || $REP eq 'sep1v54') {
+	sepsis($REPORT);
+  }
+  elsif ($REP eq '91v6') {
+	stroke($REPORT);
+  }
+  elsif ($REP eq '110v5') {
+	vte($REPORT);
+  }
+
+  end($REPORT);
+}
+
+# update parameters
+if ( $WHAT eq 'p' ) {
+  if (open my $params_file, '>', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'rep91' . $config . $SUB_REP . '.grps') {
+    if ( $REP eq '55v5' || $REP eq '55v6' || $REP eq '55v7' || $REP eq '111v5' || $REP eq '111v6' || $REP eq '111v7' || $REP eq '111v8' || $REP eq '32v6' || $REP eq '32v7' ) {
+      wrt($params_file, 'dispo');     # Disposition
+    }
+    elsif ( $REP eq '147v6' || $REP eq '147v7' || $REP eq '147v8') {
+      wrt($params_file, 'dispo');     # Disposition
+      wrt($params_file, 'immclinid'); # Influenza Screening : has defaults
+	  wrt($params_file, 'immmed');    # Influenza Vaccine : has defaults
+    }
+    elsif ( $REP eq 'sep1v52' || $REP eq 'sep1v53' || $REP eq 'sep1v54') {
+      wrt($params_file, 'icd10');      # Diagnosis : has defaults
+      wrt($params_file, 'dispo');      # Disposition
+      wrt($params_file, 'lactlab');    # Lactate
+	  wrt($params_file, 'bldlab');     # Blood Culture
+	  wrt($params_file, 'zeroclinid'); # Zero time
+	  wrt($params_file, 'antimed');    # Antibiotics : has defaults
+    }
+	elsif ( $REP eq '91v6' ) {
+	  wrt($params_file, 'icd10');        # Diagnosis : has defaults
+	  wrt($params_file, 'thrombomed');   # Thrombolytic : has defaults
+	  wrt($params_file, 'contraclinid'); # Contraindications : has defaults
+	  wrt($params_file, 'lkwclinid')     # Last Known Well : has defaults
+	}
+	elsif ( $REP eq '110v5' ) {
+	  wrt($params_file, 'icd10');  # Diagnosis : has defaults
+	  wrt($params_file, 'dispo');  # Disposition
+	  wrt($params_file, 'vtemed'); # Mediactions : has defaults
+	  wrt($params_file, 'inst');   # Instructions : has defaults
+	}
+
+    close $params_file;
+  }
+}
+
+print $MP->get_display(), '<center>';
+if ( $REP eq '55v5' || $REP eq '55v6' || $REP eq '55v7' || $REP eq '111v5' || $REP eq '111v6' || $REP eq '111v7' || $REP eq '111v8' || $REP eq '32v6' || $REP eq '32v7' ) {
+  tlk( 'a', 'All' );
+  print '&nbsp;&nbsp;&nbsp;';
+  tlk( 'n', 'Non-Psych' );
+  print '&nbsp;&nbsp;&nbsp;';
+  tlk( 'p', 'Psych' );
+}
+print "\n";
+
+my %trg_date;
+date_selections('Triage', \%trg_date);
+require 'lib19.ibx';
+calJS();
+
+my $FROMYEAR = substr( $ORG->get_field('dateadd'), 0, 4 );
+print qq[<TABLE class="grid"><TR class="grid_header"><TH COLSPAN="3">$title</TH></TR>];
+print '<FORM METHOD=POST ACTION=rep91.ibx>', "\n";
+hid( 'r', $REP );
+hid( 's', $SUB_REP );
+print '<tr class="template_row">', "\n",
+      '  <td class="rowlabel">', $trg_date{'bbq_title'}, "\n",
+      '    <input type="button" name="b1q" value="<<" onclick="qq(1);">', "\n",
+      '    <input type="button" name="bb1q" value="<" onclick="bbq(1);">', "\n",
+      '    <input type="button" name="ff1q" value=">" onclick="bbq(2);">', "\n",
+      '    <input type="button" name="f1q" value=">>" onclick="qq(2);">', "\n",
+      '  </td><td colspan=3>', "\n", $trg_date{'from_object'}, '&nbsp;<br>', $trg_date{'thru_object'}, "\n";
+print '</td></tr>';
+print '<tr class="template_footer"><td class="template_footer" colspan="3"><input class="btn_text btn size_mlrg Blank_mlrg_normal" type="submit" value="Enter">';
+print '</td></tr></form></table>';
+
+if (!$usr_perms->is_write(IBEX::Permission::CORE_MEASURES_RPT()) || !$can_edit) {
+  if (!$can_edit) {
+    my $other_site = $IDB->select_row('select name from org where site = ?', $cs_site)->{'name'};
+    print "<br>Report configured on $other_site";
+  }
+
+  print $MP->bottom();
+  exit 0;
+}
+
+rdr();
+
+print '<BR><TABLE class="grid highlightable"><TR class="grid_header"><TH>Parameter</TH><TH>Values</TH></TR>',
+      '<FORM METHOD=POST ACTION=rep91.ibx>';
+hid( 'w', 'p' );
+hid( 'r', $REP );
+hid( 's', $SUB_REP );
+
+my $dispo_search_url       = 'ibex9a.ibx?w=d';
+my $clinid_search_url      = 'ibex9a.ibx?w=c';
+my $medcat_search_url      = 'ibex9a.ibx?w=mc';
+my $icd_search_url         = 'ibex50.ibx?t=p&popup=1';
+my $med_search_url         = 'ibex3t.ibx?w=mc';
+my $service_search_url     = 'ibex95.mpex?w=w';
+my $instruction_search_url = 'ibex9a.ibx?w=i';
+
+if ($REP eq '55v5' || $REP eq '55v6' || $REP eq '55v7' || $REP eq '111v5' || $REP eq '111v6' || $REP eq '111v7' || $REP eq '111v8' || $REP eq '32v6' || $REP eq '32v7' ||
+	$REP eq '147v6' || $REP eq '147v7' || $REP eq '147v8' || $REP eq 'sep1v52' || $REP eq 'sep1v53' || $REP eq 'sep1v54' || $REP eq '91v6' || $REP eq '110v5') {
+  my @param_info;
+  if ( $REP eq '55v5' || $REP eq '55v6' || $REP eq '55v7' || $REP eq '111v5' || $REP eq '111v6' || $REP eq '111v7' || $REP eq '111v8' || $REP eq '32v6' || $REP eq '32v7' ) {
+    @param_info = (
+	  { 'label' => 'Disposition',
+        'title' => DISPO_TTL,
+        'input_name' => 'dispo',
+        'search_link' => "popupSearch('$dispo_search_url', 'dispo')",
+        'search_title' => DISPO_LNK
+      },
+	);
+  }
+  elsif ($REP eq '147v6' || $REP eq '147v7' || $REP eq '147v8') {
+    @param_info = (
+	  { 'label' => 'Disposition',
+        'title' => DISPO_TTL,
+        'input_name' => 'dispo',
+        'search_link' => "popupSearch('$dispo_search_url', 'dispo')",
+        'search_title' => DISPO_LNK
+      },
+	  { 'label' => 'Influenza Screening',
+	    'title' => CLINID_TTL,
+		'input_name' => 'immclinid',
+		'search_link' => "popupSearch('$clinid_search_url', 'immclinid')",
+		'search_title' => CLINID_LNK
+	  },
+	  { 'label' => 'Influenza Vaccine',
+	    'title' => MED_TTL,
+		'input_name' => 'immmed',
+		'search_link' => "popupSearch('$medcat_search_url', 'immmed')",
+		'search_title' => MED_LNK
+	  },
+	);
+  }
+  elsif ($REP eq 'sep1v52' || $REP eq 'sep1v53' || $REP eq 'sep1v54') {
+    @param_info = (
+	  { 'label' => 'Diagnosis',
+	    'title' => ICD_TTL,
+		'input_name' => 'icd10',
+		'search_link' => "popupSearch('$icd_search_url', 'icd10')",
+        'search_title' => ICD_LNK
+	  },
+	  { 'label' => 'Disposition',
+        'title' => DISPO_TTL,
+        'input_name' => 'dispo',
+        'search_link' => "popupSearch('$dispo_search_url', 'dispo')",
+        'search_title' => DISPO_LNK
+      },
+	  { 'label' => 'Lactate',
+	    'title' => SVC_TTL,
+		'input_name' => 'lactlab',
+		'search_link' => "popupSearch('$service_search_url', 'lactlab')",
+        'search_title' => SVC_LNK
+	  },
+	  { 'label' => 'Blood Culture',
+	    'title' => SVC_TTL,
+		'input_name' => 'bldlab',
+		'search_link' => "popupSearch('$service_search_url', 'bldlab')",
+        'search_title' => SVC_LNK
+	  },
+	  { 'label' => 'Zero time',
+	    'title' => CLINID_TTL,
+		'input_name' => 'zeroclinid',
+		'search_link' => "popupSearch('$clinid_search_url', 'zeroclinid')",
+        'search_title' => CLINID_LNK
+	  },
+	  { 'label' => 'Antibiotics',
+	    'title' => MED_TTL,
+		'input_name' => 'antimed',
+		'search_link' => "popupSearch('$med_search_url', 'antimed')",
+        'search_title' => MED_LNK
+	  },
+	);
+  }
+  elsif ($REP eq '91v6') {
+    @param_info = (
+	  { 'label' => 'Diagnosis',
+	    'title' => ICD_TTL,
+		'input_name' => 'icd10',
+		'search_link' => "popupSearch('$icd_search_url', 'icd10')",
+        'search_title' => ICD_LNK
+	  },
+	  { 'label' => 'Thrombolytic',
+	    'title' => MED_TTL,
+		'input_name' => 'thrombomed',
+		'search_link' => "popupSearch('$med_search_url', 'thrombomed')",
+        'search_title' => MED_LNK
+	  },
+	  { 'label' => 'Contraindications',
+	    'title' => CLINID_TTL,
+		'input_name' => 'contraclinid',
+		'search_link' => "popupSearch('$clinid_search_url', 'contraclinid')",
+        'search_title' => CLINID_LNK
+	  },
+	  { 'label' => 'Last Known Well',
+	    'title' => CLINID_TTL,
+		'input_name' => 'lkwclinid',
+		'search_link' => "popupSearch('$clinid_search_url', 'lkwclinid')",
+        'search_title' => CLINID_LNK
+	  },
+	);
+  }
+  elsif ($REP eq '110v5') {
+    @param_info = (
+	  { 'label' => 'Diagnosis',
+	    'title' => ICD_TTL,
+		'input_name' => 'icd10',
+		'search_link' => "popupSearch('$icd_search_url', 'icd10')",
+        'search_title' => ICD_LNK
+	  },
+	  { 'label' => 'Disposition',
+        'title' => DISPO_TTL,
+        'input_name' => 'dispo',
+        'search_link' => "popupSearch('$dispo_search_url', 'dispo')",
+        'search_title' => DISPO_LNK
+      },
+	  { 'label' => 'Medications',
+	    'title' => MED_TTL,
+		'input_name' => 'vtemed',
+		'search_link' => "popupSearch('$med_search_url', 'vtemed')",
+        'search_title' => MED_LNK
+	  },
+	  { 'label' => 'Instructions',
+	    'title' => INST_TTL,
+		'input_name' => 'inst',
+		'search_link' => "popupSearch('$instruction_search_url', 'inst')",
+        'search_title' => INST_LNK
+	  },
+	);
+  }
+
+
+  foreach my $param (@param_info) {
+    if (exists $param->{'search_link'}) {
+      wdw($param);
+    }
+    else {
+      txt($param);
+    }
+  }
+}
+
+print '<tr class="template_footer"><td class="template_footer" colspan=2>';
+print '<input type=submit name="Enter" value="Enter">' if $can_edit; ## don't allow users to change it from a site if they're code sharing
+print '</td></tr></form></table>';
+print $MP->bottom();
+exit 0;
+
+# month/day/year <time> selections:
+# generates the information to default the selections to all days of the
+# previous month
+sub date_selections {
+  my ($title, $dte) = @_;
+
+  my ($from_widget, $thru_widget);
+
+  my $LY = $YY;
+  my $LM = $MM;
+  my $LD = $DD;
+  if ($LM == 1) {
+    $LM = 12;
+    $LY--;
+  } else {
+    $LM--;
+  }
+
+  $LM = sprintf("%02d", $LM);
+  my $adfrommm = $LM;
+  my $adfromdd = '01';
+  my $adfromyy = $LY;
+  my $adfromhh = '00';
+  $from_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+    'prefix'   => 'adfrom',
+    'datetime' => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+    'type'     => 'S',
+    'beg_year' => $ORGYEAR,
+  });
+
+  my $adthrumm = $LM;
+  my $adthrudd = IBEX::Time::days_in_month($LM - 1, $LY);
+  my $adthruyy = $LY;
+  my $adthruhh = '24';
+  $thru_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+    'prefix'   => 'adthru',
+    'datetime' => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+    'type'     => 'S',
+    'beg_year' => $ORGYEAR,
+  });
+
+  $dte->{'from_object'} = $from_widget;
+  $dte->{'thru_object'} = $thru_widget;
+  $dte->{'calwidget'}   = 1;
+  $dte->{'bbq_title'}   = $title;
+
+  return;
+}
+
+sub tlk {
+  print '<A class="tabbed_link';
+  if ( $SUB_REP eq $_[0] ) { print '_select'; }
+  print '" HREF=rep91.ibx?r=', $REP, '&s=', $_[0], '>', $_[1], '</A>';
+}
+
+sub bse {
+  my( $NAM, $VAL ) = @_;
+  $BASEURL .= '&' . $NAM . '=' . $VAL;
+}
+
+sub wrt {
+  my $file = shift;
+  my $input_key = shift;
+
+  return print $file $input_key, '=', $INP{$input_key}, "\n";
+}
+
+sub rdr {
+  %PARMS = ();
+
+  if (open my $params_file, '<', $ROOT . 'inc' . $IBEX::DIR . $cs_site . $IBEX::DIR . 'rep91' . $config . $SUB_REP . '.grps') {
+    while (<$params_file>) {
+      chomp $_;
+      my ($name, $val) = split /=/, $_, 2;
+      $PARMS{$name} = $val;
+    }
+    close $params_file;
+  }
+}
+
+sub wdw {
+  my $param = shift;
+
+  print qq[<tr class="template_row"><td class="rowlabel" title="$param->{'title'}">],
+        qq[<a href="#" onclick="$param->{'search_link'}" title="$param->{'search_title'}">$param->{'label'}</a></td>],
+        qq[<td class="template"><textarea name="$param->{'input_name'}" id="$param->{'input_name'}" rows="3" cols="50" wrap="virtual">$PARMS{$param->{'input_name'}}</textarea></td>],
+        '</tr>';
+
+  return;
+}
+
+sub txt {
+  my $param = shift;
+
+  print qq[<tr class="template_row"><td class="rowlabel" title="$param->{'title'}">$param->{'label'}</td>],
+        '<td class="template">',
+        qq[<textarea name="$param->{'input_name'}" rows=3 cols=50 wrap=virtual>$PARMS{$param->{'input_name'}}</textarea>],
+        '</td></tr>';
+
+  return;
+}
+
+sub hid {
+  my $hidden_name = shift;
+  my $hidden_value = shift;
+  print qq[<input type="hidden" name="$hidden_name" value="$hidden_value">];
+  return;
+}
+
+sub end {
+  my $report = shift;
+  $report->html_render($BASEURL);
+
+  if ( $report->row_count() > 0 ) {
+    print '<tr class="entry_row"><td colspan=', $colspan, ' class="grid" style="{ text-align: center }">', "\n";
+    print IBEX::Report::enter_and_display_dropdowns($MP->drs->get_field('grid'), $MP->org->get_all_fields());
+    print '</td></tr>', "\n";
+  }
+
+  print '<!--Output Stop-->', "\n", '</form></table>', "\n";
+
+  print '<div class="select_info">';
+  if ($report->row_count() > 0 ) {
+    print $report->row_count() . ' case' . ( $report->row_count() > 1 ? 's' : '' );
+  }
+  else {
+    print '<BR>No cases found';
+  }
+  print '</div>';
+
+  if ($report->row_count() > 0 && $usr_perms->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('rep91.ibx', undef, substr( $ORG->get_field('opts'), 58, 1 ), 'rep91');
+  }
+
+  print $MP->bottom();
+  exit 0;
+}
+
+sub spl {
+  my $parm_key = shift;
+
+  my @FLDS = split /\|/, $PARMS{$parm_key};
+  shift @FLDS unless $FLDS[0];
+  my $ph_str = join ',', map { '?' } @FLDS;
+  return ($ph_str, \@FLDS);
+}
+
+sub med {
+  my $ret;
+  my @FLDS = split( /\|/, $PARMS{ $_[0] } );
+  foreach (@FLDS) {
+    tr/0-9//dc;
+    $ret->{$_} = 1;
+  }
+  return $ret;
+}
+
+sub search_chart_entry {
+  my $emr_data = shift;
+  my @parm_search_values = @_;
+
+  my @found_entries;
+  for my $segment (@$emr_data) {
+    next unless ref $segment;
+    my $clinical_id = $segment->clinical_id();
+    my $search_position = 0;
+    foreach my $parm_search_value (@parm_search_values) {
+      next unless $parm_search_value =~ /\S/;
+
+      if ($clinical_id =~ $parm_search_value) {
+        $found_entries[$search_position] = 'Y';
+      }
+
+      $search_position++;
+    }
+  }
+
+  return @found_entries;
+}
+
+# Get Diagnosis info for the patient
+sub get_diagnosis {
+  my $patients = shift;
+  my $diag;
+  my $ibex_str = join "','", map { $_ } keys %{$patients};
+  my $sql = "SELECT ibex, name, alienkey FROM trx WHERE site=$SITE AND type='Q' AND service=201 AND ibex IN ('$ibex_str')";
+  while (my $res = $IDB->select_rows($sql)) {
+    $diag->{$res->{'ibex'}} = $res;
+  }
+  return $diag;
+}
+
+# Get Drug Category info for the patient
+sub get_drugcat {
+  my $ibx = shift;
+  my $pat_data = shift;
+  my $type = shift;
+  my @drugcat;
+
+  @drugcat = grep {/\S/} split /\|/, $PARMS{$type};
+  return unless @drugcat;
+
+  my $drugcat_str = join "','", @drugcat;
+  my $sql;
+  my $drugcat_name;
+  my $drugcat_time;
+
+  if($type eq 'vtemed') {
+    # Verifying if meds under the chosen categories are entered from Rx page
+    $sql = "SELECT name FROM rx WHERE ibex='$ibx' AND drug_cat IN ('$drugcat_str') AND site=$SITE";
+    while (my $res = $IDB->select_rows($sql)) {
+      $drugcat_name .= ($drugcat_name ? "<BR>" : "") . $res->{'name'};
+    }
+
+    # Verifying if meds under the chosen categories are entered from Current Medications page
+    require IBEX::DrugDB;
+    my $drugdb  = IBEX::DrugDB->new($MP->org, $IDB);
+    my @brand_names;
+    foreach (@drugcat) {
+      push @brand_names, $drugdb->get_brand_by_drug_cat('med', $_);
+    }
+
+    my @drug_id;
+    foreach ($drugdb->get_drug_ids_by_brand(@brand_names)) {
+      push @drug_id, $_->{'drug'};
+    }
+
+    my $drugid_str = join "','", @drug_id;
+
+    $sql = "SELECT name FROM alg WHERE type='M' AND ibex='$ibx' AND (med_drug_id IN ('$drugid_str') OR drug IN ('$drugid_str'))";
+    while (my $res = $IDB->select_rows($sql)) {
+      $drugcat_name .= ($drugcat_name ? "<BR>" : "") . $res->{'name'};
+    }
+  }
+
+  # Verifying if meds under the chosen categories are entered from MedSVC page
+  $sql = "SELECT brand_name, give_date FROM med, med_details WHERE med.ibex='$ibx'
+			AND med.site=$SITE AND med.site = med_details.site AND med.losecs = med_details.losecs
+			AND med.ibex = med_details.ibex AND status='A' AND ";
+
+  $sql .= ($type eq 'immmed' ? 'active_id' : 'drug_category_id') . " IN ('$drugcat_str')";
+
+  while (my $res = $IDB->select_rows($sql)) {
+    if ($res->{'give_date'}) {
+      $drugcat_name .= ($drugcat_name ? "<BR>" : "") . $res->{'brand_name'};
+      $drugcat_time .= ($drugcat_time ? "<BR>" : "") . IBEX::Time::date2str($res->{'give_date'}) if $type ne 'vtemed';
+    }
+  }
+  $pat_data->{$ibx}->{'patient_info'}->{$type} = $drugcat_name;
+  $pat_data->{$ibx}->{'patient_info'}->{$type.'_time'} = $drugcat_time if $type ne 'vtemed';
+}
+
+# Get Clinical Identifier info for the patient
+sub get_clinicalid {
+  my $ibx = shift;
+  my $pat_data = shift;
+  my $type = shift;
+  my @clinid;
+
+  @clinid = split /\|/, $PARMS{$type};
+  return unless @clinid;
+
+  my $clinid_str = join "','", map { $_ } @clinid;
+
+  my $sql = "SELECT value, usrdate FROM clinical_id WHERE ibex='$ibx' AND site=$SITE AND id IN ('$clinid_str')";
+  my ($clinid_value, $clinid_date);
+  while (my $res = $IDB->select_rows($sql)) {
+    $clinid_value .= ($clinid_value ? "<BR>" : "") . $res->{'value'};
+	$clinid_date  .= ($clinid_date  ? "<BR>" : "") . IBEX::Time::date2str($res->{'usrdate'});
+  }
+  $pat_data->{$ibx}->{'patient_info'}->{$type} = $clinid_value;
+  $pat_data->{$ibx}->{'patient_info'}->{$type.'_date'} = $clinid_date;
+}
+
+# Get orders for the patient
+sub get_orders {
+  my $ibx = shift;
+  my $pat_data = shift;
+  my $type = shift;
+  my @orders;
+
+  @orders = split /\|/, $PARMS{$type};
+  return unless @orders;
+
+  my $ord_str = join "','", map { $_ } @orders;
+
+  my $sql = "SELECT trxdate, mins FROM trx WHERE ibex='$ibx' AND site=$SITE AND alienkey IN ('$ord_str')";
+  while (my $res = $IDB->select_rows($sql)) {
+    $pat_data->{$ibx}->{'patient_info'}->{$type} = $res->{'mins'} > 0 ? 'Y' : '';
+	$pat_data->{$ibx}->{'patient_info'}->{$type.'_time'} = $res->{'mins'} > 0 ? $res->{'trxdate'} : '';
+  }
+}
+
+# Get instructions for the patient
+sub get_inst {
+  my $ibx = shift;
+  my $pat_data = shift;
+  my $type = shift;
+  my @inst;
+
+  @inst = split /\|/, $PARMS{$type};
+  return unless @inst;
+
+  my $inst_str = join "','", map { $_ } @inst;
+
+  my $sql = "SELECT name FROM trx WHERE ibex='$ibx' AND type='A' AND alienkey IN (SELECT alienkey FROM dis WHERE title IN ('$inst_str')) AND service IN (SELECT num FROM dis WHERE title IN ('$inst_str'))";
+  while (my $res = $IDB->select_rows($sql)) {
+    $pat_data->{$ibx}->{'patient_info'}->{$type} = $res->{'name'};
+  }
+}
+
+# Get Demographic information
+sub get_demo_info {
+  my $DEMOS = shift;
+  my $type = shift;
+  my $site = shift;
+
+  return [] if !keys %{$DEMOS};
+  my @pat_demos;
+  my $sql = 'SELECT name FROM idx WHERE type=? AND site=? AND id IN ('. join(',', (('?') x keys %{$DEMOS})) .')';
+  while (my $res = $IDB->select_rows($sql, $type, $site, keys %{$DEMOS})) {
+    push @pat_demos, $res->{'name'};
+  }
+  return [@pat_demos];
+}
+
+# Get Other patient info
+sub get_patinfo {
+  my $id = shift;
+  my $type = shift;
+  my $site = shift;
+
+  return $BLANK if $id !~ /\S/;
+  my $pat_val;
+  my $sql = 'SELECT name FROM idx WHERE type = ? AND site = ? AND id = ?';
+  while (my $res = $IDB->select_rows($sql, $type, $site, $id)) {
+    $pat_val = $res->{'name'};
+  }
+  return $pat_val;
+}
+
+# VTE report
+sub vte {
+  my $report = shift;
+
+  my($ICDSQL, $icd_values) = spl('icd10');
+  my($DISPOSQL, $dispo_values) = spl('dispo');
+  # If no ICD-10 codes or dispo are selected, don't proceed further
+  return if !$ICDSQL  || !$DISPOSQL;
+
+  my $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode, hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL, trx.thrudate,
+				trx.alienkey, trx.name
+				FROM hst, trx
+				WHERE hst.site=$SITE AND $SQLDATE AND age >= 18 AND ageunits = 'Y' AND
+				hst.exitcode IN ($DISPOSQL) AND trx.site = $SITE AND trx.ibex=hst.ibex AND
+				trx.alienkey IN ($ICDSQL) AND trx.status='A' AND trx.service = 201 AND trx.type='Q'
+				ORDER BY hst.ibex";
+
+  my %patients;
+  while (my $res = $IDB->select_rows($sql, @{$dispo_values}, @{$icd_values})) {
+    $patients{$res->{'ibex'}}->{'patient_info'} = $res;
+  }
+
+  # If no matching ibexes, don't proceed further
+  return unless %patients;
+
+  # Get Primary diagnosis code
+  my $diag = get_diagnosis(\%patients);
+
+  $report->set_header(
+    [ 'Patient', $gender_system_label, 'DOB', 'Age', 'Race', 'Ethnicity', 'Payment','Medical Record', 'Account', 'Triage',
+	  'Discharge Date', 'Diagnosis Code', 'Diagnosis', 'Disposition Type', 'Disposition', 'Medications', 'Instructions'
+	]
+  );
+
+  $report->set_column_type('Age', IBEX::Report::AGE());
+  $report->set_column_type('Race', IBEX::Report::AND_OR_SELECT());
+  $report->set_column_type('Ethnicity', IBEX::Report::AND_OR_SELECT());
+
+  foreach my $ibex (sort keys %patients) {
+    my $emr = IBEX::EMR->new($SITE, $ibex);
+    my $patient_data = $patients{$ibex};
+	my $race = $MP->pat($ibex)->get_demo(IBEX::Patient::RACE());
+	my $ethnicity = $MP->pat($ibex)->get_demo(IBEX::Patient::ETHNICITY());
+
+    get_drugcat($ibex, \%patients, 'vtemed');
+	get_inst($ibex, \%patients, 'inst');
+
+    my $patient = IBEX::Patient->new({ibex => $patient_data->{'patient_info'}});
+	next if !$patient->get_field('vtemed');
+    my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+
+    my $row = $report->add_row( $patient->get_name,
+								ucfirst($patient->get_gender(1)),
+								$patient->get_field('dob'),
+								$patient->get_age(1),
+								get_demo_info($race, 'R', $ORG->get_field('racecs')),
+								get_demo_info($ethnicity, 'EC', $ORG->get_field('ethnicitycs')),
+								get_patinfo($patient->get_field('paycode'), 'F', $ORG->get_field('paycs')),
+								$patient->get_field('medrec'),
+								$patient->get_field('acctnum'),
+								$ibex,
+								$patient->get_field('exitdate'),
+								$diag_code,
+								$patient->get_field('diagnosis'),
+								$EXITNAM{'ET'}{$patient->get_field('exittype')},
+								$EXITNAM{'E'}{$patient->get_field('exitcode')},
+								$patient->get_field('vtemed'),
+								$patient->get_field('inst'),
+    );
+    $row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+  }
+}
+
+# Sepsis report
+sub sepsis {
+  my $report = shift;
+
+  my($ICDSQL, $icd_values) = spl('icd10');
+  my($DISPOSQL, $dispo_values) = spl('dispo');
+  # If no ICD-10 codes or dispo are selected, don't proceed further
+  return if !$ICDSQL  || !$DISPOSQL;
+
+  my $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode, hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL, trx.thrudate,
+				trx.alienkey, trx.name
+				FROM hst, trx
+				WHERE hst.site=$SITE AND $SQLDATE AND age >= 18 AND ageunits = 'Y' AND
+				hst.exitcode IN ($DISPOSQL) AND trx.site = $SITE AND trx.ibex=hst.ibex AND
+				trx.alienkey IN ($ICDSQL) AND trx.status='A' AND trx.service = 201 AND trx.type='Q'
+				ORDER BY hst.ibex";
+
+  my %patients;
+  while (my $res = $IDB->select_rows($sql, @{$dispo_values}, @{$icd_values})) {
+    $patients{$res->{'ibex'}}->{'patient_info'} = $res;
+  }
+
+  # If no matching ibexes, don't proceed further
+  return unless %patients;
+
+  # Get Primary diagnosis code
+  my $diag = get_diagnosis(\%patients);
+
+  my $GRT = 'LOS';
+  $GRT .= '+greet' if $LOSSEL eq 'gtime';
+
+
+  $report->set_header(
+    [ 'Patient', $gender_system_label, 'DOB', 'Age', 'Race', 'Ethnicity', 'Payment', 'Medical Record', 'Account',
+	  'Triage', 'Discharge Date', 'Diagnosis Code', 'Diagnosis', 'Disposition Type', 'Disposition',
+	  'Zero Time', 'Decision Time', 'Lactate', 'Lactate Time', 'Blood Cultures', 'Blood Cultures Time',
+	  'Antibiotics', 'Antibiotics Time', $GRT
+	]
+  );
+
+  $report->set_column_type('Age', IBEX::Report::AGE());
+  $report->set_column_type('Race', IBEX::Report::AND_OR_SELECT());
+  $report->set_column_type('Ethnicity', IBEX::Report::AND_OR_SELECT());
+
+  $zero_search = create_search_regex($PARMS{'zeroclinid'});
+
+  foreach my $ibex (sort keys %patients) {
+    my $emr = IBEX::EMR->new($SITE, $ibex);
+    my $patient_data = $patients{$ibex};
+	my $race = $MP->pat($ibex)->get_demo(IBEX::Patient::RACE());
+	my $ethnicity = $MP->pat($ibex)->get_demo(IBEX::Patient::ETHNICITY());
+    while (my $line = $emr->read_active_emr_lines()) {
+      next if $SKIPNCT{$line->{'nct'}};
+
+      my $data_segments = IBEX::EMR::Line->new($line)->data();
+      my $has_zero = search_chart_entry($data_segments, $zero_search) if $zero_search;
+      $patient_data->{'has_zero'} = 'Y' if $has_zero;
+
+      ## if we have all the ones we need, exit the loop
+      last if $has_zero;
+    }
+
+    get_drugcat($ibex, \%patients, 'antimed');
+	get_orders($ibex, \%patients, 'lactlab');
+	get_orders($ibex, \%patients, 'bldlab');
+    get_clinicalid($ibex, \%patients, 'zeroclinid') if($patient_data->{'has_zero'} eq 'Y');
+
+    my $patient = IBEX::Patient->new({ibex => $patient_data->{'patient_info'}});
+    my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+
+    my $row = $report->add_row( $patient->get_name,
+								ucfirst($patient->get_gender(1)),
+								$patient->get_field('dob'),
+								$patient->get_age(1),
+								get_demo_info($race, 'R', $ORG->get_field('racecs')),
+								get_demo_info($ethnicity, 'EC', $ORG->get_field('ethnicitycs')),
+								get_patinfo($patient->get_field('paycode'), 'F', $ORG->get_field('paycs')),
+								$patient->get_field('medrec'),
+								$patient->get_field('acctnum'),
+								$ibex,
+								$patient->get_field('exitdate'),
+								$diag_code,
+								$patient->get_field('diagnosis'),
+								$EXITNAM{'ET'}{$patient->get_field('exittype')},
+								$EXITNAM{'E'}{$patient->get_field('exitcode')},
+								$patient->get_field('zeroclinid'),
+								$patient->get_field('zeroclinid_date'),
+								$patient->get_field('lactlab'),
+								$patient->get_field('lactlab_time'),
+								$patient->get_field('bldlab'),
+								$patient->get_field('bldlab_time'),
+								$patient->get_field('antimed'),
+								$patient->get_field('antimed_time'),
+								IBEX::Time::minutes_to_los($patient->get_field($LOSSEL)),
+    );
+    $row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+  }
+}
+
+# Stroke report
+sub stroke {
+  my $report = shift;
+
+  my($ICDSQL, $icd_values) = spl('icd10');
+  # If no ICD-10 codes are selected, don't proceed further
+  return if !$ICDSQL;
+
+  my $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode, hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL, trx.thrudate,
+				trx.alienkey, trx.name
+				FROM hst, trx
+				WHERE hst.site=$SITE AND $SQLDATE AND age >= 18 AND ageunits = 'Y' AND
+				trx.site = $SITE AND trx.ibex=hst.ibex AND trx.alienkey IN ($ICDSQL) AND
+				trx.status='A' AND trx.service = 201 AND trx.type='Q'
+				ORDER BY hst.ibex";
+
+  my %patients;
+  while (my $res = $IDB->select_rows($sql, @{$icd_values})) {
+    $patients{$res->{'ibex'}}->{'patient_info'} = $res;
+  }
+
+  # If no matching ibexes, don't proceed further
+  retun unless %patients;
+
+  # Get Primary diagnosis code
+  my $diag = get_diagnosis(\%patients);
+
+  $report->set_header(
+    [ 'Patient', $gender_system_label, 'DOB', 'Age', 'Race', 'Ethnicity', 'Payment', 'Medical Record', 'Account', 'Diagnosis Code',
+	'Diagnosis', 'Thrombolytic', 'Thrombolytic Time', 'Triage', 'Discharge Date', 'Last Known Well', 'Contraindications'
+	]
+  );
+
+  $report->set_column_type('Age', IBEX::Report::AGE());
+  $report->set_column_type('Race', IBEX::Report::AND_OR_SELECT());
+  $report->set_column_type('Ethnicity', IBEX::Report::AND_OR_SELECT());
+
+  $contra_search = create_search_regex($PARMS{'contraclinid'});
+  $lkw_search    = create_search_regex($PARMS{'lkwclinid'});
+
+  foreach my $ibex (sort keys %patients) {
+    my $emr = IBEX::EMR->new($SITE, $ibex);
+	my $patient_data = $patients{$ibex};
+	my $race = $MP->pat($ibex)->get_demo(IBEX::Patient::RACE());
+	my $ethnicity = $MP->pat($ibex)->get_demo(IBEX::Patient::ETHNICITY());
+	while (my $line = $emr->read_active_emr_lines()) {
+      next if $SKIPNCT{$line->{'nct'}};
+
+      my $data_segments = IBEX::EMR::Line->new($line)->data();
+	  my $has_contra = search_chart_entry($data_segments, $contra_search) if $contra_search;
+	  my $has_lkw    = search_chart_entry($data_segments, $lkw_search) if $lkw_search;
+	  $patient_data->{'has_contra'} = 'Y' if $has_contra;
+	  $patient_data->{'has_lkw'}    = 'Y' if $has_lkw;
+	}
+
+	get_drugcat($ibex, \%patients, 'thrombomed');
+	get_clinicalid($ibex, \%patients, 'contraclinid') if($patient_data->{'has_contra'} eq 'Y');
+	get_clinicalid($ibex, \%patients, 'lkwclinid') if($patient_data->{'has_lkw'} eq 'Y');
+
+	my $patient = IBEX::Patient->new({ibex => $patient_data->{'patient_info'}});
+	my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+	my $row = $report->add_row( $patient->get_name,
+								ucfirst($patient->get_gender(1)),
+								$patient->get_field('dob'),
+								$patient->get_age(1),
+								get_demo_info($race, 'R', $ORG->get_field('racecs')),
+								get_demo_info($ethnicity, 'EC', $ORG->get_field('ethnicitycs')),
+								get_patinfo($patient->get_field('paycode'), 'F', $ORG->get_field('paycs')),
+								$patient->get_field('medrec'),
+								$patient->get_field('acctnum'),
+								$diag_code,
+								$patient->get_field('diagnosis'),
+								$patient->get_field('thrombomed'),
+								$patient->get_field('thrombomed_time'),
+								$ibex,
+								$patient->get_field('exitdate'),
+								$patient->get_field('lkwclinid'),
+								$patient->get_field('contraclinid'),
+	);
+	$row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+  }
+}
+
+# Influenza report
+sub Influenza {
+  my $report = shift;
+
+  my ($DISPOSQL, $dispo_values) = spl('dispo');
+  # If no dispo codes, don't proceed further
+  return if !$DISPOSQL;
+
+  my $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode,	hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL
+				FROM hst
+				WHERE hst.exitcode IN ($DISPOSQL) AND hst.site=$SITE AND $SQLDATE AND
+				((age > 6 and ageunits = 'M') or ageunits = 'Y')
+				ORDER BY hst.ibex";
+
+  my %patients;
+  while (my $res = $IDB->select_rows($sql, @{$dispo_values})) {
+    $patients{$res->{'ibex'}}->{'patient_info'} = $res;
+  }
+
+  # If no matching ibexes, don't proceed further
+  retun unless %patients;
+
+  # Get Primary diagnosis code
+  my $diag = get_diagnosis(\%patients);
+
+  $report->set_header(
+    [ 'Patient', $gender_system_label, 'DOB', 'Age', 'Race', 'Ethnicity', 'Payment', 'Medical Record', 'Account', 'Triage', 'Discharge Date',
+	  'Diagnosis Code', 'Diagnosis', 'Disposition Type', 'Disposition', 'Influenza Screening', 'Influenza Vaccine', 'Influenza Vaccine Time'
+	]
+  );
+
+  $report->set_column_type('Age', IBEX::Report::AGE());
+  $report->set_column_type('Race', IBEX::Report::AND_OR_SELECT());
+  $report->set_column_type('Ethnicity', IBEX::Report::AND_OR_SELECT());
+
+  $imm_search = create_search_regex($PARMS{'immclinid'});
+
+  foreach my $ibex (sort keys %patients) {
+    my $emr = IBEX::EMR->new($SITE, $ibex);
+	my $patient_data = $patients{$ibex};
+	get_drugcat($ibex, \%patients, 'immmed');
+	my $race = $MP->pat($ibex)->get_demo(IBEX::Patient::RACE());
+	my $ethnicity = $MP->pat($ibex)->get_demo(IBEX::Patient::ETHNICITY());
+
+	while (my $line = $emr->read_active_emr_lines()) {
+      next if $SKIPNCT{$line->{'nct'}};
+
+      my $data_segments = IBEX::EMR::Line->new($line)->data();
+	  my ($has_imm) = search_chart_entry($data_segments, $imm_search);
+	  $patient_data->{'has_imm'} = $has_imm ? 'Y' : '';
+
+	  ## if we have all the ones we need, exit the loop
+      last if $has_imm;
+	}
+
+	my $patient = IBEX::Patient->new({ibex => $patient_data->{'patient_info'}});
+	my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+	my $row = $report->add_row( $patient->get_name,
+								ucfirst($patient->get_gender(1)),
+								$patient->get_field('dob'),
+								$patient->get_age(1),
+								get_demo_info($race, 'R', $ORG->get_field('racecs')),
+								get_demo_info($ethnicity, 'EC', $ORG->get_field('ethnicitycs')),
+								get_patinfo($patient->get_field('paycode'), 'F', $ORG->get_field('paycs')),
+								$patient->get_field('medrec'),
+								$patient->get_field('acctnum'),
+								$ibex,
+								$patient->get_field('exitdate'),
+								$diag_code,
+								$patient->get_field('diagnosis'),
+								$EXITNAM{'ET'}{$patient->get_field('exittype')},
+								$EXITNAM{'E'}{$patient->get_field('exitcode')},
+								$patient_data->{'has_imm'},
+								$patient->get_field('immmed'),
+								$patient->get_field('immmed_time'),
+	);
+	$row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+  }
+}
+
+# ED-1, ED-2 and ED-3 reports
+sub ED123 {
+  my $report = shift;
+  my $rep = shift;
+
+  my ($DISPOSQL, $dispo_values) = spl('dispo');
+  # If no dispo codes, don't proceed further
+  return if !$DISPOSQL;
+
+  my $sql;
+  if ($rep eq '55v5' || $rep eq '55v6' || $rep eq '32v6' || $rep eq '32v7') {
+    $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode, hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL
+				FROM hst
+				WHERE hst.exitcode IN ($DISPOSQL) AND hst.site=$SITE AND $SQLDATE
+				ORDER BY hst.ibex";
+  } elsif ($rep eq '111v5' || $rep eq '111v6') {
+    $sql = "SELECT hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.gender, hst.gender_system, hst.dob, hst.age, hst.ageunits,
+				hst.paycode, hst.medrec, hst.acctnum, hst.exitdate, hst.diagnosis, hst.exittype, hst.exitcode, hst.$LOSSEL, trx.thrudate
+				FROM hst, trx
+				WHERE hst.exitcode IN ($DISPOSQL) AND hst.site=$SITE AND $SQLDATE AND
+				trx.site = $SITE AND trx.ibex=hst.ibex AND
+				trx.status='A' AND trx.service = 30 AND trx.type='S'
+				ORDER BY hst.ibex";
+  }
+
+  my %patients;
+  while (my $res = $IDB->select_rows($sql, @{$dispo_values})) {
+    $patients{$res->{'ibex'}}->{'patient_info'} = $res;
+  }
+
+  # If no matching ibexes, don't proceed further
+  retun unless %patients;
+
+  # Get Primary diagnosis code
+  my $diag = get_diagnosis(\%patients);
+  my @headings = ('Patient', $gender_system_label, 'DOB', 'Age', 'Race', 'Ethnicity', 'Payment', 'Medical Record', 'Account', 'Triage');
+  push @headings, ('Dispo Decision Date') if ($rep eq '111v5' || $rep eq '111v6');
+  push @headings, ('Discharge Date');
+  push @headings, ('Decision to Departure Time') if ($rep eq '111v5' || $rep eq '111v6' || $rep eq '111v7' || $rep eq '111v8');
+  push @headings, 'Diagnosis Code', 'Diagnosis', 'Disposition Type', 'Disposition';
+
+  my $GRT = 'LOS';
+  $GRT .= '+greet' if $LOSSEL eq 'gtime';
+  push @headings, $GRT;
+
+  $report->set_header(\@headings);
+
+  $report->set_column_type('Age', IBEX::Report::AGE());
+  $report->set_column_type('Race', IBEX::Report::AND_OR_SELECT());
+  $report->set_column_type('Ethnicity', IBEX::Report::AND_OR_SELECT());
+
+  my @los;
+  my @ddt;
+  foreach my $ibex (sort keys %patients) {
+    my $patient = IBEX::Patient->new({ibex => $patients{$ibex}->{'patient_info'}});
+	push @los, $patient->get_field($LOSSEL);
+	my $race = $MP->pat($ibex)->get_demo(IBEX::Patient::RACE());
+	my $ethnicity = $MP->pat($ibex)->get_demo(IBEX::Patient::ETHNICITY());
+	my $diag_code = $diag->{$ibex}->{'name'} eq $patient->get_field('diagnosis') ? $diag->{$ibex}->{'alienkey'} : '';
+	my $dd_time = IBEX::Time::diff_minutes($patient->get_field('thrudate'),$patient->get_field('exitdate'));
+	push @ddt, $dd_time;
+	my @row = ( $patient->get_name,
+				ucfirst($patient->get_gender(1)),
+				$patient->get_field('dob'),
+				$patient->get_age(1),
+				get_demo_info($race, 'R', $ORG->get_field('racecs')),
+				get_demo_info($ethnicity, 'EC', $ORG->get_field('ethnicitycs')),
+				get_patinfo($patient->get_field('paycode'), 'F', $ORG->get_field('paycs')),
+				$patient->get_field('medrec'),
+				$patient->get_field('acctnum'),
+				$ibex );
+
+	push @row, IBEX::Time::date2str($patient->get_field('thrudate')) if ($rep eq '111v5' || $rep eq '111v6' || $rep eq '111v7' || $rep eq '111v8');
+	push @row, IBEX::Time::date2str($patient->get_field('exitdate'));
+    push @row, IBEX::Time::minutes_to_los($dd_time) if ($rep eq '111v5' || $rep eq '111v6' || $rep eq '111v7' || $rep eq '111v8');
+
+	push @row,  $diag_code,
+				$patient->get_field('diagnosis'),
+				$EXITNAM{'ET'}{$patient->get_field('exittype')},
+				$EXITNAM{'E'}{$patient->get_field('exitcode')},
+				IBEX::Time::minutes_to_los($patient->get_field($LOSSEL));
+
+    my $row = $report->add_row(@row);
+	$row->get_cell(0)->set_html_prefix(qq[<input type=radio name="ibex" value="$ibex" $AUTOSCROLL>]);
+  }
+
+  ## add the footer and set the appropriate column calculations
+  if ($rep eq '55v5' || $rep eq '55v6' || $rep eq '55v7' || $rep eq '32v6' || $rep eq '32v7') {
+    my $median_los = ceil(IBEX::Report::Row::series_calc(IBEX::Report::MEDIAN(), @los)); # ceil is needed so that a decimal number is not sent to minutes_to_los routine
+    my $footer = $report->add_footer( ('') x 15, 'Median Time: ' . IBEX::Time::minutes_to_los($median_los));
+  } elsif ($rep eq '111v5' || $rep eq '111v6' || $rep eq '111v7' || $rep eq '111v8') {
+    my $median_ddt = ceil(IBEX::Report::Row::series_calc(IBEX::Report::MEDIAN(), @ddt)); # ceil is needed so that a decimal number is not sent to minutes_to_los routine
+	my $footer = $report->add_footer( ('') x 12, 'Median Time: ' . IBEX::Time::minutes_to_los($median_ddt), ('') x 5);
+  }
+
+  return $report;
+}
+
+sub create_search_regex {
+  my $param = shift;
+
+  return unless $param =~ /\S/;
+
+  my $search = '^' . join( '|', map { quotemeta($_) } split( /\|/, $param ) ) . '$';
+  return qr/$search/;
+}

@@ -1,0 +1,214 @@
+use strict;
+
+use CGI;
+use Cwd 'abs_path';
+use Data::Dumper;
+use File::Path qw(make_path remove_tree);;
+use JSON;
+
+use constant {
+  RAW_PATH => 'raw/',
+  RUN_PATH => 'run/',
+};
+
+my $ROOT = get_path($0);
+my $RAW_PATH = $ROOT.RAW_PATH();
+my $RUN_PATH = $ROOT.RUN_PATH();
+
+my $q = CGI->new();
+print $q->header(
+  -type    => 'application/json',
+  -expires => 'Sat, 26 Jul 1997 05:00:00 GMT',
+  -Pragma        => 'no-cache',
+  -Cache_Control => join(', ', qw(
+        private
+        no-cache
+        no-store
+        must-revalidate
+        max-age=0
+        pre-check=0
+        post-check=0
+  )),
+);
+
+my $do = $q->param('do') || 'get';
+if ($do eq 'generate') {
+  my $file = $q->param('file');
+  if (my $data = generate_run($file)) {
+    print to_json($data);
+  }
+}
+elsif ($do eq 'list') {
+  my $runs = get_runs();
+  my $progs = {};
+  foreach my $run (@{$runs}) {
+    $progs->{$run->{'prog'}}++;
+  }
+  my @progs = sort keys %{$progs};
+  print to_json(\@progs);
+}
+elsif ($do eq 'delete') {
+  my $data = $q->Vars();
+  print delete_run($data);
+}
+elsif ($do eq 'get') {
+  my @progs = $q->param('prog');
+  my $runs = get_runs(@progs);
+  print to_json($runs);
+}
+
+sub get_runs {
+  my @progs = @_;
+
+  my @paths;
+  if (@progs) {
+    @paths = @progs;
+  }
+  else {
+    opendir(my $dir, $RUN_PATH);
+    @paths = grep {/\w/} readdir($dir);
+    closedir $dir;
+  }
+
+  my @runs;
+  foreach my $prog (@paths) {
+    my $prog_path = $RUN_PATH.$prog;
+    next if !-d $prog_path;
+
+    opendir my $dir, $prog_path;
+    my @times = grep {/\w/} readdir($dir);
+    closedir $dir;
+
+    foreach my $time (@times) {
+      next if !-d $prog_path.'/'.$time;
+      push @runs, get_run_info($prog, $time);
+    }
+  }
+
+  opendir(my $dir, $RAW_PATH);
+  my @files = grep {/\w/} readdir($dir);
+  closedir($dir);
+
+  foreach my $file (@files) {
+    my $info = get_raw_info($file);
+    if (!@progs || grep {$_ eq $info->{'prog'}} @progs) {
+      push @runs, $info;
+    }
+  }
+
+  @runs = sort {$b->{'time'} <=> $a->{'time'}} @runs;
+
+  return \@runs;
+}
+
+sub get_run_info {
+  my $prog = shift;
+  my $run = shift;
+
+  my $info = {
+    'prog' => $prog,
+    'date' => $run,
+  };
+  if (open my $FILE, '<', $RUN_PATH.$prog.'/'.$run.'/index.html') {
+    while (my $line = <$FILE>) {
+      if ($line =~ /Profile of .* for (\S+) \(of (\S+)\)/) {
+        $info->{'time'} = [ process_time($1), process_time($2) ];
+        last;
+      }
+    }
+    close $FILE;
+  }
+  return $info;
+}
+
+sub process_time {
+  my $time = shift;
+
+  my $data = {
+    'display' => $time,
+  };
+  if ($time =~ /^(\d*\.?\d+)(ms|s)$/) {
+    my $ms_time = $1;
+    if ($2 eq 's') {
+      $ms_time *= 1000;
+    }
+    $data->{'raw'} = $ms_time;
+    $data->{'class'} = $ms_time > 2000 ? 'c0':
+                       $ms_time > 1000 ? 'c1':
+                       $ms_time > 500  ? 'c2':
+                                         'c3';
+  }
+  return $data;
+}
+
+sub get_raw_info {
+  my $file = shift;
+
+  my $info = {
+    'file' => $file,
+  };
+
+  if (open FILE, '<',$RAW_PATH.$file) {
+    while (my $line = <FILE>) {
+      if ($line =~ /^:basetime=(.*)$/) {
+        $info->{'date'} = $1;
+      }
+      elsif ($line =~ /^:application=(.*)$/) {
+        my @prog = split /[\\\/]/, $1;
+        my $prog = lc $prog[-1];
+        $prog =~ tr/./_/;
+        $info->{'prog'} = $prog;
+        last;
+      }
+    }
+    close FILE;
+  }
+  return $info;
+}
+
+sub generate_run {
+  my $file = shift;
+
+  my $info = get_raw_info($file);
+
+  my $data = {};
+  if ($info->{'prog'} && $info->{'date'}) {
+    my $output = $info->{'prog'}.'/'.$info->{'date'};
+    make_path($RUN_PATH.$output);
+  
+    my $command = 'nytprofhtml -f '.$RAW_PATH.$file.' -o '.$RUN_PATH.$output.' 2>&1';
+    my $result = `$command`;
+    unlink $RAW_PATH.$file;
+
+    $data = get_run_info($info->{'prog'}, $info->{'date'});
+  }
+  return $data;
+}
+
+sub delete_run {
+  my $data = shift;
+
+  if (my $file = $data->{'file'}) {
+    if (-e $RAW_PATH.$file) {
+      unlink $RAW_PATH.$file;
+    }
+  }
+  else {
+    my $prog = $data->{'prog'};
+    my $date = $data->{'date'};
+    my $output = $prog.'/'.$date;
+    if (-d $RUN_PATH.$output) {
+      remove_tree($RUN_PATH.$output);
+    }
+  }
+  return 1;
+}
+
+sub get_path {
+  my $this = shift;
+
+  my $abs_path = abs_path($this);
+  my @path = split /[\\\/]/, $abs_path;
+  $path[-1] = '';
+  return join '/', @path;
+}

@@ -1,0 +1,209 @@
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeSystem;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Settings::Site;
+
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex9b');
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user;
+
+my ($WHAT, $IBEX, $CLINID, $CLINIDCK, $CLINID_DESC, $CLINID_DESCCK, $CLINID_SNOMED, $CLINID_SNOMEDCK, $search_page, $med_cat);
+    
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+     if ( $NAM eq 'w' ) { $WHAT  = $VAL; }
+  elsif ( $NAM eq 'clinid' )   { $CLINID = $VAL; }
+  elsif ( $NAM eq 'clinidck' ) { $CLINIDCK = $VAL; }
+  elsif ( $NAM eq 'clinid_desc' )   { $CLINID_DESC = $VAL; }
+  elsif ( $NAM eq 'clinid_descck' ) { $CLINID_DESCCK = $VAL; }
+  elsif ( $NAM eq 'clinid_snomed' ) { $CLINID_SNOMED = $VAL; }
+  elsif ( $NAM eq 'clinid_snomedck' ) { $CLINID_SNOMEDCK = $VAL; }
+  elsif ( $NAM eq 'search_page' ) { $search_page = $VAL; }
+  elsif ( $NAM eq 'cat' ) { $med_cat = $VAL; }
+}
+
+my $DRS  = $MP->drs();
+my $SITE = $DRS->get_field('site');
+
+my $ORG  = $MP->org;
+my $OPTS = $ORG->org_options();
+my $DRUGDB_VENDOR = $OPTS->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+
+my $SQLLIMIT = $MP->org->get_field('sqllimit');
+my $LIMIT  = $SQLLIMIT;
+$LIMIT =~ tr/0-9//dc;
+
+my $SQL = "with results as (SELECT m.code, c.clinical_id, c.description, 
+			ROW_NUMBER() OVER(Order by c.description) as 'row_number', COUNT(*) over () as 'total_count'
+			FROM clinical_id_info c
+			LEFT JOIN clinical_id_mapping m
+			ON c.id = m.clinical_key
+			WHERE c.site=$SITE AND c.clinical_id != '' AND ";
+			
+if ( $CLINID =~ /\S/ ) {
+  $SQL .= 'clinical_id' . add_search_clause($CLINID, $CLINIDCK);
+}
+if ( $CLINID_DESC =~ /\S/ ) {
+  $SQL .= 'description' . add_search_clause($CLINID_DESC, $CLINID_DESCCK);
+}
+if ( $CLINID_SNOMED =~ /\S/ ) {
+  $SQL .= 'code' . add_search_clause($CLINID_SNOMED, $CLINID_SNOMEDCK);
+}
+
+$SQL = stripand($SQL);
+$SQL =~ s/WHERE\s$//;
+
+$SQL .= ") select $SQLLIMIT * from results";
+
+## set the search limits, taking into account SQL Server is 1-based (as opposed to 0-based)
+my $lower_search_limit = $search_page * $LIMIT;
+$SQL .= sprintf ' where row_number between %d and %d', $lower_search_limit + 1, $lower_search_limit + $LIMIT;
+
+
+$SQL .= " ORDER BY description";
+
+$MP->set_all_params( no_fixed_header => 1, screen_name => 'Clinical Identifiers' );
+print $MP->get_display();
+
+if ($WHAT eq 'mc') {
+  my $med;
+  
+  my $medcat_name;
+  
+  require IBEX::DrugDB;
+  my $drugdb  = IBEX::DrugDB->new($MP->org, $IDB);
+  foreach my $category (@{ $drugdb->get_categories() }) {
+    if ($category->{'sub_cat'} == $med_cat) {
+	  $medcat_name = $category->{'name'};	 
+      last;	  
+	}
+  }
+ 
+  my $total_count = 0;
+
+  print '<center><table class="grid">';
+  print '<tr class="grid_header">';
+  print '<td class="grid" colspan=2>', $medcat_name, '</td>';
+  
+  my @brand_names;
+  foreach ($drugdb->get_brand_by_drug_cat('med', $med_cat)) {
+    push @brand_names, $_;
+  }
+  my %brands;
+  foreach my $brand_name (@brand_names) {
+	  foreach ($drugdb->get_drug_ids_by_brand($brand_name)) {
+	    next if exists $brands{$_->{'drug'}};
+		$total_count++;
+		print '<tr class="data_row', ( $total_count % 2 ), '">';
+		print '<td class="grid"><a href="#" class="search_results">', $_->{'drug'}, '</a></td>';
+		print '<td class="grid">', $_->{'brand'}, '</td>';
+		print '</tr>';
+		$brands{$_->{'drug'}} = 1;
+	  }
+  }
+  print '</tr></table>';
+}
+elsif ($WHAT eq 'c') {
+
+  print <<HTML;
+  <script type="text/javascript">
+  
+  function setSearchPage(button) {
+    jQuery('#search_page').val(jQuery(button).val());
+  }
+  
+  </script>
+HTML
+
+  my $have_more_results;
+  my $results_count;
+  print qq[<center><form id="search_form" action="ibex9b.ibx" method="post"><tr class="grid_header"><table id="search_results" class="grid">];
+
+  print "<th>Clinical ID</th><th>Description</th><th>SNOMED Code</th></tr>";
+  while (my $res = $IDB->select_rows($SQL)) {
+    $results_count++;
+    my $class;
+    $class = ( $results_count % 2 ) ? 'data_row0' : 'data_row1';
+    print qq(<tr class="$class">);
+    print '<td class="grid">';
+    my $title = 'Add Clinical Identifier';
+    print qq[<a href="#" class="search_results" title="$title">$res->{'clinical_id'}</a>];
+    print '</td><td class="grid">', $res->{'description'}, '</td><td class="grid">', $res->{'code'}, '</td></tr>';
+	## if we have a limit of 1000 and 3000 results, don't show a next button when we display rows 2001-3000
+	$have_more_results = $res->{'total_count'} > $search_page * $LIMIT + $LIMIT;
+  }
+  print '</table>';
+
+  if ($SQLLIMIT && (($results_count == $LIMIT && $have_more_results) || $search_page)) {
+    print qq(<span class="strong_info">Only $results_count records displayed.</span>);
+  }
+
+  if ($search_page || $results_count == $LIMIT) {
+    my $prev = $search_page - 1;
+    my $next = $search_page + 1;
+    print qq[<input type="hidden" name="w" value="$WHAT">],
+		  qq[<input type="hidden" name="search_page" id="search_page">],
+		  qq[<input type="hidden" name="clinid" value="$CLINID">],
+		  qq[<input type="hidden" name="clinidck" value="$CLINIDCK">],
+		  qq[<input type="hidden" name="clinid_desc" value="$CLINID_DESC">],
+		  qq[<input type="hidden" name="clinid_descck" value="$CLINID_DESCCK">],
+		  qq[<input type="hidden" name="clinid_snomed" value="$CLINID_SNOMED">],
+		  qq[<input type="hidden" name="clinid_snomedck" value="$CLINID_SNOMEDCK">];
+    print '<br>';        
+    if ($search_page) {
+      print qq[<br><button type="submit" value="$prev" onclick="btnMouseDown(this); setSearchPage(this);">Previous</button>];
+    }
+    if ($have_more_results) {
+      print qq[&nbsp;<button type="submit" value="$next" onclick="btnMouseDown(this); setSearchPage(this);">Next</button>];
+    }
+  }
+
+  print '</form>';
+  btn('Back', q[window.history.back()]);
+}
+
+
+sub add_search_clause {
+  my ($search_val, $search_pos, $do_not_add_AND) = @_;
+
+  # Escape SQL special characters
+  $search_val =~ s/([%\[_])/\[$1\]/g;
+  $search_val =~ s/'/''/g;
+  
+  my $sql;
+  if ($search_pos eq 's') {
+    $sql .= " LIKE '" . $search_val . "%'";
+  }
+  elsif ($search_pos eq 'e') {
+    $sql .= " LIKE '%" . $search_val . "'";
+  }
+  elsif ($search_pos eq 'a') {
+    $sql .= " LIKE '%" . $search_val . "%'";
+  }
+  $sql .= ' AND ' unless $do_not_add_AND;
+
+  return $sql;
+}
+
+sub stripand {
+  my $sql = shift;
+
+  $sql =~ s/\s+AND\s+$//;
+  return $sql;
+}
+
+sub btn {
+  my $value = shift;
+  my $onclick = shift;
+
+  print qq[<button onclick="$onclick" onmousedown="btnMouseDown(this)">$value</button>];
+  return;
+}
+

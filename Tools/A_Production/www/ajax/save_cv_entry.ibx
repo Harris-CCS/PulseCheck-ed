@@ -1,0 +1,374 @@
+#!/perl/bin/perl
+use strict;
+
+use CGI;
+use Update::Permissions;
+use Update::Session;
+use Update::CVEntries;
+use Update::Config;
+use JSON;
+use URI::Escape qw (uri_unescape);
+use P4Driver;
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+
+no strict 'refs';
+
+use Data::Dumper;
+
+
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+our $session = Update::Session->load_session();
+$session->set_ajax();
+
+
+my $p4 = new P4Driver (
+                       'USER'       => $session->get('username'),
+                      ); 
+$p4->clear_workspace();
+
+my $cv_reader = new Update::CVEntries('p4'  => $p4);
+
+my %methods = ( 'save_entry'  =>  \&save_entry,
+                'batch_cv'     =>  \&batch_cv_entries
+              );
+
+_unserialize_data();
+
+
+
+print $QUERY->header();
+# Determine API Call Method and run it
+$methods{$PARAMS->{'method'}}->();
+
+
+
+
+
+
+# Batch create CV Entries
+# ARGUMENTS  - None
+sub batch_cv_entries {
+
+  my $start_version = $PARAMS->{'start_version' };
+  my $end_version   = $PARAMS->{'end_version'   };
+  my $mversion      = $PARAMS->{'mversion'      };
+  my $description   = $PARAMS->{'description'   };
+  my $author        = _format_name( $session->get('username') );
+  my $entry_date    = _get_date();
+
+
+  my @required_params = qw( start_version end_version mversion description);
+  for my $required (@required_params) {
+    unless (defined $PARAMS->{$required} ) {
+      $required =~ s/_/ /g;
+      print encode_json( {'error'         => 'true',
+                          'error_message' => "Missing $required"});
+      return;
+    }
+  }
+
+  
+  $cv_reader->map_view( $mversion );
+
+  my $errors = 'false';
+  my $error_message = '';
+  for my $version ( ($start_version .. $end_version ) )  {
+
+    my $xml = {};
+    $xml->{ 'UPDATE'} =  {  'VERSION'      => $version,
+                            'ENTRYDATE'    => $entry_date,
+                            'AUTHOR'       => $author,
+                            'LAST_EDITOR'  => $author,
+                            'DESCRIPTION'  =>  {'content' => $description}
+                              };
+  
+  
+    $cv_reader->generate_xml(  'mversion'   => $mversion,
+                               'version'    => $version,
+                               'xml'        => $xml);
+  
+  
+
+  
+    my $success = $cv_reader->save_entry( $mversion, $version, $author, $description);    
+    unless ($success ) {
+      $errors = 'true';
+      $error_message .= ", $version";
+    }
+
+  }
+
+  print encode_json ({'error'  =>  $errors,
+                      'error_message'  =>  "Could not create entries: $error_message"
+                     });
+
+
+
+
+}
+
+
+
+
+
+
+
+
+
+
+
+sub save_entry {
+
+
+  my $version       = $PARAMS->{'version'      };
+  my $mversion      = $PARAMS->{'mversion'     };
+  my $description   = $PARAMS->{'description'  };
+  my $jira          = $PARAMS->{'jira'         };
+  my $sql           = $PARAMS->{'sql'          };
+  my $author        = _format_name( $session->get('username') );
+  my $last_author   = defined $PARAMS->{'last_author'} ? $PARAMS->{'last_author'} : $author;
+  my $script        = $PARAMS->{'script'       };
+  my $delete_files  = $PARAMS->{'delete_files' };
+  my $move_files    = $PARAMS->{'move_files'   };
+  my $move_folders  = $PARAMS->{'move_folders' };
+  my $safe_to_fail  = $PARAMS->{'safe_to_fail' } eq 'on' ? 'Y' : undef;
+  my $async         = $PARAMS->{'async'        } eq 'on' ? 'Y' : 'N';
+  my $last_entry    = $PARAMS->{'last_entry'   } eq 'on' ? 'Y' : undef;
+  my $final_process = $PARAMS->{'final_process'} eq 'on' ? 'Y' : undef;
+  my $target        = $PARAMS->{'target'};
+  my $entry_date    = _get_date();
+
+
+  
+
+  my $xml = {};
+  $xml->{ 'UPDATE'} =  {  'VERSION'      => $version,
+                             'ENTRYDATE'    => $entry_date,
+                             'AUTHOR'       => $author,
+                             'LAST_EDITOR'  => $author,
+                             'JIRA'         => $jira,
+                             'DESCRIPTION'  =>  {'content' => $description}
+                          };
+
+  if (defined $sql ) {
+  	my @sql_statements = ( $sql );
+    if (scalar @sql_statements) {
+  	   $xml->{'UPDATE'}->{'SQL'} =   { 'STATEMENT'  =>  [@sql_statements] };
+  	   if ($safe_to_fail eq 'Y') {
+  	     	$xml->{'UPDATE'}->{'SAFETOFAIL'} = {'content' => $safe_to_fail};
+  	   }
+    }
+  	
+  }                                 
+  
+  if(defined $script) {
+  	$xml->{'UPDATE'}->{'SCRIPT'}  =  {'SCRIPTTARGET' => $target,
+                                      'ASYNC'        =>  $async,
+                                      'content'      =>  $version
+                                     };
+  }
+
+  if(defined $delete_files) {
+  	my @files = _convert_to_statements($delete_files);
+  	$xml->{'UPDATE'}->{'DELETEFILES'} = {'FILE'  =>  [@files] };
+  }
+
+  if(defined $move_files) {
+  	my @files = _convert_to_statements($move_files);
+  	$xml->{'UPDATE'}->{'MOVEFILES'} = {'FILE'  =>  [@files] };
+  }
+
+  if(defined $move_folders) {
+  	my @folders = _convert_to_statements($move_folders);
+  	$xml->{'UPDATE'}->{'MOVEFOLDER'} = {'FILE'  =>  [@folders] };
+  }
+
+  if (defined $last_entry) {
+  	$xml->{'UPDATE'}->{'LASTSTEP'} = {'content' =>  $last_entry};
+  }
+
+  if (defined $final_process) {
+    $xml->{'UPDATE'}->{'FINALPROC'} = {'content' =>  $final_process};
+  }
+
+
+  $cv_reader->map_view( $mversion );
+
+  $cv_reader->generate_xml('mversion'   => $mversion,
+  	                       'version'    => $version,
+  	                       'xml'        => $xml);
+
+  $cv_reader->generate_script('mversion'   => $PARAMS->{'mversion'},
+  	                          'version'    => $version,
+  	                          'script'     => $script);
+
+  
+
+  my $success = $cv_reader->save_entry( $mversion, $version, $author, "$jira $description");
+  
+  if ($success) {
+    _echo_result({'error' =>  'false'});
+  }
+  else {
+    _echo_result({'error' => 'true',
+                  'error_message' => 'Could not save cv entry'
+                 });
+  }
+  
+}
+
+
+
+
+
+
+# Return the date in MM/DD/YYYY format
+# ARGUMENTS  - None
+sub _get_date {
+
+  my @date = localtime;
+  my $month = $date[4] + 1;
+  my $day   = $date[3];
+  my $year  = $date[5] + 1900;
+  return ("$month/$day/$year");
+
+}
+
+
+
+
+
+
+
+
+# Output the result in json format
+# ARGUMENTS  - result [hashref or arrayref]
+sub _echo_result {
+  my ($result) = @_;
+
+  if (ref $result eq 'ARRAY') {
+    print encode_json( \@{ $result });
+  }
+  else {
+    print encode_json( \%{ $result });
+  }
+  
+}
+
+
+
+
+
+
+
+
+# Get the full name of user and format into First Name, Last initial
+# ARGUMENTS  - username
+sub _format_name {
+	my ($username) = @_;
+
+  # Script and Powershell locations
+  my $script = 'e:\\www\\scripts\\get_full_name.ps1';
+  my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe';
+  my $full_name = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script $username`;
+
+
+  $full_name =~ m/^([a-zA-Z]+ [a-zA-Z]{1})/;
+  my $formatted_name = "$1.";
+  return $formatted_name;
+
+
+}
+
+
+
+
+
+# Split the sql into statement arrays and remove any newlines at the end after the semicolon
+# ARGUMENTS  - sql
+sub _process_sql_statements {
+	my ($sql ) = @_;
+ 
+  unless (defined $sql) {
+      return undef;
+  }
+
+  my @statements;
+  for my $statement (split ';', $sql) {
+     $statement =~ s/^\s+//g;
+     $statement =~ s/\s+$//g;
+     unless ($statement =~ /\S/) {
+        next;
+     }
+     push @statements, $statement;
+  }
+   return @statements;
+}
+
+
+
+
+
+# Split the supplied text into an array based on the sentinel ;
+# ARGUMENTS  - * text
+#                sentinel  [default ;]
+sub _convert_to_statements {
+	my ($text, $sentinel) = @_;
+
+  unless (defined $sentinel) {
+  	$sentinel = ';';
+  }
+
+  unless (defined $text ){
+  	return undef;
+  }
+
+  my @statements;
+  for my $statement (split ';', $text) {
+     $statement =~ s/^\s+//g;
+     $statement =~ s/\s+$//g;
+     if ($statement eq '') {
+      next;
+     }
+     push @statements, $statement;
+  }
+
+
+  return @statements;
+}
+
+
+
+
+
+# Unserialize the form data passed in via ajax
+# ARGUMENTS  - None
+sub _unserialize_data {
+
+	my @pairs = split '&', $PARAMS->{'form_data'};
+  my %data;
+	for my $pair (@pairs) {
+     my @pieces = split '=', $pair;
+     my ($key, $value) = @pieces;
+
+       $value =~ s/\+/ /g;
+     	 $value = uri_unescape( $value );
+
+     # This is an array group, push array into PARAMS
+     if ($key =~ /%5B%5D$/) {
+       unless (defined $PARAMS->{ $key } ) {
+       	 $PARAMS->{ $key } = [];
+       }
+       push @ {$PARAMS->{ $key } }, $value ;
+     }
+     else {
+
+     	 $PARAMS->{ $key } = $value;
+     }
+     
+	} 
+
+}
+

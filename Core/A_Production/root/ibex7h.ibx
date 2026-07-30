@@ -1,0 +1,166 @@
+use strict;
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Utils;
+use IBEX::Permission;
+use IBEX::Patient;
+use IBEX::Results::ProcessResultsFiles;
+
+our ( $USER, undef, $IDB, $masterpage ) = IBEX::AUTH::ibexinit( 'ibex7h' );
+
+my $DRS = $masterpage->drs();
+
+my $SITE = $DRS->get_field('site');
+my $GRID = IBEX::Permission->new( $DRS->get_field('grid') );
+
+# Check Interfaces Permission
+my $interfacePermIsW = $GRID->is_write  (IBEX::Permission::INTERFACES());
+my $interfacePermIsX = $GRID->is_exclude(IBEX::Permission::INTERFACES());
+
+IBEX::Utils::wlr('U') unless $DRS->get_field('grid');
+IBEX::Utils::wlr('G') if $interfacePermIsX;
+
+use constant {
+  CMD_PARAM_RETRY_ACCT => 'retry_acct',
+};
+
+my (@retry_acct, $logfile);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  push @retry_acct, $VAL if ( $NAM eq CMD_PARAM_RETRY_ACCT );
+  $logfile = $VAL if $NAM eq 'logfile';
+}
+
+my $ORG = $masterpage->org()->get_all_fields();
+
+my $title = 'Database Results';
+$masterpage->set_all_params('screen_name' => $title);
+print $masterpage->get_display();
+
+my $root = $ORG->{ 'root' };
+
+# Display log file -----------------------------------------------------------------------
+if ($logfile) {
+  my $log_content = IBEX::Results::ProcessResultsFiles::log_file_content($logfile, $root);
+  print join("<br />", @{$log_content}), '<br /><a href="ibex7h.ibx">', $title, '</a>';
+  print $masterpage->bottom();
+  exit;
+}
+# -----------------------------------------------------------------------------------------
+
+my $sql;
+# Reload results to db --------------------------------------------------------------------
+# Reset the failed load flag to N, then run reload. If failed again,
+# load_results_to_db will set it back to Y.
+if (@retry_acct) {
+  my $pat_accounts = join("','", @retry_acct);
+  $sql = "UPDATE pat SET db_results_failure=? WHERE site=? AND acctnum IN ('$pat_accounts')";
+  $IDB->select_row($sql, 'N', $SITE);
+
+  foreach my $pat_account (@retry_acct) {
+    IBEX::Results::ProcessResultsFiles::queue( $pat_account, $SITE );
+  }
+  IBEX::Results::ProcessResultsFiles::load_results_to_db();
+}
+# -------------------------------------------------------------------------------------------
+
+my @display_array;
+$sql = 'SELECT * FROM pat WHERE site=? AND db_results_failure=? ORDER BY lname, fname, mname, suffix';
+while ( my $res = $IDB->select_rows( $sql, $SITE, 'Y' ) ) {
+  my $patient = IBEX::Patient->new($res);
+  push(@display_array, {
+    PATIENT_NAME => $patient->get_name(),
+    ACCOUNT_NO   => $res->{ 'acctnum' },
+    MR_NO        => $res->{ 'medrec' },
+    AGE          => $patient->get_age(),
+    GENDER       => $patient->get_gender(),
+    RETRY        => CMD_PARAM_RETRY_ACCT,
+  });
+}
+
+print '
+<script type="text/javascript">
+  function selAll(cbx) {
+    var cbxs = document.getElementsByName("', CMD_PARAM_RETRY_ACCT, '");
+    for(var i=0; i<cbxs.length; i++) {
+      cbxs[i].checked = cbx.checked;
+    }
+    cbx.title = (cbx.checked ? "Clear" : "Select") + " All";
+  }
+</script>',"\n";
+print '<center>';
+
+if (@display_array) {
+
+  ###   Display table of failed DB loading process  ###
+  my %table_header = (
+    PATIENT_NAME_TXT   => 'Patient',
+    ACCOUNT_NO_TXT     => 'Account',
+    MR_NO_TXT          => 'Medical Record',
+    AGE_TXT            => 'Age',
+    GENDER_TXT         => 'Gender',
+    ACTION_LABEL_TXT   => 'Retry',
+  );
+
+  print '<form name="retry_list" action="ibex7h.ibx" method="post">';
+  print '<table class="grid"><tr class="grid_header">',"\n",
+        '<th style="border-right:none">', ($interfacePermIsW ? '<input type="checkbox" name="selall" onclick="selAll(this)" title="Select All">' : ''), '</th>',
+        '<th style="border-left:none">', $table_header{ PATIENT_NAME_TXT } . '</th>' .
+        '<th>', $table_header{ GENDER_TXT },     '</th>',
+        '<th>', $table_header{ AGE_TXT },        '</th>',
+        '<th>', $table_header{ MR_NO_TXT },      '</th>',
+        '<th>', $table_header{ ACCOUNT_NO_TXT }, '</th>',
+        '</tr>',"\n";
+
+  my $pajama = 0;
+  foreach my $display_row (@display_array) {
+    print "<tr class='data_row$pajama'>\n",
+            '<td class="grid" style="border-right:none;padding-right:0px">';
+    print   '<input type="checkbox" name="' . $display_row->{ RETRY } . '" value="' . $display_row->{ ACCOUNT_NO } . '"/>' if $interfacePermIsW;
+    print   '</td><td class="grid" style="border-left:none;padding-left:0px">',  $display_row->{ PATIENT_NAME }, '</td>',
+            '<td class="grid" align="center">', $display_row->{ GENDER },     '</td>',
+            '<td class="grid">',                $display_row->{ AGE },        '</td>',
+            '<td class="grid">',                $display_row->{ MR_NO },      '</td>',
+            '<td class="grid">',                $display_row->{ ACCOUNT_NO }, '</td>',"\n",
+          '</tr>',"\n";
+    $pajama = $pajama ? 0 : 1; # flip to make pajama strips
+  }
+
+  if ( $interfacePermIsW ) {
+    print '<tr class="grid_footer">',
+          '<th colspan="6">',
+          '<input type="submit" value="Retry" />',
+          '</th>',
+          '</tr>';
+  }
+
+  print '</table></form>';
+}
+print '<br />';
+
+my @logs = @{IBEX::Results::ProcessResultsFiles::get_log_files($root)};
+if (@logs) {
+  print '<table><th colspan="7">Logs</th>';
+  my $col_counter = 0;
+  foreach my $logfile (@logs) {
+    my $href =  'ibex7h.ibx?logfile=' . $logfile->{'file'};
+    $col_counter ++;
+    print '<tr>'  if $col_counter == 1;
+    print '<td><a href="', $href, '">', $logfile->{'text'}, '</a></td>';
+
+    # List 7 days in a row, so the user can tell how many weeks listed easily
+    if ($col_counter == 7) {
+      print '</tr>';
+      $col_counter = 0;
+    }
+  }
+  print '</table>';
+}
+
+print '</center>';
+print $masterpage->bottom();

@@ -1,0 +1,200 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::HTML::TEMPLATE;
+use IBEX::HTML::TEMPLATE::Utils;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use constant {
+  MAX_COLUMNS       => 4,
+  MASS_PERM_PROG    => 'rep13.ibx?t=',
+  PERM_TOOLBAR_PROG => 'ibex17.ibx?n=',
+  CHARTVIEW_PROG    => 'rep03.ibx?r=rv&n=',
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex49');
+
+my $CHARTVIEW;
+foreach ( IBEX::Utils::get_params() ) {
+  if ($_->{'name'} eq 't') {
+    $CHARTVIEW = ($_->{'val'} eq 'v');
+  }
+}
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $perms = $DRS->permissions();
+
+my $password_perm = $perms->get_perm(IBEX::Permission::PASSWORD_ADMIN());
+my $permission_perm = $perms->get_perm(IBEX::Permission::PERMISSIONS());
+our $permissions_exclude = ($permission_perm eq IBEX::Permission::EXCLUDE_PERM());
+
+# Check for Password permission and Permission permission or if doing an audit
+# chart view
+if ( $permissions_exclude &&
+     $password_perm eq IBEX::Permission::EXCLUDE_PERM() &&
+     !$CHARTVIEW) {
+  IBEX::Utils::wlr( 'G' )
+}
+
+unless ((
+         $password_perm eq IBEX::Permission::WRITE_PERM() || !$permissions_exclude
+        ) || ($CHARTVIEW && $perms->is_at_least_read(IBEX::Permission::AUDIT_CHART_VIEWS()))) {
+  IBEX::Utils::loc( 'ibex27.mpex' )
+}
+
+# Primary roles is a hash of hashes containing the sort order, role name, and
+# permission required for access
+my %primary_roles = (
+  'D' => {'sort' => 1, 'name' => 'Physicians',     'access' => IBEX::Permission::DOCTORS()},
+  'N' => {'sort' => 2, 'name' => 'Nurses',         'access' => IBEX::Permission::NURSES()},
+  'S' => {'sort' => 3, 'name' => 'Associates',     'access' => IBEX::Permission::ASSOCIATES()},
+  'A' => {'sort' => 4, 'name' => 'Administrators', 'access' => IBEX::Permission::ADMINISTRATORS()},
+);
+
+my $ORG = $MP->org();
+
+# Get all active sub roles from the code sharing site
+my %sub_roles;
+my $sql = 'SELECT id,name FROM idx WHERE status=? AND type=? AND site=?';
+while (my $res = $IDB->select_rows($sql, 'A', '7', $ORG->get_field('rolecs'))) {
+  $sub_roles{$res->{'id'}} = $res->{'name'};
+}
+
+my (%sub_role_staff, %primary_role_staff);
+my $url = $CHARTVIEW ? CHARTVIEW_PROG : PERM_TOOLBAR_PROG;
+$sql = "SELECT num,type,first,last,role,init FROM drs WHERE site=? AND status=? ORDER BY role,last,first";
+while ( my $res = $IDB->select_rows( $sql, $SITE, 'A' ) ) {
+  my $staff_access = $primary_roles{$res->{'type'}}->{'access'};
+  my $user_cell = {
+    NAME => "$res->{'last'}, $res->{'first'} ($res->{'init'})",
+    PERM => ($perms->is_at_least_read($staff_access) || $password_perm ne IBEX::Permission::EXCLUDE_PERM()),
+    URL  => "$url$res->{'num'}",
+  };
+
+  # To avoid placing sub role users into a primary role group when they are
+  # assigned to a sub role that has a code that matches a primary role type,
+  # separate sub role users from primary role users and fail sub role users
+  # over to their main primary role if their sub role role is not active
+  if ($res->{'role'} && $sub_roles{$res->{'role'}}) {
+    push(@{$sub_role_staff{$res->{'role'}}}, $user_cell);
+  } else {
+    push(@{$primary_role_staff{$res->{'type'}}}, $user_cell);
+  }
+}
+
+my @staff_output;
+
+# First do primary roles
+foreach my $arole (sort { $primary_roles{$a}->{'sort'} <=> $primary_roles{$b}->{'sort'} } keys %primary_roles) {
+  push( @staff_output,
+          ( $CHARTVIEW || $perms->is_exclude($primary_roles{$arole}->{'access'}) )
+        ? { TITLE_ROW => $primary_roles{$arole}->{'name'} }
+        : url_subsection( $primary_roles{$arole}->{'name'}, $arole ) );
+  push(
+        @staff_output,
+        IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl(
+                                   $primary_role_staff{$arole}, MAX_COLUMNS
+        )
+      );
+  delete $primary_role_staff{$arole};
+}
+
+# Then do sub roles
+foreach my $arole (sort { lc $sub_roles{$a} cmp lc $sub_roles{$b} } keys %sub_role_staff) {
+  push( @staff_output,
+          ( $CHARTVIEW )
+        ? { TITLE_ROW => $sub_roles{$arole} }
+        : url_subsection( $sub_roles{$arole}, $arole, 1 )
+      );
+  push( @staff_output,
+        IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl(
+          $sub_role_staff{$arole}, MAX_COLUMNS
+        )
+      );
+}
+
+
+# Then do summary section
+unless ($CHARTVIEW) {
+  my $spin_sub = sub {
+    my $r_array_main = shift;
+    my $r_array_all = shift;
+
+    return {
+      SUBSECTION_CELLS => [
+        map {
+          foreach my $acell ( @{$_} ) {
+            my ($sub, $name, $staff_access);
+            if ( $sub_roles{$acell} ) {
+              $name = $sub_roles{$acell};
+              $staff_access = IBEX::Permission::PERMISSIONS();
+              $sub  = 1;
+            } else {
+              $name = $primary_roles{$acell}->{'name'};
+              $staff_access = $primary_roles{$acell}->{'access'};
+            }
+            $acell = {
+              NAME => $name,
+              PERM => $perms->is_at_least_read($staff_access),
+              URL  => ( $sub )
+              ? MASS_PERM_PROG . '*&r=' . $acell
+              : MASS_PERM_PROG . $acell
+            };
+          }
+          { SUBSECTION_ROW => $_ };
+        }
+        @{IBEX::HTML::TEMPLATE::Utils::array_to_columns($r_array_main, MAX_COLUMNS)},
+        @{IBEX::HTML::TEMPLATE::Utils::array_to_columns($r_array_all,  MAX_COLUMNS)}
+      ]
+    };
+  };
+
+  my @main_roles =
+    sort { $primary_roles{$a}->{'sort'} <=> $primary_roles{$b}->{'sort'} }
+    keys %primary_roles;
+  my @all_roles =
+    sort { lc $sub_roles{$a} cmp lc $sub_roles{$b} }
+    keys %sub_roles;
+
+  push( @staff_output, { TITLE_ROW => 'Summary' } );
+  #put the main roles first across top, followed by the rest of the roles
+  push( @staff_output, &$spin_sub( \@main_roles, \@all_roles ) );
+}
+
+my $TMPL = IBEX::HTML::TEMPLATE::create( 'ibex48.tmpl' );
+$TMPL->param( ALL_CELLS => \@staff_output );
+
+my $TTL = $CHARTVIEW ? 'Audit Chart Views'
+        : $permissions_exclude ? 'Passwords'
+        : 'Permissions';
+
+$MP->set_all_params('screen_name' => $TTL);
+
+print $MP->get_display(),
+      $TMPL->output(),
+      $MP->bottom();
+
+sub url_subsection {
+  my ( $name, $type, $is_sub_role ) = @_;
+  my $extra;
+  if ( $is_sub_role ) {
+    $extra = '&r=' . $type;
+    $type  = '*';
+  }
+
+  my $perm = !$permissions_exclude;
+  my $url = PERM_TOOLBAR_PROG . $type . $extra;
+  return {
+    TITLE_ROW_URL => [
+      { PERM => $perm, NAME => $name,     URL => $url },
+      { PERM => $perm, NAME => 'Toolbar', URL => $url . '&t=1' },
+    ]
+  };
+}

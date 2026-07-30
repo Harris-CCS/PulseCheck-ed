@@ -1,0 +1,329 @@
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::MasterPage;
+use IBEX::Patient;
+use IBEX::Utils;
+use JSON;
+use XML::Simple;
+
+## Define the content-type needed for each $mode
+use constant HEADER_TYPE => {
+  'cat'           => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'codeset'       => IBEX::MasterPage::HTTP_CONTENT_XML(),
+  'codesetjson'   => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'dci_languages' => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'dispo'         => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'docs'          => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'formu_reason'  => IBEX::MasterPage::HTTP_CONTENT_TEXT(),
+  'header'        => IBEX::MasterPage::HTTP_CONTENT_XML(),
+  'patbar'        => IBEX::MasterPage::HTTP_CONTENT_TEXT(),
+  'patdata'       => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+  'providers'     => IBEX::MasterPage::HTTP_CONTENT_XML(),
+  'replace'       => IBEX::MasterPage::HTTP_CONTENT_JSON(),
+};
+
+my ($USER, $USER_SITE, $IDB, $page, $mode, $search, %input, $ibex, @languages);
+for ( IBEX::Utils::get_params() ) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+  if    ($name eq 'mode')     { $mode = $value; }
+  elsif ($name eq 'search')   { $search = $value; }
+  elsif ($name eq 'sdk')      { $IBEX::SDK::ret_xml = 1; }
+  elsif ($name eq 'language') { push @languages, $value; }
+  else                        { $input{$name} = $value; }
+}
+
+my $xcept;
+my $anon_site;
+if ($mode =~ /^cianon_(\d+)$/) {
+  $xcept     = 1;
+  $mode      = 'ci';
+  $anon_site = $1;
+}
+
+($USER, undef, $IDB, $page) = IBEX::AUTH::ibexinit('ibex6z', undef, $xcept);
+if (!$page->site() && $mode eq 'ci' && defined($anon_site)) {
+  $page->site($anon_site);
+}
+
+if ($input{'p'}) {
+  $ibex = $input{'p'};
+  $page->ibex($ibex);
+}
+
+my @output; ## use this variable for what should be printed
+
+if ($mode eq 'providers') {
+  my %type_map = ('D' => {'type' => 'doctors'},
+                  'N' => {'type' => 'nurses'},
+                 );
+
+  IBEX::Utils::wlr('K') if $search && !exists $type_map{$search};
+
+  my @search_vals = ($search) || keys %type_map;
+  ##if we weren't given a search parameter, look for all users
+  my $type_clause = $search ? '= ?'
+                            : 'in (' . (join ',', ('?') x @search_vals) . ')';
+
+  my $sql = "select num, last + ', ' + first as name, init as initials, hospid, hospid2, type, loginid, email from drs
+             where site = ? and type $type_clause and status = 'A' and ordonly <> 'Y'";
+
+  my $site = $page->site();
+
+  my %output = ('site' => $site);
+
+  ##create a tag for each of the search types
+  foreach (@search_vals) {
+    $output{$type_map{$_}->{'type'}}->{'provider'} = [];
+  }
+
+  while (my $res = $IDB->select_rows($sql, $site, @search_vals)) {
+    ## These elements will be child tags
+    my %provider_info = map { $_ => [$res->{$_}] } qw(name initials hospid hospid2 loginid email);
+    $provider_info{'number'} = $res->{'num'};
+    push @{$output{$type_map{$res->{'type'}}->{'type'}}->{'provider'}}, \%provider_info;
+  }
+  require XML::Simple;
+  push @output, XMLout(\%output, RootName => 'providers');
+}
+# patient id image, separate here because we need to send back an Content-type: image/jpeg
+elsif ($mode eq 'pimg') {
+  my $image_file =
+      $page->org()->get_field('root') . 'inc'
+    . $IBEX::DIR
+    . $page->site
+    . $IBEX::DIR . 'nct'
+    . $IBEX::DIR
+    . substr( $search, 0, 4 )
+    . $IBEX::DIR
+    . substr( $search, 4, 2 )
+    . $IBEX::DIR
+    . $search . '.jpg';
+  my $img_fh;
+  if ( open( $img_fh, $image_file ) ) {
+    binmode $img_fh;
+    print "Content-type: image/jpeg\n\n";
+    binmode STDOUT;
+    my $buf;
+    while ( read( $img_fh, $buf, 4096 ) ) {
+      print $buf;
+    }
+    close( $img_fh );
+  }
+  exit;
+}
+elsif ($mode eq 'ci') {
+  require IBEX::CustomIndicators;
+  my $ci = IBEX::CustomIndicators->new($IDB, $page->site);
+
+  my $image_file = $page->org()->get_field('root') . 'root' . $IBEX::DIR . 'images' . $IBEX::DIR . 'custom_indicators' . $IBEX::DIR . $ci->get_image($input{'id'});
+  my $img_fh;
+  if (open($img_fh,$image_file)) {
+    binmode $img_fh;
+    print "Content-type: image\n\n";
+    binmode STDOUT;
+    my $buf;
+    while (read($img_fh, $buf, 4096)) {
+      print $buf;
+    }
+    close($img_fh);
+  }
+  exit;
+}
+elsif ( $mode eq 'patbar' ) {
+  exit unless $ibex;
+
+  my $header_bar = $page->pat()->get_header_bar({IBEX::Patient::AERIAL() => 1});
+  push @output, $header_bar->get_display(IBEX::Patient::HTML());
+}
+elsif ($mode eq 'header') {
+  exit unless $ibex;
+
+  my $exitdate = $page->pat()->get_field(IBEX::Patient::EXITDATE());
+  my $chart_lock;
+  if ($exitdate) {
+    require 'lib34.ibx';
+    $chart_lock = IBEX::CHARTING::chart_lock($page->org()->get_field('chart_lk_period'),
+                                             $exitdate);
+  }
+
+  push @output, '<data><pb>';
+
+  require IBEX::Time;
+  require IBEX::Escape;
+
+  my $header_bar = $page->pat()->get_header_bar({IBEX::Patient::CHART_LOCK() => $chart_lock});
+  push @output, IBEX::Escape::html_escape($header_bar->get_display(IBEX::Patient::HTML()));
+  push @output, '</pb>', "\n", '<t>', IBEX::Time::short_time(), '</t></data>';
+}
+elsif ($mode eq 'replace') {
+  exit unless $ibex;
+
+  my $NO_IBEX;
+  my $fields = 'ibex AS IBEX, medrec as [PAT.MEDREC], acctnum AS [PAT.ACCTNUM], person AS [PAT.PERSON], ssn AS [PAT.SSN]';
+  my $res = $IDB->select_row(
+    "SELECT $fields FROM pat WHERE ibex=? AND site=?", $ibex, $page->site
+  );
+  unless ( $res->{ 'IBEX' } ) {
+    $res = $IDB->select_row(
+      "SELECT $fields FROM hst WHERE ibex=? AND site=?", $ibex, $page->site
+    );
+    $NO_IBEX = 1 unless $res->{ 'IBEX' };
+  }
+  unless ( $NO_IBEX ) {
+    $IDB->execute(
+      "UPDATE drs SET ibex=? WHERE site=? AND num=?", $ibex, $page->site, $page->user
+    );
+    push @output, objToJson($res);
+  }
+}
+elsif ( $mode eq 'codeset' || $mode eq 'codesetjson' ) {
+  my @allowed_codes;
+  if ($mode eq 'codesetjson') {
+    my $restricted_sql = "select
+                           codevalue
+                          from
+                           query_restricted_codeset
+                          where
+                           site = $input{'site'} and
+                           mnemonic = '$input{'mnemonic'}' and
+                           gender = '$input{'gender'}' and
+                           svccode = '$input{'service'}'";
+    while (my $res = $IDB->select_rows($restricted_sql)) {
+      push @allowed_codes, $res->{'codevalue'};
+    }
+  }
+
+  my $codessql = "select
+                   oc.id, oc.name
+                  from
+                   ord_codes oc
+                  inner join
+                   ord_code_set ocs
+                  on
+                   oc.type = ocs.typeid
+                  where
+                   ocs.site = $input{'site'} and
+                   oc.site  = $input{'site'} and
+                   ocs.name = '$input{'codeset'}' and
+                   oc.status = 'A'";
+  if (@allowed_codes) {
+    $codessql .= ' and oc.id in (' . (join ',', map { "'$_'" } @allowed_codes) . ')';
+  }
+
+
+  my @results;
+  while (my $res = $IDB->select_rows($codessql)) {
+    push @results, $res;
+  }
+  my @sorted_results = sort { $a->{name} <=> $b->{name} || $a->{name} cmp $b->{name} } @results;
+
+  if ($mode eq 'codesetjson') {
+    push @output, objToJson(\@sorted_results);
+  } else {
+    push @output, '<data>';
+    if ( $input{ 'site' } && $input{ 'codeset' } ) {
+      foreach(@sorted_results) {
+        push @output, qq[<codeset display="$_->{'name'}">$_->{'id'}</codeset>];
+      }
+    }
+    push @output, '</data>';
+  }
+}
+##Get a list of doctors.
+## ord_only: get ordering only physicians
+## site: get docs from this site
+## hospid: get docs who have a hospid
+##$SEARCH == $SITE
+elsif ($mode eq 'docs') {
+  my $sql = "select last, first, num, ordonly from drs where status = 'A' and type='D' and site = ?";
+  $sql .= " and hospid <> ''"  if $input{'hospid'};
+  $sql .= ' order by last, first';
+
+  my $doclist = {'drs'   => [{'name' => 'Attending', 'id' => ''}],
+                 'drsoo' => [{'name' => 'Ordering Only', 'id' => ''}]
+                };
+
+  while(my $res = $IDB->select_rows($sql, $input{'site'})) {
+    my $doc_info = {'name' => "$res->{'last'}, $res->{'first'}",
+                    'id'   => $res->{'num'},
+                   };
+    if ($res->{'ordonly'} eq 'Y') {
+      push @{$doclist->{'drsoo'}}, $doc_info;
+    }
+    else {
+      push @{$doclist->{'drs'}}, $doc_info;
+    }
+  }
+  push @output, objToJson($doclist);
+}
+elsif ($mode eq 'dispo') {
+  require IBEX::Disposition;
+  my $dispo = IBEX::Disposition->new($page->org->get_all_fields(), $page->drs->get_all_fields(), {'set_default'=>$input{'set_default'}, 'dropdown_class' => $input{'dropdown_class'}});
+  $dispo->change_medrecon($input{'recon'}, $input{'recondt'}) if $input{'recon'} || $input{'recondt'};
+  $dispo->change_dropdown if exists $input{'code'};
+  push @output, $dispo->get_json($input{'type'}, $input{'code'});
+}
+elsif ($mode eq 'formu_reason') {
+  require IBEX::Formulary;
+  my $formu = IBEX::Formulary->new($input{'site'}, $IDB, 0, $input{'ndc'});
+  push @output, $formu->get_reasons($input{'ndc'}, $input{'formu'});
+}
+elsif ($mode eq 'dci_languages') {
+  my $sql = 'select ' . (join ',', map { "isnull(datalength($_),0) as $_" } @languages) . ' from dis where num=?';
+  my $res = $IDB->select_row($sql, $input{'num'});
+  my @has_content;
+  foreach my $lang (keys %{$res}) {
+    if ($res->{$lang} > 0) {
+      push @has_content, $lang;
+    }
+  }
+  push @output, objToJson(\@has_content);
+}
+elsif ($mode eq 'cat') {
+  my $ORG = $page->org();
+
+  require IBEX::DrugDB;
+  my $drugdb = IBEX::DrugDB->new($ORG);
+
+  my @brands = $drugdb->get_brand_by_drug_cat( 'rx', $input{'cat'} );
+
+  push @output, objToJson(\@brands);
+}
+elsif ($mode eq 'patdata') {
+  my $sql = 'select * from pat where ibex=?';
+  my $res = $IDB->select_row($sql, $ibex);
+  my @content;
+
+  $res->{'gender'} = IBEX::Patient::get_gender_code($res->{'gender'}, $res->{'gender_system'});
+  delete $res->{'gender_system'};
+
+  my $races = $page->pat()->get_demo(IBEX::Patient::RACE());
+  $res->{'race'} = join('|', sort keys %{$races});
+
+  my $ethnicities = $page->pat()->get_demo(IBEX::Patient::ETHNICITY());
+  $res->{'ethnicity'} = join('|', sort keys %{$ethnicities});
+
+  my $gender_identities = $page->pat()->get_demo(IBEX::Patient::GENDER_IDENTITY());
+  $res->{'gender_identity'} = join('|', sort keys %{$gender_identities});
+
+  my $sexual_orientations = $page->pat()->get_demo(IBEX::Patient::SEXUAL_ORIENTATION());
+  $res->{'sexual_orientation'} = join('|', sort keys %{$sexual_orientations});
+
+  require IBEX::PatientIndicators;
+  my $results = IBEX::PatientIndicators::get_customindicators('ibex'=>$ibex, 'site'=>$page->site(), 'db'=>$IDB);
+  foreach my $ci (keys %{$results}) {
+    $res->{'ci_'.$ci} = $results->{$ci}->{'code'};
+  }
+
+  push @content, $res;
+  push @output, objToJson(\@content);
+}
+
+my $type = HEADER_TYPE()->{$mode};
+print $type,"\n", IBEX::MasterPage::HTTP_NO_CACHE(), "\n\n";
+print "<?xml version='1.0' encoding='ISO-8859-1'?>\n" if $type eq IBEX::MasterPage::HTTP_CONTENT_XML();
+print @output;

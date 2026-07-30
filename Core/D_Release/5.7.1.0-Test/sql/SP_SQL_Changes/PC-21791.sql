@@ -1,0 +1,25 @@
+USE [ibex]
+GO
+
+IF  NOT EXISTS ( SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'[dbo].[demographics]') AND name = 'other_text' )
+BEGIN
+	ALTER TABLE demographics add other_text VARCHAR(80) NULL
+END
+GO
+
+IF EXISTS(SELECT * FROM INFORMATION_SCHEMA.CONSTRAINT_TABLE_USAGE WHERE TABLE_NAME = 'demographics' AND CONSTRAINT_NAME = 'UQ_demo')
+BEGIN
+    ALTER TABLE [dbo].[demographics] DROP CONSTRAINT [UQ_demo]
+END
+GO
+
+ALTER TABLE [dbo].[demographics] ADD CONSTRAINT [UQ_demo] UNIQUE NONCLUSTERED 
+(
+	[ibex] ASC,
+	[id] ASC,
+	[type] ASC,
+	[site] ASC
+)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, IGNORE_DUP_KEY = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY]
+GO
+
+

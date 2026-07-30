@@ -1,0 +1,197 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::DrugDB;
+use IBEX::Utils;
+use IBEX::Permission;
+use IBEX::OrgOptions;
+use IBEX::Time;
+
+# Permission constants
+use constant {
+  WRITE               =>  IBEX::Permission::WRITE_PERM,
+  READ                =>  IBEX::Permission::READ_PERM,
+  EXCLUDE             =>  IBEX::Permission::EXCLUDE_PERM,
+  SYSTEM_STATUS_RPT   =>  IBEX::Permission::SYSTEM_STATUS_RPT,
+  REPORT_EXTRACT      =>  IBEX::Permission::REPORT_EXTRACT,
+};
+
+# DCI constants
+use constant DCI_OFF   =>  IBEX::OrgOptions::DCI_OFF;
+use constant DCI_NAMES =>  {
+  IBEX::OrgOptions::HOSTA_MAD_SCIENTIST   =>  'Hosta/Mad Scientist',
+  IBEX::OrgOptions::PATIENT_CARE_PS       =>  'Patient Care (PS)',
+  IBEX::OrgOptions::MEDQUEST_PS           =>  'MedQuest/ExitCare (PS)',
+  IBEX::OrgOptions::EPIC                  =>  'Epic',
+  IBEX::OrgOptions::MEDQUEST              =>  'MedQuest/ExitCare',
+  IBEX::OrgOptions::CALLIBRA              =>  'Callibra',
+  IBEX::OrgOptions::MICROMEDEX            =>  'Micromedex',
+  IBEX::OrgOptions::EXITWRITER            =>  'ExitWriter',
+  IBEX::OrgOptions::EXITWRITER_PS         =>  'ExitWriter (PS)',
+  IBEX::OrgOptions::CALLIBRA_PS           =>  'Callibra (PS)',
+  IBEX::OrgOptions::DCI_OFF               =>  'None',
+  IBEX::OrgOptions::EXITWRITER_WEB        =>  'Exitwriter Web Service (pdf)',
+};
+
+# Org option constants
+use constant {
+  RPT_EXTRACT_FMT   =>  IBEX::OrgOptions::RPT_EXTRACT_FORMAT,
+  DCI_VENDOR        =>  IBEX::OrgOptions::DCI_VENDOR,
+};
+
+# Drug Database constants
+use constant {
+  MULTUM            => 'Multum',
+  FDB               => 'FDB',
+};
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep12');
+
+my $drs = $MP->drs;
+IBEX::Utils::wlr('U') if $drs->is_invalid_user();
+my $perm_obj = $drs->permissions;
+
+IBEX::Utils::wlr('G') unless $perm_obj->is_at_least_read(SYSTEM_STATUS_RPT);
+
+my $ORG = $MP->org();
+
+my $orgopt_obj = $ORG->org_options;
+
+my $EXTF       = $orgopt_obj->get_option( RPT_EXTRACT_FMT );
+my $dci_vendor = $orgopt_obj->get_option( DCI_VENDOR );
+my $VERSION;
+my ($pversion, $mversion) = ($ORG->get_field('version'), $ORG->get_field('mversion'));
+# If using old style of versioning (e.g., mversion = '0507')
+if (substr($mversion, 0, 1) eq '0') {
+  $VERSION = int( substr( $mversion, 0, 2 ) ) . '.' . int( substr( $mversion, 2, 2 ) ) . '.' . $pversion;
+} else {
+  # Using new style of versioning (e.g., mversion = '571')
+  my ($first, $second, $third) = split( //, $mversion );
+  $pversion =~ /_(\d+)$/;
+  my $patch_version = (ord($1) >= ord('0')) ? $1 : $pversion; # take care in handling '0'
+  $VERSION = $first . '.' . $second . '.' . $third . '.' . $patch_version;
+}
+
+my %row_count;
+foreach ( qw(trx hst) ) {
+  $row_count{ $_ } = insert_commas($IDB->select_row( "SELECT count(ibex) as rows FROM $_" )->{'rows'});
+}
+
+my $res = $IDB->select_row( "SELECT TOP 1 version FROM touchpoint..org" );
+my $TPED_VERSION = $res->{'version'};
+
+open my $p, $ORG->get_field('root') . 'utils' . $IBEX::DIR . 'osadmin |';
+my (%DRIVES, %OSDATA);
+while ( <$p> ) {
+  chomp;
+  my @f = split /\|/;
+  my $k = shift @f;
+  if ( $k eq 'GetDiskFreeSpaceEx' ) {
+    $k = shift @f;
+    $DRIVES{ $k } = \@f;
+  }
+  else {
+    $OSDATA{ $k } = \@f;
+  }
+}
+close $p;
+
+print $MP->get_display();
+my $TBL = qq(<TABLE class="grid highlightable"><tr class="grid_header">);
+print "<!--Output Start-->",
+  "<CENTER>$TBL",
+  "<th COLSPAN=2>Computer</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Name</td><td class="grid">),
+  $OSDATA{'GetComputerName'}->[0],
+  "</td></tr>",
+  qq(<tr class="data_row0"><td class="grid">Platform</td><td class="grid">),
+  (join ' ', @{$OSDATA{'GetVersionEx'}}),
+  "</td></tr>",
+  "</TABLE><BR>",
+  $TBL,
+  "<th COLSPAN=2>ED PulseCheck</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Version</td><td class="grid_num">$VERSION</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Patients</td><td class="grid_num">$row_count{'hst'}</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Transactions</td><td class="grid_num">$row_count{'trx'}</td></tr>),
+  '</TABLE><BR>';
+
+my $drugdb  = IBEX::DrugDB->new();
+my $res = $drugdb->get_database_info();
+my $vendor = $res->{'source_description'} ? "$res->{'source_description'} ($res->{'vendor'})" : $res->{'vendor'};
+my $version = ( int $res->{'data_version'} ) . " ($res->{'domain_name'})";
+my $change_date = IBEX::Time::date2str($res->{'change_date'}, 1);
+$res->{'date_loaded'} =~ tr/0-9//dc;
+my $loaded_date = IBEX::Time::date2str(substr($res->{'date_loaded'}, 0, 14), 1, 1);
+
+print $TBL,
+  "<th COLSPAN=2>Drug Database</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Vendor</td><td class="grid_num">$vendor</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Version</td><td class="grid_num">$version</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Date Created</td><td class="grid_num">$change_date</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Date Loaded</td><td class="grid_num">$loaded_date</td></tr>),
+  '</TABLE><BR>';
+
+print $TBL,
+  "<th COLSPAN=2>Discharge Instructions</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Vendor</td><td class="grid_num">) . DCI_NAMES->{ $dci_vendor } . "</td></tr>";
+
+# Do not display version, date created and date loaded if no DCI vendor is used.
+unless ($dci_vendor eq DCI_OFF) {
+  my $res = $IDB->select_row( "SELECT date_loaded, date_created, version FROM dci_version where vendor = ?", $dci_vendor );
+  print
+    qq(<tr class="data_row0"><td class="grid">Version</td><td class="grid_num">$res->{'version'}</td></tr>),
+    qq(<tr class="data_row0"><td class="grid">Date Created</td><td class="grid_num">) .
+    IBEX::Time::date2str($res->{'date_created'}, 1) .
+    "</td></tr>";
+
+  $res->{'date_loaded'} =~ tr/0-9//dc;
+  print qq(<tr class="data_row0"><td class="grid">Date Loaded</td><td class="grid_num">), IBEX::Time::date2str(substr($res->{'date_loaded'}, 0, -3), 1), '</td></tr>';
+}
+print '</TABLE><BR>',
+  $TBL,
+  "<th COLSPAN=2>TouchPoint ED</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Version</td><td class="grid_num">$TPED_VERSION</td></tr>);
+
+if ( $IDB->select_row( 'SELECT count(*) AS count FROM interface_updates' )->{'count'} ) {
+  print qq(<tr class="grid_header"><th>Production</th><th>Version</th></tr>);
+  while ( my $res = $IDB->select_rows( 'SELECT production_id, version FROM interface_updates ORDER BY production_id' ) ) {
+    print qq(<tr class="data_row0"><td class="grid">$res->{'production_id'}</td><td class="grid_num">$res->{'version'}</td></tr>);
+  }
+}
+
+print '</TABLE><BR>',
+  $TBL,
+  "<th>Resource</th><th ALIGN=RIGHT>Total</th><th ALIGN=RIGHT>Free</th></tr>",
+  qq(<tr class="data_row0"><td class="grid">Real memory</td>),
+  qq(<td class="grid_num">$OSDATA{'GlobalMemoryStatus'}->[1] MB</td>),
+  qq(<td class="grid_num">$OSDATA{'GlobalMemoryStatus'}->[2] MB</td></tr>),
+  qq(<tr class="data_row0"><td class="grid">Virtual memory</td>),
+  qq(<td class="grid_num">$OSDATA{'GlobalMemoryStatus'}->[3] MB</td>),
+  qq(<td class="grid_num">$OSDATA{'GlobalMemoryStatus'}->[4] MB</td></tr>);
+
+foreach ( sort keys %DRIVES ) {
+  print qq(<tr class="data_row0">),
+    qq(<td class="grid">Disk drive $_</td>),
+    qq(<td class="grid_num">$DRIVES{$_}->[0] MB</td>),
+    qq(<td class="grid_num">$DRIVES{$_}->[1] MB</td></tr>);
+}
+print "</TABLE>","<!--Output Stop-->";
+
+if ($perm_obj->is_at_least_read(REPORT_EXTRACT)) {
+  require 'lib19.ibx';
+  lib19_form('rep12.ibx', undef, $EXTF);
+}
+
+print $MP->bottom();
+
+sub insert_commas {
+  my $num = shift;
+  1 while $num =~ s/(.*\d)(\d\d\d)/$1\,$2/;
+  return $num
+}

@@ -1,0 +1,387 @@
+#!/perl/bin/perl
+use strict;
+use warnings;
+
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+use CGI;
+use CGI::Cookie;
+use Update::Permissions;
+use Update::Session;
+use Update::Config;
+use P4Driver;
+use JSON;
+use URI::Escape qw (uri_unescape);
+
+
+
+no strict 'refs';
+
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+our $session = Update::Session->load_session();
+$session->set_ajax();
+
+
+
+our $permissions = new Update::Permissions( 'session'     =>  $session,
+ 																					 'page_level'  => ADMIN_PERMISSIONS
+	                                       );
+
+
+
+# Valid API Calls
+my %methods = ( 'get_users'             =>  \&_get_ad_users,
+                'get_user_group'        =>  \&_get_user_group,
+                'get_all_users'         =>  \&_get_all_users,
+                'add_member'            =>  \&_add_member,
+                'remove_member'         =>  \&_remove_member,
+                'save_password'         =>  \&_save_password,
+                'check_password_expire' =>  \&_check_password_expire
+	            );
+
+_unserialize_data();
+
+
+
+$methods{$PARAMS->{'method'}}->();
+
+
+
+
+
+
+
+# Add member to group
+# ARGUMENTS  - None
+sub _add_member {
+
+print $QUERY->header();
+  
+  my $user     = $PARAMS->{ 'username'     };
+  my $group    = "EDPC_Update_Package_" . $PARAMS->{ 'group'        };
+  my $username = $session->get( 'username' );
+
+  my %auth_cookie = $QUERY->cookie('ADMIN_ACCOUNT');
+  my $session_id = $auth_cookie{'session_id'};
+  my $auth_session = Update::Session->load_session_with_id($session_id, 'ADMIN_ACCOUNT');
+  my $password = $auth_session->get('password');
+
+
+
+  unless (defined $password) {
+    print encode_json( {'errors'  => 'true',
+                        'username' => $user,
+                        'error_message' => "Could not add $user -> invalid password" });
+  }
+
+
+  my @pieces = split ' ', $user;
+
+  $user = substr($pieces[0], 0 , 1)  . $pieces[1];
+
+  $user =~ tr/[A-Z]/[a-z]/;
+
+
+
+  my $script = SCRIPT_ROOT . 'add_member.ps1';
+  my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe';
+  
+  my @results = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script "$user" "$group" "$username" "$password"`;
+
+  if(@results) {
+    print encode_json( {'errors'  => 'true',
+                        'error_message' => 'Could not add user -> invalid password',
+                        'username' => $user});
+    return;
+  }
+
+  print encode_json( {'errors'  => 'false',
+                      'username' => $user});
+
+}
+
+
+
+
+
+# Check if the password admin session has expired or not
+# ARGUMENTS  - None
+sub _check_password_expire {
+   my %auth_cookie = $QUERY->cookie('ADMIN_ACCOUNT');
+
+   print $QUERY->header();
+
+   unless (%auth_cookie) {
+      print encode_json( {'errors'       =>  'true',
+                          'error_message' =>  'Authorization expired',
+                          'expired'       =>  'true'} );
+
+      unlink Update::Session->get_root_session_dir() . $auth_cookie{'session_id'} . '.session';
+      return;
+   }
+
+   unless (-e Update::Session->get_root_session_dir() . $auth_cookie{'session_id'} . '.session') {
+      print encode_json( {'errors'       =>  'true',
+                          'error_message' =>  'Authorization expired',
+                          'expired'       =>  'true'} );
+      return;
+   }
+
+   our $session = Update::Session->load_session_with_id($auth_cookie{'session_id'},
+                                                       'ADMIN_ACCOUNT');
+
+
+   open my $session_handle, '<', $session->get_root_session_dir() . $session->get_session_id() . '.session';
+
+   my $expiration_time = (stat($session_handle))[8] + (15 * 60);
+
+   close $session_handle;
+
+   if (time > $expiration_time) {
+       print encode_json( {'errors'       =>  'true',
+                          'error_message' =>  'Authorization expired',
+                          'expired'       =>  'true'} );
+
+       unlink $session->get_root_session_dir() . $session->get_session_id() . '.session';
+       return;
+   } else {
+       print encode_json( {'errors'       =>  'false',
+                           'expired'      =>  'false'} );
+       return;
+   }
+
+
+}
+
+
+
+
+
+# Return a list of all users to query against. Default group is All Chicago
+# ARGUMENTS  - None
+sub _get_all_users {
+ 
+
+print $QUERY->header();
+ my $script =  SCRIPT_ROOT . 'get_users_in_group.ps1';
+ my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe';
+ my $group = 'All Chicago';
+
+  my @usernames;
+
+   my @results = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script "$group"`;
+   
+   for my $result (@results) {
+       chomp $result;
+       push @usernames, $result;
+
+   }
+
+   if (!@usernames) {
+     print encode_json({
+                          'errors'        =>  'true',
+                          'error_message' =>  'Could not find any users'
+                       });
+     return;
+   }
+
+   print encode_json({ 'errors' =>  'false',
+                       'users' =>  [@usernames]});
+
+
+}
+
+
+
+
+
+
+
+
+
+
+# Query Active Directory and return a list of all users that 
+#   match what the user has typed in so far
+# ARGUMENTS  - None
+sub _get_ad_users {
+	
+print $QUERY->header();
+	my $username = $PARAMS->{'username'};
+	my @usernames;
+
+ my @groups = qw (EDPC_UPDATE_PACKAGE_ADMIN );
+
+ my $script = SCRIPT_ROOT.'get_users_in_group.ps1';
+ my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe';
+ $username = quotemeta $username;
+ for my $group (@groups) {
+ 	 my @results = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script $group`;
+   
+   for my $result (@results) {
+   	   chomp $result;
+   	   if ($result =~ m/$username/i){
+   	   	  push @usernames, $result;
+   	   }
+     
+   }
+ }
+
+
+ print encode_json(\@usernames);
+
+}
+
+
+
+# Remove member from the group
+# ARGUMENTS  - None
+sub _remove_member {
+
+print $QUERY->header();
+  my $user     = $PARAMS->{ 'username'     };
+  my $group    = "EDPC_Update_Package_" . $PARAMS->{ 'group'        };
+  my $username = $session->get( 'username' );
+  my $password = $session->get( 'password' );
+
+
+  unless (defined $password) {
+    $session->set('password', $PARAMS->{ 'password' });
+    $password = $PARAMS->{ 'password' };
+  }
+
+  my @pieces = split ' ', $user;
+
+  $user = substr($pieces[0], 0 , 1)  . $pieces[1];
+
+  $user =~ tr/[A-Z]/[a-z]/;
+
+
+
+  my $script = SCRIPT_ROOT . 'remove_member.ps1';
+  my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe';
+  
+  my @results = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script "$user" "$group" "$username" "$password"`;
+
+  if(@results) {
+    print encode_json( {'errors'  => 'true',
+                        'error_message' => 'Could not add user -> invalid password',
+                        'username' => $user});
+    return;
+  }
+
+  print encode_json( {'errors'  => 'false',
+                      'username' => $user});
+  
+}
+
+
+
+
+
+
+
+
+
+sub _get_user_group {
+
+print $QUERY->header();
+  my $username = $PARAMS->{'full_name'};
+  $username =~ s/\+/ /g;
+ # $username =~ m/^([a-zA-Z]{1})[^ ] ([a-zA-Z])/;
+ # $username = "$1$2";
+
+
+
+ my $script = 'e:\\www\\scripts\\check_group_membership.ps1';
+ my $powershell = 'C:\windows\system32\WindowsPowerShell\v1.0\powershell.exe'; 
+
+ my @groups = qw (DEVELOPER SUPPORT ADMIN);
+
+
+ for my $group (@groups) {
+   my $group_name =  $permissions->get_permission_name($group);
+   my $result = `$powershell -NoProfile -ExecutionPolicy Bypass -File $script "$username" "$group_name"`;
+
+   chomp $result;
+
+   if ($result eq '1') {
+ 	    print encode_json({'error' => 'false',
+                         'group_type' => $group
+ 	 	              });
+ 	   return;
+   }
+ } 
+ 
+ print encode_json({'error' => 'false',
+                    'group_type' => "None"
+             });
+
+
+
+
+
+}
+
+
+
+
+# Generate a session related to saving just the password for this user,
+#   create a session that will expire in 15 minutes
+# ARGUMENTS  - None
+sub _save_password {
+
+  my $password = $PARAMS->{'password'};
+  my $username = $session->get('username');
+
+
+
+  my $new_session = Update::Session->create_new_empty_session( 'name'  =>  "ADMIN_ACCOUNT", 'username' => $username);
+
+  $new_session->set('password', $password);
+  $new_session->save();
+
+
+
+
+  
+
+}
+
+
+
+
+
+
+
+
+
+
+# Unserialize the form data passed in via ajax
+# ARGUMENTS  - None
+sub _unserialize_data {
+
+  my @pairs = split '&', $PARAMS->{'form_data'};
+  my %data;
+  for my $pair (@pairs) {
+     my @pieces = split '=', $pair;
+     my ($key, $value) = @pieces;
+
+       $value =~ s/\+/ /g;
+       $value = uri_unescape( $value );
+
+     # This is an array group, push array into PARAMS
+     if ($key =~ /%5B%5D$/) {
+       unless (defined $PARAMS->{ $key } ) {
+         $PARAMS->{ $key } = [];
+       }
+       push @ {$PARAMS->{ $key } }, $value ;
+     }
+     else {
+
+       $PARAMS->{ $key } = $value;
+     }
+     
+  } 
+
+}

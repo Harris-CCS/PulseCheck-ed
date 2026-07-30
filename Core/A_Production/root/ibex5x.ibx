@@ -1,0 +1,158 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex5x');
+
+my $REWRITE = ($ENV{ 'REQUEST_METHOD' } eq 'POST');
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  } elsif ( $NAM eq 'broselow' ) {
+    $BROSELOW = substr( $VAL, 0, 2 );
+    $BROSELOW =~ tr/0-9//dc;
+  }
+}
+
+my $DRS = $MP->drs();
+$GRID = $DRS->get_field('grid');
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+IBEX::Utils::wlr( 'G' ) if $DRS->permissions->is_exclude(IBEX::Permission::CHANGE_PATIENT());
+my $can_change_patient = $DRS->permissions->is_write(IBEX::Permission::CHANGE_PATIENT());
+$SITE = $DRS->get_field('site');
+
+$IBEX = $DRS->get_field('ibex') unless $IBEX;
+
+my $ORG = $MP->org()->get_all_fields();
+$ROOT = $ORG->{ 'root' };
+
+if ( substr( $ORG->{ 'opts' }, 215, 1 ) ne 'Y' ) {
+  $MP->editchecks('Broselow color coding is not enabled');
+}
+if ( $ORG->{ 'firstnct' } !~ /\S/ || $IBEX lt $ORG->{ 'firstnct' } ) {
+  $MP->editchecks('Patient does not have a new chart');
+}
+
+my $patient = $MP->pat($IBEX);
+if ($patient->archived()) {
+  $MP->editchecks('This patient has been discharged');
+}
+my $PAT = $patient->get_all_fields();
+
+$MP->screen_name('Broselow');
+if ($MP->editchecks()) {
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+
+$PATWEIGHT = $PAT->{ 'weight' };
+
+my %bhash = (
+  1  => { 'low' => '2.5',  'high' => '3.49',  'color' => 'Gray 3k' },
+  2  => { 'low' => '3.5',  'high' => '4.49',  'color' => 'Gray 4k' },
+  3  => { 'low' => '4.5',  'high' => '5.49',  'color' => 'Gray 5k' },
+  4  => { 'low' => '5.5',  'high' => '7.49',  'color' => 'Pink'    },
+  5  => { 'low' => '7.5',  'high' => '9.49',  'color' => 'Red'     },
+  6  => { 'low' => '9.5',  'high' => '11.49', 'color' => 'Purple'  },
+  7  => { 'low' => '11.5', 'high' => '14.49', 'color' => 'Yellow'  },
+  8  => { 'low' => '14.5', 'high' => '18.49', 'color' => 'White'   },
+  9  => { 'low' => '18.5', 'high' => '23.49', 'color' => 'Blue'    },
+  10 => { 'low' => '23.5', 'high' => '29.49', 'color' => 'Orange'  },
+  11 => { 'low' => '29.5', 'high' => '36',    'color' => 'Green'   },
+);
+
+if (    $REWRITE
+     && $BROSELOW ne $PAT->{ 'broselow' }
+     && $PATWEIGHT <= 0
+     && $can_change_patient )
+{
+  $SQL = 'UPDATE pat SET broselow=? WHERE ibex=? AND site=?';
+  $IDB->execute( $SQL, $BROSELOW, $IBEX, $SITE );
+  $ERR = $IDB->error();
+  if ( $ERR->num() > 0 ) {
+    IBEX::Utils::dtfl( $SQL, $ERR->text(), $ROOT, $SITE );
+    IBEX::Utils::wlr( 'F' );
+  }
+  $PAT->{ 'broselow' } = $BROSELOW;
+
+  $NEW = $bhash{ int( $BROSELOW ) }{ 'color' };
+  $NEW = '(none)' if ( $NEW !~ /\S/ );
+  
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+  require IBEX::Time;
+    
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'for_writing' => 1});
+  $EMR->write_lines(IBEX::EMR::Line->new({
+    'sys_time' => IBEX::Time::timestamp(),
+    'user'     => $USER,
+    'nct'      => '9',
+    'section'  => IBEX::EMR::SECT_ADMIN(),
+    'part'     => 'PATIENT DATA CHANGE',
+    'data'     => IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => "Broselow Color Code: $NEW",
+    }),    
+  }));
+  
+  IBEX::Utils::loc($DRS->get_field('home'));
+}
+
+print $MP->get_display();
+
+my @rows;
+for (my $i=1; $i<=11; $i++) {
+  push(@rows,
+    rad($i, $bhash{$i}{'low'} . ' - ' . $bhash{$i}{'high'} . 'kg - ' .  $bhash{$i}{'color'}),
+  );
+}
+
+require IBEX::HTML::TEMPLATE;
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex5x.tmpl' );
+
+if ( $can_change_patient && $PATWEIGHT > 0 ) {
+  $tmpl->param(
+    'assigned_msg_text' => "The patient's Broselow color has been assigned based on an actual weight.",
+    'change_msg_text1'  => "To change the Broselow color, change the weight in",
+    'change_msg_text2'  => "Patient Data",
+  );
+}
+
+my @extra_rows;
+open my $IN, '<', $ROOT . 'inc' . $IBEX::DIR . 'broselow' . $PAT->{'broselow'} . '.txt';
+while ( <$IN> ) {
+  push( @extra_rows, { 'text' => $_ } );
+}
+close $IN;
+
+$tmpl->param(
+  'enter_btn_text' => "Enter",
+  'ibex'           => $IBEX,
+  'do_form'        => ($can_change_patient && $PATWEIGHT <= 0),
+  'extra_rows'     => \@extra_rows,
+  'brose_rows'     => \@rows,
+);
+print $tmpl->output, $MP->bottom();
+
+sub rad {
+  my ($value, $label) = @_;
+
+  my $show_radio = ($can_change_patient && $PATWEIGHT <= 0);
+
+  return {
+    'value'      => sprintf("%02d", $value),
+    'label'      => $label,
+    'match'      => ($show_radio && $PAT->{'broselow'} == $value),
+    'show_radio' => $show_radio,
+  };
+}

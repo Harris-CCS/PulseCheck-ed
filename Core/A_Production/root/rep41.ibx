@@ -1,0 +1,261 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('rep41');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+require 'lib14.ibx';
+
+our $DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,init,type,autoscroll,num,timeout FROM drs WHERE num=$USER"
+);
+$DRS->{ 'ordonly' } = 'N';
+$DRS->{ 'name' }    = $DRS->{ 'last' } . ', ' . $DRS->{ 'first' };
+our $SITE = $DRS->{ 'site' };
+my $usr_grid = IBEX::Permission->new( $DRS->{ 'grid' } );
+
+IBEX::Utils::wlr( 'G' )
+  if ( $usr_grid->get_perm( IBEX::Permission::DOC_STATUS_RPTS() ) eq
+       IBEX::Permission::EXCLUDE_PERM() );
+my $AUTOSCROLL = ( $DRS->{ 'autoscroll' } eq 'Y' ) ? 'onClick="reportLocationEnd()"' : '';
+
+our $ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,site,
+          root,reportproxy,exitcs,gotrx,gotmeds,scanroot,gotmail FROM org WHERE site=$SITE" );
+our $ROOT = $ORG->{ 'root' };
+
+my $settings_file =
+  $ROOT . 'temp' . $IBEX::DIR . 'rep41$' . $USER . '.txt';
+my $params = IBEX::Utils::get_params();
+if ( $params eq '' ) {
+  open( my $LST, '<', $settings_file );
+  $params = <$LST>;
+  $params =~ s/&?dogrid=.?//g;
+  close $LST;
+}
+if ( length( $params ) > 3 ) {
+  open( my $LST, '>', $settings_file );
+  print $LST $params;
+  close $LST;
+}
+
+my %depts_areas;
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my ( $NAM, $VAL ) = @{ $_ }{ 'name', 'val' };
+  if ( $NAM eq 'dept' || $NAM eq 'area' ) {
+    my ( undef, $dept, $area ) = split( /\|/, $VAL );
+    $dept = "'$dept'";   # Faster than map, and time is *that* precious.
+    if ( $area ) {
+      push( @{ $depts_areas{ $dept } }, "'$area'" );
+    }
+    elsif ( !$depts_areas{ $dept } ) {
+      $depts_areas{ $dept } = [];
+    }
+  }
+  elsif ( $NAM eq 'person' ) {
+    $ROLE = $VAL;
+  }
+  elsif ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+  }
+}
+
+( $FROMDATE, $THRUDATE ) = ( $THRUDATE, $FROMDATE )
+  if ( $FROMDATE gt $THRUDATE );
+
+IBEX::HEADER::top( $DRS, 'Unsigned Charts', $ORG );
+print <<JS;
+<script type="text/javascript">
+  function noClick() {
+    return false;
+  }
+
+  function disableLinks(clickedLink) {
+    var allLinks = document.getElementsByName(clickedLink.name);
+    for (var i = 0; i < allLinks.length; i++) {
+      if (allLinks[i] != clickedLink) {
+        allLinks[i].onclick = noClick;
+        allLinks[i].className = "inactive_link";
+      }
+    }
+  }
+</script>
+JS
+print "<CENTER>\n", IBEX::Time::date2str( $FROMDATE ), ' - ',
+  IBEX::Time::date2str( $THRUDATE ), "\n";
+
+our $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep41.grid';
+our $BASEURL =
+  "rep41.ibx?dogrid=rep41&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&site=$SITE&person=$ROLE";
+
+print '<TABLE class="grid highlightable">', "\n",
+  '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>', "\n",
+  '<!--Output Start-->',                              "\n";
+
+my $REPORT;
+if ( $DOGRID ) {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  $REPORT->extract( $params );
+}
+else {
+  my $sql =
+    "SELECT id,name FROM idx WHERE type='E' AND site=$ORG->{exitcs}";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    $EXITNAM{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+
+  my $sql =
+    "SELECT id,name FROM idx WHERE type='ET' AND site=$ORG->{exitcs}";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    $EXITTYPENAM{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+
+  my @criteria;
+  foreach my $dept ( keys %depts_areas ) {
+    if ( @{ $depts_areas{ $dept } } ) {
+      push @criteria, "(hst.dept=$dept AND hst.ward IN ("
+        . join( ',', @{ $depts_areas{ $dept } } ) . '))';
+      delete $depts_areas{ $dept };
+    }
+  }
+  if ( keys %depts_areas ) {
+    push @criteria,
+      "(hst.dept IN (" . join( ',', keys %depts_areas ) . '))';
+  }
+
+  $REPORTSITE =
+    ( @criteria )
+    ? '(' . join( ' OR ', @criteria ) . ')'
+    : "sigaud.site=$SITE";
+
+  my %drs;
+  if ( $ROLE eq 'U' ) {
+    $drs{ $USER } = $DRS;
+  }
+  else {
+    my $sql =
+      "SELECT last+', ' +first AS name,ordonly,type,num FROM drs where type='$ROLE' AND site=$SITE";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      $res->{ 'ordonly' } =
+        uc( $res->{ 'ordonly' } ) eq 'Y' ? $res->{ 'ordonly' } : 'N';
+      $drs{ $res->{ 'num' } } = $res;
+    }
+  }
+
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  my @FLDNAMES = ( 'Patient', 'Staff', 'Order Only' );
+  my $sig_link =
+    ( substr( $ORG->{ 'opts' }, 244, 1 ) eq 'Y' )
+    ? '" name=d_link onclick="disableLinks(this)'
+    : '';
+  my $has_role_desc;
+  if ( $ROLE =~ /^[DNS]$/
+       || ( $ROLE eq 'U' && $DRS->{ 'type' } ne 'A' ) )
+  {
+    $has_role_desc = 1;
+    push @FLDNAMES, 'Role';
+  }
+  push @FLDNAMES, 'Triage', 'Account Number', 'Medical Record',
+    'Complaint', 'Disposition Type', 'Disposition', 'ibex';
+  $REPORT->set_header( \@FLDNAMES );
+
+  $SQL =
+    "SELECT DISTINCT sigaud.ibex,sigaud.usr,hst.firstdoctor,hst.doctor,
+          hst.drextender,hst.resident,hst.primarynurse,hst.extender,hst.site,
+          hst.admitday,hst.lname,hst.fname,hst.mname,hst.suffix,hst.complaint,
+          hst.acctnum,hst.medrec,hst.exittype,hst.exitcode
+        FROM sigaud,hst
+        WHERE sigaud.ibex BETWEEN '$FROMDATE' AND '$THRUDATE' AND
+          hst.ibex=sigaud.ibex AND $REPORTSITE AND hst.site=sigaud.site AND
+          ( sigaud.usr IN ( " . join( ',', keys %drs ) . " ) )
+        ORDER BY sigaud.ibex";
+
+  my $sign_perm = $usr_grid->is_write(IBEX::Permission::SIGNATURES());
+
+  while ( my $data = $IDB->select_rows( $SQL ) ) {
+    my @FLDS = (
+                 IBEX::HEADER::patname( $data ),
+                 @{ $drs{ $data->{ 'usr' } } }{ 'name', 'ordonly' }
+               );
+
+    if ( $has_role_desc ) {
+      my $ROLEDESC;
+      if ( $data->{ 'usr' } == $data->{ 'extender' } ) {
+        $ROLEDESC = 'RN Extender';
+      }
+      elsif ( $data->{ 'usr' } == $data->{ 'primarynurse' } ) {
+        $ROLEDESC = 'Primary Nurse';
+      }
+      elsif ( $data->{ 'usr' } == $data->{ 'resident' } ) {
+        $ROLEDESC = 'Resident';
+      }
+      elsif ( $data->{ 'usr' } == $data->{ 'drextender' } ) {
+        $ROLEDESC = 'Dr Extender';
+      }
+      elsif ( $data->{ 'usr' } == $data->{ 'doctor' } ) {
+        $ROLEDESC = 'Attending';
+      }
+      elsif ( $data->{ 'usr' } == $data->{ 'firstdoctor' } ) {
+        $ROLEDESC = 'Attending';
+      }
+      push @FLDS, $ROLEDESC;
+    }
+    $data->{'dispotype'} = $EXITTYPENAM{$data->{'exittype'}};
+    $data->{ 'dispo' } = $EXITNAM{ $data->{ 'exitcode' } };
+
+    my $new_row = $REPORT->add_row(
+                                    @FLDS,
+                                    @{ $data }{
+                                      'ibex',   'acctnum',
+                                      'medrec', 'complaint',
+                                      'dispotype',
+                                      'dispo',  'ibex'
+                                      }
+                                  );
+    $new_row->get_cell( 0 )
+      ->set_html_prefix(   '<INPUT TYPE=RADIO NAME=ibex VALUE='
+                         . $data->{ 'ibex' } . ' '
+                         . $AUTOSCROLL
+                         . '>' );
+    if ($sign_perm && $data->{'usr'} == $USER) {
+      $new_row->get_cell( 1 )
+        ->set_html_href(
+        'ibex5a.mpex?w=G&fr=rep41&p=' . $data->{ 'ibex' } . $sig_link );
+    }
+  }
+}
+$REPORT->html_render( $BASEURL );
+print '<!--Output Stop-->', "\n";
+
+if ( $REPORT->row_count() > 0 ) {
+  print '<TR class="entry_row"><TD COLSPAN=10 class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns( $DRS->{ 'grid' }, $ORG );
+  print '</TD></TR>';
+}
+
+print '</FORM></TABLE>', $REPORT->row_count(), ' cases', "\n";
+
+if (    $REPORT->row_count() > 0
+     && $usr_grid->get_perm( IBEX::Permission::REPORT_EXTRACT() ) ne
+     IBEX::Permission::EXCLUDE_PERM() )
+{
+  IBEX::Report::extract_form( 'rep41.ibx', undef, substr( $ORG->{ 'opts' }, 58, 1 ),
+              'rep41' );
+}
+
+print IBEX::HEADER::bottom();

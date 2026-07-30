@@ -1,0 +1,284 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### tech@ibexhealthdata.com  847-993-2200                       ###
+#################################################################
+use constant SEC_PER_MIN    => 60;
+use constant FIVE_MINUTES   => 5 * SEC_PER_MIN;
+use constant THIRTY_MINUTES => 30 * SEC_PER_MIN;
+use constant REUSE_DURATION => THIRTY_MINUTES;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex5o', undef, undef, undef,
+                        { 'use_dbi' => 1 } );
+
+require 'lib14.ibx';
+
+my $type = 'CORE';    # Default to core templates
+
+foreach ( IBEX::Utils::get_params() ) {
+  $type = $_->{ 'val' } if $_->{ 'name' } eq 't';
+}
+
+my $DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,
+                                   timeout,init FROM drs WHERE num=$USER"
+                          );
+my $SITE = $DRS->{ site };
+
+IBEX::Utils::wlr( 'U' ) if ( $DRS->{ grid } eq '' );
+IBEX::Utils::wlr( 'G' ) if ( substr( $DRS->{ grid }, 54, 1 ) eq 'X' );
+
+my $ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,
+                                   ccowpage,generic,root,gotsnomed,prtset,
+                                   auxprint,mdtplsite,svccs,nctcs
+                            FROM org WHERE site=$SITE"
+                          );
+my $ROOT = $ORG->{ root };
+
+IBEX::HEADER::header( undef, 'Chart Admin', undef, $ORG, $DRS );
+
+# If a cache file exists and is not older than reuse duration, use it
+my $tempfile = "${ROOT}temp${IBEX::DIR}ibex5o_${type}_$SITE.html";
+
+if ( -e $tempfile ) {
+  if ( time - ( stat $tempfile )[9] < REUSE_DURATION ) {
+    open my $TF, $tempfile;
+    print <$TF>;
+    close $TF;
+    bye();
+  }
+}
+
+# Get IDs and names of all chart type code sets
+my %ids;
+my $sql =
+  "select id, name from idx  where type = 'Y' and status = 'A' and site = $SITE";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  $ids{ $res->{ 'id' } } = $res->{ 'name' };
+}
+
+my %NCT;
+my $nctnum_str = "and num>399" if ($type ne 'P');  # Need to capture RESTRAINT as it is the only nursing procedure that has the nct num = 207
+$sql =
+  "SELECT fname,lvl,tname FROM nct  WHERE status='A' AND site=$ORG->{'nctcs'} $nctnum_str and doctype='$type'";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  push @{ $NCT{ $res->{ 'tname' } } },
+    ( $res->{ 'fname' }, $res->{ 'lvl' } );
+}
+
+$sql =
+  "select name, num, status, altcode from cde where type='G' and site=$ORG->{'svccs'}";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $alts{ $res->{ 'altcode' } } =
+    ( $res->{ 'name' } and $res->{ 'num' } )
+    ? $res
+    : { 'status' => 'DOES NOT EXIST' };
+}
+
+$sql = "select num,code,name from grp where site=$ORG->{'svccs'}";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $codes{ $res->{ 'num' } }->{ $res->{ 'code' } } = $res;
+}
+
+my $partsdir = "${ROOT}htdocs${IBEX::DIR}$SITE${IBEX::DIR}parts";
+my ( %seen, %masteralts, %masterfiles );
+for my $tmpl ( sort keys %NCT ) {
+  for my $file ( @{ $NCT{ $tmpl } } ) {
+
+    next unless $file =~ /\S/;
+
+    # Don't reprocess this file if already seen
+    if ( exists $masterfiles{ $file } ) {
+      for ( keys %{ $masterfiles{ $file } } ) {
+        $seen{ $tmpl }{ $_ } = $masterfiles{ $file }{ $_ }
+          unless exists $seen{ $tmpl }{ $_ };
+      }
+    }
+    else {
+      open IN, "$partsdir${IBEX::DIR}$file.txt";
+      {
+        local $/;    # Put into slurp mode
+        my $html = <IN>;    # Slurp file into memory
+        close IN;
+        my %seenalts;
+        while ( $html =~ m#\^QX(\d+)#g ) {
+
+          # Skip if already seen this code for this template
+          next if exists $seen{ $tmpl }{ $1 };
+
+          # Don't reprocess this code if already seen it
+          if ( exists $masteralts{ $1 } ) {
+            $seen{ $tmpl }{ $1 } = $masteralts{ $1 };
+          }
+          else {
+            my $alt = $1;
+            my $res = $alts{ $alt };
+            my ( $name, $num, $status ) =
+              ( $res->{ 'name' }, $res->{ 'num' }, $res->{ 'status' } );
+
+            if ( $name and $num ) {
+              $seenalts{ $alt }{ 'status' } = $status;
+              ( $seenalts{ $alt }{ 'grpname' } = $name ) =~
+                s/^\s+//;    # Strip leading spaces
+              $seenalts{ $alt }{ 'grpname' } =~
+                s/\s+$//;    # Strip trailing spaces
+
+              foreach ( keys %{ $codes{ $num } } ) {
+                my $res = $codes{ $num }->{ $_ };
+                my ( $code, $billname ) =
+                  ( $res->{ 'code' }, $res->{ 'name' } );
+                if ( $code and $billname ) {
+                  $billname =~ s/^\s+//;    # Strip leading spaces
+                  $billname =~ s/\s+$//;    # Strip trailing spaces
+                  $seenalts{ $alt }{ 'codes' }{ $code } = $billname;
+                }
+              }
+
+            }
+            else {
+              $seenalts{ $alt }{ 'status' } = 'DOES NOT EXIST';
+            }
+
+            # Save this code's info
+            if ( keys %{ $seenalts{ $alt } } ) {
+              $masteralts{ $alt } = $seenalts{ $alt };
+              $seen{ $tmpl }{ $alt } = $seenalts{ $alt };
+            }
+          }
+        }
+
+        # Save code info for this file
+        $masterfiles{ $file } = \%seenalts;
+      }
+    }
+  }
+}
+
+# Print results in table format
+printit(
+         '<table class=grid width=100%>',
+         "\n",
+         ' <tr class=grid_header>',
+         "\n",
+         '  <th>',
+         $ids{ $type },
+         ' Template Type</th>',
+         "\n",
+         '  <th>Group</th>',
+         "\n",
+         '  <th>Billing Code</th>',
+         "\n",
+         ' </tr>',
+         "\n"
+       );
+
+my $row = 0;
+for my $tmpl ( sort keys %seen ) {
+  my $printtmpl = $tmpl;
+
+  # Sort by group name (case insensitive) then by alt code.
+  # Note that group names should never be the same unless there
+  # are more than one non-existent code.  In that case the group
+  # name doesn't exist.
+  $class = 'data_row' . ( $row % 2 );
+  for my $alt (
+    sort {
+      lc $seen{ $tmpl }{ $a }{ 'grpname' } cmp
+        lc $seen{ $tmpl }{ $b }{ 'grpname' }
+        || $a <=> $b
+    } keys %{ $seen{ $tmpl } }
+    )
+  {
+    printit( '<tr class=', $class, '>', "\n" );
+    if ( $printtmpl ne '' ) {
+      printit( ' <td class=grid>', $printtmpl, '</td>', "\n" );
+    }
+    else {
+      printit( ' <td class=grid></td>', "\n" );
+    }
+    printit( ' <td class=grid>' );
+
+    if ( $seen{ $tmpl }{ $alt }{ 'status' } ne 'A' ) {
+      printit( '<span class=strong_info>', $alt );
+    }
+    else {
+      printit( '<a href=ibex1e.ibx?gp=1&w=w&ac=^QX',
+               $alt, ' target=_b>', $alt, '</a>' );
+    }
+    if ( exists $seen{ $tmpl }{ $alt }{ 'grpname' } ) {
+      printit( ' - ', $seen{ $tmpl }{ $alt }{ 'grpname' } );
+    }
+    if ( $seen{ $tmpl }{ $alt }{ 'status' } ne 'A' ) {
+      if ( $seen{ $tmpl }{ $alt }{ 'status' } eq 'I' ) {
+        printit( '<br>CODE INACTIVE' );
+      }
+      elsif ( $seen{ $tmpl }{ $alt }{ 'status' } eq 'DOES NOT EXIST' ) {
+        printit( '<br>', $seen{ $tmpl }{ $alt }{ 'status' } );
+      }
+      else {
+        printit( '<br>(\'', $seen{ $tmpl }{ $alt }{ status }, '\')' );
+      }
+      printit( '</span>' );
+    }
+    printit( ' </td>', "\n" );
+
+    if ( exists $seen{ $tmpl }{ $alt }{ 'codes' } ) {
+      my $first = 1;
+
+      # Only sort codes once
+      unless ( $seen{ $tmpl }{ $alt }{ 'sorted_codes' } ) {
+        $seen{ $tmpl }{ $alt }{ 'sorted_codes' } = [
+          sort {
+            lc $seen{ $tmpl }{ $alt }{ 'codes' }{ $a } cmp
+              lc $seen{ $tmpl }{ $alt }{ 'codes' }{ $b }
+              || $a <=> $b
+            }
+            keys %{ $seen{ $tmpl }{ $alt }{ 'codes' } }
+        ];
+      }
+
+      for my $code ( @{ $seen{ $tmpl }{ $alt }{ 'sorted_codes' } } ) {
+        unless ( $first ) {
+          printit( '<tr class=', $class, '>', "\n",
+                   ' <td class=grid></td>',
+                   "\n", ' <td class=grid></td>' );
+        }
+        $first = 0;
+        printit( ' <td class=grid>',
+                 "$code - $seen{$tmpl}{$alt}{'codes'}{$code}",
+                 '</td>', "\n", '</tr>', "\n" );
+      }
+    }
+    else {
+      printit( ' <td class=grid></td>', "\n", '</tr>', "\n" );
+    }
+    $printtmpl = '';
+  }
+  $row++;
+}
+printit( '</table>', "\n" );
+
+# Print to STDOUT and a cache file
+print @print_content;
+
+open my $TF, '>', $tempfile;
+print $TF @print_content;
+close $TF;
+
+bye();
+
+sub bye {
+  print '<BR>',
+    '<CENTER><INPUT TYPE=BUTTON VALUE=Back ONCLICK=window.history.go(-1)></CENTER>',
+    IBEX::HEADER::bottom();
+  exit 0;
+}
+
+sub printit {
+  push( @print_content, @_ );
+}

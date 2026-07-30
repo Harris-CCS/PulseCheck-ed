@@ -1,0 +1,450 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::HTML::TEMPLATE::Utils;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant ACTIVE_SQL => q( AND status = 'A' );
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex95');
+
+my (
+   $DO_SEARCH,        $DO_CHANGE,  $DO_MASS_UPDATE,      $doing_chart_coding,    $IBEX,
+   $WINDOW,           $SEARCHTEXT, $DEPT,                $SVCTYPE,  $LIKE,
+   $mass_update_col,  $xval,       $display_mass_update, $show,     $disp,
+   $mass_update_val,  @selects,
+);
+
+my %mass_update = (
+  'searchable' => {
+    'order' => 3,
+    'link' => 'Searchable',
+    'menu' => [
+      { 'text' => 'Yes [Y]',     'value' => 'Y' },
+      { 'text' => 'No  [N]', 'value' => 'N' },
+    ],
+  },
+  'lab' => {
+    'order' => 1,
+    'link' => 'Lab order (+, - or #)',
+    'menu' => [
+      { 'text' => 'Yes [Y]', 'value' => 'Y' },
+      { 'text' => 'No  [N]', 'value' => 'N' },
+    ],
+  },
+  'disp_in_proc_test' => {
+    'order' => 2,
+    'link' => "Include on 'Procedures & Tests'",
+    'menu' => [
+      { 'text' => "Yes [Y]", 'value' => 'Y' },
+      { 'text' => "No  [N]", 'value' => 'N' },
+    ],
+  },
+);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'f') {
+    $doing_chart_coding = 1;
+  } elsif ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 'c') {
+    $DO_CHANGE = 1;
+  } elsif ($NAM eq 's') {
+    push @selects, $VAL;
+  } elsif ($NAM eq 'type' && defined $mass_update{$VAL}) {
+    $DO_MASS_UPDATE = $VAL;
+  } elsif ($NAM eq 'sch') {
+    $DO_SEARCH = 1;
+  } elsif ($NAM eq 'n') {
+    $VAL =~ tr/0-9//dc;
+    $SVCTYPE = $VAL;
+  } elsif ($NAM eq 'd') {
+    $DEPT = $VAL;
+  } elsif ($NAM eq 'st') {
+    $VAL =~ tr/'"//d; #'"
+    $SEARCHTEXT = substr($VAL, 0, 80);
+  } elsif ($NAM eq 'l') {
+    $LIKE = $VAL;
+  } elsif ($NAM eq 'w') {
+    $WINDOW = $VAL;
+  } elsif ($NAM eq 'x') {
+    $xval = $VAL;
+  } elsif ($NAM eq 'active') {
+    $show = 'A';
+  } elsif ($NAM eq 'inactive') {
+    $show = 'I';
+  } elsif ($NAM eq 'disp') {
+    $disp = $VAL;
+  } elsif ($NAM eq 'mass_update' || $NAM eq 'cancel') {
+    $display_mass_update = 1;
+  } elsif ($NAM =~ /^mass_update_(\w+)$/ && defined $mass_update{$1}) {
+    $mass_update_col = $1;
+    $mass_update_val = $VAL;
+  }
+}
+if ( $display_mass_update ) {
+  $DO_MASS_UPDATE = undef;
+}
+
+$WINDOW = 0 if $xval eq 'rules';
+
+my $DRS = $MP->drs()->get_all_fields();
+my $user_permissions = $MP->drs->permissions();
+IBEX::Utils::wlr('G') unless $user_permissions->is_at_least_read(IBEX::Permission::SERVICES());
+
+my $ORG = $MP->org()->get_all_fields();
+
+my $AI = q( AND status in ('A','I') ); # Default to getting both the active and inactive statuses
+
+my $drs_sql = 'UPDATE drs SET shw=? WHERE num=?';
+if ($show =~ /\S/) {
+  substr($DRS->{'shw'}, 8, 1, $show);
+  $IDB->execute($drs_sql, $DRS->{'shw'}, $USER);
+} else {
+  $show = substr($DRS->{'shw'}, 8, 1);
+}
+
+if ($disp =~ /\S/) {
+  substr($DRS->{'shw'}, 27, 1, $disp);
+  $IDB->execute($drs_sql, $DRS->{'shw'}, $USER);
+} else {
+  $disp = substr($DRS->{'shw'}, 27, 1);
+}
+
+# Chart Coding frames and Admin -> InSightED pages will use code sharing and
+# force values to restrict functionality
+if ($doing_chart_coding || $xval eq 'rules') {
+  $DO_CHANGE      = 0;
+  $DO_MASS_UPDATE = 0;
+  $show           = 'A';
+  $disp           = 'S';
+
+# Admin -> Service pages, work with the Service info for the users site
+} elsif ($xval ne 'rules') {
+  $ORG->{'svccs'} = $DRS->{'site'};
+}
+
+my ($ACVAL, $ACNAM) = ('Show Active', 'active');
+if ($show eq 'A') {
+  $AI    = ACTIVE_SQL;
+  $ACVAL = 'Show All';
+  $ACNAM = 'inactive';
+}
+
+my $TMPL = IBEX::HTML::TEMPLATE::create('ibex95.tmpl');
+$MP->screen_name('Services');
+
+my $has_chart_coding_perm = $user_permissions->is_write(IBEX::Permission::CHART_CODING());
+
+if ($doing_chart_coding && $has_chart_coding_perm && ($SVCTYPE || $DO_SEARCH)) {
+  require lib54;
+  require IBEX::RenderObject::Element;
+  
+  my $now = IBEX::Time::timestamp_no_seconds();
+  my $time_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+    'beg_year'   => substr($IBEX, 0, 4),
+    'end_year'   => substr($now, 0, 4),
+    'datetime'   => $IBEX,
+    'expand_ymd' => IBEX::LocalizedDateTimeEntry::ALWAYS(),
+    'min'        => $IBEX,
+    'no_blanks'  => 1,
+    'prefix'     => 'charge_date',
+    'split_time' => 1,
+    'type'       => $IBEX::LocalizedDateTimeEntry::FREE_TEXT,
+    'expand_ymd' => 1,
+  });
+  
+  my $time_header = IBEX::RenderObject::Element->new('div', {
+    'class' => 'section',
+    'innerHTML' => $time_widget,
+  });
+  
+  $MP->set_all_params(
+    'header_content' => [$time_header->get_html()],
+    'no_pulsecheck_header' => 1,
+    'calendar' => 1,
+  );
+}
+elsif ($doing_chart_coding || $WINDOW || $xval eq 'rules') {
+  $MP->no_fixed_header(1);
+}
+
+# update the services 'searchable' status based on the selected department.
+if ($mass_update_val && @selects) {
+  my $DT       = IBEX::Time::timestamp_no_seconds();
+  my $svc_list = join ',', map { '?' } @selects;
+  my $sql      = "UPDATE svc SET $mass_update_col=?,usrchg=?,datechg=? WHERE svc IN ($svc_list)";
+  $IDB->execute($sql, $mass_update_val, $USER, $DT, @selects);
+}
+
+$TMPL->param(
+  'SVCTYPE'           => $SVCTYPE,
+  'DEPT'              => $DEPT,
+  'DO_SEARCH'         => ($SVCTYPE || $DEPT =~ /\S/ || $DO_CHANGE ? 0 : 1),
+  'FRAME'             => $doing_chart_coding,
+  'WINDOW'            => $WINDOW,
+  'RULES'             => ($xval eq 'rules'),
+  'IBEX'              => $IBEX,
+  'SEARCH_TITLE'      => 'Find Services by Name',
+  'SEARCH'            => 'Search',
+  'STARTS_WITH_LABEL' => 'Starts with',
+  'CONTAINS_LABEL'    => 'Contains',
+);
+
+if ($DO_SEARCH || $SVCTYPE || $DEPT =~ /\S/) {
+  my $sql;
+  my %title;
+  my $NAME;
+  if ($DO_SEARCH) {
+    %title = (
+      'TITLE_ROW_URL' => [
+        {
+          'NAME' => 'Search Results (Services)',
+          'PERM' => 1,
+          'URL'  => ('ibex95.mpex' . ($WINDOW ? '?w=w' : $doing_chart_coding ? "?f=1&p=$IBEX" : $xval ? "?x=$xval" : '')),
+        },
+      ],
+    );
+    my $LIKET = "name LIKE '" . ( $LIKE eq 'sw' ? '' : '%' ) . "$SEARCHTEXT%'";
+    $sql = "SELECT svc,code,status,name,face FROM svc WHERE site=$ORG->{svccs} $AI AND ( $LIKET OR code='$SEARCHTEXT' ) ORDER BY name";
+  } else {
+    $AI = ACTIVE_SQL if $WINDOW;
+
+    ## If we're the visit svc and we're looking at hidden (only for Lynx timeout as of 1/3/08) then we want to get the hidden status ones
+    ## We also don't want to make it searchable or change its type
+    if ($xval eq 'x' &&
+        $SVCTYPE == $ORG->{'visitsvc'} &&
+        !($DO_CHANGE || $DO_MASS_UPDATE)) {
+      $AI =
+        ($AI eq ACTIVE_SQL) ? q( AND status in('A','H') ) :
+                              q( AND status in('A','H','I') );
+    }
+
+    my $no_cc = ($DO_MASS_UPDATE) ? "AND NOT face IN ('S','')" : '';
+
+    if ($DEPT =~ /\S/) {
+      $NAME = $IDB->select_row("SELECT name FROM idx WHERE id='$DEPT' AND type='8' AND site=$ORG->{orderdeptcs}")->{'name'};
+      $sql  = "SELECT svc,code,status,name,face,searchable,lab,disp_in_proc_test FROM svc WHERE department='$DEPT' AND site=$ORG->{svccs} $AI $no_cc ORDER BY name";
+    } elsif ($SVCTYPE) {
+      $NAME = $IDB->select_row("SELECT name FROM cde WHERE num=$SVCTYPE AND type='S' AND site=$ORG->{svccs}")->{'name'};
+      $sql  = "SELECT svc,code,status,name,face,searchable,lab,disp_in_proc_test FROM svc WHERE svctype=$SVCTYPE AND site=$ORG->{svccs} $AI $no_cc ORDER BY name";
+    }
+
+    if ($DO_MASS_UPDATE || $DO_CHANGE) {
+      my $check_box_init;
+      $check_box_init = 'CHECKED'   if ($DO_MASS_UPDATE);
+      $check_box_init = 'UNCHECKED' if ($DO_CHANGE);
+      $NAME .= "</A><DIV ALIGN=LEFT><INPUT TYPE='CHECKBOX' NAME='checks' OnClick='setChecks(self);' $check_box_init>Select/Clear All</DIV>";
+    }
+
+    %title = (
+      'TITLE_ROW_URL' => [
+        {
+          'NAME' => $NAME,
+          'PERM' => 1,
+          'URL'  => ('ibex95.mpex' . ($WINDOW ? '?w=w' : $doing_chart_coding ? "?f=f&p=$IBEX" : $xval ? "?x=$xval" : '')),
+        },
+      ],
+    );
+
+    IBEX::Utils::wlr('K') unless $NAME;
+  }
+  my @svcs;
+  
+  while (my $row = $IDB->select_rows($sql)) {
+    my $svc  = $row->{'svc'};
+    my $code = $row->{'code'};
+    my $href = {
+      'NAME'     => $row->{'name'} . ' (' . $code . ')',
+      'INACTIVE' => ($row->{'status'} eq 'I'),
+      'PERM'     => ($xval eq 'rules' ? 0 : 1),
+      'URL'      => ("ibex96.ibx?n=$svc" . ($DEPT =~ /\S/ ? '&d=' . $DEPT : '') . ($WINDOW ? '&w=w' : '')),
+      'code'     => $code,
+    };
+    if ($doing_chart_coding) {
+      $href->{'URL'}     = '#';
+      $href->{'onclick'} = "selectSvc('$IBEX', '$code')";
+      $href->{'PERM'}    = $has_chart_coding_perm;
+    }
+    if ($DO_CHANGE || $DO_MASS_UPDATE) {
+      $href->{'PERM'}     = 0;
+      $href->{'CHECKBOX'} = $svc;
+      if ($DO_MASS_UPDATE) {
+        $href->{'NAME'}    = "[$row->{$DO_MASS_UPDATE}] - $href->{'NAME'}";
+        $href->{'CHECKED'} = 1;
+      }
+    }
+    push(@svcs, $href);
+  }
+  $TMPL->param('ALL_CELLS' => [ \%title, IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl(\@svcs, 3) ]);
+
+  if ($user_permissions->is_write(IBEX::Permission::SERVICES()) && !$WINDOW && !$doing_chart_coding && $xval ne 'rules') {
+    if ($display_mass_update) {
+      $TMPL->param(
+        'UPDATE_TITLE'  => 'Mass Change',
+        'FORM_TARGET'   => "ibex95.mpex",
+        'ENTER_LABEL'   => 'Enter',
+      );
+    } elsif ($DO_CHANGE) {
+      my $select = $SVCTYPE;
+      my $sql    = "SELECT num as id,name FROM cde WHERE status='A' AND type='S' AND site=$ORG->{svccs} ORDER BY name";
+      if ($disp eq 'D') {
+        $select = $DEPT;
+        $sql    = "SELECT id,name FROM idx WHERE status='A' AND type='8' AND site=$ORG->{orderdeptcs} ORDER BY name";
+      }
+      my @opts;
+      while (my $row = $IDB->select_rows($sql)) {
+        push @opts, {
+            'ID'     => $row->{'id'},
+            'NAME'   => $row->{'name'},
+            'SELECT' => ($select eq $row->{'id'})
+          };
+      }
+      $TMPL->param(
+        'UPDATE_TITLE'  => 'Mass Change',
+        'CHANGE_TYPE'   => 1,
+        'FORM_TARGET'   => "ibex96.ibx",
+        'ENTER_LABEL'   => 'Enter',
+        'TYPE_LABEL'    => ($disp eq 'D' ? 'Department' : 'Service Type'),
+        'TO_LABEL'      => 'to',
+        'OPTS'          => \@opts
+      );
+    } elsif ($DO_MASS_UPDATE) {
+      $TMPL->param(
+        'UPDATE_TITLE'  => 'Mass Change',
+        'MASS_UPDATE'   => 1,
+        'COLUMN'        => $DO_MASS_UPDATE,
+        'FORM_TARGET'   => "ibex95.mpex",
+        'ENTER_LABEL'   => 'Enter',
+        'SET_SVC_LABEL' => $mass_update{$DO_MASS_UPDATE}->{'link'},
+        'TO_LABEL'      => 'to',
+        'menu'          => $mass_update{$DO_MASS_UPDATE}->{'menu'},
+      );
+    } elsif (!$DO_SEARCH && !$display_mass_update) {
+      $TMPL->param('MASS_UPDATE_LABEL' => 'Mass Update');
+    }
+  }
+} else {
+  if (!$doing_chart_coding && !$DO_CHANGE && $xval ne 'rules') {
+    $TMPL->param(
+      'links' => [
+        { 'name' => 'Service Type', 'disp' => 'S', 'sel'  => ($disp eq 'S' ? 1 : 0), 'window' => $WINDOW, },
+        { 'name' => 'Department',   'disp' => 'D', 'sel'  => ($disp eq 'D' ? 1 : 0), 'window' => $WINDOW, },
+      ],
+    );
+  }
+
+  my $sql   = "SELECT num as id,status,name FROM cde WHERE type='S' AND site=$ORG->{svccs} $AI ORDER BY name";
+  my $title = 'Service Types';
+  my $key   = 'n';
+
+  if ($disp eq 'D') {
+    $sql   = "SELECT id,status,name FROM idx WHERE type='8' AND site=$ORG->{orderdeptcs} $AI ORDER BY name";
+    $title = 'Department';
+    $key   = 'd';
+  }
+
+  my @selects;
+  while (my $row = $IDB->select_rows($sql)) {
+    my $url = "ibex95.mpex?$key=$row->{'id'}";
+    if ($doing_chart_coding) {
+      $url .= "&f=f&p=$IBEX";
+    } elsif ($WINDOW) {
+      $url .= '&w=w';
+    }
+    $url .= "&x=$xval" if $xval;
+    push @selects, {
+        'NAME'     => $row->{'name'},
+        'INACTIVE' => ($row->{'status'} eq 'I'),
+        'URL'      => $url,
+        'PERM'     => 1
+      };
+  }
+  if (@selects) {
+    $TMPL->param(
+      'ALL_CELLS' => [
+        {
+          'TITLE_ROW' => $title,
+          'PERM'      => 1,
+          'URL'       => 'ibex95.mpex',
+        },
+        IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl(\@selects, 3),
+      ],
+    );
+  }
+}
+
+if (!$WINDOW && !$doing_chart_coding && $xval ne 'rules') {
+  my ($sel_id, $change_type);
+  if ($SVCTYPE) {
+    $sel_id = $SVCTYPE;
+    $change_type = 'n';
+    $TMPL->param(
+      'ADD_TYPE'  => 't',
+      'UPD_TYPE'  => 'n',
+    );
+  } elsif ($DEPT =~ /\S/) {
+    $sel_id = $DEPT;
+    $change_type = 'd';
+    $TMPL->param(
+      'ADD_TYPE'  => 'd',
+      'UPD_TYPE'  => 'd',
+    );
+  }
+  if ($display_mass_update) {
+    my @update_labels;
+    foreach my $type (sort { $mass_update{$a}->{'order'} <=> $mass_update{$b}->{'order'} } keys %mass_update) {
+      push @update_labels, {
+        'sel_id'    => $sel_id,
+        'chng_type' => $change_type,
+        'type'      => $type,
+        'link'      => $mass_update{$type}->{'link'}
+      };
+    }
+    $TMPL->param(
+      'UPDATE_TITLE'  => 'Mass Change',
+      'CHANGE_LABEL'  => ($disp eq 'D' ? 'Department' : 'Service Type'),
+      'UPDATE_LABELS' => \@update_labels,
+    );
+  } else {
+    $TMPL->param(
+      'ADD_LABEL'            => 'Add Service',
+      'ACTIVE_INACTIVE_NAME' => $ACVAL,
+      'ACTIVE_INACTIVE_SEL'  => $ACNAM,
+    );
+    if ($DO_SEARCH) {
+      $sel_id = url_encode($SEARCHTEXT);
+      $change_type = "sch=y&l=$LIKE&st";
+    }
+    if ($DO_MASS_UPDATE) {
+      $TMPL->param('MASS_UPDATE_COL' => $DO_MASS_UPDATE);
+    } elsif ($DO_CHANGE) {
+      $TMPL->param('MASS_UPDATE_COL' => 'c');
+    }
+  }
+  $TMPL->param(
+    'chng_type'  => $change_type,
+    'sel_id'     => $sel_id,
+    'url_sel_id' => IBEX::Escape::url_escape( $sel_id ),
+  );
+}
+
+print $MP->get_display(), $TMPL->output(), $MP->bottom();
+
+sub url_encode {
+  my $toencode = shift;
+  $toencode =~ s/([^a-zA-Z0-9_.-])/uc sprintf("%%%02x",ord($1))/eg;
+  return ($toencode);
+}

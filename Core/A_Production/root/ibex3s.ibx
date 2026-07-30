@@ -1,0 +1,166 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### tech@ibex-systems.com  773-549-IBEX                        ###
+##################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit('ibex3s');
+use Crypt::TripleDES;
+use Config;
+my $PERL = $Config{ 'perlpath' };
+
+require 'lib19.ibx';
+$ROOT = $IDB->select_row("SELECT root FROM org WHERE site=1")->{'root'};
+$XLSOUT = $ROOT . 'temp' . $IBEX::DIR . 'extract';
+
+$DATA_FRIENDLY = 1;
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 't' ) {
+    $EXTYPE = $VAL;
+  }
+  elsif ( $NAM eq 'gridfile' ) {
+    $GRID = $VAL;
+  }
+  elsif ( $NAM eq 'xlsu' ) {
+    if ( $VAL == $IBEX::AUTH::USER ) {
+      $XLSUSER = $VAL;
+    }
+    else {
+      exit 0;
+    }
+  }
+  elsif ( $NAM eq 'ep' ) {
+    if ( $VAL =~ /(\.ibx)$/ && $VAL !~ / / ) {
+      $EXT_PROG = $VAL;
+    }
+  }
+  elsif ( $NAM eq 'human' ) {
+    $DATA_FRIENDLY = 0;
+  }
+}
+
+$ENV{ 'REQUEST_METHOD' } = 'GET';
+
+if ( $XLSUSER ) {
+  open XLSOUT, $XLSOUT . $XLSUSER;
+  print "Content-disposition: attachment; filename=Extract.xls\n";
+  print "Content-type: application/vnd.ms-excel\n\n";
+  while ( <XLSOUT> ) { print }
+  close( XLSOUT );
+  exit( 0 );
+}
+
+IBEX::Utils::wlr( 'U' ) unless $USER;
+
+my $res = $IDB->select_row( "SELECT grid FROM drs where num=$USER" );
+IBEX::Utils::wlr( 'G' ) if ( substr( $res->{ 'grid' }, 62, 1 ) eq 'X' );
+
+IBEX::Utils::wlr( 'K' ) unless $EXT_PROG;
+$ENV{ 'HTTP_COOKIE' } =
+     $ENV{ 'HTTP_COOKIE' }
+  || $XLSUSER
+  || $ENV{ 'REMOTE_ADDR' };
+
+$fh = *STDOUT;
+
+if ( $EXTYPE eq 'xls' ) {
+  $XLSOUT .= $USER;
+  open XLSOUT, '>' . $XLSOUT; 
+  $fh = *XLSOUT;
+} elsif ( $EXTYPE eq 'csv' || $EXTYPE eq 'txt' ) {
+  print "Content-disposition: attachment; filename=Extract.$EXTYPE\n";
+  print "Content-type: text/txt\n\n";
+}
+
+if ( $GRID ) {
+  my $GRIDFILE = $ROOT . 'temp\\' . $USER . $GRID . '.grid';
+
+  $IBEXGRID = IBEX::GRID->new( $GRIDFILE );
+  unless ( $IBEXGRID ) {
+    $IBEXGRID = IBEX::Report->new( $GRIDFILE );
+    $IBEXGRID->extract();
+  }
+
+  if ( $EXTYPE eq 'csv' ) {
+    $DATA = $IBEXGRID->render_comma( $DATA_FRIENDLY );
+  }
+  elsif ( $EXTYPE eq 'txt' || (ref $IBEXGRID ne 'IBEX::Report' && $EXTYPE eq 'xls') ) {
+    $DATA = $IBEXGRID->render_tab( $DATA_FRIENDLY );
+  }
+  elsif ( $EXTYPE eq 'xls' ) {
+    $IBEXGRID->render_excel( \$fh, $DATA_FRIENDLY );
+  }
+
+  # Extraction code for reports that do not use the grid functionality
+}
+else {
+  $OUTNAME = qq($PERL $EXT_PROG "$EXT" <NUL  |);
+  local $ENV{ 'QUERY_STRING' } = '';
+  open( RPHTML, $OUTNAME );
+  local $/ = undef;
+  $DATA = <RPHTML>;
+
+  $DATA =~ tr/\n\x0D\x0A//d;
+
+  $start_text = '<!--Output Start-->';
+  $start = index( $DATA, $start_text );
+  if ( $start > -1 ) { $start += length( $start_text ); }
+  $stop = index( $DATA, '<!--Output Stop-->' );
+
+  if ( $start > -1 && $stop > -1 ) {
+    $DATA = substr( $DATA, $start, ( $stop - $start ) );
+
+    if ( $EXTYPE eq 'csv' ) {
+      $DATA =~ tr/,//d;
+      $FLD = ',';
+    }
+    else {
+      $FLD = "\t";
+    }
+
+    $DATA =~ s/\<table[^>]*\>//gi;
+    $DATA =~ s/\<\/table\>//gi;
+    $DATA =~ s/\<tr[^>]*\>//gi;
+    $DATA =~ s/\<\/tr\>/\n/gi;
+    $DATA =~ s/\<t(d|h)[^>]*\>//gi;
+    $DATA =~ s/\<\/t(d|h)\>/$FLD/gi;
+
+    if ( $EXTYPE eq 'csv' ) {
+      $DATA =~ tr/=//d;
+    }
+
+    $DATA =~ s/\<[^>]+\>//g;
+    $DATA =~ s/\&nbsp(;)?//g;
+    $DATA =~ s/\&\#\d+(;)?//g;
+  }
+}
+print $fh $DATA if ( $DATA );
+
+my $HUMAN = ($DATA_FRIENDLY == 0) ? 'Y' : 'N';
+$IDB->execute("UPDATE drs SET shw=substring(shw,1,32)+?+substring(shw,34,1) WHERE num=?", $HUMAN,$USER);
+
+# log the event in the logg table
+my $SYSDATE = IBEX::Time::timestamp();
+my $SYSDAY  = ( localtime )[6];
+my $refer =
+  substr( $ENV{ 'REDIRECT_HTTP_REFERER' } || $ENV{ 'HTTP_REFERER' },
+          0, 255 );
+my $ip  = $ENV{ 'REMOTE_ADDR' };
+my $sql = "INSERT INTO logg(usr, logdate, logday, site, ref, status,
+               ip, faxjob, faxkey, reason, refer) VALUES($USER,
+               '$SYSDATE', $SYSDAY, $IBEX::AUTH::USER_SITE, 'ibex3s', 'O',
+               '$ip', 0, 0, 'report extract', '$refer')";
+$IDB->execute( $sql );
+
+if ( $EXTYPE eq 'xls' ) {
+  close( XLSOUT );
+  IBEX::Utils::loc( "ibex3s.ibx?xlsu=$USER" );
+}

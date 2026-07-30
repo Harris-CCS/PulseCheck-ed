@@ -1,0 +1,278 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Utils;
+use IBEX::Time;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep31');
+
+my ($FROMDATE, $THRUDATE, $DEPT, $AREA, $NEWBILL, %BILL, $DOGRID, %SITE_DEPT_AREA);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+  } elsif ($NAM eq 'site') {
+    $VAL =~ tr/0-9//dc;
+    $SITE_DEPT_AREA{$VAL} = {} if ($VAL && !defined $SITE_DEPT_AREA{$VAL});
+  } elsif ($NAM eq 'dept') {
+    $DEPT = $VAL;
+    my ($S, $D) = split(/\|/, $VAL);
+    $S =~ tr/0-9//dc;
+    $SITE_DEPT_AREA{$S}->{$D} = {} unless defined $SITE_DEPT_AREA{$S}->{$D};
+  } elsif ($NAM eq 'area') {
+    $AREA = $VAL;
+    my ($S, $D, $A) = split(/\|/, $VAL);
+    $S =~ tr/0-9//dc;
+    $SITE_DEPT_AREA{$S}->{$D}->{$A} = 1;
+  } elsif ($NAM eq 'bill') {
+    $NEWBILL = 'N';
+  } elsif ($NAM eq 'unbill') {
+    $NEWBILL = 'Y';
+  } elsif ($NAM eq 'i') {
+    $BILL{$VAL} = 1;
+  } elsif ($NAM eq 'dogrid') {
+    $DOGRID = 1;
+  }
+}
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') if ($GRID->is_exclude(IBEX::Permission::CHARGE_RPTS()));
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $EXTF       = $OPTS->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT());
+my $GREETINLOS = $OPTS->get_option(IBEX::OrgOptions::GREET_TIME_IN_LOS());
+$ORG = $ORG->get_all_fields();
+my $ROOT = $ORG->{'root'};
+
+if ($GRID->is_exclude(IBEX::Permission::CHANGE_SITE()) && defined $SITE_DEPT_AREA{$SITE}) {
+  %SITE_DEPT_AREA = (
+    $SITE => $SITE_DEPT_AREA{$SITE},
+  );
+}
+
+my (%SITENAM, %DEPTNAM, %AREANAM);
+unless($DOGRID) {
+  if ((grep { $_ != $SITE } keys %SITE_DEPT_AREA) || (!keys %SITE_DEPT_AREA)) {
+    my $sql = 'SELECT site,name FROM org';
+    while (my $res = $IDB->select_rows($sql)) {
+      $SITENAM{$res->{'site'}} = $res->{'name'};
+    }
+  }
+
+  if (keys %SITE_DEPT_AREA) {
+    require IBEX::Department;
+    require IBEX::Ward;
+
+    foreach my $site (keys %SITE_DEPT_AREA) {
+      my $depts = IBEX::Department::get_dept({'site' => $site});
+      foreach my $dept (values %{$depts}) {
+        $DEPTNAM{$site}->{$dept->{'dept'}} = $dept->{'name'};
+      }
+      my $wards = IBEX::Ward::get_ward({'site' => $site});
+      foreach my $ward (values %{$wards}) {
+        $AREANAM{$site}->{$ward->{'dept'}}->{$ward->{'ward'}} = $ward->{'name'};
+      }
+    }
+  }
+}
+
+my ($DEPTS, $AREAS, $drs_criteria, $report_criteria);
+if (keys %SITE_DEPT_AREA) {
+  my @criteria;
+  foreach my $site (keys %SITE_DEPT_AREA) {
+    my $sql = "(site=$site)";
+    my @depts = (keys %{$SITE_DEPT_AREA{$site}});
+    if (@depts) {
+      $DEPTS = 1;
+      foreach my $dept (@depts) {
+        my @areas = (keys %{$SITE_DEPT_AREA{$site}->{$dept}});
+        $sql = "(site=$site AND dept='$dept'";
+        if (@areas) {
+          $AREAS = 1;
+          $sql .= " AND ward IN('" .  join("','", @areas) . "')";
+        }
+        $sql .= ')';
+        push(@criteria, $sql);
+      }
+    } else {
+      push(@criteria, $sql);
+    }
+  }
+  $report_criteria = '(' . join(' OR ', @criteria) . ')';
+  $drs_criteria = 'site IN(' . join(',', keys %SITE_DEPT_AREA) . ')';
+} else {
+  $report_criteria = $drs_criteria = 'site>0';
+}
+
+if ($NEWBILL) {
+  foreach (keys %BILL) {
+    my @PRS = split(/\|/, $_);
+    $PRS[0] = substr($PRS[0], 0, 3);
+    $PRS[0] =~ tr/0-9//dc;
+    $PRS[1] = substr($PRS[1], 0, 14);
+    $PRS[1] =~ tr/0-9//dc;
+    $IDB->execute('UPDATE hst SET bill=? WHERE ibex=? AND site=?', $NEWBILL, @PRS[1,0]);
+  }
+}
+
+my @ED_MESSAGES;
+if (length($FROMDATE) != 14 || !IBEX::Time::is_sane_date($FROMDATE)) {
+  push(@ED_MESSAGES, 'Not a valid from date: ' . (IBEX::Time::date2str($FROMDATE) || $FROMDATE));
+}
+if (length($THRUDATE) != 14 || !IBEX::Time::is_sane_date($THRUDATE)) {
+  push(@ED_MESSAGES, 'Not a valid through date: ' . (IBEX::Time::date2str($THRUDATE) || $THRUDATE));
+}
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE gt $THRUDATE);
+
+$MP->screen_name('Physician Billing');
+if (@ED_MESSAGES) {
+  $MP->editchecks(\@ED_MESSAGES);
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+
+print $MP->get_display();
+
+our $PROXYERROR = ();
+if ($ORG->{'altrepdb'} =~ /\S/) {
+  require 'lib25.ibx';
+  &altrepdb($ORG->{'altrepdb'});
+}
+print $PROXYERROR;
+
+print <<JS;
+<script type="text/javascript">
+function SelectAll(cbxChecked) {
+  var cbxs = document.getElementsByName('i');
+  for (var i=0; i<cbxs.length; i++) {
+    cbxs.item(i).checked = cbxChecked;
+    if (cbxChecked && i > 199) {
+      break;
+    }
+  }
+}
+</script>
+JS
+
+print
+  '<CENTER>',
+  IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), "\n",
+  '<BR>This administrative report resets the patient to a non-billed status ',
+  'for external physician billing interfaces.<BR>If the billed column shows ',
+  "'No', the bill for the patient could potentially be sent across the interface.\n",
+  '<TABLE class="grid highlightable">', "\n",
+  '<FORM ACTION=rep31.ibx NAME=forma METHOD=POST>', "\n",
+  '<!--Output Start-->', "\n";
+
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep31.grid';
+my $BASEURL =
+  "rep31.ibx?dogrid=rep31&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&site=" .
+  join(',', keys %SITE_DEPT_AREA) .
+  "&dept=$DEPT&area=$AREA";
+
+my $REPORT = IBEX::Report->new($GRIDFILE);
+if ($DOGRID) {
+  $REPORT->extract($params);
+} else {
+  my %DRSNAM;
+  my $sql = "SELECT num,init FROM drs WHERE type IN (?,?) AND $drs_criteria";
+  while (my $res = $IDB->select_rows($sql, 'D', 'N')) {
+    $DRSNAM{$res->{'num'}} = $res->{'init'};
+  }
+
+  my @FLDNAMES = (
+    'Patient', 'Billed', $gender_system_label, 'Age', 'Complaint', 'MD', 'RN', 'Triage',
+  );
+  push(@FLDNAMES, 'Site') if (%SITENAM);
+  push(@FLDNAMES, 'Department', 'Area') if ($DEPTS || $AREAS);
+  push(@FLDNAMES, 'Medical Record', 'Account', 'LOS', 'ibex');
+  my $header = $REPORT->set_header(\@FLDNAMES);
+
+  require IBEX::Patient;
+
+  my %seen_sites;
+  my $SQL_QRY =
+    "SELECT site,ibex,age,ageunits,gender,gender_system,lname,fname,mname,suffix,
+            doctor,primarynurse,complaint,admitday,losmins,exitcode,medrec,
+            acctnum,bill,gtime,dept,ward FROM hst WHERE ibex
+            BETWEEN ? AND ? AND $report_criteria ORDER BY ibex";
+  while (my $data = $IDB->select_rows($SQL_QRY, $FROMDATE, $THRUDATE)) {
+    my $IBEX = $data->{'ibex'};
+    my $pat = IBEX::Patient->new({'ibex' => $data});
+    my @FLDS = (
+      $pat->get_name(),
+      (($data->{'bill'} eq 'Y') ? "Yes" : "No"),
+      $pat->get_gender(),
+      $pat->get_age(),
+      $data->{'complaint'},
+      $DRSNAM{$data->{'doctor'}},
+      $DRSNAM{$data->{'primarynurse'}},
+      $IBEX,
+    );
+    push(@FLDS, $SITENAM{$data->{'site'}}) if (%SITENAM);
+    if ($DEPTS || $AREAS) {
+      push(@FLDS,
+        $DEPTNAM{$data->{'site'}}->{$data->{'dept'}},
+        $AREANAM{$data->{'site'}}->{$data->{'dept'}}->{$data->{'ward'}},
+      );
+    }
+    push(@FLDS, $data->{'medrec'}, $data->{'acctnum'});
+    my $MINS =
+      $GREETINLOS eq 'Y' ? $data->{'gtime'} : $data->{'losmins'};
+
+    my $class = "grid_num";
+    if ($MINS >= $ORG->{'staylong'}) {
+      $class = "grid_staylong";
+    } elsif ($MINS >= $ORG->{'staymed'}) {
+      $class = "grid_staymed";
+    }
+    push(@FLDS, IBEX::Time::minutes_to_los($MINS), $IBEX);
+    my $new_row = $REPORT->add_row(@FLDS);
+    $new_row->get_cell(0)->set_html_prefix(
+      '<INPUT TYPE=CHECKBOX NAME=i VALUE="' . $data->{'site'} . '|' . $IBEX . '">'
+    );
+    $new_row->get_cell_by_name('LOS')->set_html_class($class);
+    $seen_sites{$data->{'site'}} = 1;
+  }
+  my $just_this_site = (grep { $_ != $SITE} keys %seen_sites) ? 0 : 1;
+  $REPORT->results_from_current_site($just_this_site);
+}
+$REPORT->html_render($BASEURL);
+
+print '<!--Output Stop-->', "\n";
+if ($REPORT->has_results_from_current_site() && $REPORT->row_count() > 0) {
+  print '<TR class="entry_row"><TD COLSPAN=', $REPORT->column_count(), ' class="grid">', "\n";
+  my $lab = ($REPORT->row_count() < 200) ? 'All' : 'first 200';
+  print
+    '<INPUT TYPE=BUTTON NAME = selall VALUE=" Select ', $lab, ' " onClick="SelectAll(true);">', "\n",
+    '<INPUT TYPE = SUBMIT NAME=bill VALUE="Queue Bill">', "\n",
+    '<INPUT TYPE = SUBMIT NAME=unbill VALUE="Un-Queue Bill">', "\n",
+    '<INPUT TYPE=BUTTON NAME = selnone VALUE="Select None" onClick="SelectAll(false);">', "\n",
+    '</TD></TR>', "\n";
+}
+print '</FORM></TABLE>', "\n";
+
+if ($REPORT->row_count() > 0 && !$GRID->is_exclude(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep31.ibx', undef, $EXTF, 'rep31');
+}
+print $MP->bottom();

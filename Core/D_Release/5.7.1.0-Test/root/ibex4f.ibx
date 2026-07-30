@@ -1,0 +1,224 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::HTML::TEMPLATE;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex4f');
+
+my ( $DOCU, $FNAME, $IBEX );
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'd' ) {
+    $DOCU = $VAL;
+  }
+  elsif ( $NAM eq 'f' ) {
+    $FNAME = $VAL;
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+}
+
+my $DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,init FROM drs WHERE num=$USER"
+);
+my $SITE = $DRS->{ 'site' };
+my $GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'G' )
+  if ( substr( $GRID, 73, 1 ) ne 'W' && substr( $GRID, 73, 1 ) ne 'R' );
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{ 'root' };
+IBEX::Utils::wlr( 'G' ) if ( $ORG->{ 'gotdsign' } ne 'Y' );
+
+if ( $DOCU eq '' && $IBEX eq '' ) {
+  $MP->editchecks('Please select a patient');
+  print $MP->get_display(), $MP->bottom();
+  exit 0;
+}
+
+my $patient = $MP->pat($IBEX)->get_all_fields();
+$MP->set_all_params('screen_name' => 'Sign Documents');
+print $MP->get_display();
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex4f.tmpl' );
+$tmpl->param(
+  'back_label'   => 'Back',
+  'submit_label' => 'Submit',
+);
+
+my $date_label = 'Date';
+my $none_label = 'None';
+
+if ( $DOCU ) {
+  require Crypt::TripleDES;
+  $tmpl->param( 'show_document' => 1 );
+  my $des = new Crypt::TripleDES;
+  open UNSIGN,
+      $ROOT . 'temp'
+    . $IBEX::DIR
+    . $IBEX . '-'
+    . $DOCU . '-'
+    . $FNAME . '.uedf';
+  my $HEADER;
+  my $FINDHEADER = 0;
+  my @unsign_list;
+  while ( <UNSIGN> ) {
+    $FINDHEADER = 1 if ( /^\%\%Page:/ );
+    if ( $FINDHEADER && m#\((.*)\)# ) {
+      $FINDHEADER++;
+      if ( $FINDHEADER == 3 ) {
+        ( my $line = $1 ) =~ tr/\\//d;
+        push( @unsign_list, { 'text' => $line, 'bold' => 1 } )
+          if ( $HEADER ne $line );
+        $HEADER     = $line;
+        $FINDHEADER = 0;
+      }
+    }
+    if ( /^%start body view$/ .. /^%stop body view$/ ) {
+      if ( m#\((.*)\)# ) {
+        ( my $line = $1 ) =~ tr/\\//d;
+        $line =~ s/ /&nbsp;/g;
+        push( @unsign_list, { 'text' => $line } );
+      }
+    }
+  }
+  $tmpl->param( 'unsign_list' => \@unsign_list );
+
+  close UNSIGN;
+  my $ecode =
+    $des->encrypt3( "ibex=$IBEX&docu=$DOCU&fname=$FNAME&user=$USER",
+                    'ibex' );
+  $ecode =~ s/([^a-zA-Z0-9])/uc sprintf("%%%02x",ord($1))/eg;
+
+  $tmpl->param(
+                'hidden_fields' => [
+                                     hid( 'ibex',  $IBEX ),
+                                     hid( 'file',  $IBEX ),
+                                     hid( 'fname', $FNAME ),
+                                     hid( 'docu',  $DOCU ),
+                                     hid( 'sign',  'Y' )
+                                   ]
+              );
+
+  if ( substr( $GRID, 73, 1 ) eq 'W' ) {
+    my $PREFILE = "$ROOT"
+      . $IBEX::DIR . "inc"
+      . $IBEX::DIR . "$SITE"
+      . $IBEX::DIR
+      . "dsigntmplt.txt";
+    open PRE, $PREFILE;
+    my $PRESTR = <PRE>;
+    close PRE;
+    $tmpl->param(
+      'ecode'   => $ecode,
+      'vectors' => $PRESTR,
+      'signtag_text' => "Document Signed.  Please click 'Submit' to finalize document.",
+	  'host' => $ENV{'HTTP_HOST'},
+	  'protocol' => $ENV{'HTTPS'} ? 'https:' : 'http:', 
+    );
+  }
+
+  $tmpl->param( 'show_submit' => 1 )
+    if ( substr( $GRID, 73, 1 ) eq 'W' );
+
+  print $tmpl->output, $MP->bottom();
+  exit 0;
+}
+
+my $tempdir = $ROOT . "temp" . $IBEX::DIR . "";
+opendir( DIR, $tempdir );
+my @dirs;
+while ( my $file = readdir( DIR ) ) {
+  if ( $file =~ /$\.uedf/ && $file =~ /^$IBEX/ ) {
+    $file =~ s/\.uedf//g;
+    push( @dirs, $file );
+  }
+}
+
+close DIR;
+
+my @tbls;
+my @unsigned_rows;
+my @signed_rows;
+foreach my $dir ( @dirs ) {
+  my ( $FIBEX, $FTIME, $FTITLE ) = split( /\-/, $dir );
+  my $fdate =
+    ( length( $FTIME ) == 10 )
+    ? IBEX::Time::date2str(IBEX::Time::timestamp($FTIME), 0, 1)
+    : dte( $FTIME );
+  my $FTITLE2 = $FTITLE;
+  $FTITLE2 =~ tr/_/ /;
+  push(
+        @unsigned_rows,
+        {
+          'href'      => "ibex4f.ibx?d=$FTIME&p=$FIBEX&f=$FTITLE",
+          'link_text' => $FTITLE2,
+          'doc_date'  => $fdate
+        }
+      );
+}
+push(
+      @tbls,
+      {
+        'header' => 'Unsigned Document',
+        'date'   => $date_label,
+        'rows'   => \@unsigned_rows,
+        'none'   => $none_label
+      }
+    );
+
+my $sql =
+  "SELECT name,trxdate,alienkey,losecs FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='D' ORDER BY alienkey";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  my $KEY      = $res->{ 'alienkey' };
+  my $trx_date = $res->{ 'trxdate' };
+  my $losecs   = $res->{ 'losecs' };
+  my ( $DATEFILE, $DATEMADE, $DATESIGN );
+  if ( length( $KEY ) == 10 || length( $KEY ) == 20 ) {
+    $DATEFILE = substr( $KEY, 0, 10 );
+    $DATEMADE = IBEX::Time::date2str(IBEX::Time::timestamp($DATEFILE), 0, 1);
+    $DATESIGN =
+      ( length( $KEY ) == 20 )
+      ? IBEX::Time::date2str(IBEX::Time::timestamp(substr( $KEY, 10, 10 )), 0, 1)
+      : dte( $trx_date );
+  }
+  else {
+    $DATEFILE = $KEY;
+    $DATEMADE = dte( $KEY );
+    $DATESIGN = dte( $trx_date );
+  }
+  push(
+        @signed_rows,
+        {
+          'href'      => "ibex4g.ibx?d=$DATEFILE&p=$IBEX&l=$losecs",
+          'link_text' => $res->{ 'name' },
+          'doc_date'  => $DATEMADE,
+          'sign_date' => $DATESIGN
+        }
+      );
+}
+push(
+      @tbls,
+      {
+        'header' => 'Signed Document',
+        'date'   => $date_label,
+        'rows'   => \@signed_rows,
+        'none'   => $none_label,
+        'signed' => 'Signed'
+      }
+    );
+
+$tmpl->param( 'document_tables' => \@tbls );
+print $tmpl->output, $MP->bottom();
+
+sub dte { return IBEX::Time::date2str( $_[0] ) }
+sub hid { return { 'name' => $_[0], 'value' => $_[1] } }

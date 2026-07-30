@@ -1,0 +1,1381 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+#print "content-type: text/html\n\n";
+if ( $ENV{ 'REQUEST_METHOD' } eq 'GET' ) {
+  close( STDIN );
+}
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Permission;
+use IBEX::InterfaceUpdate;
+use IBEX::Escape;
+
+use XML::Parser;
+use Crypt::OpenSSL::DSA;
+use Crypt::TripleDES;
+use MIME::Base64;
+use Digest::SHA1 qw(sha1 sha1_hex);
+use Config;
+use File::Path;
+use File::Copy;
+use Win32::File qw(SetAttributes);
+
+require 'lib45.ibx';
+our ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit('ibex2m');
+
+$res = $IDB->select_row(
+  "SELECT first,last,init,grid,site,shw,ibex,ip,sess FROM drs WHERE num=$USER"
+);
+$GRID = $res->{ 'grid' };
+IBEX::Utils::wlr( 'G' ) if substr($GRID, IBEX::Permission::UPLOADS(), 1) eq IBEX::Permission::EXCLUDE_PERM();
+;
+%DRS      = %{ $res };
+$SITE     = $res->{ 'site' };
+$USERIBEX = $res->{ 'ibex' };
+$IBEX     = $USERIBEX unless ( $IBEX =~ /\S/ );
+
+$res = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,root,site,
+  scanroot,mdtplsite,gotmail FROM org WHERE site=$SITE" );
+%ORG       = %{ $res };
+$TIMEOUT   = $res->{ 'timeout' };
+$ROOT      = $res->{ 'root' };
+$SCANROOT  = $res->{ 'scanroot' };
+$MDTPLSITE = $res->{ 'mdtplsite' };
+$HOSP      = $res->{ 'name' };
+$LOG;
+
+$PARTSDIR =
+    $ROOT
+  . 'htdocs'
+  . $IBEX::DIR
+  . $SITE
+  . $IBEX::DIR . 'parts'
+  . $IBEX::DIR . '';
+$EXTF = substr( $ORG{ opts }, 58, 1 );
+
+my $JPGTEMP = $ROOT . 'temp' . $IBEX::DIR . 'nctupload' . $USER;
+my ( $params, $UPLOADFILENAME ) = IBEX::Utils::multi_part_params( $JPGTEMP );
+
+$params = IBEX::Utils::get_params() if ( $params !~ /\S/ );
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+
+     if ( $NAM eq 'e' )           { $EXPORT         = $VAL; }
+  elsif ( $NAM eq 'upload' )      { $UPLOAD         = $VAL; }
+  elsif ( $NAM eq 'patch' )       { $PATCH          = 1; }
+  elsif ( $NAM eq 'penup' )       { $PENUP          = 'Y'; }
+  elsif ( $NAM eq 'idxup' )       { $IDXUP          = 'Y'; }
+  elsif ( $NAM eq 'pen' )         { $PENUP          = 'N'; }
+  elsif ( $NAM eq 'idx' )         { $IDXUP          = 'N'; }
+  elsif ( $NAM eq 'w' )           { $WHAT           = $VAL; }
+  elsif ( $NAM eq 'x' )           { $ADMIN          = $VAL; }
+  elsif ( $NAM eq 't' )           { $DOCTYPE        = $VAL; }
+  elsif ( $NAM eq 'logo' )        { $LOGO           = 1; }
+  elsif ( $NAM eq 'plugin' )      { $PLUGIN         = $VAL; }
+  elsif ( $NAM eq 'usrlist' )     { $USRLIST        = $VAL; }
+  elsif ( $NAM eq 'delete' )      { $DELETE         = $VAL; }
+  elsif ( $NAM eq 'copy' )        { push @COPY,       $VAL; }
+  elsif ( $NAM eq 'other_site' )  { $OTHER_SITE     = $VAL; }
+  elsif ( $NAM eq 'type' )        { $TYPE           = $VAL; }
+  elsif ( $NAM eq 'force_patch' ) { $FORCE_PATCH    = 1; }
+  elsif ( $NAM eq 'uploadcli' )   { $UPLOADCLI      = 1; }
+  elsif ( $NAM eq 'uploadfile' )  { $UPLOADFILENAME = $VAL; }
+  elsif ( $NAM eq 'upcode' )      { $UPLOADCODE     = $VAL; }
+  elsif ( $NAM eq 'clif' )        { $CLIF           = 1; }
+  elsif ( $NAM eq 'dogrid' )      { $DOGRID         = 1; }
+  elsif ( $NAM eq 'trvparts' )    { $TRVPARTS       = 1; }
+  elsif ( $NAM eq 'allparts' )    { $allparts       = 1; }
+  elsif ( substr( $NAM, 0, 6 ) eq 'lib45_' ) {
+    $order{ substr( $NAM, 6 ) } = $VAL;
+  }
+}
+
+if ( $PATCH ) {
+  open $LOG,
+      '>>'
+    . $ROOT . 'root'
+    . $IBEX::DIR
+    . 'version'
+    . $IBEX::DIR
+    . 'ibex_patch_log';
+
+  ## Is this a interface patch?
+  ##
+  if ( IBEX::InterfaceUpdate::verify_update_file( 'file' => $JPGTEMP ) ) {
+    _interface_patch(
+                      'patch_temp_file' => $JPGTEMP,
+                      'upload_file'     => $UPLOADFILENAME,
+                    );
+  }
+
+  my $KEY    = '15f73da35d30e15e82d957595593236b98bb9da9406e275a';
+  my $PRE    = '**********************';
+  my $SIGPRE = $PRE . 'SIGNATURE';
+  my $data;
+
+  {
+    open D, $JPGTEMP;
+    binmode D;
+    local $/;
+    $/    = undef;
+    $data = <D>;
+    close( D );
+  }
+  my $out;
+
+  # If the file contains any non-base 64 encoding characters (except \r and \n)
+  # then it is using a different encryption scheme (DES).
+  if ( $data =~ m![^A-Za-z0-9+/=\012\015]! ) {
+    my $des = new Crypt::TripleDES;
+    $out = $des->decrypt3( $data, $KEY );
+  }
+  else {
+    $out = decode_base64( $data );
+  }
+
+  unless ( $out ) {
+    logerr( "Service Pack file is corrupt. Service Pack not applied.\n" );
+  }
+  else {
+    my $patch = $out;
+
+    # Get signature
+    if ( $patch =~ /\Q$SIGPRE\E(.*)\Q$SIGPRE/m ) {
+      $SIGNATURE = $1;
+      $SIGNATURE =~ s/\s+$//;
+      $SIGNATURE = hex_decode( $SIGNATURE );
+
+      # Strip out signature and anything after it to the end of the embedded newline
+      $patch =~ s/\Q$SIGPRE\E.*\Q$SIGPRE\E.*?$//m;
+    }
+    else {
+      &logerr( "Service Pack file is corrupt. Service Pack not applied.\n" );
+    }
+    my $hash    = sha1( $patch );
+    my $key     = $ROOT . 'sign' . $IBEX::DIR . 'patch.pub';
+    my $pub_key = &dsakey( $key );
+    my $ret     = $pub_key->verify( $hash, $SIGNATURE );
+    if ( $ret < 1 ) {
+      &logerr( "$ret Public key verify error. Can not patch.\n" );
+    }
+    open my $fp, '>' . $JPGTEMP;
+    print $fp $out;
+    close( $fp );
+    {
+      local $|;
+      my $ofh = select STDOUT;
+      $| = 1;
+      select $ofh;
+    }
+    $ret = '';
+    my $args = ( $FORCE_PATCH ) ? ' -force ' : '';
+    top();
+    open $fp, &where_perl . ' -I' . $ROOT . 'root ' . $JPGTEMP . $args . ' |';
+    while ( <$fp> ) {
+      s/\n/\<BR\>/g;
+      $ret = $ret . $_;
+      print;
+    }
+    close( $fp );
+    if ( $ret ) {
+      logbye( 'Service Pack Complete<BR>', $ret, '<BR><BR>' );
+    }
+    else {
+      logbye( 'Service Pack failed (', $JPGTEMP, ')<BR>' );
+    }
+  }
+}
+
+elsif ( $LOGO ) {
+  my $logo_file = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'pslogo.ps';
+  if ( -e $logo_file ) {
+    copy( $logo_file, $logo_file . '.bak' );
+  }
+  @ARGV = ();
+  do $ROOT . 'utils' . $IBEX::DIR . 'make_logo.ibx';
+  my $ret = IBEX::LOGO::make_logo( $JPGTEMP, $logo_file );
+  if ( $ret ) {
+    &top;
+    &bye( 'Logo successfully uploaded' );
+  }
+  else {
+    push( @ED_MESSAGES, 'ERROR uploading logo: ' . $IBEX::LOGO::ERROR );
+    &err;
+  }
+}
+
+elsif ( $PLUGIN ) {
+
+  my $type = scalar @COPY ? 'Import' : $DELETE ? 'Delete' : 'Upload';
+  my $loc_hdr = 'rep03.ibx?&r=xpm&alert=' . $type . ':';
+
+  my $source_PIR_dir = $ROOT . 'inc' . $IBEX::DIR . $OTHER_SITE . $IBEX::DIR . 'pir' . $IBEX::DIR;
+  my $dest_PIR_dir   = $ROOT . 'inc' . $IBEX::DIR . $SITE       . $IBEX::DIR . 'pir' . $IBEX::DIR;
+  IBEX::Utils::create_directory($dest_PIR_dir);
+
+  if ( @COPY ) {
+    my $copies = 0;
+    my @failed;
+
+    for my $sel ( @COPY ) {
+      my $fp;
+      my ( $pir, $title ) = split '/', $sel, 2;
+      if ( open $fp, $source_PIR_dir . $pir . '.pir' ) {
+        my @info = <$fp>;
+        close $fp;
+        my $sel = 0;
+        my $new_pir = $pir;
+        while ( -e $dest_PIR_dir . $new_pir . '.pir'  ) {
+          # adjust that filename if a different report title is using the current filename
+          $sel++;
+          $new_pir = $pir . '-' . $sel
+        }
+        $pir = $new_pir if $sel;
+        if ( open $fp, '>', $dest_PIR_dir . $pir . '.pir' ) {
+          if ( print $fp @info ) {
+            $copies++;
+          } else {
+            push @failed, $title;
+          }
+          close $fp;
+        } else {
+          push @failed, $title;
+        }
+      } else {
+        push @failed, $title;
+      }
+    }
+    my $alert = '\n' . $copies . ' report(s) imported';
+    if ( @failed ) {
+      $alert .= join ( '\n  ', '\nFiles not copied;', @failed );
+    }
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( $alert )
+    );
+  }
+
+  if ( $DELETE ) {
+    # Copy the file to be deleted to the $ROOT\temp directory
+    # This provides some time to recover a report that should not have been deleted.
+    my ( $from_fp, $to_fp );
+    my $plugin = $dest_PIR_dir . $DELETE . '.pir';
+    if ( open $from_fp, $plugin ) {
+      my @info = <$from_fp>;
+      close $from_fp;
+      if ( open $to_fp, '>', $ROOT . 'temp' . $IBEX::DIR . $SITE . '-' . $DELETE . '.pir' ) {
+        if ( print $to_fp @info ) {
+          SetAttributes( $plugin, 0 );
+          IBEX::Utils::loc( 'rep03.ibx?&r=xpm' ) if unlink $plugin;
+        }
+      }
+    }
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( "\nERROR deleting Plugin Report: $DELETE.pir" )
+    );
+  }
+
+  open my $fp, $JPGTEMP;
+  my @data = <$fp>;
+  close( $fp );
+  my $sig  = '';
+  my $data = '';
+  my $title;
+
+  foreach ( @data ) {
+    if ( /^\#NAME\:(.*)/ ) {
+      $title = $1;
+      chomp $title;
+      next;
+    }
+    if ( /^\#SIGNATURE\:(.*)/ ) {
+      $sig = $1;
+      chomp $sig;
+      next;
+    }
+    next if /^\#/;
+    $data = $data . $_;
+  }
+
+  if ( !$sig ) {
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( '\n  Signature not found\nReport not uploaded.' )
+    );
+
+  }
+
+  my $key = $ROOT . 'sign' . $IBEX::DIR . 'patch.pub';
+  my $pub_key = &dsakey( $key );
+  $data =~ s/\n+$//;
+  $data =~ s/\x0D+$//;
+  $data =~ s/\x0A+$//;
+
+  my $hash = sha1( $data );
+  my $ret = $pub_key->verify( $hash, hex_decode( $sig ) );
+
+  if ( $ret < 1 ) {
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( '\n  Public key verify error.\n  This report may not be safe.\nReport not uploaded.' )
+    );
+  }
+
+  my $file = $dest_PIR_dir . $title . '.pir';
+  if ( -e $file ) {
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( '\nReport already exists' )
+    );
+  }
+
+  unless ( open ( $fp, '>' . $file ) ) {
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( '\nUpload open failed - '. $file )
+    );
+  }
+  unless ( print $fp @data ) {
+    IBEX::Utils::loc(
+      $loc_hdr . IBEX::Escape::url_escape ( '\nUpload write failed - '. $file )
+    );
+  }
+  close( $fp );
+
+  IBEX::Utils::loc(
+    $loc_hdr . IBEX::Escape::url_escape ( '\nUpload complete' )
+  );
+}
+elsif ($USRLIST) {
+  my $loc_hdr = 'rep03.ibx?&r=w&alert=Delete:';
+  my $patlist_dir   = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'patient_list' . $IBEX::DIR;
+  if ( $DELETE ) {
+    # Copy the file to be deleted to the $ROOT\temp directory
+    # This provides some time to recover a report that should not have been deleted.
+    my ( $from_fp, $to_fp );
+    my $patlist_file = $patlist_dir . IBEX::Escape::url_escape($DELETE) . '.rep';
+    if ( open $from_fp, $patlist_file ) {
+      my @info = <$from_fp>;
+      close $from_fp;
+      if ( open $to_fp, '>', $ROOT . 'temp' . $IBEX::DIR . $SITE . '-' . IBEX::Escape::url_escape($DELETE) . '.rep' ) {
+        if ( print $to_fp @info ) {
+          SetAttributes( $patlist_file, 0 );
+          IBEX::Utils::loc( 'rep03.ibx?&r=w' ) if unlink $patlist_file;
+        }
+      }
+    }
+    IBEX::Utils::loc($loc_hdr . IBEX::Escape::url_escape("ERROR deleting Report: $DELETE.rep"));
+  }
+}
+
+elsif ( $TRVPARTS ) {
+  use Archive::Zip qw( :ERROR_CODES );
+  open D, $JPGTEMP;
+  binmode D;
+  my $partszipfile = <D>;
+  close D;
+
+  my $currtime = IBEX::Time::timestamp_no_seconds();
+  my %mdsites;
+  my $sql;
+  if ( $allparts ) {
+    $sql = "Select mdtplsite from org where mdtplsite is not NULL";
+  }
+  else {
+    $sql = "Select mdtplsite from org where site='$SITE'";
+  }
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    my $sites = $res->{ 'mdtplsite' };
+    $mdsites{ $sites } = 1;
+  }
+
+  my $zip = Archive::Zip->new();
+  push( @ED_MESSAGES,
+            'Error reading '
+          . $UPLOADFILENAME
+          . ': Verify it is a valid zip file.' );
+  &err unless $zip->read( $JPGTEMP ) == AZ_OK;
+  open $LOG, "+>${ROOT}TRVparts${currtime}.log";
+  my $whatdid;
+  foreach my $mds ( sort { $a <=> $b } keys %mdsites ) {
+    foreach my $filename ( $zip->memberNames() ) {
+      my $zippedto =
+          $ROOT
+        . 'htdocs'
+        . $IBEX::DIR
+        . $mds
+        . $IBEX::DIR . 'parts'
+        . $IBEX::DIR
+        . $filename;
+      my $attrib = `attrib $zippedto`;
+      if ( substr( $attrib, 5, 1 ) eq 'R' ) {
+        system( "attrib -R $zippedto" );
+        $whatdid .= &logit( "Made $zippedto$filename writable." );
+      }
+      if ( $zip->extractMemberWithoutPaths( $filename, $zippedto ) ==
+           AZ_OK )
+      {
+        $whatdid .= &logit(
+                            substr( $attrib, 0, 8 ) eq 'File not'
+                            ? "Extracted $filename to $zippedto."
+                            : "Replaced $zippedto."
+                          );
+      }
+      else {
+        $whatdid .= &logit( "Error extracting $filename: $!" );
+      }
+    }
+  }
+  $whatdid .= '<br>' . "Parts folder has been successfully updated.\n";
+  close $LOG;
+  &top;
+  &bye( $whatdid );
+
+  sub logit {
+    print $LOG $_[0] . "\n";
+    return $_[0] . '<br>';
+  }
+}
+elsif ( $PENUP || $IDXUP ) {
+  &top1;
+
+  if ( $PENUP eq 'N' ) {
+    &upload( 'Upload Pen.xml', 'penup' );
+    &bye();
+
+  }
+  elsif ( $IDXUP eq 'N' ) {
+    &upload( 'Upload idx.xml', 'idxup' );
+    &bye();
+
+  }
+  else {
+    my $count   = 0;
+    my $entries = 0;
+    my ( @field, %fld );
+
+    if ( $PENUP eq 'Y' ) {
+      my $sql = "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='pen'";
+      while (my $res = $IDB->select_rows($sql)) {
+        push(@field, lc $res->{'COLUMN_NAME'});
+      }
+    }
+
+    $IDB->execute( $IBEX::DBSTARTTRANS || "BEGIN TRANSACTION" );
+    if ($PENUP eq 'Y') {
+      $IDB->execute( "Delete pen" );
+    } else {
+      $IDB->execute( "delete idx where type='AY'" );
+      @field = ( 'id', 'name' );
+    }
+    foreach ( @field ) { $fld{ $_ } = 1; }
+
+    my $parser = XML::Parser->new(
+                                   Handlers => {
+                                               Char  => \&char_handler,
+                                               Start => \&start_handler,
+                                               End   => \&end_handler,
+                                   }
+                                 );
+
+    eval { $parser->parsefile( $JPGTEMP ); };
+    if ( $@ ) {
+      $IDB->execute( 'ROLLBACK' );
+      &bye( 'ERROR: Bad data in XML file upload<BR>' . $@ );
+    }
+
+    if ( $count == 0 ) {
+      $IDB->execute( 'ROLLBACK' );
+      &bye( "ERROR: No data to write<P>" );
+    }
+
+    if ( $PENUP eq 'Y' ) {
+      $sql = "SELECT count(*) AS cnt FROM pen";
+    }
+    elsif ( $IDXUP eq 'Y' ) {
+      $sql =
+        "SELECT count(*) AS cnt FROM idx WHERE type='AY' AND site=1 AND status='A'";
+    }
+    $entries = $IDB->select_row( $sql )->{'cnt'};
+    if ( $count != $entries ) {
+      $IDB->execute( 'ROLLBACK' );
+      &bye(
+        "ERROR: # of entries stored does not match number to be written  ($count of $entries)<P>"
+      );
+    }
+
+    $IDB->execute( 'COMMIT' );
+    &bye(
+      "$count rows were inserted into the table<P>Update successful....<P>"
+    );
+
+    # The following subroutine is used to verify contents of the data
+    sub data_check {
+      my ( $title, $keys, $data, $no_required ) = @_;
+      my $msg;
+      my %key_hash = map { uc $_ => 1 } @$keys;
+      my %data_hash = map { uc $_ => 1 } keys %{$data};
+
+      if ( !$no_required ) {
+        foreach(keys %key_hash) {
+          if (!exists $data_hash{$_}) {
+            $msg .=
+                ( '&nbsp;' x 4 )
+              . 'Required item &lt;'
+              . $key
+              . "&gt; missing in &lt;$title&gt; entry.<BR>\n";
+          }
+        }
+      }
+      foreach my $key ( keys %data_hash ) {
+        if (!exists $key_hash{$key}) {
+          $msg .= ( '&nbsp;' x 4 )
+            . "Unexpected item &lt;$key&gt; encountered in &lt;$title&gt; entry.<BR>\n";
+        }
+      }
+      if ( $msg =~ /\S/ ) {
+        $IDB->execute( 'ROLLBACK' );
+        &bye( "Failed:<BR>$msg<BR>\n" );
+      }
+    }
+
+    # The following subroutines in this section are for handling the XML sections
+
+    my $chars;
+    my %data;
+
+    sub char_handler {
+      $chars .= $_[1];
+    }
+
+    sub start_handler {
+      $chars = '';
+    }
+
+    sub end_handler {
+
+      $_[1] = uc( $_[1] );
+      if ( $_[1] eq 'IBEX_ANOTO' ) {
+        if ( $chars ne '1' ) {
+          $IDB->execute( "ROLLBACK" );
+          &bye( 'Wrong version IBEX_ANOTO' );
+        }
+
+      }
+      elsif ( $PENUP eq 'Y' && $_[1] eq 'PENCELL' ) {
+        my @cell = ( 'name', 'value' );
+        &data_check( $_[1], \@cell, \%data );
+        $pensql{ $data{ NAME } } = $data{ VALUE };
+        undef %data;
+
+      }
+      elsif ( $PENUP eq 'Y' && $_[1] eq 'PENROW' ) {
+        foreach $key ( keys %pensql ) {
+          $holder = $key;
+          $key =~ tr/ //d;
+          $key = lc( $key );
+          if ( $fld{ lc( $key ) } == 1 ) {
+            $key               =~ tr/'//d;
+            $pensql{ $holder } =~ tr/'//d;
+            $pensql{ $holder } =~ s/^\s+//;
+            $pensql{ $holder } =~ s/\s+$//;
+            push( @title, $key );
+            push( @value, $pensql{ $holder } );
+          }
+        }
+        if ( $msg ) {
+          $IDB->execute( 'ROLLBACK' );
+          &bye( $msg . "<BR>\n" );
+        }
+        $ttitle = join( ',', @title );
+        my $sql = "INSERT INTO PEN ($ttitle) VALUES (" . join(',', (('?') x @value)) . ")";
+        $IDB->execute($sql, @value);
+        $ERR = $IDB->error();
+        if ( $ERR->num() > 0 ) {
+          $IDB->execute( 'ROLLBACK' );
+          $vvalue = "'" . join( "','", @value ) . "'";
+          &bye(   "Failed: $sql with values " . $vvalue
+                . "<BR>Database insert failed" );
+        } else {
+          $count++;
+        }
+        undef %pensql;
+        undef @title;
+        undef @value;
+
+      }
+      elsif ( $IDXUP eq 'Y' && $_[1] eq 'IDXROW' ) {
+        &data_check( $_[1], \@field, \%data );
+        $data{ ID }   =~ tr/ '//d;
+        $data{ NAME } =~ tr/ '//d;
+        my $sql =
+          "insert into idx (type, site, id, status, name, misc, misc2) values ('AY',1,'$data{ID}','A','$data{NAME}','','')";
+        $IDB->execute( $sql );
+        $ERR = $IDB->error();
+        if ( $ERR->num() > 0 ) {
+          $IDB->execute( 'ROLLBACK' );
+          &bye( "Error processing Sql command<BR>'$sql'<P>" );
+        }
+        else {
+          $count = $count + 1;
+        }
+        undef %data;
+
+      }
+      else {
+        if ( exists $data{ $_[1] } ) {
+          $IDB->execute( 'ROLLBACK' );
+          &bye(
+            "Failed: Duplicate data item '$_[1]' with a value of '$chars'<br>"
+              . ( '&nbsp' x 10 )
+              . "conflicts with an item with value of '$data{$_[1]} for the current data entry'<P>\n"
+          );
+        }
+        $chars =~ s/^\s+//;    # Strip leading whitespace
+        $chars =~ s/\s+$//;    # Strip trailing whitespace
+        $data{ $_[1] } = $chars;
+        $chars = '';
+      }
+    }
+  }
+}
+
+elsif ( $UPLOADCLI || $UPLOADCODE ) {
+  &top;
+  %config_hash = (
+                   'id' => {
+                             'order'       => -1,
+                             'required'    => 'yes',
+                             'maxlength'   => 20,
+                             'minlength'   => 0,
+                             'displayname' => 'Clinical ID'
+                           },
+                   'description' => {
+                                      'order'       => -1,
+                                      'required'    => 'yes',
+                                      'maxlength'   => 40,
+                                      'minlength'   => 0,
+                                      'displayname' => 'Description'
+                                    },
+                   'dtype' => {
+                                'order'       => -1,
+                                'required'    => 'no',
+                                'maxlength'   => 5,
+                                'minlength'   => 0,
+                                'displayname' => 'Data Type'
+                              },
+                   'ccminlos' => {
+                                   'order'       => -1,
+                                   'required'    => 'no',
+                                   'maxlength'   => 1,
+                                   'minlength'   => 1,
+                                   'displayname' => 'ccminlos'
+                                 },
+                   'xmladdress' => {
+                                     'order'       => -1,
+                                     'required'    => 'no',
+                                     'maxlength'   => 120,
+                                     'minlength'   => 1,
+                                     'displayname' => 'XML Address'
+                                   },
+                   'descxmladdress' => {
+                              'order'       => -1,
+                              'required'    => 'no',
+                              'maxlength'   => 120,
+                              'minlength'   => 1,
+                              'displayname' => 'Description XML Address'
+                   }
+                 );
+
+  $obj = new IBEX::UPLOAD( $JPGTEMP, \%config_hash, $ORG{ root } );
+  print '<CENTER>', "\n",
+    '<FORM ACTION=ibex2m.ibx METHOD=post NAME=forma ONSUBMIT="return isReady(forma);">',
+    "\n";
+
+  if ( $UPLOADCLI ) {
+    print '<INPUT TYPE=hidden NAME=uploadfile VALUE="', $UPLOADFILENAME,
+      '">', "\n";
+    print $obj->preview( 20 );
+    exit 0;
+  }
+
+  if ( $UPLOADCODE ) {
+    $obj->upload( \%order );
+    $cnt = 0;
+    my $row;
+    while ( defined( $row = $obj->getnextrow() ) ) {
+      print "\n";
+      my %upload = %$row;
+      if ( scalar( keys( %upload ) ) > 1 ) {
+        $SQL =
+          "insert into cli(id,description,dtype,ccminlos,xmladdress,descxmladdress)
+              values('$upload{id}','$upload{description}','$upload{dtype}','$upload{ccminlos}',
+              '$upload{xmladdress}','$upload{descxmladdress}')";
+        $IDB->execute( $SQL );
+        $ERR = $IDB->error();
+        if ( $ERR->num() > 0 ) {
+          $obj->adderr( "$ERR->text()" );
+        }
+        else { $cnt++; }
+      }
+    }
+    $res    = $IDB->select_row( "SELECT count(*) as cnt from cli" );
+    $clicnt = $res->{ 'cnt' };
+    print '<SPAN CLASS="title_info">CLI Upload Summary</SPAN><BR>',
+      "\n", 'Existing CLI = ', $clicnt, ( '&nbsp;' x 4 ),
+      "\n", 'CLI added = ', ( $cnt ) ? $cnt : '0', ( '&nbsp;' x 4 ),
+      "\n";
+    print $obj->showerr();
+    print '</FORM>';
+    require 'lib19.ibx';
+    open EXTRACT, '>' . $ROOT . 'temp//' . $USER . 'extract';
+    $GRIDFILE = $ROOT . 'temp//' . $USER . 'ibex2m.grid';
+    $BASEURL  = 'rep31.ibx?dogrid=ibex2m';
+    print EXTRACT '<TH>Ibex</TH>', "\n";
+
+    if ( $DOGRID ) {
+      &lib19qs_extract( $GRIDFILE, $params );
+    }
+    else {
+      $IBEXGRID = IBEX::GRID->new();
+      my @fldnames = (
+                       "ID",          "Description",
+                       "Data Type",   "ccminlos",
+                       "XML Address", "Desc XML Address"
+                     );
+
+      $IBEXGRID->set_header( \@fldnames );
+
+      my $sql =
+        "Select id,description,dtype,ccminlos,xmladdress,descxmladdress from cli";
+      while ( $res = $IDB->select_rows( $sql ) ) {
+        my $new_row =
+          $IBEXGRID->add_row(
+                              $res->{ 'id' },
+                              $res->{ 'description' },
+                              $res->{ 'dtype' },
+                              $res->{ 'ccminlos' },
+                              $res->{ 'xmladdress' },
+                              $res->{ 'descxmladdress' }
+                            );
+      }
+    }
+
+    close EXTRACT;
+    if ( $ERR->num() > 0 ) {
+      &bye( 'Errors occurred while updating CLI' );
+    }
+    else {
+      &bye( 'Table update complete' );
+    }
+
+    if ( $IBEXGRID->row_count() > 0 && substr( $GRID, 62, 1 ) ne 'X' ) {
+      &lib19_form( 'ibex2m.ibx', undef, $EXTF, 'ibex2m' );
+    }
+    exit 0;
+  }
+}
+
+elsif ( $CLIF ) {
+  use XML::Simple;
+  if ( substr( $UPLOADFILENAME, -4 ) ne '.xml' ) {
+    push( @ED_MESSAGES1,
+          'That is not an xml file.  Please try again.' );
+    &err1;
+  }
+  open CHECKER, $JPGTEMP;
+  while ( $line = <CHECKER> ) {
+    if (    ( grep( /version\="1.0"/, $line ) )
+         || ( grep( /version\='1.0'/, $line ) ) )
+    {
+      $versok = 1;
+    }
+    last;
+  }
+  close CHECKER;
+  my $XML2 = XMLin( $JPGTEMP, ForceArray => 1, SuppressEmpty => '' );
+  my $clifok;
+  if ( !$versok ) {
+    push( @ED_MESSAGES1,
+          'The file you tried to upload is invalid. Please verify it is XML version 1.0'
+        );
+    &err1;
+  }
+  else {
+    foreach $k ( keys %{ $XML2 } ) {
+      if ( $k eq 'clif' ) {
+        $clifok = 1;
+        last;
+      }
+    }
+  }
+
+  if ( !$clifok ) {
+    push( @ED_MESSAGES1,
+          'The file you tried to upload is invalid. Please verify you are using a valid Discrete Interface file.'
+        );
+    &err1;
+  }
+  else {
+    foreach my $key ( @{ $XML2->{ clif }[0]->{ row } } ) {
+      my (
+           $id,         $interface1, $interface2,     $interface3,
+           $interface4, $sendtimes,  $clientmnemonic, $maxlen,
+           $hl7seg,     $mnhl7fld,   $mnhl7sfd
+         );
+      my ( $rhl7fld, $rhl7sfd, $dhl7fld, $dhl7sfd );
+
+      $id             = ${ $key }{ id }[0];
+      $interface1     = ${ $key }{ interface1 }[0];
+      $interface2     = ${ $key }{ interface2 }[0];
+      $interface3     = ${ $key }{ interface3 }[0];
+      $interface4     = ${ $key }{ interface4 }[0];
+      $sendtimes      = ${ $key }{ sendtimes }[0];
+      $clientmnemonic = ${ $key }{ clientmnemonic }[0];
+      $maxlen         = ${ $key }{ maxlen }[0];
+      $hl7seg         = ${ $key }{ HL7seg }[0];
+      $mnhl7fld       = ${ $key }{ mnemonicHL7fld }[0];
+      $mnhl7sfd       = ${ $key }{ mnemonicHL7sfd }[0];
+      $rhl7fld        = ${ $key }{ responseHL7fld }[0];
+      $rhl7sfd        = ${ $key }{ responseHL7sfd }[0];
+      $dhl7fld        = ${ $key }{ descriptionHL7fld }[0];
+      $dhl7sfd        = ${ $key }{ descriptionHL7sfd }[0];
+      $overide        = ${ $key }{ overide }[0];
+      $SQL =
+        "Insert into clif(id,intid1,intid2,intid3,intid4,sendtimes,alienkey,maxlength,segment,hl7field,hl7subfield,
+                               resphl7field,resphl7subfield,deschl7field,deschl7subfield,overide)"
+        . " values('$id','$interface1','$interface2','$interface3','$interface4','$sendtimes','$clientmnemonic','$maxlen',
+      '$hl7seg','$mnhl7fld','$mnhl7sfd','$rhl7fld','$rhl7sfd','$dhl7fld','$dhl7sfd','$overide')";
+      $IDB->execute( $SQL );
+    }
+    foreach my $key ( @{ $XML2->{ clifalienkey }[0]->{ row } } ) {
+      my ( $id, $clientmnemonic, $ordernum );
+      my ( $rhl7fld, $rhl7sfd, $dhl7fld, $dhl7sfd );
+
+      $id             = ${ $key }{ id }[0];
+      $clientmnemonic = ${ $key }{ clientmnemonic }[0];
+      $ordernum       = ${ $key }{ ordernum }[0];
+
+      $SQL = "Insert into clif_alienkey (id,alienkey,ordernum)"
+        . " values('$id','$clientmnemonic','$ordernum')";
+      $IDB->execute( $SQL );
+    }
+    $ERR = $IDB->error();
+    if ( $ERR->num() > 0 ) {
+      IBEX::Utils::dtfl( $SQL, $ERR->text(), $ROOT, $SITE );
+      push( @ED_MESSAGES1, 'Database upload failed.' );
+      &err1;
+    }
+    else {
+      &top1;
+      &bye( 'Table has been updated.' );
+    }
+  }
+}
+
+elsif ( $WHAT eq 'e' ) {
+  @NUM = ();
+  my $sql =
+    "SELECT distinct tname,num FROM nct WHERE doctype='$DOCTYPE' AND site=$SITE ORDER BY tname";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    push( @NUM, $res->{ 'num' } );
+    push( @NAM, $res->{ 'tname' } );
+  }
+  $WHOLEDOCTYPE = 1;
+}
+
+elsif ( $EXPORT ) {
+  @NUM = ();
+  push( @NUM, $EXPORT );
+}
+
+if ( $WHAT eq 'e' || $EXPORT ) {
+  print 'Content-type: application/ibexml',             "\n\n";
+  print '<?xml version="1.0" encoding="ISO-8859-1" ?>', "\n";
+  print '<ibex_chart_export version="3">',              "\n";
+  my $res = $IDB->select_row( 'SELECT TOP 1 * FROM nct WHERE site=?', $SITE );
+  my @flds = grep { $_ !~ /^msrepl/ && $_ ne 'id' } keys ( %{ $res } );
+  foreach my $tnum ( @NUM ) {
+    my $start = '<template>';
+    if ( $WHOLEDOCTYPE ) { $start = '<template whole="1">'; }
+    print $start, "\n";
+    print '<db num="', $tnum, '">', "\n";
+    my %parts;
+    my $SQL = "SELECT * FROM nct WHERE site=? AND num=? AND status='A'";
+    while ( my $res = $IDB->select_rows( $SQL, $SITE, $tnum ) ) {
+      print '<row table="nct">', "\n";
+      foreach my $name ( @flds ) {
+        print '<field>', "\n";
+        print '<name>', $name, '</name>', "\n";
+        print '<value>', $res->{ $name }, '</value>', "\n";
+        print '</field>', "\n";
+      }
+      print '</row>', "\n";
+      foreach my $file ('fname','lvl') {
+        $parts{ $res->{$file} } = 1 if (length $res->{$file} > 1);
+      }
+    }
+    print '</db>', "\n";
+    my $Prd = $/;
+    local $/ = undef;
+    foreach ( keys %parts ) {
+      print '<file>', "\n";
+      print '<name>', $_, '</name>', "\n";
+      print '<data>';
+      open EF, $PARTSDIR . $_ . '.txt';
+      binmode EF;
+      my $file = <EF>;
+      close( EF );
+      print hex_encode( $file );
+      print '</data>', "\n";
+      print '</file>', "\n";
+    }
+    $/ = $Prd;
+    print '</template>', "\n";
+  }
+  print '</ibex_chart_export>', "\n";
+}
+
+elsif ($UPLOAD) { # import
+  $XMLP = new XML::Parser( Style => 'Subs', Handlers => { Char => \&char } );
+  eval { $XMLP->parsefile( $JPGTEMP ); };
+  if ( $@ || !$EXPORTFORMAT ) {
+    push( @ED_MESSAGES1,
+              'Bad import file<BR>format: '
+            . ( $EXPORTFORMAT || '&lt;UNDEFINED&gt;' )
+            . $params . '<BR>'
+            . $@ . '<BR>'
+            . $ERR );
+    &err1;
+  }
+
+  if ( scalar %OVERWRITE ) {
+    &top1;
+    &bye(
+          "The following part files were overwritten during import:<BR>"
+            . join '<BR>',
+          keys %OVERWRITE
+        );
+  }
+  else {
+    $LOC = 'ibex4a.ibx?w=w&n=' . $NUM;
+    IBEX::Utils::loc();
+  }
+}
+else { ##uploaded floorplan from the mapping tool
+  my $goodorbad = 'bad';
+
+  ##check to make sure the files were opened so they could be written to
+  if (open my $jpg, '<', $JPGTEMP) {
+    if (open my $plan, '>', $ROOT . $IBEX::DIR . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'floorplan.svg') {
+      while ( <$jpg> ) {
+        print $plan $_;
+      }
+      close $plan;
+      $goodorbad = 'good';
+    }
+    close $jpg;
+  }
+
+  print "Content-type: text/html\n\n";
+  print "<return_value>$goodorbad</return_value>";
+  exit 1;
+}
+
+sub hex_encode {
+  my $ret;
+  foreach ( split //, $_[0] ) {
+    my $hex = sprintf( '%lx', ord( $_ ) );
+    if ( length( $hex ) < 2 ) {
+      $hex = '0' . $hex;
+    }
+    $ret .= $hex;
+  }
+  $ret;
+}
+
+sub hex_decode {
+  my $ret;
+  my $i;
+  for ( $i = 0; $i < length( $_[0] ); $i += 2 ) {
+    $ret .= chr( hex( substr( $_[0], $i, 2 ) ) );
+  }
+  $ret;
+}
+
+sub where_perl {
+  $Config{ 'perlpath' };
+}
+
+#these routines are called by the XML::Parser::expat module when it encounters an XML tag of like name
+# the underscore after the sub name means that the parser encountered an ending tag by that name
+sub ibex_chart_export {
+  &start;
+  $EXPORTFORMAT = 0;
+  my %prs = @_[ 2 .. @_ - 1 ];
+  if ( $prs{ 'version' } ne '3' ) {
+    $ERR = 'Bad import version';
+    die( $ERR );
+  }
+  $EXPORTFORMAT = 1;
+}
+
+sub db {
+  &start;
+  my %prs = @_[ 2 .. @_ - 1 ];
+  $NUM = $prs{ 'num' };
+  if ( $WHOLEDOCTYPE ) {
+    return;
+  }
+  if ( $NUM < 400 ) {
+    $IDB->execute( "DELETE FROM nct WHERE site=$SITE AND num=$num" );
+    return;
+  }
+  $res = $IDB->select_row(
+                  "SELECT num FROM nct WHERE site=$SITE AND num=$NUM" );
+  my $needempty  = 0;
+  my $foundempty = 0;
+
+  if ( $res->{ 'num' } == $NUM ) {
+    $needempty = 1;
+    my $range = ' num BETWEEN 400 AND 999 ';
+    my $i     = 400;
+    my $e     = 1000;
+    if ( $NUM > 999 ) { $i = 1000; $e = 2000; }
+    for ( ; $i < $e; $i++ ) {    #find an empty chart number
+      $res = $IDB->select_row(
+                    "SELECT num FROM nct WHERE site=$SITE AND num=$i" );
+      if ( $res->{ 'num' } eq '' ) {
+        $foundempty++;
+        $NUM = $i;
+        last;
+      }
+    }
+  }
+  if ( $needempty && $foundempty == 0 ) {
+    $ERR = 'No more available chart numbers';
+    die( $ERR );
+  }
+}
+
+sub ibex_chart_export_ {
+  $CHAR  = '';
+  $DATA  = '';
+  $ROW   = ();
+  $NAME  = '';
+  $VALUE = '';
+  $TABLE = '';
+}
+
+sub row {
+  &start;
+  my %prs = @_[ 2 .. @_ - 1 ];
+  %ROW   = ();
+  $TABLE = $prs{ 'table' };
+  $res   = $IDB->select_row( "SELECT * FROM $TABLE" );
+  if ( $TABLE eq 'nct' ) {
+    @IMPORT_FIELDS = grep { $_ ne 'id' } keys( %{ $res } );
+  }
+  else {
+    @IMPORT_FIELDS = keys( %{ $res } );
+  }
+}
+
+sub row_ {
+  $ROW{ 'num' } = $NUM;
+  my $num = $NUM;
+  my $ac;
+  foreach $ac ( keys %ROW ) {
+    if ( !grep { $ac eq $_ } @IMPORT_FIELDS ) {
+      delete $ROW{ $ac };
+    }
+  }
+  my @v;
+  my @f;
+  {
+    use locale;
+    @f = sort keys( %ROW );
+  }
+  my $f = join ',', @f;
+  foreach ( values %ROW ) { $_ = "'" . $_ . "'"; }
+  $ROW{ 'site' } = $SITE;
+  foreach ( @f ) { push @v, $ROW{ $_ }; }
+  $v = join ',', @v;
+  $v =~ tr/\n//d;
+  if ( $TABLE ) {
+    $IDB->execute( "INSERT INTO $TABLE ($f) VALUES ($v)" );
+  }
+}
+
+sub file {
+  &start;
+}
+
+sub file_ {
+  my $name = $PARTSDIR . $NAME . '.txt';
+  my ( $base, $num ) = split /\./, $NAME;
+  opendir PD, $PARTSDIR;
+  my @ob = grep /^\Q$base./, readdir( PD );
+  close( PD );
+
+  my $match     = '';
+  my $nameexist = 0;
+  if ( !$WHOLEDOCTYPE ) {
+    foreach ( @ob ) {    #find all existing parts with same base
+      my $obfile = $PARTSDIR . $_;
+      my $buf;
+      my $data;
+      open OB, $obfile;
+      binmode OB;
+      while ( read( OB, $buf, 1024 ) ) { $data = $data . $buf; }
+      close( OB );
+      if ( $data eq $DATA ) {
+        $match = $_;
+        $match =~ s/(\.txt)$//;
+      }                  #if existing part is identical to this part
+    }
+    $nameexist = ( -e $name );
+  }
+
+  if ( !$match && $nameexist ) {
+
+    #we didn't find an existing part that is identical but the name for this part already exists
+    my ( $base, $num ) = split /\./, $NAME;
+    my $ix;
+    my $file;
+    for ( $ix = 0; $ix < 10000; $ix++ ) {    #renumber the part
+      $file = $PARTSDIR . $base . '.' . $ix . '.txt';
+      if ( !-e $file ) { last; }
+    }
+    open IMPORT, '>' . $file;
+    binmode( IMPORT );
+    print IMPORT $DATA;
+    close( IMPORT );
+    my $new = $base . '.' . $ix;
+    $IDB->execute(
+       "UPDATE nct SET fname='$new' WHERE num=$NUM AND fname='$NAME'" );
+    $IDB->execute(
+           "UPDATE nct SET lvl='$new' WHERE num=$NUM AND lvl='$NAME'" );
+  }
+  elsif ( $match ) {    #found identical existing part
+    $IDB->execute(
+        "UPDATE nct SET fname='$match' WHERE num=$NUM AND fname='$NAME'"
+    );
+    $IDB->execute(
+         "UPDATE nct SET lvl='$match' WHERE num=$NUM AND lvl='$NAME'" );
+  }
+  else {                #part doesn't exist
+                        #if(-e $name){ $OVERWRITE{$name}++; }
+    open IMPORT, '>' . $name;
+    binmode IMPORT;
+    print IMPORT $DATA;
+    close( IMPORT );
+  }
+}
+
+sub top {
+  require 'lib14.ibx';
+  IBEX::HEADER::top( \%DRS, 'Uploads', \%ORG );
+}
+
+sub top1 {
+  require 'lib14.ibx';
+  IBEX::HEADER::header( undef, 'Uploads', undef, \%ORG, \%DRS );
+}
+
+sub bye {
+  print '<DIV CLASS="edit_check_message">', @_, "</DIV>\n",
+    '<DIV CLASS="back"><INPUT CLASS="back" TYPE=BUTTON VALUE=" Back " ONCLICK=window.history.go(-1)></DIV>',
+    "\n",
+    '</BODY></HTML>';
+  exit 0;
+}
+
+sub err {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck( \%DRS, \%ORG, 1, \@ED_MESSAGES );
+  exit 0;
+}
+
+sub err1 {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck( \%DRS, \%ORG, 0, \@ED_MESSAGES1 );
+  exit 0;
+}
+
+sub logerr {
+  print $LOG ' ', IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1), ' ~ ', @_;
+  push( @ED_MESSAGES, @_ );
+  &err;
+}
+
+sub logbye {
+  my ( $status, $patch_msg, $msg ) = @_;
+  print $LOG '<p><hr><p>', IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1), ' ~ ', @_;
+  bye( $status, $msg );
+}
+
+sub upload {
+  print
+    '<FORM METHOD=POST ACTION="ibex2m.ibx" ENCTYPE="multipart/form-data">',
+    "\n";
+  print '<TABLE CLASS="upload"><TR CLASS="upload"><TD CLASS="upload">',
+    "\n";
+  print '<INPUT TYPE=FILE NAME=filename><P>', "\n";
+  print '<INPUT TYPE=SUBMIT NAME=upload VALUE=" ', $_[0], ' ">', "\n";
+  print '<INPUT TYPE=HIDDEN NAME=',  $_[1], ' VALUE=1>', "\n";
+  print '</TD></TR></TABLE></FORM>', "\n";
+}
+
+sub dsakey {
+  my ( $key ) = @_;
+  if ( !-e $key ) {
+    &logerr( "Public key missing. Can not apply service pack." );
+  }
+  my $pub_key = Crypt::OpenSSL::DSA->read_pub_key( $key );
+  if ( !$pub_key ) {
+    &logerr( "Public key error. Can not apply service pack.\n" );
+  }
+  $pub_key;
+}
+
+sub printout {
+  print $LOG ' ', IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1), ' ~ ', @_;
+  print @_;
+}
+
+sub field {
+  &start;
+}
+
+sub field_ {
+  $ROW{ $NAME } = $VALUE;
+}
+
+sub value {
+  &start;
+}
+
+sub value_ {
+  $VALUE = $CHAR;
+}
+
+sub name {
+  &start;
+}
+
+sub name_ {
+  $NAME = $CHAR;
+}
+
+sub data {
+  &start;
+}
+
+sub data_ {
+  $DATA = &hex_decode( $DATA );
+}
+
+sub template {
+  &start;
+  $WHOLEDOCTYPE = 0;
+  my %prs = @_[ 2 .. @_ - 1 ];
+  if ( $prs{ 'whole' } ) {
+    $WHOLEDOCTYPE = 1;
+  }
+  $CHAR  = '';
+  $DATA  = '';
+  $ROW   = ();
+  $NAME  = '';
+  $VALUE = '';
+}
+
+sub char {
+  $CHAR .= $_[1];
+  if ( $_[0]->current_element eq 'data' ) {
+    $DATA .= $_[1];
+  }
+}
+
+sub start {
+  $DATA = '';
+  $CHAR = '';
+}
+
+## _interface_patch() - moves uploaded patch file to proper location, calls
+##                      IBEX::InterfaceUpdate package then displays and logs response
+##
+## parameters - 1
+##   1. hash - 2 key/value pairs
+##     a. patch_temp_file - temp file location from upload
+##     b. upload_file     - interface patch file source
+##
+## no return
+##
+sub _interface_patch {
+  my ( %args ) = @_;
+
+  ## Set header
+  ##
+  top();
+
+  my $patch_file_name;
+
+  if ( $args{ 'upload_file' } =~ m/\/|\\/g ) {
+    ( $patch_file_name ) = $args{ 'upload_file' } =~ m/.*\\(.*)$/;
+  } else {
+      $patch_file_name = $args{ 'upload_file' };
+    }
+
+  ## move temp patch file to \ibex\link\interface_update\bin directory
+  ##
+  my $interface_bin_directory = $ROOT . 'link' . $IBEX::DIR . 'interface_update' . $IBEX::DIR . 'bin';
+  unless( -d "$interface_bin_directory" ) {
+    unless( mkpath( $interface_bin_directory ) ) {
+      my $error_message = "Patch failed could not create directory - $interface_bin_directory $!";
+      logbye( $error_message );
+      exit 0;
+    }
+  }
+
+  my $interface_patch_file = $interface_bin_directory . $IBEX::DIR . $patch_file_name;
+
+  unless( move( $args{ 'patch_temp_file' }, $interface_patch_file ) ) {
+      my $error_message = "Patch failed could not create $interface_patch_file $!";
+      logbye( $error_message );
+      exit 0;
+  }
+
+  ## Begin update
+  ##
+  my $interface_update = IBEX::InterfaceUpdate->new( 'user' => $USER );
+
+  if ( $interface_update->is_error() ) {
+      my $error_message = "Patch failed ~" . $interface_update->get_error_message();
+      logbye( $error_message );
+      exit 0;
+  }
+
+  my ( $patch_status, $status_message );
+
+  if ( $interface_update->update( 'file' => $interface_patch_file ) ) {
+    $patch_status   = 'Patch complete - Production: ' . $interface_update->interface() . ' - Version: ' . $interface_update->new_version() . "<BR>";
+    $status_message = $interface_update->get_status_message();
+  } else {
+      $patch_status   = 'Patch failed - ' . $patch_file_name . "<BR>";
+      $status_message = $interface_update->get_error_message();
+    }
+
+  my $timestamp = IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1) . ' ~ ';
+
+  ## Print status message to browser
+  ##
+  print $timestamp . $patch_status, "<BR>", $status_message, "<BR>";
+
+  ## Add status message to log file
+  ##
+  logbye( $patch_status, $status_message );
+}

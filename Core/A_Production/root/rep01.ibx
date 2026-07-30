@@ -1,0 +1,1206 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::CustomIndicators;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+
+use lib54;
+
+use constant {
+  BLANK_SEARCH    => 'b',
+  CONTAINS_SEARCH => 'a',
+  ENDS_SEARCH     => 'e',
+  STARTS_SEARCH   => 's',
+};
+
+use constant MINIMUM_FIELDS => [
+                                'lname','fname','gender','exittype','exitcode','feun','eun','complaint','diagnosis',
+                                'dob','age','acuity','doctor','primarynurse','ibex','acctnum','medrec'
+                               ];
+use constant MORE_FIELDS => [
+                             'carebridge','soundex','admitday','admitcode','ttranscode','dtranscode','follow','cbreason',
+                             'concode','paycode','bilstatus','bilstatus2','language','race','ethnicity','zip','phone',
+                             'ssn','person','custom_insurance_id','status','admitarea','admitroom','triagenurse','chargenurse','scribe','cc',
+                             'regperson','facilitycoder','profeecoder','withdraw','patnotes','exitdate','gender_identity','sexual_orientation'
+                            ];
+
+use constant DRS_CACHE_MAP => { 'resident' => 'D', 'doctor' => 'D', 'drextender' => 'D',
+                                'primarynurse' => 'N', 'extender' => 'N', 'triagenurse' => 'N', 'chargenurse' => 'N',
+                                'scribe' => 'scribe', 'cc' => 'cc',
+                                'regperson' => '*', 'facilitycoder' => '*', 'profeecoder' => '*'
+                              };                                                
+use constant SELEND => '</select></td><td class="template" colspan=%s>&nbsp;</td>' . "\n";
+use constant SELINDEND => '</select></td>' . "\n";
+
+our ( %drs_cache ) = ();
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep01' );
+
+my @gender_systems = IBEX::Patient::gender_systems_with_hst_patients($IDB);
+my %gender_system_labels;
+@gender_system_labels{@gender_systems} = @{IBEX::SitePreferences::GENDER_SYSTEM_TABLE()}{@gender_systems};
+
+my ($MORE, $LESS, $ACT, $REREP, $DELX, $REDO, $CHG_RPT, %INPUTSETS);
+my (%SETS, %DEMOS);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'more' ) {
+    $MORE = 'Y';
+  }
+  elsif ( $NAM eq 'less' ) {
+    $LESS = 'Y';
+  }
+  elsif ( $NAM eq 'recall' ) {
+    $ACT = 'R';
+  }
+  elsif ( $NAM eq 'reptname' ) {
+    $REREP = $VAL;
+  }
+  elsif ( $NAM eq 'delx' && $VAL =~ /\S/ ) {
+    $DELX  = 2;
+    $ACT   = 'D';
+    $REREP = $VAL;
+  }
+  elsif ( $NAM eq 'redo' ) {
+    $REDO    = $VAL;
+    $CHG_RPT = $VAL;
+  }
+  elsif ( $NAM eq 'cr' ) {
+    $CHG_RPT = $VAL;
+  }
+  elsif ( $NAM eq 'fname' || $NAM eq 'lname' ) {
+    $INPUTSETS{ $NAM } = $VAL;
+  }
+}
+
+my ( undef, undef, $HH, $DD, $MM, $YY ) = IBEX::Time::formatted_times();
+
+my $GRID = $MP->drs()->permissions();
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude(IBEX::Permission::CHART_ARCHIVE());
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{ 'root' };
+my $opts = IBEX::OrgOptions->new( $ORG->{'opts'} );
+my $code_share_obj = IBEX::CodeShare->new($IDB, $SITE);
+my $CODESHARE = $code_share_obj->get_all_cs();
+
+my $REPDIR =
+    $ROOT . 'inc'
+  . $IBEX::DIR
+  . $SITE
+  . $IBEX::DIR . 'rep'
+  . $IBEX::DIR . '';
+my $REPFIL = $REPDIR . $USER . '-' . $REREP . '.rep';
+
+if ( $ACT eq 'D' && $DELX == 2 ) {
+  unlink $REPFIL;
+  IBEX::Utils::loc( 'rep01.ibx' );
+}
+
+my $ORGYEAR = substr( $ORG->{ 'dateadd' }, 0, 4 );
+$ORGYEAR = '1998' if ( $ORGYEAR lt '1998' );
+my $GOTLYNX = $opts->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $CANADIANYES = $opts->is_YES(IBEX::OrgOptions::CANADIAN());
+my $CUSTIDLABEL = $ORG->{'custom_insurance_id_label'};
+my $DISPLAY = 'Y' if $CANADIANYES && $CUSTIDLABEL;
+
+$MP->set_all_params(
+  'screen_name' => 'Chart Archive',
+  'focus'       => 'lname',
+  'calendar'    => 1,
+);
+$MP->stylesheets(['res/stylesheets/form.css', 'stylesheet/jquery-ui/jquery-ui-1.9.2.custom.min.css']);
+print $MP->get_display();
+
+my @MIN = @{MINIMUM_FIELDS()};
+push @MIN, 'resident' if ( $ORG->{ 'residents' } eq 'Y' );
+my $LOS = $opts->is_YES(IBEX::OrgOptions::GREET_TIME_IN_LOS()) ? 'gtime' : 'losmins';
+push @MIN, $LOS;
+push @MIN, 'dept','ward' if ( $ORG->{ 'maxdepts' } > 1 );
+push @MIN, 'present_prob' if $GOTLYNX;
+
+my @ALL = (@MIN, @{MORE_FIELDS()});
+push @ALL, 'drextender' if $ORG->{ 'drextender' } eq 'Y';
+push @ALL, 'extender'   if $ORG->{ 'extender' }   eq 'Y';
+push @ALL, 'admdoc' if $ORG->{ 'admdoc' } =~ /\S/;
+push @ALL, 'attdoc' if $ORG->{ 'attdoc' } =~ /\S/;
+push @ALL, 'refdoc' if $ORG->{ 'refdoc' } =~ /\S/;
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_ci();
+my @indicators;
+foreach my $type (sort {$ci_vals->{$a}->{'description'} cmp $ci_vals->{$b}->{'description'}} keys %{$ci_vals}) {
+  push( @indicators, {'label' => ($ci_vals->{$type}->{'status'} eq 'I' ? '* ' : '') . IBEX::Escape::html_escape($ci_vals->{$type}->{'description'}), 'val' => 'ci_'.$type, 'template' => $ci_obj->get_template_data($type)} );
+  push @ALL, 'ci_'.$type;
+}
+push @ALL, 'ectasid' if IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES())->{'ectas'} eq 'Y';
+
+# Gather Non-Current indicators information from all sites
+my $sites;
+my $sql = 'select site, name from org where status=?';
+while (my $res = $IDB->select_rows($sql, 'A')) {
+  $sites->{$res->{'site'}} = $res->{'name'};
+}
+
+my $other_ci;
+my $other_site_indicators;
+my $sql = "select * from custom_indicators where code not in ('" . join( "','", keys %{$ci_vals} )  . "') order by site";
+while (my $res = $IDB->select_rows($sql)) {
+  push @{$other_site_indicators->{$res->{'site'}}}, $res;
+  $other_ci->{$res->{'code'}} = $res;
+}
+
+my @other_indicators;
+foreach my $other_site (sort {$sites->{$a} <=> $sites->{$b}} keys %{$sites}) {
+  push @other_indicators, {'label' => IBEX::Escape::html_escape($sites->{$other_site}), 'val' => 'ci_' . $other_site, 'indicators' => $other_site_indicators->{$other_site}} if $other_site_indicators->{$other_site};
+  push @ALL, 'ci_' . $other_site;
+}
+
+# List of all fields that cannot be searched for a blank
+my %no_blank_search = (
+  'lname'    => 1,
+  'fname'    => 1,
+  'admitday' => 1,
+  'dob'      => 1,
+  'age'      => 1,
+  'loshrs'   => 1,
+  'loshrs2'  => 1,
+);
+
+# When recalling a saved report display only the fields that concern that
+# report so when saving a report that began from 'More Choices' we don't see
+# fields that had no information entered or the show box not checked
+if ( $ACT eq 'R' ) {
+  qry();
+  redo_recall();
+}
+
+# 'More Choices' link was selected after being in the 'Less Choices' screen
+if ( $MORE eq 'Y' ) {
+  if ( $REDO eq 'y' || $CHG_RPT eq 'y' ) {
+    $REPFIL = "$REPDIR$USER.redo.rep";
+    qry();
+    redo_recall();
+  }
+  else {
+    $REPFIL = "$REPDIR$USER.rep";
+    has_default();
+  }
+
+  prs( \@ALL, 1 );
+  prs( \@MIN, 'on' );
+
+  $SETS{ 'acpat' } = 'Y'
+    if $GRID->is_at_least_read(IBEX::Permission::INACTIVATE_PATIENTS()) && $MORE eq 'Y';
+}
+
+# 'Less Choices' link was selected after being in the 'More Choices' screen
+if ( $LESS eq 'Y' ) {
+  if ( $REDO eq 'y' || $CHG_RPT eq 'y' ) {
+    $REPFIL = "$REPDIR$USER.redo.rep";
+    qry();
+    redo_recall();
+  }
+  else {
+    has_default();
+  }
+
+  prs( \@MIN, 'on' );
+}
+
+# After running report and clicking on the 'Change Report' return to form with
+# all previous information filled in
+if ( $REDO eq 'y' ) {
+  $REPFIL = "$REPDIR$USER.redo.rep";
+  qry();
+  redo_recall();
+}
+
+# If there is a user default file (<userid>.rep) use it or just use the chart
+# archive defualt settings
+if ( $REDO ne 'y' && $ACT ne 'R' && $MORE ne 'Y' && $LESS ne 'Y' ) {
+  $REPFIL = "$REPDIR$USER.rep";
+  qry();
+  prs( \@MIN, 'on' ) if !-e $REPFIL;
+}
+
+$SETS{ 'stridis' } = 't' if !$SETS{ 'stridis' };
+
+# Over-ride any default or saved report values with the forced input values
+foreach ( keys %INPUTSETS ) {
+  $SETS{ $_ } = $INPUTSETS{ $_ };
+}
+
+print <<EOHTML;
+<style>
+  .c { text-align:center; }
+</style>
+<script type="text/javascript">
+  var tabindex = 100;
+  function do_rep_sel(sel, act) {
+    if (sel < 1) {
+      alert('Please select a report from the drop down box.');
+    } else {
+      if (act == 'recall') {
+        document.getElementsByName('recall').item(0).value = '1';
+      } else {
+        sel = document.getElementsByName('reptname').item(0).options[sel];
+        if(confirm('Are you sure you want to delete "' + sel.text + '"?')) {
+          document.getElementsByName('delx').item(0).value = sel.value;
+        } else {
+          return;
+        }
+      }
+      document.forms[1].submit();
+    }
+  }
+
+  function handleSelect(id) {
+    var selectid = document.getElementById(id);
+    var optVal = selectid.value;
+    var newtd = document.getElementById(id + '_td');
+    if ( !optVal ) {
+      var newsel = newtd.getElementsByTagName('select');
+      if ( newsel ) {
+        newtd.removeChild(newsel[0]);
+        return;
+      }
+    }
+    var selElem = newtd.getElementsByTagName('select');
+    if (selElem[0]) {
+      newtd.removeChild(selElem[0]);
+    }
+    // Create and append select list
+    var selectList = document.createElement('select');
+    selectList.id = optVal + '_select';
+    selectList.name = optVal + '_select';
+    selectList.tabIndex = tabindex++;
+    selectList.onchange = function(){var inphid = document.getElementById(optVal + '_hid');inphid.value = this.options[this.selectedIndex].value};
+    // add blank option
+    var boption = document.createElement("option");
+    boption.value = '';
+    boption.text = '';
+    selectList.add(boption);
+    var temp = otherobj[id][optVal];
+    for (var i = 0; i < temp.length; i++) {
+      var option = document.createElement("option");
+      option.value = temp[i].code;
+      option.text = temp[i].description;
+      selectList.add(option);
+    }
+    newtd.appendChild(selectList);
+  }
+</script>
+EOHTML
+print
+  '<center><table class="template"><form name=form1 method=post action=rep02.ibx>',
+  "\n";
+my $TDNO = '<td class="template">&nbsp;</td>' . "\n";
+my $BARHD =
+  '<tr class="entry_row"><td colspan=2>';
+my $CHRHD =
+  '</td><td>Starts</td><td>Ends</td><td>Contains</td><td>Blank</td>';
+my $SRTHD =
+  '<td>1st</td><td>2nd</td><td>3rd</td><td>Show</td></tr>';
+my $BARS  = 0;
+my $HITAB = 200;
+my $LOTAB = 1;
+my $BAR   = '<tr class="grid_header"><th colspan="2">Find Characters</th><th>Starts</th><th>Ends</th><th>Contains</th><th>Blank</th>'
+          . '<th>1st</th><th>2nd</th><th>3rd</th><th>Show</th></tr>';
+
+my $subval;
+row_tsc( 'Last Name',  35, 'lname' ) if $SETS{ 'lnamerp' };
+row_tsc( 'First Name', 35, 'fname' ) if $SETS{ 'fnamerp' };
+
+if ( $SETS{ 'soundexrp' } ) {
+  row( 'Soundex' );
+  txt( 20, 'soundex' );
+  spanning_cell( 8 );
+}
+
+my @AREAS;
+if ( $SETS{ 'deptrp' } ) {
+  row( 'Department' );
+  $subval = 'dept';
+  sel( '', '', $subval );
+
+  my $dept_info = IBEX::Department::get_dept({'site' => $SITE});
+  my $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'inactive_dept' => 1});
+  foreach my $dept ( sort { lc $a cmp lc $b } keys %{$dept_info}) {
+    my $name = $dept_info->{$dept}->{'name'};
+    $name = '* ' . $name if ($dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE());
+    sel($dept, $name, $subval);
+    my @wards = grep { /\Q$dept|/ } sort { lc $a cmp lc $b } keys %{$ward_info};
+    foreach my $ward (@wards) {
+      my $name = $ward_info->{$ward}->{'name'};
+      $name = '* ' . $name if ($ward_info->{$ward}->{'status'} eq IBEX::Ward::INACTIVE());
+      push(@AREAS, [$dept, $ward_info->{$ward}->{'ward'}, $name]);
+    } 
+  }
+
+  selend( 3 );
+  chk_blank_cbx( $subval );
+}
+
+if ( $SETS{ 'wardrp' } ) {
+  row( 'Area' );
+  $subval = 'ward';
+  sel( '', '', $subval );
+
+  foreach ( @AREAS ) {
+    sel( ( $_->[0] . '|' . $_->[1] ),
+         ( $_->[0] . ' ' . $_->[2] ), $subval );
+  }
+
+  selend( 3 );
+  chk_blank_cbx( $subval );
+}
+
+if ( $SETS{ 'genderrp' } ) {
+  row( join(' / ', @gender_system_labels{@gender_systems}) );
+  $subval = 'gender';
+  my $suppress_label = @gender_systems > 1 ? 0 : 1;
+  print '<td class="template">' . join('</SELECT> OR ', map {gender_dd($_, $subval, $suppress_label)} @gender_systems);
+  selend( 3 );
+  chk_blank_cbx( $subval );
+}
+
+cde( 'Gender Identity', 'GI', $CODESHARE->{IBEX::CodeShare::GENDER_IDENTITY()}, 'gender_identity' );
+
+cde( 'Sexual Orientation', 'SX', $CODESHARE->{IBEX::CodeShare::SEXUAL_ORIENTATION()}, 'sexual_orientation' );
+
+if ( $SETS{ 'admitdayrp' } ) {
+  row( 'Triage Day' );
+  $subval = 'admitday';
+  sel( '', '', $subval );
+  my @day_list = IBEX::Time::full_days();
+
+  my $i = 0;
+  foreach ( @day_list ) {
+    sel( $i++, $_, $subval );
+  }
+
+  selend( 4 );
+  chk( $subval );
+}
+
+cde( 'Triage Source',    'A',  $ORG->{ 'admitcs' }, 'admitcode' );
+cde( 'Triage Transport', '6',  $ORG->{ 'ttrancs' }, 'ttranscode' );
+cde( 'Disposition Type', 'ET', $ORG->{ 'exitcs' },  'exittype' );
+cde( 'Disposition',      'E',  $ORG->{ 'exitcs' },  'exitcode' );
+cde( 'First ' . $ORG->{ 'urglabel' }, 'Z', $ORG->{ 'urgcs' }, 'feun' );
+cde( 'Last ' . $ORG->{ 'urglabel' },  'Z', $ORG->{ 'urgcs' }, 'eun' );
+cde( 'Disposition Transport', '5', $ORG->{ 'dtrancs' }, 'dtranscode' );
+cde( 'Call Back Status', 'AQ', $ORG->{ 'callbackcs' }, 'follow' );
+cde( 'Call Back Reason', 'AP', $ORG->{ 'callbackcs' }, 'cbreason' );
+cde( 'Condition',        'D',  $ORG->{ 'concs' },      'concode' );
+cde( 'Payment',          'F',  $ORG->{ 'paycs' },      'paycode' );
+cde( 'Facility Billing Status', 'AI',
+     $ORG->{ 'bilstatcs' },     'bilstatus' );
+
+my $profee_billing = $opts->is_YES(IBEX::OrgOptions::PROFEE_BILLING());
+if ( $profee_billing ) {
+  cde( 'Profee Billing Status', 'BD',
+       $ORG->{ 'bilstatcs' },   'bilstatus2' );
+}
+
+cde( 'Preferred Language', 'L',  $ORG->{ 'langcs' }, 'language' );
+cde( 'Race',               'R',  $ORG->{ 'racecs' }, 'race' );
+cde( 'Ethnicity',          'EC', $ORG->{ 'ethnicitycs' }, 'ethnicity' );
+
+if ( $SETS{ 'carebridgerp' } && $opts->is_YES(IBEX::OrgOptions::CAREBRIDGE()) ) {
+  row( 'CareBridge Status' );
+  $subval = 'carebridge';
+  sel( '', '', $subval );
+
+  require IBEX::CareBridge;
+  my $cb = IBEX::CareBridge->new({'idb' => $IDB, 'site' => $SITE, 'org' => $ORG});
+  foreach (IBEX::CareBridge::INPT(), IBEX::CareBridge::OBS()) {
+    sel($_,
+        $cb->get_message({'body' => 1,
+                          IBEX::CareBridge::DISPO_TX_RX() => [$_, $_] ##fake out CareBridge to make it look like a match
+                         }
+                        ),
+        $subval);
+  }
+  sel(IBEX::CareBridge::NONE(), 'Documentation does not support selected Disposition Type', $subval);
+  sel(IBEX::CareBridge::ERR(),
+      $cb->get_message({'body' => 1, IBEX::CareBridge::DISPO_TX_RX() => [undef, IBEX::CareBridge::ERR()]}),
+      $subval);
+  selend( 3 );
+  chk_blank_cbx( $subval );
+}
+
+row_tsc( 'Complaint', 24, 'complaint' ) if $SETS{ 'complaintrp' };
+row_tsc( 'Presenting Problem', 24, 'present_prob' )  if ( $SETS{ 'present_probrp' } && $GOTLYNX );
+row_tsc( 'Diagnosis', 24, 'diagnosis' ) if $SETS{ 'diagnosisrp' };
+row_tsc( $ORG->{ 'ziplabel' }, 5,  'zip' )     if $SETS{ 'ziprp' };
+row_tsc( 'Phone',              20, 'phone' )   if $SETS{ 'phonerp' };
+row_tsc( $ORG->{ 'ssnlabel' }, 9,  'ssn' )     if $SETS{ 'ssnrp' };
+row_tsc( 'Account Number',     14, 'acctnum' ) if $SETS{ 'acctnumrp' };
+row_tsc( 'Medical Record',     14, 'medrec' )  if $SETS{ 'medrecrp' };
+row_tsc( 'Person ID',          14, 'person' )  if $SETS{ 'personrp' };
+row_tsc( $ORG->{ 'custom_insurance_id_label' }, 25,  'custom_insurance_id' )  if ( $SETS{ 'custom_insurance_idrp' } && $DISPLAY );
+row_tsc( 'eCTAS ID', 25, 'ectasid' ) if $SETS{ 'ectasidrp' };
+row_tsc( 'Admit Floor', 10, 'admitarea' ) if $SETS{ 'admitarearp' };
+row_tsc( 'Admit Room',  10, 'admitroom' ) if $SETS{ 'admitroomrp' };
+
+$BARS = 0;
+$BAR =
+    $BARHD
+  . 'Compare Numbers</td><td>Equal</td><td>Less</td><td>More</td><td>Blank</td>'
+  . $SRTHD;
+if (    $SETS{ 'dobrp' }
+     || $SETS{ 'dobyyrp' }
+     || $SETS{ 'dobmmrp' }
+     || $SETS{ 'dobddrp' } )
+{
+  row( 'Date of Birth' );
+  print '<td class="template">';
+  print IBEX::LocalizedDateTimeEntry::short_widget(
+                  {
+                    'prefix'   => 'dob',
+                    'type'     => 'S',
+                    'datetime' => "$SETS{dobyy}$SETS{dobmm}$SETS{dobdd}"
+                  }
+  );
+  print '</select></td>' . "\n";
+  $subval = 'dob';
+  eba( $subval );
+  rad( $subval . 'ck', 'blk' );
+  chk( $subval );
+}
+
+if ( $SETS{ 'agerp' } ) {
+  row( 'Age' );
+  $subval = 'age';
+  txt( 3, $subval, 'Y' );
+  print '<select name=ageunits tabindex=', $LOTAB++, '>', "\n";
+  $subval = 'ageunits';
+  sel( 'Y', 'years', $subval );
+  sel( 'M', 'months', $subval );
+  sel( 'W', 'weeks', $subval );
+  sel( 'D', 'days', $subval );
+  print '</select></td>' . "\n";
+  $subval = 'age';
+  eba( $subval );
+  print $TDNO;
+  chk( $subval );
+}
+
+if ( $SETS{ 'acuityrp' } ) {
+  row( 'Acuity' );
+  $subval = 'acuity';
+  sel_range( $subval, 0, $ORG->{ 'acuity' } );
+  eba( $subval );
+  chk( $subval );
+}
+
+if ( $SETS{ $LOS . 'rp' } || $SETS{ 'loshrs' } || $SETS{ 'loshrs2' } ) {
+  my $usegreet = $opts->is_YES(IBEX::OrgOptions::GREET_TIME_IN_LOS()) ? ' + greet' : '';
+  row( 'LOS' . $usegreet );
+  $subval = 'loshrs';
+  sel_range( $subval, 1, 12, 'Hours' );
+  eba( $subval );
+
+  print $TDNO;
+  $subval = $LOS;
+  chk_no_blank( $subval );
+
+  row( 'LOS' . $usegreet );
+  $subval = 'loshrs2';
+  sel_range( $subval, 1, 12, 'Hours' );
+  eba( $subval );
+  spanning_cell( 5 );
+}
+
+$BARS = 0;
+$BAR  = $BARHD . 'Providers</td><td colspan="4">&nbsp;</td>' . $SRTHD;
+drs( 'Resident',        'D', 'resident' );
+drs( 'Attending',       'D', 'doctor' );
+drs( 'Doctor Extender', 'D', 'drextender' );
+drs( 'Primary Nurse',   'N', 'primarynurse' );
+drs( 'Nurse Extender',  'N', 'extender' );
+drs( 'Triage Nurse',    'N', 'triagenurse' );
+drs( 'Charge Nurse',    'N', 'chargenurse' );
+drs( 'Scribe',          '*', 'scribe' );
+drs( 'Care Coordinator','*', 'cc' );
+drs( 'Registered By',   '*', 'regperson' );
+drs( 'Facility Coder',  '*', 'facilitycoder' );
+drs( 'Profee Coder',    '*', 'profeecoder' ) if $profee_billing;
+
+if ( $ORG->{ 'admdoc' } || $ORG->{ 'attdoc' } || $ORG->{ 'refdoc' } ) {
+  $BARS = 0;
+  $BAR  = $BARHD . 'Primary Care' . $CHRHD . $SRTHD;
+  drs( $ORG->{ 'admdoc' }, '', 'admdoc' );
+  drs( $ORG->{ 'attdoc' }, '', 'attdoc' );
+  drs( $ORG->{ 'refdoc' }, '', 'refdoc' );
+}
+
+if (@indicators) {
+  $BARS = 0;
+  $BAR = $BARHD . 'Indicators</td><td colspan="3">&nbsp;</td><td>Blank</td>' . $SRTHD;
+   
+  foreach my $ind (@indicators) {
+    ind( $ind->{'label'}, $ind->{'val'}, $ind->{'template'} );
+  }
+}
+
+my $INDS;
+if (@other_indicators) {
+  $BARS = 0;
+  $BAR = $BARHD . 'Other - Indicator(s)</td><td colspan="3">&nbsp;</td><td>Blank</td>' . $SRTHD;
+
+  foreach my $ind_data (@other_indicators) {
+    foreach my $data ( @{$ind_data->{'indicators'}} ) {
+      print '<input type="hidden" name="'.$data->{'code'}.'_hid" id="'.$data->{'code'}.'_hid" value="">'."\n";
+    }
+  }  
+
+  foreach my $ind (@other_indicators) {
+    other_ind( $ind->{'label'}, $ind->{'val'}, $ind->{'indicators'} );
+  }
+}
+
+$BARS = 0;
+$BAR  = $BARHD . 'Patient History</td>';
+$BAR .=
+  $SETS{ 'acpat' }
+  ? '<td>Active</td><td>Inactive</td><td colspan="6">&nbsp;</td>'
+  : '<td colspan="8">';
+$BAR .= '</tr>';
+
+if ( $SETS{ 'acpat' } ) {
+  row( 'Status' );
+  print $TDNO;
+  rad( 'acpat', 'Y' );
+  rad( 'acpat', 'N' );
+  spanning_cell( 6 );
+}
+
+row( 'Release' );
+cbx_cell( 'withdraw', 'Withdrew consent' );
+
+spanning_cell( 8 );
+row( 'Patient Notes' );
+cbx_cell( 'patnotes', 'Comment Note Entered' );
+
+spanning_cell( 8 );
+row( 'Results' );
+cbx_cell( 'hstresult', 'Post Care' );
+
+spanning_cell( 8 );
+
+$BARS = 0;
+$BAR =
+    '<tr class="entry_row">'
+  . '<td>Dates</td>'
+  . '<td>From Date</td>'
+  . '<td colspan="3">Through Date</td>'
+  . '<td>Select</td>'
+  . $SRTHD;
+
+row( 'Triage Date' );
+dte( 'td' );
+rad( 'stridis', 't' );
+chk_no_blank( 'ibex' );
+row( 'Discharge Date' );
+dte( 'dd' );
+rad( 'stridis', 'd' );
+chk_no_blank( 'exitdate' );
+
+my $SUB = '<input type=submit value=';
+
+print
+  '<tr class="template_footer"><td class="template_footer" colspan=10>',
+  "\n";
+print "<input type=hidden name=more value=y>\n" if $MORE eq 'Y';
+
+if ( $ACT eq 'R' && $REREP =~ /\S/ ) {
+  print '<input type=hidden name=srepname value="', $REREP, '">', "\n";
+}
+
+print $SUB, 'Report>', "\n";
+
+if ( $opts->is_YES(IBEX::OrgOptions::TEXT_INDEX()) ) {
+  print $SUB, '"Search Charts..." name="textindexmenu">', "\n";
+}
+
+print $SUB, 'Print name=prt>', "\n";
+
+$MORE = ( $MORE eq 'Y' ) ? 'less' : 'more';
+my $numchoices = ucfirst( $MORE );
+$MORE = join( '&', ( map { "$_=$INPUTSETS{$_}" } keys( %INPUTSETS ) ),
+              $MORE );
+
+if ( $CHG_RPT eq 'y' ) {
+  print '<a href="rep01.ibx?', $MORE, '=y&cr=', $CHG_RPT, '">',
+    $numchoices, ' Choices</a>', "\n";
+}
+else {
+  print '<a href="rep01.ibx?', $MORE, '=y">', $numchoices,
+    ' Choices</a>', "\n";
+}
+
+print '</td></form></tr></table>', "\n\n";
+# Add global javascript object for CI other indicators use if needed
+if ( keys %{$INDS} ) {
+  require JSON;
+  print '<script type="text/javascript">';
+  print 'var otherinds = '."'".JSON::to_json($INDS)."';";
+  print "var otherobj = eval( '(' + otherinds + ')' );";
+  print '</script>';
+}
+
+opendir RDIR, $REPDIR;
+my @saved_reports = grep /^$USER\-.+\.rep$/, readdir RDIR;
+closedir RDIR;
+
+if (@saved_reports) {
+  print
+    '<table class="template"><form name=form2 method=post action=rep01.ibx><tr class="template_footer"><td class="template_footer">',
+    "\n";
+
+  foreach ( keys %INPUTSETS ) {
+    print '<input type=hidden name=', $_, ' value="', $INPUTSETS{ $_ },
+      '">', "\n";
+  }
+
+  print
+    '<input type="button" value="Recall" name=recall_btn onclick="do_rep_sel(getElementsByName(\'reptname\').item(0).selectedIndex, \'recall\')">';
+  print '<input type="hidden" name="recall" value="">';
+  print
+    '<input type="button" value="Delete" name=delrep_btn onclick="do_rep_sel(getElementsByName(\'reptname\').item(0).selectedIndex, \'del\')">',
+    "\n";
+  print '<input type="hidden" name="delx" value="">';
+  print '<select name=reptname>';
+  print '<option value="" selected></option>';
+
+  my $REPORT;
+  foreach ( @saved_reports ) {
+    $REPORT = substr( $_, index( $_, '-' ) + 1, length( $_ ) );
+    $REPORT =~ s/.rep$//g;
+
+    my $optval = $REPORT;
+    $optval =~ tr/_/ /;
+
+    print '<option value="', $REPORT, '">', $optval, '</option>';
+  }
+
+  print '</select></td>', "\n";
+  print "<input type=hidden name=more value=y>\n" if $MORE eq 'Y';
+  print '</form></tr></table>', "\n\n";
+}
+
+print $MP->bottom();
+
+sub cbx_cell {
+  my ( $name, $label, $center ) = @_;
+
+  print '<td class="template">',($center?'<center>':''),'<input type=checkbox name="', IBEX::Escape::html_escape($name), '"';
+  print ' checked' if $SETS{ $name } eq 'on';
+  print ' tabindex=', $HITAB++, '>',($center?'</center>':''), $label, '</td>';
+
+  return;
+}
+
+sub cde {
+  my ( $LBL, $TYP, $CS, $subval ) = @_;
+
+  return if ( $LBL !~ /\S/ || !$SETS{ $subval . 'rp' } );
+
+  row( $LBL );
+  sel( '', '', $subval ) unless IBEX::Patient::DEMOGRAPHICS_LIST()->{$subval};
+  my (@actives, @inactives);
+  my $sql = 'SELECT name,id,status FROM idx WHERE type=? AND site=? ORDER BY name';
+  while ( my $res = $IDB->select_rows( $sql, $TYP, $CS ) ) {
+    if (IBEX::Patient::DEMOGRAPHICS_LIST()->{$subval}) {
+      if ($res->{'status'} ne 'I') {
+        push @actives,   { 'text'  => $res->{'name'},        'value' => $res->{'id'}, };
+      } else {
+        push @inactives, { 'text'  => '* ' . $res->{'name'}, 'value' => $res->{'id'}, };
+      }
+    } else {
+      my $name = $res->{ 'status' } ne 'I' ? $res->{ 'name' } : '* ' . $res->{ 'name' };
+      sel( $res->{ 'id' }, $name, $subval );
+    }
+  }
+  if (IBEX::Patient::DEMOGRAPHICS_LIST()->{$subval}) {
+    my @list = ((sort {lc $a->{'text'} cmp lc $b->{'text'}} @actives), (sort {lc $a->{'text'} cmp lc $b->{'text'}} @inactives  ) );
+    # sexual orientation is not a multi-select so don't use multi_dropdown()
+	if ($subval ne 'sexual_orientation') {
+      print "<td style='background-color: #F3F3F3'>&nbsp;&nbsp;",multi_dropdown(\@list,$subval,\@{$DEMOS{$subval}}),'</td>';
+	} else {
+      sel( '', '', $subval );
+      my $i = 0;
+      foreach ( @list ) {
+        sel( $_->{'value'}, $_->{'text'}, $subval, 1 );
+      }	
+	}
+  }
+  selend( 3 + $no_blank_search{ $subval } );
+  chk_blank_cbx( $subval );
+
+  return;
+}
+
+sub chk {
+  my $value = shift;
+
+  rad( $value . 'ck', BLANK_SEARCH ) unless exists $no_blank_search{ $value };
+  rad( 'sort1', $value );
+  rad( 'sort2', $value );
+  rad( 'sort3', $value );
+  cbx_cell( $value . 'rp', '' );
+  print '</tr>', "\n\n";
+
+  return;
+}
+
+sub chk_no_blank {
+  my $value = shift;
+
+  rad( 'sort1', $value );
+  rad( 'sort2', $value );
+  rad( 'sort3', $value );
+  cbx_cell( $value . 'rp', '' );
+  print '</tr>', "\n\n";
+
+  return;
+}
+
+sub chk_blank_cbx {
+  my $value = shift;
+
+  cbx_cell( $value . 'cbx', '', 1 );
+  rad( 'sort1', $value );
+  rad( 'sort2', $value );
+  rad( 'sort3', $value );
+  cbx_cell( $value . 'rp', '' );
+  print '</tr>', "\n\n";
+
+  return;
+}
+
+sub drs {
+  my ( $lbl, $typ, $txtval ) = @_;
+
+  return unless ( $SETS{ $txtval . 'rp' } );
+
+  if ( $typ eq '' && $lbl =~ /\S/ ) {
+    row( $lbl );
+    txt( 14, $txtval );
+    sea( $txtval );
+    chk_no_blank( $txtval );
+    return;
+  }
+  row( $lbl );
+  sel( '', '',         $txtval );
+  sel( 0,  'No Entry', $txtval );
+  my $cache_key = DRS_CACHE_MAP()->{$txtval};
+  if ( $drs_cache{ $cache_key } ) {
+    foreach my $res ( @{ $drs_cache{ $cache_key } } ) {
+      sel( $res->{ 'num' }, $res->{ 'name' }, $txtval );
+    }
+  }
+  else {
+    my ($sel, @params);
+    my $sql = "SELECT type,num,last+' '+first AS name,status FROM drs WHERE site=?";
+    push @params, $SITE;
+    if ( $typ ne '*' ) {
+      $sql .= ' AND type=?';
+      push @params, $typ;
+    }
+    if ($txtval eq 'scribe') {
+      $sql .= ' AND substring(grid, ' . (IBEX::Permission::SCRIBE() + 1) . ', 1) = ?';
+      push @params, IBEX::Permission::WRITE_PERM();
+    } elsif ($txtval eq 'cc') {
+      $sql .= ' AND substring(grid, ' . (IBEX::Permission::CARE_COORD_CHART() + 1) . ', 1) = ?';
+      push @params, IBEX::Permission::WRITE_PERM();
+    }
+    $sql .= ' ORDER BY status,last,first';
+    while ( my $res = $IDB->select_rows( $sql, @params ) ) {
+      $res->{ 'status' } = ( $res->{ 'status' } eq 'I' ) ? '*' : '';
+      $res->{ 'name' } = $res->{ 'status' } . $res->{ 'name' };
+      push( @{ $drs_cache{ $cache_key } }, $res );
+      sel( $res->{ 'num' }, $res->{ 'name' }, $txtval );
+    }
+  }
+  selend( 4 );
+  chk_no_blank( $txtval );
+
+  return;
+}
+
+sub dte {
+  my $prefix = shift;
+
+  my ($LY, $LM, $LD, $LH, $HR);
+  if ( $REDO eq 'y' || $CHG_RPT eq 'y' ) {
+    ( $LY, $LM, $LD, $LH ) = @SETS{ "${prefix}fromyy", "${prefix}frommm", "${prefix}fromdd", "${prefix}fromhh" };
+    ( $YY, $MM, $DD, $HR ) = @SETS{ "${prefix}thruyy", "${prefix}thrumm", "${prefix}thrudd", "${prefix}thruhh" };
+  } else {
+    ( $LY, $LM, $LD, $LH ) = unpack( 'A4A2A2A6', IBEX::Time::subtract_days( 1, "$YY$MM$DD" . '000000' ) );
+  }
+
+  print '<td class="template">';
+  print IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => "${prefix}from",
+      'datetime' => "$LY$LM$LD$LH",
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    }
+  );
+  print '<td class="template" colspan="3">';
+  $HR = sprintf( "%02d", ( ( $HH == 23 ) ? 23 : $HH + 1 ) )
+    if $HR !~ /\S/;
+  print IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => "${prefix}thru",
+      'datetime' => "$YY$MM$DD$HR",
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    }
+  );
+
+  return;
+}
+
+sub eba {
+  my $name = shift;
+
+  rad( $name . 'ck', ENDS_SEARCH, 'Y' );
+  rad( $name . 'ck', BLANK_SEARCH );
+  rad( $name . 'ck', CONTAINS_SEARCH );
+
+  return;
+}
+
+# Make a dropdown for a given gender_system.
+sub gender_dd {
+  my $system    = shift;
+  my $name_base = shift;
+  my $suppress_label = shift;
+
+  my $full_name = "${name_base}_${system}_system";
+  my $label = $suppress_label ? '' : "$gender_system_labels{$system}: ";
+
+  my $drop_down = <<EOT;
+$label<SELECT name=$full_name>
+@{[IBEX::Patient::build_gender_dropdown_options($system, $SETS{$full_name})]}
+EOT
+
+  return $drop_down;
+}
+
+# If user has a default report file make sure that information carries over
+sub has_default {
+  if ( -e $REPFIL && $ACT ne 'R' ) {
+    qry();
+
+    # TODO: Can this be scoped to this routine only?
+    my @min;
+    foreach ( keys %SETS ) {
+      if ( $SETS{ $_ } eq 'on' ) {
+        $_ =~ s/rp$//;
+        push( @min, $_ );
+      }
+    }
+    @MIN = @min;
+  }
+
+  return;
+}
+
+sub ind {
+  my ( $LBL, $TYPE, $data ) = @_;
+  
+  return if ( $LBL !~ /\S/ || !$SETS{ $TYPE . 'rp' } );
+
+  row( $LBL );
+  sel( '', '', $TYPE );
+  my @ind;
+  foreach my $row (sort {$a->{'description'} cmp $b->{'description'}} @{$data}) {
+    sel( IBEX::Escape::html_escape($row->{'code'}), ($row->{'status'} eq 'I' ? '* ' : '') . IBEX::Escape::html_escape($row->{'description'}), $TYPE );   
+  }
+  selend( 3 + $no_blank_search{ $TYPE } );
+  chk_blank_cbx( $TYPE );
+
+  return;
+}
+
+sub multi_dropdown {
+  my ($list, $list_name, $list_vals) = @_;
+
+  require IBEX::MultiSelect;
+  my $multi_select = IBEX::MultiSelect->new({
+      'id'         => $list_name,
+      'select_all' => IBEX::MultiSelect::NONE(),
+      'options'    => $list,
+      'selected'   => $list_vals,
+  });
+
+  my $render_element = $multi_select->get_display();
+  $render_element->set_style('width'=>'25%');
+
+  return $render_element->get_html();
+}
+
+sub other_ind {
+  my ( $LBL, $TYPE, $data, $hidden ) = @_;
+  
+  return if ( !$hidden && ($LBL !~ /\S/ || !$SETS{ $TYPE . 'rp' }) );
+
+  row( $LBL, $TYPE.'_tr' ) if(!$hidden);
+  selother( '', '', $TYPE, $hidden );
+  if (@{$data}) {
+    foreach my $row (sort {$a->{'description'} cmp $b->{'description'}} @{$data}) {
+      if (!$hidden) {
+        # Gather template data for each indicators
+        my $results = $ci_obj->get_template_data($row->{'code'}, $row->{'site'});
+        foreach my $sub_ind (sort {$a->{'description'} cmp $b->{'description'}} @{$results}) {
+          push @{$INDS->{$TYPE}->{$row->{'code'}}}, {'code' => $sub_ind->{'code'}, 'description' => ($sub_ind->{'status'} eq 'I' ? '* ' : '') . $sub_ind->{'description'}};
+        }
+      }
+      selother( IBEX::Escape::html_escape($row->{'code'}), ($row->{'status'} eq 'I' ? '* ' : '') . IBEX::Escape::html_escape($row->{'description'}), $TYPE, $hidden );
+    }
+  }
+
+  if ($hidden) {
+    selend(2 + $no_blank_search{ $TYPE });
+  } else {
+    print SELINDEND();
+    print '<td class="template" id="'.$TYPE.'_td'.'" colspan="3">';
+    my $code = $SETS{$TYPE};
+    if ( $SETS{ $code.'_hid'} ) {
+      print '<select name="'.$code.'_select" id="'.$code.'_select"><option value=""></option>';
+        my $results = $ci_obj->get_template_data($code, substr($TYPE,3));
+        foreach my $sub_ind (sort {$a->{'description'} cmp $b->{'description'}} @{$results}) {
+          my $selected = $SETS{ $code.'_hid'} eq $sub_ind->{'code'} ? ' selected' : '';
+          print '<option value="'.$sub_ind->{'code'}.'"'.$selected.'>'.$sub_ind->{'description'}.'</option>'."\n";
+        }
+      print '</select>';
+    }
+    print '</td>';
+    chk_blank_cbx($TYPE);
+  }
+
+  return;
+}
+
+sub prs {
+  my ($pairs, $value) = @_;
+
+  foreach my $pair ( @{$pairs} ) {
+    $SETS{ $pair . 'rp' } = $value;
+  }
+
+  return;
+}
+
+sub qry {
+  open my $QRY, '<', $REPFIL;
+  my $QUERY = <$QRY>;
+  close $QRY;
+
+  foreach ( IBEX::Utils::parse_params( $QUERY ) ) {
+    $_->{ 'name' } = substr($_->{ 'name' },0,-4) if $_->{ 'name' } eq 'race_inp' || $_->{ 'name' } eq 'ethnicity_inp' || $_->{ 'name' } eq 'gender_identity_inp';
+    $SETS{ $_->{ 'name' } } = $_->{ 'val' };
+    # Add demographic data here
+    push @{$DEMOS{$_->{ 'name' }}}, $_->{ 'val' } if IBEX::Patient::DEMOGRAPHICS_LIST()->{$_->{ 'name' }};
+  }
+
+  return;
+}
+
+sub rad {
+  my ($name, $value, $boolean) = @_;
+
+  my $name_esc = IBEX::Escape::html_escape($name);
+  my $value_esc = IBEX::Escape::html_escape($value);
+
+  print '<td class="template c">';
+  unless ( $value eq 'present_prob' ) {
+    print '<input type=radio name="', $name_esc, '" value="', $value_esc, '"';
+    print ' checked' if ( ( $SETS{ $name } eq $value ) || ( $ACT ne 'R' && $boolean ) );
+    print ' tabindex=', $HITAB++, '>';
+  }
+  print "</td>\n";
+
+  return;
+}
+
+# Display the form only showing the appropriate fields
+sub redo_recall {
+
+  # TODO: Can this be scoped to this routine only?
+  my ( @min, @NOSHOW );
+
+  foreach ( keys %SETS ) {
+
+    # Capture fields that have search criteria and the show box is checked
+    if ( $SETS{ $_ } eq 'on' ) {
+      $_ =~ s/rp$//;
+      push( @min, $_ );
+    }
+
+    # Capture fields that have search criteria but the show box not checked
+    if ( $_ !~ /(?:ck|rp)$/ && $SETS{ $_ } =~ /\S/ ) {
+      push( @NOSHOW, $_ );
+    }
+  }
+
+  @MIN = @min;
+  prs( \@NOSHOW, 1 );
+  prs( \@MIN, 'on' );
+
+  return;
+}
+
+sub row {
+  my $label = shift;
+  my $id    = shift;
+
+  $BARS++;
+  print $BAR if ( $BARS == 1 );
+  print '<tr class="template_row"'.($id ? ' id="'.$id.'"' : '').'>';
+  print '<td class="rowlabel">', IBEX::Escape::html_escape($label), '</td>', "\n";
+
+  return;
+}
+
+sub row_tsc {
+  my ( $label, $input_size, $input_name ) = @_;
+
+  row( $label );
+  tsc( $input_size, $input_name );
+
+  return;
+}
+
+sub sea {
+  my $name = shift;
+
+  rad( $name . 'ck', STARTS_SEARCH, 'Y' );
+  rad( $name . 'ck', ENDS_SEARCH );
+  rad( $name . 'ck', CONTAINS_SEARCH );
+  unless ( exists $no_blank_search{ $name } ) {
+    rad( $name . 'ck', BLANK_SEARCH );
+  }
+  else {
+    print $TDNO;
+  }
+
+  return;
+}
+
+sub sel {
+  my ($value, $text, $name, $style, $no_escape) = @_;
+
+  my $name_esc = IBEX::Escape::html_escape($name);
+  my $value_esc = IBEX::Escape::html_escape($value);
+  my $text_esc = !$no_escape ? IBEX::Escape::html_escape($text) : $text;
+
+  if ( $value eq '' && $text eq '' ) {
+    $style = $style ? ' style = "visibility:hidden;"' : '';
+    print '<td class="template"><select name="', $name_esc, '" tabindex=',
+      $LOTAB++, "$style>", "\n";
+  }
+  print '<option value="', $value_esc, '"';
+  print ' selected'
+    if (    ( $SETS{ $name } eq $value )
+         || ( $ACT ne 'R' && $text eq '' ) );
+  print ">$text_esc</option>\n";
+
+  return;
+}
+
+sub selend {
+  my $span = shift;
+
+  print sprintf( SELEND, $span );
+
+  return;
+}
+
+# TODO consolidate this into sel()
+sub selother {
+  my ($value, $text, $name, $style) = @_;
+
+  my $name_esc = IBEX::Escape::html_escape($name);
+  my $value_esc = IBEX::Escape::html_escape($value);
+  my $text_esc = IBEX::Escape::html_escape($text);
+  my $onchange = ' onchange="handleSelect('."'".$name_esc."'".');"';
+
+  if ( $value eq '' && $text eq '' ) {
+    $style = $style ? ' style = "visibility:hidden;"' : '';
+    print '<td class="template"><select id="', $name_esc ,'" name="', $name_esc, '" tabindex=',
+      $LOTAB++, $onchange, "$style>", "\n";
+  }
+  print '<option value="', $value_esc, '"';
+  print ' selected'
+    if (    ( $SETS{ $name } eq $value )
+         || ( $ACT ne 'R' && $text eq '' ) );
+  print ">$text_esc</option>\n";
+
+  return;
+}
+
+sub sel_range {
+  my ( $subval, $start, $end, $select_title ) = @_;
+
+  sel( '', '', $subval );
+  sel( $_, $_, $subval ) foreach ( $start .. $end );
+
+  print '</select> ', $select_title, '</td>', "\n";
+
+  return;
+}
+
+sub spanning_cell {
+  my $colspan = shift;
+
+  print '<td class="template" colspan=', $colspan, '>&nbsp;</td></tr>', "\n\n";
+
+  return;
+}
+
+sub tsc {
+  my ($size, $name) = @_;
+
+  txt( $size, $name );
+  sea( $name );
+  chk_no_blank( $name );
+
+  return;
+}
+
+sub txt {
+  my ($size, $name, $continue_cell) = @_;
+
+  my $name_esc = IBEX::Escape::html_escape($name);
+  my $value = IBEX::Escape::html_escape($SETS{$name});
+
+  print qq[<td class="template"><input size="$size" maxlength="$size" name="$name_esc" value="$value" tabindex="], $LOTAB++, '">';
+  print '</td>' unless $continue_cell;
+  print "\n";
+
+  return;
+}

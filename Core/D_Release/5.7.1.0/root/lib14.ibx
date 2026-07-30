@@ -1,0 +1,261 @@
+use strict qw(vars subs); #full strict is a bit too strict, we only really care globals, sometimes we use a string as a reference
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DB;
+use IBEX::Utils;
+
+#export some functions to default package
+#THESE ARE ONLY HERE FOR BACWARD COMPATIBILITY
+#PLEASE USE FULLY QUALIFIED PACKAGE NAMES IN THE FUTURE
+#These will likely be replaced in the calling programs in the future
+*lib14hdr = *IBEX::HEADER::header;
+*lib14top_no_resize = *IBEX::HEADER::top_no_resize;    #used by some site04's
+*lib14top        = *IBEX::HEADER::top;
+*lib14bottom     = *IBEX::HEADER::bottom;
+*lib15parms      = *IBEX::HEADER::patient_parms;
+*lib15pat        = *IBEX::HEADER::patient_bar;
+*lib14_editcheck = *IBEX::HEADER::editcheck;
+
+#common display header routines
+package IBEX::HEADER;
+use constant HTTP_CONTENT => "Content-type: text/html; charset=ISO-8859-1";
+use constant HTTP_CACHE   => "Cache-Control: no-cache\nPragma: no-cache\nExpires: Thu, 25 May 2000 16:00:00 GMT";
+
+IBEX::AUTH::ibexinit('lib14.ibx', undef, 1) if !$IBEX::AUTH::MasterPage;
+
+return 1;
+
+sub http_headers {
+    $IBEX::AUTH::MasterPage->no_cache(1);
+    print $IBEX::AUTH::MasterPage->get_http_header;
+    return;
+}
+
+# Method:  clean_param
+# Purpose: Convert lib14 based parameters into MasterPage parameters
+# Params:  0: hashref of lib14 based parameters
+# Returns: hashref of MasterPage parameters
+sub clean_param {
+    my $param = shift;
+
+    $param->{'body_class'} = delete $param->{'bgcolor'};
+    $param->{'no_resize'} = delete $param->{'noresize'};
+    $param->{'calendar'} = delete $param->{'include_widget_scripts'};
+
+    if (exists $param->{'site'}) {
+        $param->{'refresh'}->{'page'} = delete $param->{'site'};
+    }
+    if (exists $param->{'query'}) {
+        $param->{'refresh'}->{'query'} = delete $param->{'query'};
+    }
+
+    foreach my $key ('chart_lock', 'aerial', 'no_link') {
+        if (exists $param->{$key}) {
+            $param->{'patbar_params'}->{$key} = delete $param->{$key};
+        }
+    }
+}
+
+#0=Patient,1=Title,2=Link,3=Org,4=User,5=unused,6=setfocus to particular element, 7=onblur set timer to bring to top,
+# 8 = hash of refresh values: site => page to refresh, query => full query string,
+#                             onload => add onLoad command to BODY tag, bgcolor => class name for background color, suppress_toolbar => no toolbar
+#                 suppress_ccow => turn off ccow
+# 9 = additional parameters
+sub header {
+    my ($patient, $screen_name, undef, $org, $drs, undef, $focus, $keep_focus, $params1, $params2) = @_;
+
+    my $params = {
+        'no_fixed_header' => 1,
+    };
+
+    $IBEX::AUTH::MasterPage->org($org);
+    $IBEX::AUTH::MasterPage->drs($drs);
+    $IBEX::AUTH::MasterPage->pat($patient);
+    $params->{'screen_name'} = $screen_name;
+    $params->{'focus'} = $focus;
+    $params->{'keep_focus'} = $keep_focus;
+
+    @{$params}{keys %{$params1}} = values %{$params1};
+    @{$params}{keys %{$params2}} = values %{$params2};
+    clean_param($params);
+
+    $IBEX::AUTH::MasterPage->set_all_params($params);
+
+    print $IBEX::AUTH::MasterPage->get_display;
+    return;
+}
+
+## 0=User,1=Title,2=Org,3=Patient,4=Link,5=don't do header,6=unused,7=setfocus to this control,
+## 8 = refresh hash for header routine (see above for definition)
+## 9 = anonymous hash containing additional parameters - used to avoid adding to parameter list
+##     extra_chead => any additional content headers
+sub top_no_resize {
+    $_[8]->{ 'noresize' } = 1;
+    top( @_ );
+}
+
+## 0=User,1=Title,2=Org,3=Patient,4=Link,5=don't do header,6=unused,7=setfocus to this control,
+## 8 = refresh hash for header routine (see above for definition)
+## 9 = anonymous hash containing additional parameters - used to avoid adding to parameter list
+##     extra_chead => any additional content headers
+##     chart_lock => chart lock flag
+sub top {
+    my $params = {};
+
+    $IBEX::AUTH::MasterPage->drs(shift);
+    $params->{'screen_name'} = shift;
+    $IBEX::AUTH::MasterPage->org(shift);
+    $IBEX::AUTH::MasterPage->pat(shift);
+    shift; # Link, not used
+    $params->{'no_html_header'} = shift;
+    shift; # not used
+    $params->{'focus'} = shift;
+    my $params1 = shift; # hashref of refresh parameters
+    my $params2 = shift; # additional parameters
+
+    @{$params}{keys %{$params1}} = values %{$params1};
+    @{$params}{keys %{$params2}} = values %{$params2};
+    clean_param($params);
+
+    $IBEX::AUTH::MasterPage->set_all_params($params);
+
+    print $IBEX::AUTH::MasterPage->get_display;
+    return;
+}
+
+# Get the display version of the patient's name.  Handles appropriate site
+# settings and truncation when necessary.
+#
+# Parameters:
+#   0: $pat: Patient information hash ref.  Should contain ibex number, site
+#            number, last name, first name, middle name, and suffix.
+#   1: $opts: ORG.opts scalar.  Used to determine middle name/initial site
+#             setting.
+#   2: $config: Hash ref with the following keys:
+#               truncate: Boolean for whether or not this name should be
+#                         truncated.
+#               for_mini_label: Boolean for whether or not this name will be
+#                               used on mini-labels.  Mini-labels use a
+#                               different from of truncation than standard
+#                               display, since they allow fewer characters.
+#               reverse: Boolean for whether or not the first name should be
+#                        printed first.  Default is for the last name to
+#                        come first, in the following format:
+#                          lname, fname mname suffix
+#                        If set, format will become:
+#                          fname mname lname suffix
+#
+# Returns: Rendered patient name (scalar)
+sub patname {
+    my $pat    = shift;
+    my $opts   = shift;
+    my $config = shift;
+
+    my $inputs = {
+        'ibex' => $pat,
+    };
+    if ($opts) {
+        $inputs->{'site'} = {'opts'=>$opts};
+    }
+    require IBEX::Patient;
+    my $patient = IBEX::Patient->new($inputs);
+    return $patient->get_name($config);
+}
+
+sub bottom {
+    print $IBEX::AUTH::MasterPage->get_bottom;
+    return;
+}
+
+sub patient_parms {
+
+  #Common 'pat'/'hst'fields
+  my $LIB15PATPARMS =
+    'site,ibex,lname,fname,mname,suffix,firstdoctor,doctor,resident,primarynurse,drextender,extender,admdoc,attdoc,refdoc,zip,paycode,medrec,acctnum,unit,person,age,ageunits,dob,gender,weight,complaint,acuity,admitday,exitcode,exittype,admitroom,admitarea,ssn,withdraw,cms,id_image,height,carebridge,carebridge_doc_change,ccd_confirmation,medrecon_needed,';
+
+  #Create the 'hst' field list
+  my $LIB15HSTPARMS = $LIB15PATPARMS . 'exitdate,exitday,eun';
+
+  #Append the other 'pat' fields.
+  for ( 0 .. 56 ) {
+    $LIB15PATPARMS .= "ord$_,"
+  }
+  for ( 1 .. 8 ) {
+    $LIB15PATPARMS .= "anycode$_,";
+  }
+
+  $LIB15PATPARMS .=
+    'readmit,readytogo,dept,ward,ward2,bed,cmt1,cmt2,cmt3,vsuser,vsdate,vssys,vsdia,vspulse,vsresp,vstemp,vso2,vspain,broselow,greet_time,deptdate,rntimer,rntimerset,roomtimer,dispo,prevcbstatus,prevcbreason';
+  return ( $LIB15PATPARMS, $LIB15HSTPARMS );
+}
+
+sub get_patient_parms {
+  my $db   = shift;
+  my $ibex = shift;
+  my $site = shift;
+
+  return '' unless $db && $ibex && $site;
+
+  my @extracols = @_;
+
+  my $ec = join ',', @extracols;
+  $ec = ",$ec" if $ec;
+
+  my ( $patparms, $hstparms ) = IBEX::HEADER::patient_parms();
+  $db = IBEX::DB->allocate( $db );
+
+  my $sql     = "SELECT $patparms $ec FROM pat WHERE ibex = ? AND site = ?";
+  my $pathash = $db->select_row( $sql, $ibex, $site );
+  my $table   = 'pat';
+  unless ( exists( $pathash->{ 'ibex' } ) ) {
+    $sql     = "SELECT $hstparms $ec FROM hst WHERE ibex = ? AND site = ?";
+    $pathash = $db->select_row( $sql, $ibex, $site );
+    $table   = 'hst';
+    IBEX::Utils::wlr( 'K' ) unless exists( $pathash->{ 'ibex' } );
+  }
+
+  return wantarray() ? ( $pathash, $table ) : $pathash;
+}
+
+###   Parameters received are grid [0], patient [1], org [2], aerial [3], comments [4], chart_lock [5]   ###
+sub patient_bar {
+    my $grid       = shift;
+    my $pat        = shift;
+    my $org        = shift;
+    my $aerial     = shift;
+    my $no_link    = shift;
+    my $chart_lock = shift;
+    require IBEX::Patient;
+    my $patient    = IBEX::Patient->new({'ibex'=>$pat,'site'=>$org,'user'=>{'grid'=>$grid}});
+    my $header_bar = $patient->get_header_bar({'aerial'=>$aerial,'no_link'=>$no_link,'chart_lock'=>$chart_lock});
+    return $header_bar->get_display(IBEX::Patient::HTML());
+}
+
+# Throws an Edit Check (an error message that the user must see and is not one
+# of our normal exceptions)
+# 0 = user hash;
+# 1 = org hash;
+# 2 = use top or header (when in frame);
+# 3 = reference to array of messages
+sub editcheck {
+    my $params = {};
+    $IBEX::AUTH::MasterPage->drs(shift);
+    $IBEX::AUTH::MasterPage->org(shift);
+    $params->{'no_fixed_header'} = !shift;
+    $params->{'editchecks'} = shift;
+    $params->{'onload'} = 'hideHeader();';
+    $params->{'no_resize'} = 1;
+
+    $IBEX::AUTH::MasterPage->set_all_params($params);
+
+    print $IBEX::AUTH::MasterPage->get_display;
+
+    # Only exit if CGI in case an interface were to call this via a library
+    if ( $ENV{'REQUEST_METHOD'} ) {
+        exit(1);
+    }
+    return;
+
+}
+
+1;

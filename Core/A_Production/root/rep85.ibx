@@ -1,0 +1,285 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant INCLUDE => [
+    'lname',
+    'fname',
+    'mname',
+    'suffix',
+    'ageunits',
+];
+
+use constant REQUIRED => {
+  'exittype' => 1,
+  'exitcode' => 1,
+  'ibex'     => 1,
+};
+
+use constant ROLE_INTFC => 'Interface';
+use constant MAIN_ROLE_NAMES => {
+  ROLE_PHYSC() => 'Physician',
+  ROLE_NURSE() => 'Nurse',
+  ROLE_ASSOC() => 'Associate',
+  ROLE_ADMIN() => 'Administrator',
+  ROLE_INTFC() => 'Interface', ## fake one so we can select the meds entered by the interface
+};
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep85');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $type, $msg, @dispos, $hst_col, @main_role, @sub_role);
+my ($FROMDATE_DT, $THRUDATE_DT, $legend);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+  } elsif ($NAM eq 'adfrom_dt') {
+    $FROMDATE_DT = $VAL;
+  } elsif ($NAM eq 'adthru_dt') {
+    $THRUDATE_DT = $VAL;
+  } elsif ($NAM eq 'dogrid') {
+    $DOGRID = $VAL;
+  } elsif ($NAM eq 'drillb') {
+    $drilling = $VAL;
+  } elsif (substr($NAM, -2) eq 'rp') {
+    $drill_downs{substr( $NAM, 0, -2)} = 1;
+  } elsif ($NAM eq 'type') {
+    $type = $VAL;
+  } elsif ($NAM eq 'legend') {
+    $legend = $VAL;
+  }
+  elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+  elsif ( $NAM eq 'role' ) {
+    if ( exists MAIN_ROLE_NAMES()->{$VAL} ) {
+      push @main_role, $VAL;
+    }
+    else {
+      push @sub_role, $VAL;
+    }
+  }
+}
+
+my $grid_file_name = 'rep85' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep85.ibx?adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&$hst_col="
+             . (join "&$hst_col=", @dispos)
+             . '&role=' . (join "&role=", @main_role, @sub_role);
+
+my $visit_id = $page->org->org_options->get_option(IBEX::OrgOptions::VISIT_HIST_ID()) eq IBEX::OrgOptions::MEDREC() ? 'medrec' : 'person';
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+my $dispo_vals = join ',', map { '?' } @dispos;
+my $main_role_placeholders = join( ',', ( ('?') x @main_role ) );
+my $sub_role_placeholders  = join( ',', ( ('?') x @sub_role ) );
+
+my $drs_sql = 'SELECT DISTINCT(num) FROM drs WHERE site = ? AND (';
+if ( $sub_role_placeholders && $main_role_placeholders ) {
+  $drs_sql .= "role IN ($sub_role_placeholders) OR type IN ($main_role_placeholders)";
+}
+elsif ( !$sub_role_placeholders && $main_role_placeholders ) {
+  $drs_sql .= "type IN ($main_role_placeholders)";
+}
+elsif ( $sub_role_placeholders && !$main_role_placeholders ) {
+  $drs_sql .= "role IN ($sub_role_placeholders)";
+}
+
+$drs_sql .= ')';
+my $idx_sql = "SELECT id FROM idx WHERE type=? AND status=? AND site=? AND id<>?";
+my @idx_params = ('Y','A',$page->org->get_field('nctcs'),'SYS');
+
+## if we want the interface, append user 0 to the query
+if (grep { $_ eq 'Interface' } @main_role) {
+  require IBEX::Drs;
+  $drs_sql .=  ' union select ' . IBEX::Drs::SYSTEM_USER_NUM();
+}
+
+## Ensure that we don't have duplicates in the select clause
+my %cols;
+foreach my $col ( keys %drill_downs, keys %{REQUIRED()}, @{INCLUDE()}, $visit_id ) {
+  $cols{$col} = 1;
+}
+## If case we didn't find any users of the given role/subrole, union null,
+## which will still get valid sql, but shouldn't yield positive results
+my $sql_cols = join ',', map { "hst.$_" } keys %cols;
+
+## TODO - combine $all_sql and $sql queries, if reasonable
+my (%pats, %pat_ibexes, $empty_visit_id);
+my $all_sql = "SELECT $sql_cols FROM hst WHERE hst.ibex_dt BETWEEN ? AND ? AND hst.site = ? AND hst.$hst_col in ($dispo_vals)";
+while (my $data = $idb->select_rows($all_sql, $FROMDATE_DT, $THRUDATE_DT, $page->org->get_field('nctcs'), @dispos)) {
+  # count the number of patients w/o a visit id
+  $empty_visit_id++ unless $data->{$visit_id} =~ /\S/;
+  push @{$pats{$data->{$visit_id}}}, $data->{'ibex'};
+  $pat_ibexes{$data->{'ibex'}} = $data;
+}
+# If we have an empty visit ID, subtract 1 from the total since one is already counted in pats hash
+my $total = (keys %pats) + ($empty_visit_id ? $empty_visit_id - 1 : 0);
+$empty_visit_id = 0;
+
+my $sql = "SELECT count(hst.ibex) as hst_count,hst.ibex,hst.$visit_id
+           FROM hst
+           INNER JOIN trx
+             ON hst.ibex = trx.ibex
+             AND trx.type = 'I'
+             AND trx.alienkey in ($idx_sql)
+             AND trx.usr IN ($drs_sql union select null)
+           WHERE hst.ibex_dt BETWEEN ? AND ?
+             AND hst.site = ?
+             AND hst.$hst_col in ($dispo_vals)
+           GROUP BY $sql_cols";
+
+my (@pats_to_display, %meets, %meet_ibexes);
+while (my $data = $idb->select_rows($sql, @idx_params, $page->org->get_field('nctcs'), @sub_role, @main_role, $FROMDATE_DT, $THRUDATE_DT, $page->org->get_field('nctcs'), @dispos)) {
+  $empty_visit_id++ unless $data->{$visit_id} =~ /\S/;
+  push @{$meets{$data->{$visit_id}}}, $data->{'ibex'};
+  $meet_ibexes{$data->{'ibex'}} = $data;
+}
+my $with = (keys %meets) + ($empty_visit_id ? $empty_visit_id - 1 : 0);
+
+my $sqllimit = $page->org->get_field('sqllimit');
+my $limit = $sqllimit;
+$limit =~ tr/0-9//dc;
+
+if (!$drilling) {
+  my $enter_by;
+  foreach my $role ( @main_role ) {
+    $enter_by .= ($enter_by ? ', ' : '') . MAIN_ROLE_NAMES()->{$role};
+  }
+  if ( @sub_role ) {
+    my $comma;
+    my $sql = 'SELECT id AS val, name AS label, status FROM idx WHERE site=? AND type=? ORDER BY name';
+    while (my $option = $idb->select_rows( $sql, $page->org->get_field('rolecs'), 7 )) {
+      next unless grep { $option->{'val'} eq $_ } @sub_role;
+      $comma = ($enter_by ? ', ' : '');
+      $enter_by .= $comma . ($option->{'status'} eq 'I' ? ('*' . $option->{'label'}) : $option->{'label'});
+    }
+  }
+
+  $msg = '<br><br><span style="font-weight:bold">Numerator (Meets Criteria):</span> Number '
+          . 'of patients in the denominator for whom at least one text-searchable, electronic note has been created by a ' . $enter_by
+          . '<br><span style="font-weight:bold">Denominator:</span> '
+          . 'For a given reporting period, number of unique patients admitted to an eligible '
+          . 'hospital' . "’" . 's or CAH' . "’" . 's Inpatient or emergency department (POS 21 or 23)'
+          . '<br><br>'
+          . 'Note: Drill-down totals may not match initial totals because the drill-down page displays all visits of a patient that is included in the numerator.';
+  if ( $total ) {
+    $REPORT->set_header(['','Numerator','Denominator','Percent']);
+    my $without = $total - $with;
+    my $row1 = $REPORT->add_row( 'Meets Criteria',
+                                 $with,
+                                 $total,
+                                 100 * ($with/$total) );
+    $row1->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="type" CHECKED VALUE="meets">');
+    my $row2 = $REPORT->add_row( 'Does not meet Criteria',
+                                 $without,
+                                 $total,
+                                 100 * ($without/$total) );
+    $row2->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="type" VALUE="nomeets">');
+    $REPORT->add_submit('Drill Down');
+  }
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  else {
+    if ( $type eq 'meets' ) {
+      foreach my $meet (keys %meets) {
+        foreach my $pat (@{$pats{$meet}}) {
+          next if ($meet !~ /\S/ && !$meet_ibexes{$pat});
+          # set the count for all visits
+          if ($meet_ibexes{$pat}) {
+            $pat_ibexes{$pat}->{'hst_count'} = $meet_ibexes{$pat}->{'hst_count'};
+          } else {
+            $pat_ibexes{$pat}->{'hst_count'} = 0;
+          }
+          push @pats_to_display, $pat_ibexes{$pat};
+        }
+      }
+    } else {
+      # does not meet criteria
+      foreach my $pat (keys %pats) {
+        # skip patients that have a non-blank visit ID and are in the meets group (visit ID based)
+        next if ($pat =~ /\S/ && $meets{$pat});
+        foreach my $ibex ( @{$pats{$pat}} ) {
+          # skip patients that have a blank visit ID and are in the meets group (ibex based)
+          next if ($pat !~ /\S/ && $meet_ibexes{$ibex});
+          $pat_ibexes{$ibex}->{'hst_count'} = 0;
+          push @pats_to_display, $pat_ibexes{$ibex};
+        }
+      }
+    }
+
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', ['Note Count'], 'rep85', REQUIRED());
+    foreach my $res ( sort { $a->{'lname'} cmp $b->{'lname'} || $a->{'fname'} cmp $b->{'fname'} } @pats_to_display) {
+      $REPORT->drill_output($res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, ['hst_count'], 'rep85');
+      last if $REPORT->row_count == $limit;
+    }
+  }
+  $BASEURL .= "&dogrid=rep85&drillb=$drilling&type=$type";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="' , ($drilling ? 'ibex37.mpex' : 'rep85.ibx'),
+      '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if ($legend =~ /\S/ && $row_count);
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+print qq[&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only $sqllimit rows are displayed</SPAN>\n] if $row_count >= $limit && $drilling;
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep85', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep85.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

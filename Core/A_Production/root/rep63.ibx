@@ -1,0 +1,296 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant REQUIRED => {
+  'exittype' => 1,
+  'exitcode' => 1,
+  'ibex'     => 1,
+};
+
+use constant {
+  MIN_AGE => 13,
+};
+
+use constant SMOKING_KEYS => [
+  '3xsntobb',
+  '3xsn1smokeq',
+  'smoker-0',
+];
+
+use constant CLINICAL_KEYS => [
+  'SMKSTAT2.5',
+  'SMKSTAT2.9',
+  'SMKSTAT2.3',
+  'SMKSTAT2.2',
+  'smoker-0',
+  'FSH1427',
+  'FSH1428',
+  'FSH1429',
+  'SMKSTAT2.4',
+  'SMKSTAT2.1'
+];
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep63');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $criteria, $legend,
+    $limited, @dispos, $hst_col, $FROMDATE_DT, $THRUDATE_DT);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val') {
+    $FROMDATE    = $VAL;
+  }
+  elsif ($NAM eq 'adthru_val') {
+    $THRUDATE    = $VAL;
+  }
+  elsif ($NAM eq 'adfrom_dt') {
+    $FROMDATE_DT = $VAL;
+  }
+  elsif ($NAM eq 'adthru_dt') {
+    $THRUDATE_DT = $VAL;
+  }
+  elsif ($NAM eq 'dogrid') {
+    $DOGRID      = $VAL;
+  }
+  elsif ($NAM eq 'drillb') {
+    $drilling = $VAL;
+  }
+  elsif (substr($NAM, -2) eq 'rp') {
+    $drill_downs{substr( $NAM, 0, -2)} = 1;
+  }
+  elsif ($NAM eq 'criteria') {
+    $criteria = $VAL;
+  }
+  elsif ($NAM eq 'legend') {
+    $legend = $VAL;
+  }
+  elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+}
+
+my ($sql_cols, @select_clause);
+my $alienkey_string = join(', ', map{'?'} @{SMOKING_KEYS()});
+my $clinical_id_string = join(', ', map{'?'} @{CLINICAL_KEYS()});
+if ( !$drilling ) {
+  $sql_cols = "COUNT(DISTINCT CASE WHEN ( (trx.type=? AND trx.service = ? AND "
+            . "trx.alienkey IN ($alienkey_string) AND hst.medrec != '') OR "
+			. "(cid.id IN ($clinical_id_string) "
+			. "AND hst.medrec != '') ) THEN hst.medrec ELSE null END) + "
+			. "COUNT(DISTINCT CASE WHEN ( (trx.type=? AND trx.service = ? AND "
+            . "trx.alienkey IN ($alienkey_string) AND hst.medrec = '') OR "
+			. "(cid.id IN ($clinical_id_string) "
+			. "AND hst.medrec = '') ) THEN hst.ibex ELSE null END) as 'with', "
+            . "COUNT(DISTINCT NULLIF(medrec, '')) + "
+            . "COUNT(DISTINCT CASE WHEN hst.medrec = '' THEN hst.ibex ELSE "
+            . "null END) as 'total'";
+  push @select_clause, ('Q', 210, @{SMOKING_KEYS()}, @{CLINICAL_KEYS()}, 'Q', 210, @{SMOKING_KEYS()}, @{CLINICAL_KEYS()});
+}
+else {
+  $sql_cols = join ',', 'CAST(trx.name AS VARCHAR(80)) as name', 'CAST(cid.value AS VARCHAR(255)) as value',
+                        'hst.ibex_dt', 'hst.medrec', 'hst.mname',
+                        'hst.suffix', 'hst.ageunits', 'hst.fname', 'hst.lname',
+                        map { "hst.$_" } keys %drill_downs, keys %{REQUIRED()};
+}
+
+my $dispo_vals = join ',', map { '?' } @dispos;
+my $extra_clause = ' AND ( (trx.type = ? AND trx.service = ? AND trx.alienkey '
+                 . 'IN (' . $alienkey_string . ')) OR cid.id IN (' . $clinical_id_string . ') )';
+my @extra_clause = ( 'Q', 210, @{SMOKING_KEYS()}, @{CLINICAL_KEYS()} );
+my $sql = "SELECT DISTINCT $sql_cols"
+        . '  FROM hst'
+        . "  LEFT JOIN trx ON trx.ibex_dt = hst.ibex_dt AND trx.status <> 'I' AND trx.alienkey IN ($alienkey_string)"
+		. "  LEFT JOIN clinical_id as cid ON cid.ibex = hst.ibex and cid.id IN ($clinical_id_string)"
+        . '  WHERE hst.ibex_dt BETWEEN ? AND ? AND hst.site = ? AND'
+        . '    age >= ? AND ageunits = ?'
+        . "    AND hst.$hst_col IN ($dispo_vals)";
+my @values = ( @select_clause, @{SMOKING_KEYS()}, @{CLINICAL_KEYS()}, $FROMDATE_DT, $THRUDATE_DT, $page->site, MIN_AGE(), 'Y', @dispos );
+
+if ( $criteria eq 'mc' ) {
+  $sql .= $extra_clause;
+  push @values, @extra_clause;
+}
+elsif ( $criteria eq 'dnmc' ) {
+  $sql .= ' EXCEPT ' . $sql . $extra_clause;
+  @values = ((@values) x 2, @extra_clause);
+}
+
+my (@drill_down, $total, $with, %medrecs, %ibexes);
+while (my $res = $idb->select_rows($sql, @values)) {
+  if ( !$drilling ) {
+    $total = $res->{'total'};
+    $with  = $res->{'with'};
+  }
+  else {
+    push @drill_down, $res;
+    if ( $res->{'medrec'} ) {
+      $medrecs{$res->{'medrec'}} = 1 ;
+      $ibexes{$res->{'ibex'}} = 1 ;
+    }
+  }
+}
+
+# In the event it is a drilldown for meets criteria, look for
+#   additional visits from the same patients that didn't meet the criteria.
+# The medrec field is used to get all patients (the total) and a comparison
+#   is done against the meets criteria patients to find the additional visits.
+#
+# In the event it is a drilldown for does not meet criteria, look for
+#   additional visits from the same patients that met the criteria.
+# The medrec field is used to get the patients who meet the criteria (the with)
+#   and a comparison is done against the does not meet criteria to remove the
+#   unneeded visits.
+if ( keys %medrecs ) {
+  my ( %ibex_matches, %medrec_matches );
+  my $medrecs = join(', ', map{'?'} keys %medrecs);
+  my ( $dnmc_where_clause, @dnmc_where_vals );
+  if ( $criteria eq 'dnmc' ) {
+    $dnmc_where_clause = " AND ( trx.alienkey IN ($alienkey_string) OR cid.id IN ($clinical_id_string) )";
+    @dnmc_where_vals   = ( @{SMOKING_KEYS()}, @{CLINICAL_KEYS()} );
+  }
+  $sql = "SELECT DISTINCT $sql_cols"
+       . '  FROM hst'
+       . "  LEFT JOIN trx ON trx.ibex_dt = hst.ibex_dt AND trx.status <> 'I'"
+	   . "  LEFT JOIN clinical_id as cid ON cid.ibex = hst.ibex"
+       . '  WHERE hst.ibex_dt BETWEEN ? AND ? AND hst.site = ? AND'
+       . "    age >= ? AND ageunits = ? AND hst.$hst_col IN ($dispo_vals)"
+       . "    AND hst.medrec IN ($medrecs) $dnmc_where_clause";
+  @values = ( $FROMDATE_DT, $THRUDATE_DT, $page->site, MIN_AGE(), 'Y', @dispos,  keys %medrecs, @dnmc_where_vals );
+  while (my $res = $idb->select_rows($sql, @values)) {
+    if ( $criteria eq 'mc' && !$ibexes{$res->{'ibex'}} && !$ibex_matches{$res->{'ibex'}} ) {
+      $res->{'name'}  = '';
+      $res->{'value'} = ''; # Blank a non-smoking-related clinical id (just as the previous line blanks an unrelated trx code)
+      $ibex_matches{$res->{'ibex'}} = $res;
+    }
+    elsif ( $criteria eq 'dnmc' && $medrecs{$res->{'medrec'}} && !$medrec_matches{$res->{'medrec'}} ) {
+      $medrec_matches{$res->{'medrec'}} = 1;
+    }
+  }
+  foreach my $vals ( values %ibex_matches ) {
+    push @drill_down, $vals;
+  }
+  if ( keys %medrec_matches ) {
+    my @temp;
+    foreach my $vals ( @drill_down ) {
+      push @temp, $vals if ( !$medrec_matches{$vals->{'medrec'}} ) ;
+    }
+    @drill_down = @temp;
+  }
+}
+
+my $grid_file_name = 'rep63' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep63.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&$hst_col=" . join "&$hst_col=", @dispos;
+
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+if( !$drilling ) {
+  ## Make the header, with blank titles for the minutes, then the calculated values
+  $REPORT->set_header(['', qw(Numerator Denominator Percent)]);
+  if ($total > 0) {
+    my $without = $total - $with;
+    my $new_row = $REPORT->add_row('Meets Criteria', $with, $total, 100 * ($with/$total));
+    $new_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" checked value="mc">');
+    my $new_row = $REPORT->add_row('Does not meet Criteria', $without, $total, 100 * ($without/$total));
+    $new_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" value="dnmc">');
+    $REPORT->add_submit('Drill Down');
+  }
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  else {
+    my @req_header = $criteria eq 'mc' ? ('Smoking Status') : ();
+
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', \@req_header, 'rep63', REQUIRED());
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit = $sqllimit;
+    $limit =~ tr/0-9//dc;
+
+    my $display_result = 0;
+    my $cnt = 0;
+    foreach my $res (@drill_down) {
+      if ($cnt >= $limit) {
+        $limited = $sqllimit;
+        last;
+      }
+	  my @req_vals = $criteria eq 'mc' ? ($res->{'value'} =~ /\S+/ ? 'value' : 'name') : (); # If name is blank (dnmc visit) we want to keep the field so columns are not shifted in the report
+      $REPORT->drill_output($res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, \@req_vals, 'rep61');
+      $cnt++;
+    }
+  }
+  $BASEURL .= "&dogrid=rep63&drillb=$drilling&criteria=$criteria";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+my $msg = '<br><br><b>Numerator (Meets Criteria)</b>: Patients who have a documented '
+        . 'smoking status<br>'
+        . '<b>Denominator</b>: Total unique patients ' . MIN_AGE() . ' years or older '
+        . 'for the specified date range with a Disposition Type or Disposition '
+        . 'as selected on the previous page'
+        . '<br><br>'
+        . 'Note: Drill-down totals may not match initial totals because the drill-down page '
+         . 'displays all visits of a patient that is included in the numerator.' if(!$drilling);
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="', ($drilling ? 'ibex37.mpex' : 'rep63.ibx'), '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if ($legend =~ /\S/ && $row_count > 0);
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep63', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep63.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

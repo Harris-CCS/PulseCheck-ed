@@ -1,0 +1,365 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Mail::External;
+use IBEX::Mail::Internal;
+use IBEX::Utils;
+use IBEX::Permission;
+
+use constant MAIL       => IBEX::Permission::MAIL();
+use constant WRITE_PERM => IBEX::Permission::WRITE_PERM();
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex61');
+
+my (%USER, %FROMUSER, $LINK);
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'pma' ) {
+    IBEX::Utils::loc( 'ibex57.ibx?adv=y' );
+  }
+  elsif ( $NAM eq 'some' ) {
+    $SOME = $VAL;
+  }
+  elsif ( $NAM eq 'repeat' ) {
+    $NEXT = 'R';
+  }
+  elsif ( $NAM eq 'subject' ) {
+    $SUBJECT = edt( $VAL );
+  }
+  elsif ( $NAM eq 'text' ) {
+    $TEXT = edt( $VAL );
+  }
+  elsif ( $NAM eq 'rr' ) {
+    $RR = 1;
+  }
+  elsif ( $NAM eq 'aml' ) {
+    $AML = 1;
+  }
+  elsif ( $NAM eq 'mln' ) {
+    $MLN = $VAL;
+    $MLN =~ tr/|//d;
+  }
+  elsif ( $NAM eq 'rml' ) {
+    $RML = 1;
+  }
+  elsif ( $NAM eq 's' ) {
+    $VAL =~ tr/0-9//cd;
+    $OTHERSITE = $VAL;
+  }
+  elsif ( $NAM eq 'r' ) {
+    $VAL =~ tr/0-9//cd;
+    $REPLYSITE = $VAL;
+  }
+  elsif ( $NAM eq 't' ) {
+    push @TYPE, $VAL;
+  }
+  elsif ( $NAM eq 'link' && $VAL =~ /\S/ ) {
+    $LINK = qq[<a href="$VAL">$VAL</a>]; 
+  }
+  elsif ( $NAM eq 'db' ) {
+    $DASHBOARDS = $VAL; 
+  }
+  elsif ( $VAL ne '' ) {
+    if ( $NAM eq 'u' ) {
+      $USER{$VAL}++;
+    }
+    elsif ( $NAM eq 'fromu' ) {
+      $FROMUSER{$VAL}++;
+
+      # This was introduced as bug, but is now feature!
+      # (When forwarding a message, the user doing the forwarding receives the
+      # message was well.)
+      $USER{$VAL}++;
+    }
+  }
+}
+
+$DRS = $MP->drs();
+IBEX::Utils::wlr( 'U' ) if $DRS->is_invalid_user();
+
+$SITE = $DRS->get_field('site');
+$USEREMAIL = $DRS->get_field('email');
+
+my $perms = $DRS->permissions();
+IBEX::Utils::wlr( 'G' ) if !$perms->is_write( MAIL );
+
+$TEXT .= "\n\n$LINK" if ($LINK =~ /\S/);
+
+$ORG = $MP->org();
+
+$ROOT = $ORG->get_field('root');
+$QWMF = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.mal';
+
+if ( $AML ) {
+  open my $QFW, '<', $QWMF;
+  while ( <$QFW> ) {
+    my $mail_list_name = ( split /\|/ )[0];
+    if ( $MLN eq $mail_list_name ) {
+      $MP->editchecks('Mail List Name already in use');
+    }
+  }
+  close $QFW;
+}
+
+$MP->editchecks('Subject is required')
+  if $SUBJECT !~ /\S/
+    and not $AML
+    and not $RML;
+
+$MP->editchecks("'To' is required") unless %USER or @TYPE;
+$MP->editchecks('Mailing list name is required') if $AML and not $MLN;
+
+if ($MP->editchecks()) {
+  print $MP->get_display();
+  exit;
+}
+
+if ( $SOME eq 'C' ) {
+  my $sql = "SELECT doctor,resident,primarynurse,extender,drextender FROM pat WHERE site=?";
+  while ( my $res = $IDB->select_rows( $sql, $OTHERSITE ) ) {
+    $CURR{ $res->{ 'primarynurse' } } = 1;
+    $CURR{ $res->{ 'extender' } }     = 1;
+    $CURR{ $res->{ 'doctor' } }       = 1;
+    $CURR{ $res->{ 'resident' } }     = 1;
+    $CURR{ $res->{ 'drextender' } }   = 1;
+  }
+  $CURRENT = ' AND num IN (' . ( join ',', keys %CURR ) . ')';
+}
+
+# For sending internal messages
+my $int_mail =
+  IBEX::Mail::Internal->new({
+                             'db'       => $IDB,
+                             'site'     => $SITE,
+                             'mailroot' => $ORG->get_field('mailroot'),
+                            }
+                           );
+
+# For sending external messages
+my $ext_mail;
+
+if ($ORG->get_field('smtpserver') =~ /\S/ && $ORG->get_field('smtpport') =~ /\S/) {
+  $ext_mail = IBEX::Mail::External->new({
+                             'db'         => $IDB,
+                             'site'       => $SITE,
+                             'smtpserver' => $ORG->get_field('smtpserver'),
+                             'smtpport'   => $ORG->get_field('smtpport'),
+                            }
+                           );
+}
+
+foreach my $type ( @TYPE ) {
+  if ( $type eq 'D' || $type eq 'N' || $type eq 'A' || $type eq 'S' ) {
+    my $sql = "SELECT num,role FROM drs WHERE type=? AND status=? AND site=? $CURRENT";
+    while ( my $res = $IDB->select_rows( $sql, $type, 'A', $OTHERSITE ) ) {
+      next if $res->{ 'role' } =~ /\S/;
+      $USER{$res->{'num'}}++;
+    }
+  } elsif ( substr( $type, 0, 1 ) eq 'S' ) {
+    $ROLE = substr( $type, 1 );
+    my $sql = "SELECT num FROM drs WHERE role=? AND status=? AND site=?";
+    while ( my $res = $IDB->select_rows( $sql, $ROLE, 'A', $OTHERSITE ) ) {
+      $USER{$res->{'num'}}++;
+    }
+  } elsif ( $type eq 'E' ) {
+    my $sql = "SELECT email FROM fax WHERE email LIKE '%@%' AND status=? AND site=?";
+    while ( my $res = $IDB->select_rows( $sql, 'A', $ORG->get_field('faxsite') ) ) {
+      $ext_mail->send_message({'to'      => $res->{ 'email' },
+                               'from'    => $USEREMAIL,
+                               'subject' => $SUBJECT,
+                               'message' => $TEXT});
+    }
+  } elsif ( $type eq 'G' ) {
+    open my $QFW, '<', $QWMF;
+    while ( <$QFW> ) {
+      chomp;
+      my $ag;
+      my @PARTS = split /\|/;
+      for ( my $ag = 1; $ag < @PARTS; $ag++ ) {
+        push @USER,
+          ( substr( $PARTS[$ag], 0, 1 ) eq 'e' )
+          ? 'e~' . substr( $PARTS[$ag], 1 )
+          : substr( $PARTS[$ag], 1 );
+      }
+    }
+    close $QFW;
+  }
+}
+
+if ( $AML ) {
+  if ( %USER ) {
+    my ( $ele, @NEWELE );
+    open my $QFW, '>>', $QWMF;
+    foreach $ele (keys %USER) {
+      if ( $ele =~ /^e~/ ) {
+        $ele = 'e' . $ele;
+      } elsif ( $ele =~ /^g~/ ) {
+        next;
+      } elsif ( $ele =~ /^p~/ ) {
+        $ele = 'p' . $ele;
+      } else {
+        $ele = 'i' . $ele;
+      }
+      push @NEWELE, $ele;
+    }
+    print $QFW $MLN, "|", join( "|", @NEWELE ), "\n";
+    close $QFW;
+  }
+  IBEX::Utils::loc( 'ibex60.ibx' );
+}
+
+kpr( 's', $SUBJECT );
+kpr( 't', $TEXT );
+
+if ( $RML ) {
+  if ( %USER ) {
+    my ( $ele, %QFA );
+    open my $QFW, '<', $QWMF;
+    while ( <$QFW> ) {
+      my $F = ( split /\|/ )[0];
+      $QFA{ $F } = $_;
+    }
+    close $QFW;
+    open $QFW, '>', $QWMF;
+    foreach $ele (keys %USER) {
+      if ( $ele =~ /^g~/ ) {
+        $ele = substr( $ele, 2 )
+      } else {
+        next;
+      }
+      delete $QFA{ $ele } if exists $QFA{ $ele };
+    }
+    use locale;
+    foreach $aqfa ( sort keys %QFA ) {
+      print $QFW $QFA{ $aqfa };
+    }
+    close $QFW;
+  }
+  IBEX::Utils::loc( 'ibex60.ibx' );
+}
+
+my $fax_email_sql = "SELECT email FROM fax WHERE num=? AND site=?";
+foreach my $user (keys %USER) {
+  # Process internet email
+  if ( $user =~ /^e~/ ) {
+    my $THISUSER = substr( $user, 2 );
+    $THISUSER =~ tr/0-9//dc;
+    my $THISEMAIL = $IDB->select_row($fax_email_sql, $THISUSER, $ORG->get_field('faxsite'))->{'email'};
+    $ext_mail->send_message({'to'      => $THISEMAIL,
+                             'from'    => $USEREMAIL,
+                             'subject' => $SUBJECT,
+                             'message' => $TEXT});
+
+  # Process mail groups
+  } elsif ( $user =~ /^g~/ ) {
+    my $found = 0;
+    my @PARTS;
+    open my $QFW, '<', $QWMF;
+    while ( <$QFW> ) {
+      chomp;
+      @PARTS = split /\|/;
+      if ( $PARTS[0] eq substr( $user, 2 ) ) {
+        $found = 1;
+        last;
+      }
+    }
+    close $QFW;
+    if ( $found ) {
+      for ( my $ag = 1; $ag < @PARTS; $ag++ ) {
+        my $tnum = substr( $PARTS[$ag], 3 );
+        $tnum =~ tr/0-9//dc;
+
+        # Process internet email (within group)
+        if ( substr( $PARTS[$ag], 0, 1 ) eq 'e' ) {
+          my $email = $IDB->select_row($fax_email_sql, $tnum, $ORG->get_field('faxsite'))->{'email'};
+          $ext_mail->send_message({'to' => $email,
+                                   'from'    => $USEREMAIL,
+                                   'subject' => $SUBJECT,
+                                   'message' => $TEXT});
+
+        # Process alpha pager (within group)
+        } elsif ( substr( $PARTS[$ag], 0, 1 ) eq 'p' ) {
+          $ext_mail->send_message({'to'      => $tnum,
+                                   'from'    => $USEREMAIL,
+                                   'subject' => $SUBJECT,
+                                   'message' => $TEXT});
+
+        # Process pulsemail (within group)
+        } else {
+          unless ($int_mail->send_message({'to'            => substr( $PARTS[$ag], 1 ),
+                                           'returnreceipt' => $RR,
+                                           'subject'       => $SUBJECT,
+                                           'message'       => $TEXT,
+                                           'from'          => $USER})
+                 )
+          {
+            IBEX::Utils::wlr( 'F' );
+          }
+        }
+      }
+    }
+
+  # Process alpha pagers
+  } elsif ( $user =~ /^p~/ ) {
+    $ext_mail->send_message({'to'      => substr( $user, 2 ),
+                             'from'    => $USEREMAIL,
+                             'subject' => $SUBJECT,
+                             'message' => $TEXT});
+
+  # Process pulsemail
+  } else {
+    unless ($int_mail->send_message({'to'            => $user,
+                                     'returnreceipt' => $RR,
+                                     'subject'       => $SUBJECT,
+                                     'message'       => $TEXT,
+                                     'othersite'     => (exists $FROMUSER{$user} ? $REPLYSITE : $OTHERSITE),
+                                     'from'          => $USER})
+           )
+    {
+      IBEX::Utils::wlr( 'F' );
+    }
+  }
+}
+
+if ( $DASHBOARDS ) {
+  $MP->onload("setTimeout('parent.mailIFrame.close()', 10)");
+  print $MP->get_display();
+  exit;
+}
+
+if ( $NEXT eq 'R' ) {
+  $LOC = "ibex60.ibx?s=$OTHERSITE";
+  $LOC .= "&t=$SOME" if $SOME;
+} else {
+  $LOC =
+    ( $ENV{ 'HTTP_REFERER' } =~ /\/hand\w\w\.ibx/i )
+    ? $DRS->get_field('handhome')
+    : $DRS->get_field('home');
+}
+IBEX::Utils::loc( $LOC );
+
+sub edt {
+  my $VAL = shift;
+
+  $VAL =~ s/\<\s*script/\<--script/gi;
+
+  return $VAL;
+}
+
+sub kpr {
+  my $temp_file = $ROOT . 'temp' . $IBEX::DIR . 'ibex61' . $_[0] . $USER . '.txt';
+
+  if ( $NEXT eq 'R' ) {
+    open my $FL, '>', $temp_file;
+    print $FL $_[1];
+    close $FL;
+  } else {
+    unlink $temp_file;
+  }
+}

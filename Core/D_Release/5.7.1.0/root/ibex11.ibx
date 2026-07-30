@@ -1,0 +1,1432 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Disposition;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Patient::Constants;
+use IBEX::Permission;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex11');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+# Variables used by base code and subroutines in a global manner
+my (
+  %CONTROLS, %CONTROLSNAME,
+  @order_array, @vitals_array,
+);
+
+my ( $IBEX, $CONTINUE );
+foreach ( IBEX::Utils::get_params() ) {
+  if ( $_->{ 'name' } eq 'p' ) {
+    $IBEX = $_->{ 'val' };
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $_->{ 'name' } eq 'c' ) {
+    $CONTINUE = $_->{'val'};
+  }
+}
+
+my $DRS = $MP->drs();
+my $SITE = $MP->site();
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude( IBEX::Permission::DISPOSITION() );
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+$IBEX = $DRS->get_field('ibex') if $IBEX eq '';
+
+IBEX::Utils::loc( $DRS->get_field('home') ) if $IBEX eq '';
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::DISPOSITION()});
+my $data_items = $di_obj->get_hash();
+
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $code_share_obj = IBEX::CodeShare->new($IDB, $SITE);
+my $CODESHARE = $code_share_obj->get_all_cs();
+
+my $SVCCS      = $ORG->get_field('svccs');
+my $VISITSVC   = $ORG->get_field('visitsvc');
+my $VSCS       = $ORG->get_field('vscs');
+my $MDVISITSVC = $ORG->get_field('mdvisitsvc');
+my $ROOT       = $ORG->get_field('root');
+my $GOTCHG     = $ORG->get_field('gotchg');
+my $FIRSTNCT   = $ORG->get_field('firstnct');
+my $GOTORD     = $ORG->get_field('gotord');
+my $GOTRAD     = $ORG->get_field('gotrad');
+my $GOTFAX     = $ORG->get_field('gotfax') ne 'N' && !$OPTS->is_NO_FAX(IBEX::OrgOptions::FAX_CHART_ON_DISPO());
+my $GOTMD      = $OPTS->is_YES( IBEX::OrgOptions::ADV_ADM_MD_CHART );
+my $GOTRN      = $OPTS->is_YES( IBEX::OrgOptions::ADV_ADM_RN_CHART );
+my $PCLITE     = $OPTS->is_YES( IBEX::OrgOptions::PULSECHECK_LITE );
+my $GOTLYNX    = $OPTS->is_LYNX( IBEX::OrgOptions::CHARGE_CALCULATOR );
+my $GOT_I_AND_I = $OPTS->is_I_AND_I( IBEX::OrgOptions::CHARGE_CALCULATOR );
+my $GOTCB      = $OPTS->is_YES( IBEX::OrgOptions::CAREBRIDGE );
+
+my $CUSTOM_INSURANCE_ID_LABEL = $ORG->get_field('custom_insurance_id_label');
+my $CANADIAN = $CUSTOM_INSURANCE_ID_LABEL && $OPTS->is_YES( IBEX::OrgOptions::CANADIAN() );
+
+my $PAT = $MP->pat($IBEX);
+if ($PAT->archived()) {
+  $MP->editchecks('This patient is discharged');
+  print $MP->get_display();
+  exit;
+}
+
+my ($js, $onload);
+if ($GOTCB) {
+  $js = '/javascript/override.js';
+
+  $onload = q[if (window['showCareBridge']) {showCareBridge();}];
+  if ($data_items->{ IBEX::DataItems::EXITCODE() } ne 'A') {
+    $onload .= q[var et = document.getElementById('exittype'); if (et) {eventAttach(et,'onchange', function() {showCareBridge();})}];
+  }
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Disposition',
+  'javascript'  => $js,
+  'onload'      => $onload,
+);
+
+new_req( IBEX::DataItems::COMPLAINT(), 'complaint|complain', 'Complaint' );
+new_req( IBEX::DataItems::NOTES(), 'notestxt', 'Notes' );
+new_req( IBEX::DataItems::ACUITY(), 'acuity', 'Acuity' );
+new_req( IBEX::DataItems::EXITCODE(), 'exitcode', 'Disposition' );
+new_req( IBEX::DataItems::CONDITION(), 'concode', 'Condition' );
+new_req( IBEX::DataItems::DIAGNOSIS(), join('|',@{IBEX::FinalDiagnosis->get_primary_ids()}), 'Final Diagnosis' ) if ( $GRID->is_at_least_read( IBEX::Permission::FINAL_DIAGNOSIS() ) );
+new_req( IBEX::DataItems::DISPO_TRANSPORT(), 'dtranscode', 'Transport' );
+new_req( IBEX::DataItems::BIO_TERROR(), 'extranet', 'Biosurveillance Indicator' ) if ( $ORG->get_field('gotextra') eq 'Y' );
+new_req( IBEX::DataItems::CALLBACK(), 'follow&cbreason', 'Call Back' ) if ( $GRID->is_at_least_read( IBEX::Permission::CALL_BACK() ) );
+new_req( IBEX::DataItems::PROB_LIST(), 'problem_list', 'Problem List' );
+new_req( IBEX::DataItems::RACE(), 'race', 'Race' );
+new_req( IBEX::DataItems::ETHNICITY(), 'ethnicity', 'Ethnicity' );
+new_req( IBEX::DataItems::GENDER_IDENTITY(), 'gender_identity', 'Gender Identity' );
+new_req( IBEX::DataItems::SEXUAL_ORIENTATION(), 'sexual_orientation', 'Sexual Orientation' );
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+foreach my $type (keys %{$ci_vals}) {
+  new_req( 'ci_'.$type, 'ci_'.$type, $ci_vals->{$type}->{'description'} );
+}
+
+my $TRAP;
+$TRAP .= "\nLast Name" if $PAT->get_field('lname') !~ /\S/;
+$TRAP .= "\nFirst Name" if $PAT->get_field('fname') !~ /\S/;
+
+new_pat( IBEX::DataItems::GENDER(),            $GENDER_SYSTEM_LABEL,        $PAT->get_gender(1) );
+new_pat( IBEX::DataItems::DOB(),               'Date of Birth',             $PAT->get_field(IBEX::DataItems::DOB()) );
+new_pat( IBEX::DataItems::LANGUAGE(),          'Preferred Language',        $PAT->get_field(IBEX::DataItems::LANGUAGE()) );
+new_pat( IBEX::DataItems::RACE(),              'Race',                      $PAT->get_demo(IBEX::Patient::RACE()) );
+new_pat( IBEX::DataItems::ZIP(),               $ORG->get_field('ziplabel'), $PAT->get_field(IBEX::DataItems::ZIP()) );
+new_pat( IBEX::DataItems::SSN(),               $ORG->get_field('ssnlabel'), $PAT->get_field(IBEX::DataItems::SSN()) );
+new_pat( IBEX::DataItems::PHONE(),             'Phone',                     $PAT->get_field(IBEX::DataItems::PHONE()) );
+new_pat( IBEX::DataItems::WEIGHT(),            'KG Weight',                 $PAT->get_field(IBEX::DataItems::WEIGHT()) );
+new_pat( IBEX::DataItems::PAYMENT(),           'Payment',                   $PAT->get_field(IBEX::Patient::Constants::PAYCODE()) );
+new_pat( IBEX::DataItems::URGENCY(),           $ORG->get_field('urglabel'), $PAT->get_field(IBEX::Patient::Constants::EUN()) );
+new_pat( IBEX::DataItems::SOURCE(),            'Source',                    $PAT->get_field(IBEX::Patient::Constants::ADMITCODE()) );
+new_pat( IBEX::DataItems::TRIAGE_TRANSPORT(),  'Triage Transport',          $PAT->get_field(IBEX::Patient::Constants::TTRANSCODE()) );
+new_pat( IBEX::DataItems::MEDREC(),            'Medical Record Number',     $PAT->get_field(IBEX::DataItems::MEDREC()) );
+new_pat( IBEX::DataItems::ACCT_NUMBER(),       'Account Number',            $PAT->get_field(IBEX::Patient::Constants::ACCTNUM()) );
+new_pat( IBEX::DataItems::PERSON_ID(),         'Person ID',                 $PAT->get_field(IBEX::Patient::Constants::PERSON()) );
+new_pat( IBEX::DataItems::CUST_INSURANCE_ID(), $CUSTOM_INSURANCE_ID_LABEL,  $PAT->get_field(IBEX::DataItems::CUST_INSURANCE_ID()) ) if $CANADIAN;
+new_pat( IBEX::DataItems::TRIAGE_NURSE(),      'Triage Nurse',              $PAT->get_field(IBEX::DataItems::TRIAGE_NURSE()) );
+new_pat( IBEX::DataItems::PRIMARY_NURSE(),     'Primary Nurse',             $PAT->get_field(IBEX::DataItems::PRIMARY_NURSE()) );
+new_pat( IBEX::DataItems::CHARGE_NURSE(),      'Charge Nurse',              $PAT->get_field(IBEX::DataItems::CHARGE_NURSE()) );
+new_pat( IBEX::DataItems::NURSE_EXTEND(),      'Nurse Extender',            $PAT->get_field(IBEX::Patient::Constants::EXTENDER()) ) if ( $ORG->get_field('extender') eq 'Y' );
+new_pat( IBEX::DataItems::DOCTOR(),            'Attending Physician',       $PAT->get_field(IBEX::DataItems::DOCTOR()) );
+new_pat( IBEX::DataItems::RESIDENT(),          'Resident',                  $PAT->get_field(IBEX::DataItems::RESIDENT()) ) if ( $ORG->get_field('residents') eq 'Y' );
+new_pat( IBEX::DataItems::EXTENDER(),          'Dr. Extender',              $PAT->get_field(IBEX::Patient::Constants::DREXTENDER()) ) if ( $ORG->get_field('drextender') eq 'Y' );
+new_pat( IBEX::DataItems::CARE_COORD(),        'Care Coordinator',          $PAT->get_field('care_coordinator') );
+new_pat( IBEX::DataItems::ETHNICITY(),         'Ethnicity',                 $PAT->get_demo(IBEX::DataItems::ETHNICITY()) );
+new_pat( IBEX::DataItems::GENDER_IDENTITY(),   'Gender Identity',           $PAT->get_demo(IBEX::DataItems::GENDER_IDENTITY()) );
+new_pat( IBEX::DataItems::SEXUAL_ORIENTATION(),'Sexual Orientation',        $PAT->get_demo(IBEX::DataItems::SEXUAL_ORIENTATION()) );
+
+$VISITSVC   = 0 if ( $data_items->{ IBEX::DataItems::LVL_CHARGE_RN() } eq 'A' );
+$MDVISITSVC = 0 if ( $data_items->{ IBEX::DataItems::LVL_CHARGE_MD() } eq 'A' );
+
+my $XT = ' is required<BR>' . "\n";
+my $REQ_MESSAGE;
+if ( $data_items->{ IBEX::DataItems::ALLERGY() } eq 'R' ) {
+  $res = $IDB->select_row(
+             "SELECT ibex FROM alg WHERE ibex='$IBEX' AND site=$SITE AND type='A'" ); #only count actual allergies, not current meds (type M)
+  $REQ_MESSAGE .= 'Allergy Entry' . $XT if ( !$res->{ 'ibex' } );
+}
+if ($data_items->{IBEX::DataItems::SIGNATURE_MD()} eq 'R' || $data_items->{IBEX::DataItems::SIGNATURE_RN()} eq 'R') {
+  require IBEX::EMR;
+  my $EMR = IBEX::EMR->new($SITE, $IBEX);
+  my (%userenter, %usersig);
+  my $line = 1;
+  foreach (@{$EMR->get_emr_lines()}) {
+    next if $_->{'section'} eq IBEX::EMR::SECT_ADMIN() && $_->{'nct'} != IBEX::EMR::NCT_DIG_SIG();
+    $line++;
+    next unless $_->{'user'};
+    if ($_->{'nct'} == IBEX::EMR::NCT_DIG_SIG()) {
+      push(@{$usersig{$_->{'user'}}}, $line);
+    } else {
+      push(@{$userenter{$_->{'user'}}}, $line);
+    }
+  }
+
+  my $NAM = '';
+  foreach my $user (keys %userenter) {
+    foreach $line (@{$userenter{$user}}) {
+      if (grep { $_ > $line } @{$usersig{$user}}) {
+        $line = 0;
+      } else {
+        $res = $IDB->select_row('SELECT num,first,last FROM drs WHERE num=?', $user);
+        if ($res->{'num'}) {
+          $NAM .= (++$IX) . ') ' . $res->{ 'last' } . ', ' . $res->{ 'first' } . '<BR>';
+        }
+        last;
+      }
+    }
+  }
+  if ($IX > 0) {
+    $REQ_MESSAGE .= 'Users with entries unsigned on this medical record:<BR>' . $NAM;
+  }
+}
+if ( $data_items->{ IBEX::DataItems::CHARGES() } eq 'R' ) {
+  $res = $IDB->select_row(
+    "SELECT COUNT(ibex) as cnt FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='Q' AND service=210"
+  );
+  $REQ_MESSAGE .= 'Charges are required<BR>'
+    if ( $res->{ 'cnt' } == 0 );
+}
+
+my %OPENNAMES = ();
+
+##if orders are not absent on Data Items, find the open meds and orders
+if ($data_items->{ IBEX::DataItems::ORDERS() } ne 'A') {
+  require IBEX::Medication;
+  my $meds = IBEX::Medication::load_all_patient_meds($IDB, $IBEX, $ORG);
+  foreach my $med_obj ( @{$meds} ) {
+    my $medname = $med_obj->get_full_name;
+    if (    $med_obj->is_active
+         && !$med_obj->is_given
+         && !$OPENNAMES{ $medname } )
+    {
+      push @order_array, { 'open_order' => $medname };
+      $OPENNAMES{ $medname } = 1;
+    }
+  }
+}
+
+my (@FAX, %fax_entry, $cnt);
+$sql = "SELECT qty,alienkey,svctype,lvlpts,status,service,
+          name,type,dispense,losecs,thrudate,face,tid,riskred
+        FROM trx
+        WHERE ibex=? AND
+          site=? AND
+          (status = ? or
+           status = ?)
+        ORDER BY
+          svctype,name,service";
+
+while ($res = $IDB->select_rows($sql,$IBEX,$SITE,'A','S')) {
+  if ($data_items->{IBEX::DataItems::ORDERS()} ne 'A' &&
+      ($res->{'type'} eq 'O' || $res->{'type'} eq 'Q') &&
+      $res->{ 'face' } ne 'S' && $res->{ 'face' } ne '' &&
+      $res->{ 'thrudate' } !~ /\S/) {
+    next if (($GOTORD ne 'S' || $GOTRAD ne 'S') && $res->{ 'type' } eq 'Q');
+    unless ($OPENNAMES{$res->{'name'}}) {
+      push @order_array, { 'open_order' => $res->{ 'name' } };
+      $OPENNAMES{ $res->{ 'name' } } = 1;
+    }
+  }
+
+  # get the 'fax to' info
+  if ( $res->{ 'type' } eq 'F' && $res->{ 'service' } == 0 ) {
+    # remove any duplicate entries of the same fax info - just in case they exist
+    # make sure that riskred of 'FUD' (autochecked) takes precedence. First one found is used.
+    # check if this is an already defined entry. If so, determine if a swap in @FAX is needed.
+    if (exists $fax_entry{$res->{'alienkey'}}) {
+      # skip any non autocheck checkboxes or any old entries that were autochecked
+      next if $res->{'riskred'} ne 'FUD' || $FAX[$fax_entry{$res->{'alienkey'}}]->{'riskred'} eq 'FUD';
+      # swap the new entry for the old entry
+      splice(@FAX,$fax_entry{$res->{'alienkey'}},1,$res);
+      next;
+    }
+    # use a counter to set the array value
+    $fax_entry{$res->{'alienkey'}} = $cnt++;
+    push(@FAX, $res);
+  }
+}
+
+require 'lib57.ibx';
+my $coding = IBEX::Coding->new( $SITE, $IBEX );
+my $patient_codes = $coding->get_patient();
+
+new_req( IBEX::DataItems::LVL_CHARGE_RN(), '^Q^' . $coding->{ 'visitname' }, $coding->{ 'visitname' } )
+  unless $patient_codes->{ 'previsit' };
+new_req( IBEX::DataItems::LVL_CHARGE_MD(),
+     '^Q^' . $coding->{ 'mdvisitname' },
+     $coding->{ 'mdvisitname' } )
+  unless $patient_codes->{ 'mdprevisit' };
+
+my $BLANK = '(blank)';
+
+my $template = IBEX::HTML::TEMPLATE::create( 'ibex11_main.tmpl' );
+if (@order_array) {
+  $template->param(open_ord_txt => 'Open Orders',
+                   orders_loop  => \@order_array);
+}
+
+# Build JavaScript parms for required fields
+my ( $cvals, $evals ) = req_fields();
+$template->param(
+  'cvals' => $cvals,
+  'evals' => $evals,
+  'trap'  => $TRAP,
+  'required_message' => $REQ_MESSAGE,
+  'required_fields' => 'The following field(s) are required:',
+);
+
+###   Check for Vital Signs, Orders, and Rules   ###
+display_open_messages() unless $CONTINUE;
+
+if (($MP->org()->org_options()->is_ERX_ORDER(IBEX::OrgOptions::ERX) || $MP->org()->org_options()->is_ERX_BOTH(IBEX::OrgOptions::ERX)) &&
+    $IDB->select_row('select top 1 1 as has_erx from rx where ibex = ? and pharmacy is not null', $IBEX)->{'has_erx'}
+) {
+  require IBEX::WS::ERx::update_prescription_events;
+  my $erx = IBEX::WS::ERx::update_prescription_events->new($IDB, {'org' => $ORG, 'patient' => $PAT});
+  if ( @{$erx->get_prescriptions()} ) {
+    # my $result = $erx->send_command('update_prescription_events', $IBEX);
+    # if ($result) {
+      # $erx->store($result);
+    # }
+    # else {
+      # $template->param('no_new_status' => 'Unable to retreive current Status' );
+    # }
+  }
+
+  my @erx_status;
+
+  for ($erx->get_incomplete_erx()) {
+    my $status = $_->{'erx_status'};
+    $_->{'erx_event'} =~ s/\n/<BR>/g;
+    push @erx_status, {
+      'name'  => $_->{'name'},
+      'type'  => ( $erx->ERX_STATUS_MAP()->{$status} || 'Unknown' ),
+      'event' => ( $_->{'erx_event'} ),
+      'link' => ( $status eq 'E' ? "ibex07.ibx?p=$IBEX&change_tab=5" : ''),
+      'error_icon' => ($status eq 'E')
+    };
+  }
+  $template->param('erx_status' => \@erx_status) if @erx_status;
+}
+
+$template->param(
+  'patient_txt'    => 'Patient' ,
+  'last_name_txt'  => 'Last Name',
+  'first_name_txt' => 'First Name',
+  'ibex_num'       => $IBEX,
+  'pat_last_name'  => IBEX::Escape::html_escape($PAT->get_field('lname')),
+  'pat_first_name' => IBEX::Escape::html_escape($PAT->get_field('fname')),
+);
+
+###   Setup the patient middle initial if it exists   ###
+my $mname = $PAT->get_field('mname');
+if ( $mname =~ /\S/ ) {
+  if ( $OPTS->is_YES(IBEX::OrgOptions::FULL_MIDDLE_NAMES()) && ($mname !~ /\S/ || length( $mname ) > 1) ) {
+    $template->param(
+      mid_init_txt => 'Middle Name',
+      pat_mid_init => IBEX::Escape::html_escape($mname),
+    );
+  }
+  else {
+    $template->param(
+      mid_init_txt => 'Initial',
+      pat_mid_init => IBEX::Escape::html_escape(substr( $mname, 0, 1 )),
+    );
+  }
+}
+
+if ( $PAT->get_field('suffix') =~ /\S/ ) {
+  $template->param(
+    pat_suffix     => IBEX::Escape::html_escape($PAT->get_field('suffix')),
+    pat_suffix_txt => 'Suffix',
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::DOB() } ne 'A' ) {
+  require IBEX::Time;
+  my $patdob = $PAT->get_field('dob');
+  $patdob = IBEX::Time::date2str( $patdob, 1 ) if ( length( $patdob ) == 8 );
+  $template->param(
+    dob_txt     => 'Date of Birth',
+    pat_dob_req => ( $data_items->{ IBEX::DataItems::DOB() } eq 'R' ),
+    pat_dob     => ($patdob =~ /\S/ ? $patdob : $BLANK),
+	dob_tag     => IBEX::DataItems::DOB(),
+	dob_check   => $patdob eq $BLANK ? '' : $patdob,
+	dob_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::GENDER() } ne 'A' ) {
+  my $gender = $PAT->get_gender(1);
+  my $gender_system_discrepancy = $PAT->get_gender_discrepancy_text;
+  my $gender_text = ($gender_system_discrepancy =~ /\S/ ? $gender_system_discrepancy : $gender);
+  $template->param(
+    gender_txt     => $GENDER_SYSTEM_LABEL,
+    pat_gender_req => ( $data_items->{ IBEX::DataItems::GENDER() } eq 'R' ),
+    pat_gender     => ($gender =~ /\S/ ? $gender_text : $BLANK),
+    gender_tag     => IBEX::DataItems::GENDER(),
+    gender_check   => $gender eq $BLANK ? '' : $gender,
+    gender_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::GENDER_IDENTITY() } ne 'A' ) {
+  my $pat_gi = get_demo_info( 'GI', $CODESHARE->{IBEX::CodeShare::GENDER_IDENTITY()} );
+  $template->param(
+    gi_txt     => 'Gender Identity',
+    pat_gi_req => ( $data_items->{ IBEX::DataItems::GENDER_IDENTITY() } eq 'R' ),
+    pat_gi     => $pat_gi,
+    gi_tag     => IBEX::DataItems::GENDER_IDENTITY(),
+    gi_check   => $pat_gi eq $BLANK ? '' : $pat_gi,
+    gi_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::SEXUAL_ORIENTATION() } ne 'A' ) {
+  my $pat_sx = get_demo_info( 'SX', $CODESHARE->{IBEX::CodeShare::SEXUAL_ORIENTATION()} );
+  $template->param(
+    sx_txt     => 'Sexual Orientation',
+    pat_sx_req => ( $data_items->{ IBEX::DataItems::SEXUAL_ORIENTATION() } eq 'R' ),
+    pat_sx     => $pat_sx,
+    sx_tag     => IBEX::DataItems::SEXUAL_ORIENTATION(),
+    sx_check   => $pat_sx eq $BLANK ? '' : $pat_sx,
+    sx_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::LANGUAGE() } ne 'A' ) {
+  my $pat_lang = rdr( IBEX::DataItems::LANGUAGE(), 'L', $ORG->get_field('langcs') );
+  $template->param(
+    lang_txt     => 'Preferred Language',
+    pat_lang_req => (  $data_items->{ IBEX::DataItems::LANGUAGE() } eq 'R' ),
+    pat_lang     => $pat_lang,
+	lang_tag     => IBEX::DataItems::LANGUAGE(),
+	lang_check   => $pat_lang eq $BLANK ? '' : $pat_lang,
+	lang_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::RACE() } ne 'A' ) {
+  my $pat_race = get_demo_info( 'R', $ORG->get_field('racecs') );
+  $template->param(
+    race_txt     => 'Race',
+    pat_race_req => ( $data_items->{ IBEX::DataItems::RACE() } eq 'R' ),
+    pat_race     => $pat_race,
+	race_tag     => IBEX::DataItems::RACE(),
+	race_check   => $pat_race eq $BLANK ? '' : $pat_race,
+	race_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::ETHNICITY() } ne 'A' ) {
+  my $pat_ethnicity = get_demo_info( 'EC', $ORG->get_field('ethnicitycs') );
+  $template->param(
+    ethnicity_txt     => 'Ethnicity',
+    pat_ethnicity_req => ( $data_items->{ IBEX::DataItems::ETHNICITY() } eq 'R' ),
+    pat_ethnicity     => $pat_ethnicity,
+	ethnicity_tag     => IBEX::DataItems::ETHNICITY(),
+	ethnicity_check   => $pat_ethnicity eq $BLANK ? '' : $pat_ethnicity,
+	ethnicity_hidden  => 1,
+  );
+}
+
+### Display the Custom Indicator fields ###
+### Future change to use IBEX::Codes->_build_custom_codes
+my @cust_array_out;
+my $res = IBEX::PatientIndicators::get_customindicators('ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB);
+foreach my $ind (sort {$ci_vals->{$a}->{'position'} <=> $ci_vals->{$b}->{'position'}} keys %{$ci_vals}) {
+  next if $data_items->{'ci_'.$ind} eq 'A';
+  my %cust_hash;
+  $cust_hash{ 'cust_req' }    = ( $data_items->{'ci_'.$ind} eq 'R' );
+  $cust_hash{ 'custom_txt' }  = IBEX::Escape::html_escape($ci_vals->{$ind}->{'description'});
+  $cust_hash{ 'custom_name' } = 'ci_' . $ind;
+  my $data = $ci_obj->get_template_data($ind);
+  my @opts;
+  foreach my $row ( @{$data} ) {
+    next if $row->{'status'} ne 'A';
+    push @opts,
+      {
+       'cust_name' => IBEX::Escape::html_escape($row->{'description'}),
+       'cust_num'  => IBEX::Escape::html_escape($row->{'code'}),
+       'selected'  => ($row->{'code'} eq $res->{$ind}->{'code'} ? 1 : 0)
+      };
+    $cust_hash{ 'cust_loop_in' } = \@opts;
+  }
+  push @cust_array_out, \%cust_hash;
+}
+$template->param( cust_loop_out => \@cust_array_out );
+$template->param( 'ci_txt' => 'Indicators') if @cust_array_out;
+
+###   Zipcode, SSN, Weight(Kg), and Phone   ###
+if ( $data_items->{ IBEX::DataItems::ZIP() } ne 'A' ) {
+  my $pat_zip = str( IBEX::DataItems::ZIP() );
+  $template->param(
+    zip_txt     => $ORG->get_field('ziplabel'),
+    pat_zip_req => ( $data_items->{ IBEX::DataItems::ZIP() } eq 'R' ),
+    pat_zip     => $pat_zip,
+	zip_tag     => IBEX::DataItems::ZIP(),
+	zip_check   => $pat_zip eq $BLANK ? '' : $pat_zip,
+	zip_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::SSN() } ne 'A' ) {
+  my $pat_ssn = str( IBEX::DataItems::SSN() );
+  $template->param(
+    ssn_txt     => $ORG->get_field('ssnlabel'),
+    pat_ssn_req => ( $data_items->{ IBEX::DataItems::SSN() } eq 'R' ),
+    pat_ssn     => $pat_ssn,
+	ssn_tag     => IBEX::DataItems::SSN(),
+	ssn_check   => $pat_ssn eq $BLANK ? '' : $pat_ssn,
+	ssn_hidden  => 1,
+  );
+}
+
+if ( $CANADIAN && $data_items->{ IBEX::DataItems::CUST_INSURANCE_ID() } ne 'A' ) {
+  my $pat_cid = str( IBEX::DataItems::CUST_INSURANCE_ID() );
+  $template->param(
+    custom_insurance_id_txt => $CUSTOM_INSURANCE_ID_LABEL,
+    custom_insurance_id_req => ( $data_items->{ IBEX::DataItems::CUST_INSURANCE_ID() } eq 'R' ),
+    custom_insurance_id_val => $pat_cid,
+	cid_tag                 => IBEX::DataItems::CUST_INSURANCE_ID(),
+	cid_check               => $pat_cid eq $BLANK ? '' : $pat_cid,
+	cid_hidden              => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::WEIGHT() } ne 'A' ) {
+  my $pat_weight = $PAT->get_weight();
+  $template->param(
+    weight_txt     => 'Weight',
+    pat_weight_req => ( $data_items->{ IBEX::DataItems::WEIGHT() } eq 'R' ),
+    pat_weight     => $pat_weight,
+	weight_tag     => IBEX::DataItems::WEIGHT(),
+	weight_check   => $pat_weight eq $BLANK ? '' : $pat_weight,
+	weight_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::PHONE() } ne 'A' ) {
+  my $pat_phone = str( IBEX::DataItems::PHONE() );
+  $template->param(
+    phone_txt      => 'Phone',
+    pat_phone_req  => ( $data_items->{ IBEX::DataItems::PHONE() } eq 'R' ),
+    pat_phone      => $pat_phone,
+	phone_tag     => IBEX::DataItems::PHONE(),
+	phone_check   => $pat_phone eq $BLANK ? '' : $pat_phone,
+	phone_hidden  => 1,
+  );
+}
+
+my $line_break_cnt;
+if (    $data_items->{ IBEX::DataItems::URGENCY() } ne 'A'
+     || $data_items->{ IBEX::DataItems::SOURCE() }      ne 'A'
+     || $data_items->{ IBEX::DataItems::TRIAGE_TRANSPORT() } ne 'A'
+     || $data_items->{ IBEX::DataItems::PAYMENT() }     ne 'A'
+     || $data_items->{ IBEX::DataItems::MEDREC() }      ne 'A'
+     || $data_items->{ IBEX::DataItems::ACCT_NUMBER() }     ne 'A'
+     || $data_items->{ IBEX::DataItems::PERSON_ID() }   ne 'A' )
+{
+  $template->param( admission_txt => 'Admission' );
+}
+
+if ( $data_items->{ IBEX::DataItems::URGENCY() } ne 'A' ) {
+  $line_break_cnt = 1;
+  my $pat_urge = rdr( 'eun', 'Z', $ORG->get_field('urgcs') );
+  $template->param(
+    urgency_txt  => $ORG->get_field('urglabel'),
+    pat_urge_req => ( $data_items->{ IBEX::DataItems::URGENCY() } eq 'R' ),
+    pat_urge     => $pat_urge,
+	urge_tag     => IBEX::DataItems::URGENCY(),
+	urge_check   => $pat_urge eq $BLANK ? '' : $pat_urge,
+	urge_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::SOURCE() } ne 'A' ) {
+  $line_break_cnt = 1;
+  my $pat_source = rdr( 'admitcode', 'A', $ORG->get_field('admitcs') );
+  $template->param(
+    source_txt     => 'Source',
+    pat_source_req => ( $data_items->{ IBEX::DataItems::SOURCE() } eq 'R' ),
+    pat_source     => $pat_source,
+	source_tag     => IBEX::DataItems::SOURCE(),
+	source_check   => $pat_source eq $BLANK ? '' : $pat_source,
+	source_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::TRIAGE_TRANSPORT() } ne 'A' ) {
+  $line_break_cnt = 1;
+  my $pat_triage_trans = rdr( 'ttranscode', 6, $ORG->get_field('ttrancs') );
+  $template->param(
+    triage_trans_txt     => 'Triage Transport',
+    pat_triage_trans_req => ( $data_items->{ IBEX::DataItems::TRIAGE_TRANSPORT() } eq 'R' ),
+    pat_triage_trans     => $pat_triage_trans,
+	triage_trans_tag     => IBEX::DataItems::TRIAGE_TRANSPORT(),
+	triage_trans_check   => $pat_triage_trans eq $BLANK ? '' : $pat_triage_trans,
+	triage_trans_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::PAYMENT() } ne 'A' ) {
+  $line_break_cnt = 1;
+  my $pat_payment = rdr( 'paycode', 'F', $ORG->get_field('paycs') );
+  $template->param(
+    payment_txt     => 'Payment',
+    pat_payment_req => ( $data_items->{ IBEX::DataItems::PAYMENT() } eq 'R' ),
+    pat_payment     => $pat_payment,
+	payment_tag     => IBEX::DataItems::PAYMENT(),
+	payment_check   => $pat_payment eq $BLANK ? '' : $pat_payment,
+	payment_hidden  => 1,
+  );
+}
+
+$template->param( line_break => $line_break_cnt );
+
+if ( $data_items->{ IBEX::DataItems::MEDREC() } ne 'A' ) {
+  my $pat_mrn = str( IBEX::DataItems::MEDREC() );
+  $template->param(
+    med_recnum_txt => 'Medical Record',
+    pat_mrn_req    => ( $data_items->{ IBEX::DataItems::MEDREC() } eq 'R' ),
+    pat_mrn        => $pat_mrn,
+	mrn_tag        => IBEX::DataItems::MEDREC(),
+	mrn_check      => $pat_mrn eq $BLANK ? '' : $pat_mrn,
+	mrn_hidden     => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::ACCT_NUMBER() } ne 'A' ) {
+  my $pat_acctnum = str( IBEX::DataItems::ACCT_NUMBER() );
+  $template->param(
+    acct_num_txt    => 'Account Number',
+    pat_acctnum_req => ( $data_items->{ IBEX::DataItems::ACCT_NUMBER() } eq 'R' ),
+    pat_acctnum     => $pat_acctnum,
+	acctnum_tag     => IBEX::DataItems::ACCT_NUMBER(),
+	acctnum_check   => $pat_acctnum eq $BLANK ? '' : $pat_acctnum,
+	acctnum_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::PERSON_ID() } ne 'A' ) {
+  my $pat_pid = str( IBEX::DataItems::PERSON_ID(), 'person' );
+  $template->param(
+    person_id_txt     => 'Person ID',
+    pat_person_id_req => ( $data_items->{ IBEX::DataItems::PERSON_ID() } eq 'R' ),
+    pat_person_id     => $pat_pid,
+	pid_tag           => IBEX::DataItems::PERSON_ID(),
+	pid_check         => $pat_pid eq $BLANK ? '' : $pat_pid,
+	pid_hidden        => 1,
+  );
+}
+
+if (    $data_items->{ IBEX::DataItems::TRIAGE_NURSE() } ne 'A'
+     || $data_items->{ IBEX::DataItems::PRIMARY_NURSE() } ne 'A'
+     || $data_items->{ IBEX::DataItems::CHARGE_NURSE() }  ne 'A'
+     || $data_items->{ IBEX::DataItems::NURSE_EXTEND() } ne 'A' )
+{
+  $template->param( nurse_txt => 'Nurse' );
+}
+
+if ( $data_items->{ IBEX::DataItems::TRIAGE_NURSE() } ne 'A' ) {
+  my $pat_traige_nurse = drs( IBEX::DataItems::TRIAGE_NURSE() );
+  $template->param(
+    triage_nurse_txt    => 'Triage Nurse',
+    triage_nurse_req    => ( $data_items->{ IBEX::DataItems::TRIAGE_NURSE() } eq 'R' ),
+    triage_nurse        => $pat_triage_nurse,
+	triage_nurse_tag    => IBEX::DataItems::TRIAGE_NURSE(),
+	triage_nurse_check  => $pat_triage_nurse eq $BLANK ? '' : $pat_triage_nurse,
+	triage_nurse_hidden => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::PRIMARY_NURSE() } ne 'A' ) {
+  my $pat_primary_nurse = drs( IBEX::DataItems::PRIMARY_NURSE() );
+  $template->param(
+    primary_nurse_txt    => 'Primary Nurse',
+    primary_nurse_req    => ( $data_items->{ IBEX::DataItems::PRIMARY_NURSE() } eq 'R' ),
+    primary_nurse        => $pat_primary_nurse,
+	primary_nurse_tag    => IBEX::DataItems::PRIMARY_NURSE(),
+	primary_nurse_check  => $pat_primary_nurse eq $BLANK ? '' : $pat_primary_nurse,
+	primary_nurse_hidden => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::CHARGE_NURSE() } ne 'A' ) {
+  my $pat_charge_nurse = drs( IBEX::DataItems::CHARGE_NURSE() );
+  $template->param(
+    charge_nurse_txt    => 'Charge Nurse',
+    charge_nurse_req    => ( $data_items->{ IBEX::DataItems::CHARGE_NURSE() } eq 'R' ),
+    charge_nurse        => $pat_charge_nurse,
+	charge_nurse_tag    => IBEX::DataItems::CHARGE_NURSE(),
+	charge_nurse_check  => $pat_charge_nurse eq $BLANK ? '' : $pat_charge_nurse,
+	charge_nurse_hidden => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::NURSE_EXTEND() } ne 'A' && $ORG->get_field('extender') eq 'Y' ) {
+  my $pat_nurse_extend = drs( 'extender' );
+  $template->param(
+    extend_nurse_txt    => 'Nurse Extender',
+    extend_nurse_req    => ( $data_items->{ IBEX::DataItems::NURSE_EXTEND() } eq 'R' ),
+    extend_nurse        => $pat_nurse_extend,
+	extend_nurse_tag    => IBEX::DataItems::NURSE_EXTEND(),
+	extend_nurse_check  => $pat_nurse_extend eq $BLANK ? '' : $pat_nurse_extend,
+	extend_nurse_hidden => 1,
+  );
+}
+
+if (    $data_items->{ IBEX::DataItems::DOCTOR() } ne 'A'
+     || $data_items->{ IBEX::DataItems::RESIDENT() } ne 'A'
+     || $data_items->{ IBEX::DataItems::EXTENDER() } ne 'A' )
+{
+  $template->param( doctor_txt => 'Doctor' );
+}
+
+if ( $data_items->{ IBEX::DataItems::RESIDENT() } ne 'A' && $ORG->get_field('residents') eq 'Y' ) {
+  my $pat_resident = drs( IBEX::DataItems::RESIDENT() );
+  $template->param(
+    resident_doc_txt => 'Resident',
+    resident_doc_req => ( $data_items->{ IBEX::DataItems::RESIDENT() } eq 'R' ),
+    resident_doc     => $pat_resident,
+	resident_tag     => IBEX::DataItems::RESIDENT(),
+	resident_check   => $pat_resident eq $BLANK ? '' : $pat_resident,
+	resident_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::DOCTOR() } ne 'A' ) {
+  my $pat_attend_doc = drs( IBEX::DataItems::DOCTOR() );
+  $template->param(
+    attend_doc_txt     => 'Attending Physician',
+    attend_doc_req     => ($data_items->{ IBEX::DataItems::DOCTOR() } eq 'R' ),
+    attend_doc         => $pat_attend_doc,
+	attend_doc_tag     => IBEX::DataItems::DOCTOR(),
+	attend_doc_check   => $pat_attend_doc eq $BLANK ? '' : $pat_attend_doc,
+	attend_doc_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::EXTENDER() } ne 'A' && $ORG->get_field('drextender') eq 'Y' ) {
+  my $pat_extend_doc = drs( 'drextender' );
+  $template->param(
+    extend_doc_txt => 'Dr. Extender',
+    extend_doc_req => ( $data_items->{ IBEX::DataItems::EXTENDER() } eq 'R' ),
+    extend_doc => $pat_extend_doc,
+	extend_doc_tag     => IBEX::DataItems::EXTENDER(),
+	extend_doc_check   => $pat_extend_doc eq $BLANK ? '' : $pat_extend_doc,
+	extend_doc_hidden  => 1,
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::CARE_COORD() } ne 'A' ) {
+  my $pat_care_coord = drs( 'care_coordinator' );
+  $template->param(
+    coord_txt          => 'Coordinator',
+    care_coord_txt     => 'Care Coordinator',
+    care_coord_req     => ( $data_items->{ IBEX::DataItems::CARE_COORD() } eq 'R' ),
+    care_coord         => $pat_care_coord,
+	care_coord_tag     => IBEX::DataItems::CARE_COORD(),
+	care_coord_check   => $pat_care_coord eq $BLANK ? '' : $pat_care_coord,
+	care_coord_hidden  => 1,
+  );
+}
+
+my @primary_care;
+foreach my $doc_type ('admdoc', 'attdoc', 'refdoc') {
+  my $doc = $PAT->get_field($doc_type);
+  next if $doc !~ /\S/;
+
+  push @primary_care, {
+    'doc_title'  => IBEX::Escape::html_escape($ORG->get_field($doc_type)),
+    'doc_name'   => IBEX::Escape::html_escape($doc),
+  };
+}
+$template->param('primary_care_txt'=>'Primary Care', 'primary_care'=>\@primary_care) if @primary_care;
+
+###   Display Complaint Block   ###
+if ( $data_items->{ IBEX::DataItems::COMPLAINT() } ne 'A' ) {
+  require 'lib26.ibx';
+  $template->param(
+    complaint_req => ( $data_items->{ IBEX::DataItems::COMPLAINT() } eq 'R' ),
+    complaint_txt => $CONTROLSNAME{ IBEX::DataItems::COMPLAINT() },
+  );
+
+  $comp    = $PAT->get_field('complaint');
+  $compval = $comp ? $PAT->get_field('ord10') : '';
+  $template->param(
+         IBEX::AJAX::load_auto_search_template(
+           'search_box'               => 'complaint',
+           'search_box_width'         => '200px',
+           'hidden_field'             => 'disp',
+           'search_indicator_span'    => 'hourglassc',
+           'search_indicator_content' => 'rmi/images/hourglass_ani.gif',
+           'query_url'          => 'ibex1o.mpex?mode=complaint&search=',
+           'search_box_value'   => IBEX::Escape::html_escape($comp),
+           'hidden_field_value' => IBEX::Escape::html_escape($compval),
+           'maxlength'          => 80,
+           'show_meta'          => 1,
+         )
+  );
+}
+else {
+  $template->param('complaint' => IBEX::Escape::html_escape($PAT->get_field('complaint')));
+}
+
+if (    $data_items->{ IBEX::DataItems::ACUITY() } ne 'A'
+     || $data_items->{ IBEX::DataItems::EXITCODE() } ne 'A'
+     || $data_items->{ IBEX::DataItems::CONDITION() }   ne 'A'
+     || $data_items->{ IBEX::DataItems::DISPO_TRANSPORT() } ne 'A' )
+{
+  $template->param( discharge_txt => 'Discharge' );
+}
+
+if ( $data_items->{ IBEX::DataItems::ACUITY() } ne 'A' ) {
+  my @acuity_array;
+  for ( 0 .. $ORG->get_field('acuity') ) {
+    push @acuity_array, { selected => ( $PAT->get_field('acuity') eq $_ ), acuity_num => $_ };
+  }
+  $template->param(
+    acuity_txt  => 'Acuity',
+    acuity_req  => ($data_items->{ IBEX::DataItems::ACUITY() } eq 'R'),
+    acuity_loop => \@acuity_array,
+  );
+}
+else {
+  $template->param( acuity => $PAT->get_field('acuity') );
+}
+
+my $dispo = IBEX::Disposition->new($ORG->get_all_fields(), $DRS->get_all_fields(), {
+    'pat'         => $PAT->get_all_fields(),
+    'display'     => $data_items->{ IBEX::DataItems::EXITCODE() },
+    'medrecon'    => $data_items->{IBEX::DataItems::MEDRECON()},
+    'set_default' => 1,
+  }
+);
+$template->param('dispo_txt'=>$dispo->get_html);
+
+###   Display Patient Disposition Transport   ###
+if ( $data_items->{ IBEX::DataItems::DISPO_TRANSPORT() } ne 'A' ){
+  $template->param(
+    transport_txt => 'Transport',
+    transport_req => ( $data_items->{ IBEX::DataItems::DISPO_TRANSPORT() } eq 'R' ),
+  );
+  idx( $ORG->get_field('dtrancs'),
+        '5', 'dtranscode',
+        'transport_num', 'transport_name', 'transport_loop' );
+}
+else {
+  $template->param( dispo_trans => $PAT->get_field('dtranscode') );
+}
+
+###   Display Patient Discharge Condition   ###
+if ( $data_items->{ IBEX::DataItems::CONDITION() } ne 'A' ) {
+  $template->param(
+    condition_txt => 'Condition',
+    condition_req => ( $data_items->{ IBEX::DataItems::CONDITION() } eq 'R' ),
+  );
+  idx( $ORG->get_field('concs'),
+        'D', IBEX::DataItems::CONDITION(),
+        'condition_num', 'condition_name', 'condition_loop' );
+}
+
+### CareBridge ###
+if ($GOTCB) {
+  if ( $data_items->{ IBEX::DataItems::CAREBRIDGE() } ne 'A' ) {
+    require IBEX::CareBridge;
+    my $cb_obj = IBEX::CareBridge->new({ 'pat' => $PAT->get_all_fields(), 'org' => $ORG->get_all_fields() });
+    my $cb_last = $cb_obj->get_last();
+    my $cb = $cb_obj->get_status_html($cb_last);
+
+    $template->param(
+      'carebridge' => 1,
+      'cb_txt'     => 'CareBridge Status',
+      'cb_req'     => $data_items->{ IBEX::DataItems::CAREBRIDGE() } eq 'R',
+      'cb_status'  => $cb,
+      'cb_dispo_type' => $PAT->get_field('carebridge'),
+      'carebridge_override_display' => $data_items->{IBEX::DataItems::CB_OVERRIDE()},
+    );
+
+    if ($data_items->{IBEX::DataItems::CB_OVERRIDE()} ne 'A' && !$cb_obj->match_dispo_type($cb_last)) {
+      require IBEX::Override;
+      my $override_obj = IBEX::Override->new(db => $IDB, type => 'CB', cs => $ORG->get_field('cborcs'));
+
+      $template->param('override_json' => $override_obj->get_override_display('CareBridge'),
+                       'cb_or_req' => $data_items->{IBEX::DataItems::CB_OVERRIDE()} eq 'R',
+                       );
+
+      my $reason_stamp;
+      my $override = $cb_obj->get_last_override();
+      my $reason = $cb_obj->get_override_reason();
+      $reason_stamp = $cb_obj->get_override_stamp() if($reason);
+
+      my $override_date = $override->{$cb_obj->SYSDATE};
+      my $status_date = $cb_last->{$cb_obj->SYSDATE};
+
+      my $have_override_perm = $GRID->is_write( IBEX::Permission::CAREBRIDGE_OVERRIDE() );
+
+      ##if we have permission, we'll have the ability to change it,
+      ## otherwise we will just show (blank)
+      my $reason_display = $reason;
+      if (!$PAT->get_field('carebridge') || (!$have_override_perm && !$reason)) {
+        $reason_display = $BLANK;
+      }
+
+      $template->param(
+        'cb_override_txt'     => 'Override Reason',
+        'cb_override_reason'  => IBEX::Escape::html_escape($reason),
+        'cb_override_display' => IBEX::Escape::html_escape($reason_display),
+        'cb_override_time'    => $reason_stamp,
+        'cb_override_perm'    => $have_override_perm,
+        'cb_override_req'     => $data_items->{IBEX::DataItems::CB_OVERRIDE()} eq 'R',
+        'cb_override_cond'    => ($override_date && $status_date > $override_date),
+        'cb_override_tip'     => 'CareBridge has been run after this override reason was entered.',
+        'cb_override_edit'    => 'edit',
+        'cb_override_add'     => 'Add',
+      );
+    }
+  }
+}
+
+if ( $PAT->get_field('admitarea') =~ /\S/ ) {
+  $template->param(
+    admit_txt  => 'Admitted to',
+    admit_area => IBEX::Escape::html_escape($PAT->get_field('admitarea')),
+    admit_room => IBEX::Escape::html_escape($PAT->get_field('admitroom')),
+  );
+}
+
+###   Final Diagnosis   ###
+# The table in this is invisible.....
+if ( $data_items->{ IBEX::DataItems::DIAGNOSIS() } ne 'A' ) {
+  my $FD = IBEX::FinalDiagnosis->new('pat'=>$PAT,'org'=>$ORG,'drs'=>$DRS);
+  my $fd_params = $FD->setup_fd_template();
+
+  $template->param(final_diag_req => $data_items->{ IBEX::DataItems::DIAGNOSIS() } eq 'R');
+  $template->param($fd_params);
+}
+
+###   Notes display section   ###
+if ( $data_items->{ IBEX::DataItems::NOTES() } ne 'A' ) {
+  my $file_name = $ROOT . 'temp' . $IBEX::DIR . 'disnotes' . $IBEX;
+  my $NOTES;
+  if ( -e $file_name ) {
+    open my $dread, '<', $file_name;
+    $NOTES = <$dread>;
+    close $dread;
+  }
+  my @notes_array;
+  my $sql = "SELECT name from cde where type='N' AND status='A' AND site=? ORDER BY altcode";
+  while ( $res = $IDB->select_rows( $sql, $ORG->get_field('exitcs') ) ) {
+    push @notes_array, { notes_name => $res->{ 'name' } };
+  }
+  $template->param(
+    notes_txt   => 'Notes',
+    notes_req   => ( $data_items->{ IBEX::DataItems::NOTES() } eq 'R' ),
+    dispo_notes => 'Disposition Notes',
+    notes_textarea => IBEX::Escape::html_escape(IBEX::Escape::chart_unescape($NOTES)),
+    notes_loop => \@notes_array,
+  );
+}
+
+###   Display Fax Info   ###
+if ($GOTFAX && @FAX) {
+  my @fax_array;
+  foreach my $fax_entry (@FAX) {
+    next if $fax_entry->{'service'} != 0;
+    my $res = $IDB->select_row("SELECT cmt,pref_fax,fax from fax where num=?", $fax_entry->{'alienkey'});
+    if ($res->{'fax'} =~ /\S/) {
+      push(@fax_array,
+        {
+          'fax_comment' => $res->{'cmt'},
+          'fax_name'    => IBEX::Escape::html_escape($fax_entry->{'name'}),
+          'fax_value'   => $fax_entry->{'alienkey'},
+
+           ###   An 'X' for pref_fax indicates No Auto Fax   ###
+          'checked'     => ($res->{'pref_fax'} ne 'X' && $PAT->get_field('withdraw') ne 'Y' && $fax_entry->{'riskred'} eq 'FUD' )
+        },
+      );
+    }
+  }
+  $template->param('fax_txt' => 'Fax to', 'fax_loop' => \@fax_array) if (@fax_array);
+}
+
+# Medicare and Inclusion stuff. Inclusions are setup on Admin/Groups and must
+# start with IBEX11A to display on Disposition screen.
+my @inclusion_list;
+$sql =
+  "SELECT num,name  FROM cde WHERE type='G' AND site=$SVCCS AND name LIKE 'IBEX11A%' AND status='A' ORDER BY name";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  push @inclusion_list,
+    { 'num' => $res->{ 'num' }, 'name' => $res->{ 'name' } };
+}
+
+my @inclusion_array;
+###   Process each Inclusion   ###
+foreach my $inclusion ( @inclusion_list ) {
+  my $incl_title = $inclusion->{ 'name' };
+  $incl_title =~ s/^\S*\s//;    ###   Strip off prefix   ###
+  my %inner_hash;
+  $inner_hash{ 'inclusion_title' } = $incl_title;
+  my @inner_array;
+  my $sql =
+    "SELECT type, code, name FROM grp WHERE type IN ('C','I','S') AND num=$inclusion->{'num'} AND site=$SVCCS ORDER BY type DESC, name";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    my $incl_value = $res->{ 'type' } . $res->{ 'code' };
+    my $incl_name = substr( $res->{ 'name' }, 0, 50 );
+    push @inner_array,
+      {
+        incl_value => $incl_value,
+        incl_name  => $incl_name
+      };
+    $inner_hash{ 'incl_loop_in' } = \@inner_array;
+  }
+  push @inclusion_array, \%inner_hash;
+}
+$template->param( incl_loop_outer => \@inclusion_array );
+
+### Medication Reconciliation ###
+if ( $data_items->{ IBEX::DataItems::MEDRECON() } ne 'A' && $ORG->get_field('gotmeds') eq 'Y' ) {
+  my $recon_not_needed = $IDB->select_row("SELECT misc FROM idx WHERE site=? AND type='ET' AND id=?", $ORG->get_field('exitcs'), $PAT->get_field('exittype'))->{'misc'};
+  my $medrecon_needed = $PAT->get_field('medrecon_needed');
+
+  if ( $data_items->{ IBEX::DataItems::MEDRECON() } eq 'R') {
+    $template->param( recon_required => 1 );
+    $template->param( recon_status_required => 1 ) if $medrecon_needed eq 'Y';
+  }
+
+  my $recon_status = 'No Current Medications';
+  if ( $medrecon_needed =~ /\S/ ) {
+    $recon_status = 'Medication Reconciliation ';
+    my $recon_img = "/rmi/images/";
+    if ($medrecon_needed eq 'Y') {
+      $recon_status .= 'Incomplete';
+      $recon_img    .= 'rec_not_done.gif';
+    } else {
+      $recon_status .= 'Complete';
+      $recon_img    .= 'rec_done.gif';
+    }
+    $template->param(
+      recon_img => $recon_img,
+      dispotype_txt => IBEX::Disposition::NOT_APPLICABLE(),
+    );
+  }
+  $template->param(
+    recon_txt => 'Medication Reconciliation',
+    recon_not_needed => ($recon_not_needed eq 'Y'),
+    recon_status => $recon_status,
+  );
+}
+
+###   Problem List   ###
+if ( $data_items->{ IBEX::DataItems::PROB_LIST() } ne 'A' && $OPTS->is_YES( IBEX::OrgOptions::PROBLEM_LIST ) ) {
+  require IBEX::ProblemList;
+
+  if ( $data_items->{ IBEX::DataItems::PROB_LIST() } eq 'R' ) {
+    # set required flag to make label red
+    $template->param( prob_list_req => 'Y' );
+  } else {
+    # data item is present so ensure text is black
+    $template->param( prob_list_val => 'Y' );
+  }
+  # create a problem list object
+  my $pl = IBEX::ProblemList->new('db' => $IDB, 'patient' => $IBEX);
+
+  my $status = 'Problem List contains no entries';
+  # check if there are any problems
+  if ( $pl->get_problems ) {
+    $status = 'Problem List contains at least one entry';
+    # set value flag to a non-empty string to make text black
+    $template->param( prob_list_val => 'Y' );
+  }
+
+  $template->param(
+    'prob_list_txt' => 'Problem List',
+    'prob_list_status' =>  $status,
+    'problem_list' => 'Problem List',
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::CALLBACK() } ne 'A' ) {
+  $template->param(
+    call_back_txt => $CONTROLSNAME{ IBEX::DataItems::CALLBACK() },
+    call_back_req => ( $data_items->{ IBEX::DataItems::CALLBACK() } eq 'R' ),
+    reason_txt    => 'Reason',
+    status_txt    => 'Status',
+  );
+
+  my $callbackcs = $ORG->get_field('callbackcs');
+  my $prevcbstatus = $PAT->get_field('prevcbstatus');
+  my $prevcbreason = $PAT->get_field('prevcbreason');
+  if ($prevcbstatus || $prevcbreason) {
+    my %CBIDX;
+    my $sql = "SELECT type,id,name FROM idx WHERE type IN ('AP','AQ') AND site=? AND status IN ('A','D')";
+    while ( $res = $IDB->select_rows( $sql, $callbackcs ) ) {
+      $CBIDX{ $res->{ 'type' } }{ $res->{ 'id' } } = $res->{ 'name' };
+    }
+    $template->param(
+      prev_callback_txt => 'Previous Visit Call Back',
+      prev_status => IBEX::Escape::html_escape($CBIDX{ 'AQ' }{ $prevcbstatus }),
+      prev_reason => IBEX::Escape::html_escape($CBIDX{ 'AP' }{ $prevcbreason }),
+    );
+  }
+
+  idx( $callbackcs, 'AP', 'cbreason', 'reason_num', 'reason_name', 'reason_loop' );
+  idx( $callbackcs, 'AQ', 'follow', 'status_num', 'status_name', 'status_loop' );
+} else {
+  $template->param(
+    follow   => IBEX::Escape::html_escape($PAT->get_field('follow')),
+    cbreason => IBEX::Escape::html_escape($PAT->get_field('cbreason')),
+  );
+}
+
+if ( $data_items->{ IBEX::DataItems::LVL_CHARGE_RN() } ne 'A' ) {
+  if ( $GRID->is_write(IBEX::Permission::CHART_CODING()) ) {
+    if ( $GOTLYNX ) {
+      $template->param(
+        'charge_calculator' => 'ibex6r',
+        'vslvl_txt'         => 'Visit Level' ,
+        'vscalc_txt'        => 'Charge Calculator',
+      );
+    }
+    if ( $GOT_I_AND_I && $data_items->{ IBEX::DataItems::I_AND_I() } ne 'A' ) {
+      use IBEX::IandI;
+      my $i_and_i = IBEX::IandI->new($IDB);
+      my %param_hash;
+      $i_and_i->get_coding_status( \%param_hash, $IBEX );
+      $param_hash{'iandi_required'} = 1 if $data_items->{ IBEX::DataItems::I_AND_I() } eq 'R';
+      $template->param( %param_hash );
+    }
+  }
+
+  my $levels = $coding->get_sorted_rn_levels($data_items->{ IBEX::DataItems::LVL_CHARGE_RN() } eq 'R' );
+  $template->param( $levels );
+}
+
+if ( $data_items->{ IBEX::DataItems::LVL_CHARGE_MD() } ne 'A' ) {
+  my $levels = $coding->get_sorted_md_levels( $data_items->{ IBEX::DataItems::LVL_CHARGE_MD() } eq 'R' );
+  $template->param( $levels );
+}
+
+# Save the initial patient data fpr later comparison
+my $patinfo_obj = 0;
+if ( $data_items->{ IBEX::DataItems::EXITCODE() } ne 'A' ) {
+  my %patinfo;
+  foreach my $key (qw(exittype exitcode)) {
+    $patinfo{$key} = $PAT->get_field($key);
+  }
+  require JSON;
+  $patinfo_obj = JSON::to_json(\%patinfo);
+}
+$template->param( 'patient_data' => $patinfo_obj);
+
+
+###   Display Buttons   ###
+my @dispo_btn = ();
+if ( $GRID->is_write( IBEX::Permission::DISPOSITION() ) ) {
+  $template->param( show_buttons => 'Y' );
+  if ( !$PCLITE ) {
+    if ( $GRID->is_write( IBEX::Permission::FINAL_DIAGNOSIS() ) ) {
+      push @dispo_btn, { 'btn_name' => 'fi', 'btn_text' => 'Final Diag' };
+    }
+    if ( $GRID->is_write( IBEX::Permission::PRESCRIPTIONS() ) && $ORG->get_field('gotrx') eq 'Y' ) {
+      push @dispo_btn, { 'btn_name' => 'rx', 'btn_text' => 'Rx' };
+    }
+    if ( $GRID->is_at_least_read( IBEX::Permission::MED_RECONCILIATION() ) && $ORG->get_field('gotmeds') eq 'Y' ) {
+      push @dispo_btn, { 'btn_name' => 'recon', 'btn_text' => 'Reconciliation' };
+    }
+    if ( $GRID->is_write( IBEX::Permission::INSTRUCTIONS() ) ) {
+      push @dispo_btn, { 'btn_name' => 'di', 'btn_text' => 'DCI' };
+    }
+    if ( $GRID->is_write( IBEX::Permission::SIGNATURES() ) && ( $GOTMD || $GOTRN ) ) {
+      if (-e $ROOT . 'sign' . $IBEX::DIR . $USER . '.prv.decrypt') {
+        push @dispo_btn, { 'btn_name' => 'sg', 'btn_text' => 'Sign Chart' };
+      }
+    }
+    if ($GOTCB &&
+        $GRID->is_at_least_read( IBEX::Permission::CAREBRIDGE() ) &&
+        ($GRID->is_at_least_read( IBEX::Permission::PHYSICIAN_CHART() ) ||
+         $GRID->is_at_least_read( IBEX::Permission::NURSE_CHART() ) ) )
+    {
+        push @dispo_btn, { 'btn_name' => 'cb', 'btn_text' => 'CareBridge' };
+    }
+    if ( $GRID->is_at_least_read( IBEX::Permission::CHART_CODING() ) ) {
+      push @dispo_btn, { 'btn_name' => 'cc', 'btn_text' => 'Coding' };
+    }
+  }
+}
+my %dispo = ( 'btn_name' => 'dstay', 'btn_text' => 'Enter Dispo' );
+if (@dispo_btn < 7) {
+  unshift @dispo_btn, \%dispo;
+} else {
+  $dispo{'btn_row'} = 1;
+  push @dispo_btn, \%dispo;
+}
+push @dispo_btn, { 'btn_name' => 'dexit', 'btn_text' => 'Remove from ED', 'btn_req' => ($REQ_MESSAGE) };
+$template->param(
+  dispo_btn => \@dispo_btn,
+  panic_switch => ( $CONTINUE eq 'P' ),
+);
+
+$MP->body_content($template->output());
+print $MP->get_display();
+
+###################################################################
+###              Subroutines section for ibex11                 ###
+###################################################################
+
+sub str {
+  my $data_item_name = shift;
+  my $pat_name = shift;
+
+  return if $data_items->{$data_item_name} eq 'A';
+  my $field = $pat_name || $data_item_name;
+  my $val = $PAT->get_field($field);
+  return $val =~ /\S/ ? IBEX::Escape::html_escape($val) : $BLANK;
+}
+
+sub get_demo_info {
+  my $type = shift;
+  my $site = shift;
+
+  my $DEMOS = $PAT->get_demo(IBEX::Patient::DEMOGRAPHICS_MAP()->{$type});
+  return $BLANK if !keys %{$DEMOS};
+  my (@pat_demos, %ids);
+  my $sort_clause = $type eq IBEX::Patient::GENDER_IDENTITY_TYPE() ? 'ORDER BY misc3' : '';
+  my $sql = 'SELECT name,id FROM idx WHERE type=? AND site=? AND id IN (' . join(',', (('?') x keys %{$DEMOS})) . ") $sort_clause";
+  while (my $res = $IDB->select_rows($sql, $type, $site, keys %{$DEMOS})) {
+    push @pat_demos, $res->{'name'};
+    $ids{$res->{'id'}} = 1;
+  }
+  # Find any codes/other text that aren't part of code set
+  my @others = grep {$ids{$_} !~ /\S/} sort keys %{$DEMOS};
+  my $pat_demos = join(', ', @pat_demos, @others);
+  return $pat_demos;
+}
+
+sub rdr {
+  my $parm = shift;
+  my $type = shift;
+  my $site = shift;
+
+  my $val = $PAT->get_field($parm);
+  return $BLANK if $val !~ /\S/;
+  my $name = $IDB->select_row('SELECT name FROM idx WHERE id=? AND type=? AND site=?', $val, $type, $site)->{'name'};
+  return IBEX::Escape::html_escape($name =~ /\S/ ? $name : $val);
+}
+
+sub drs {
+  my $parm = shift;
+
+  my $user = $PAT->get_field($parm);
+  return $BLANK unless $user;
+
+  my $name;
+  if ($user == $USER) {
+    $name = $DRS->get_name();
+  }
+  else {
+    my $res = $IDB->select_row('SELECT last,first FROM drs WHERE num=? AND site=?', $user, $SITE);
+    $name = $res->{'first'}.' '.$res->{'last'};
+  }
+
+  return $name ? IBEX::Escape::html_escape($name) : $user;
+}
+
+sub idx {
+  my ( $site, $type, $fld, $field_num, $field_name, $loop_name ) = @_;
+  my $val = $PAT->get_field($fld);
+
+  my @array;
+  my $sql = "SELECT name,id,status FROM idx WHERE type=? AND site=? AND status IN ('A','D') ORDER BY name";
+  while ( my $res = $IDB->select_rows( $sql, $type, $site ) ) {
+    my $selected = ( $val eq $res->{ 'id' } || ( $val !~ /\S/ && $res->{ 'status' } eq 'D' ) ) ? 1 : 0;
+    push @array,
+      {
+        $field_num  => $res->{ 'id' },
+        $field_name => IBEX::Escape::html_escape($res->{'name'}),
+        selected    => $selected
+      };
+  }
+  $template->param( $loop_name => \@array );
+}
+
+###   Vital Signs Check   ###
+sub display_open_messages {
+  my $open_message_template = IBEX::HTML::TEMPLATE::create( 'ibex11_continue.tmpl' );
+  $open_message_template->param( dispo_request => 1 );
+  $open_message_template->param( continue => 'Continue' );
+
+  my $display_messages;
+
+  ###   Display Open Orders if they exist or if turned on via Data Items   ###
+  if ($data_items->{ IBEX::DataItems::ORDERS() } eq 'R' && @order_array) {
+    $open_message_template->param(open_ord_txt => 'Open Orders', orders_loop  => \@order_array);
+    $display_messages = 1;
+  }
+
+  my %PATVS = (
+    'vspulse' => $PAT->get_field('vspulse'),
+    'vsresp'  => $PAT->get_field('vsresp'),
+    'vstemp'  => $PAT->get_field('vstemp'),
+    'vspain'  => $PAT->get_field('vspain'),
+    'vso21'   => $PAT->get_field('vso2'),
+    'vsdia'   => $PAT->get_field('vsdia'),
+    'vssys'   => $PAT->get_field('vssys'),
+    'vsmap'   => $PAT->get_field('vsmap'),
+    'vsendtidal' => $PAT->get_field('vsendtidal')
+  );
+
+  my (%nranges, %vsflags);
+  ## Check for missing/out-of-range vitals, when risk is turned on
+  if ($OPTS->is_YES(IBEX::OrgOptions::ADV_ADM_RISK_CHART())) {##gotrisk
+    require 'lib04.ibx';
+
+    %vsflags = IBEX::VITALS::vscompare($PAT->get_field('age'), $PAT->get_field('ageunits'), \%PATVS, undef, \%nranges, $ROOT, $VSCS);
+
+    if (! grep { $_ =~ /\d/ } values %PATVS) {
+      $open_message_template->param( no_vitals_msg => 'No vital signs are documented for this patient' );
+      $display_messages = 1;
+    }
+    else {
+      ###   Vitals Signs Range   ###
+      if ( grep { $_ > 0 } values %vsflags ) {
+        # Localization issues abound!
+        my %words = (
+                      1 => q[<span class="title_info">is below</span> normal],
+                      2 => q[<span class="strong_info">is severely below</span> normal],
+                      3 => q[<span class="title_info">is above</span> normal],
+                      4 => q[<span class="strong_info">is severely above</span> normal],
+                      5 => 'is out of the normal range'
+                    );
+
+        my %signs = (
+                      'vspulse' => 'Pulse',
+                      'vsresp'  => 'Respiration',
+                      'vstemp'  => 'Temperature',
+                      'vspain'  => 'Pain',
+                      'vssys'   => 'Systolic',
+                      'vsdia'   => 'Diastolic',
+                      'vso21'   => 'O2 Sat',
+                      'vsmap'   => 'MAP',
+                      'vsendtidal' => 'End-Tidal CO2'
+                    );
+
+        $open_message_template->param(
+          problem_txt    => 'Problem',
+          normal_rng_txt => 'Normal Range',
+          patient_txt    => ' for this patient ',
+        );
+
+        foreach my $avs ( keys %vsflags ) {
+
+
+          if ( $vsflags{ $avs } && exists $signs{ $avs } ) {
+            my $display_red = 'Y' if ( $vsflags{ $avs } == 2 || $vsflags{ $avs } == 4 );
+            my $vitals_first = 'The '
+              . $signs{ $avs } . ' ('
+              . $PATVS{ $avs } . ') '
+              . $words{ $vsflags{ $avs } };
+            push @vitals_array,
+              {
+                patient_txt  => ' for Patient',
+                display_red  => $display_red,
+                vitals_first => $vitals_first,
+                normal_rng   => $nranges{ $avs }
+              };
+          }
+        }
+        $open_message_template->param( vitals_loop => \@vitals_array );
+        $display_messages = 1;
+      }
+    }
+  }
+
+  ##Check for active rules
+  require IBEX::Rules;
+  my $rules = IBEX::Rules->new( $IDB, $ORG->get_all_fields() );
+  my $rules_table = $rules->get_rule_table( $SITE, $IBEX, 'exitflag', $USER, $DRS->get_all_fields(), 1 );
+  if ($rules_table) {
+    $open_message_template->param(
+      'rules_title' => 'Insight Rules',
+      'rules_loop'  => $rules_table,
+    );
+    $display_messages = 1;
+  }
+
+  if ($display_messages) {
+    my $continue_val = (grep { $_ == 2 || $_ == 4 } values %vsflags) ? 'P' : 'Y';
+    $open_message_template->param(ibex_num => $IBEX, continue_val => $continue_val);
+    $MP->body_content($open_message_template->output());
+    print $MP->get_display();
+    exit 0;
+  }
+
+  return;
+}
+
+sub new_pat {
+  my ( $data_item_name, $displayed_name, $value ) = @_;
+
+  if ( $data_items->{$data_item_name} eq 'R' ) {
+    $TRAP .= "\\n" . $displayed_name unless $value; ### reassess
+  }
+}
+
+sub new_req {
+  my ( $data_item_name, $item_evaluation_js, $displayed_name ) = @_;
+  return if ( $data_items->{$data_item_name} eq 'A' || $displayed_name !~ /\S/);
+
+  $CONTROLSNAME{ $data_item_name } = $displayed_name; # Need the name whether the item is Present or Required.
+  if ( $data_items->{$data_item_name} eq 'R' ) {
+    $CONTROLS{ $data_item_name } = $item_evaluation_js;
+  }
+}
+
+sub req_fields {
+  my $cvals;    ###   Pass to JavaScript   ###
+  my $evals;    ###   Pass to JavaScript   ###
+  foreach ( keys %CONTROLS ) {
+    $cvals .= qq[ if(!Cval("$_")) {S += "\\n" + "$CONTROLSNAME{$_}";}\n];
+    my @chk;
+    my $sep = '';
+    if ( $CONTROLS{ $_ } =~ /\&/ ) {
+      $sep = ' && ';
+      @chk = split /\&/, $CONTROLS{ $_ };
+    }
+    elsif ( $CONTROLS{ $_ } =~ /\|/ ) {
+      $sep = ' || ';
+      @chk = split /\|/, $CONTROLS{ $_ };
+    }
+    else {
+      $chk[0] = $CONTROLS{ $_ };
+    }
+    foreach my $check ( @chk ) {
+      $check = '(typeof(document.forms["dx"].elements["'.$check.'"]) != "undefined" && Tval("' . $check . '"))';
+    }
+    $evals .= ' if(n=="' . $_ . '" && (' . "\n  " . join( "$sep\n  ", @chk ) . ')) {return(true);}' . "\n";
+  }
+
+  return ($cvals, $evals);
+}

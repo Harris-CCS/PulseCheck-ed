@@ -1,0 +1,190 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Permission;
+my ($USER, undef, $IDB) = IBEX::AUTH::ibexinit('bb04');
+
+use Time::Local;
+
+for ($IX = 0; $IX < 48; $IX++) {
+  $RES .= 'res' . $IX . ',';
+  push(@RES, ' ');
+  $CTR .= 'ctr' . $IX . ',';
+  push(@CTR, 0);
+}
+$NAMS = $RES . $CTR;
+chop $NAMS;
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'd')     {
+    $DEPT  = $VAL;
+  } elsif ($NAM eq 'c') {
+    $COLOR = $VAL;
+  } elsif ($NAM eq 'cmt') {
+    $CMT = substr(edt($VAL), 0, 512);
+  } elsif ($NAM eq 'score') {
+    $SCORE = 'Y';
+  } elsif (substr($NAM, 0, 3) eq 'nab') {
+    $AX = substr($NAM, 1);
+    $AX =~ tr/0-9//dc;
+    $NAB[$AX] = substr(edt($VAL), 0, 10);
+  } else {
+    my $type = substr($NAM, 0, 1);
+    $AX = substr($NAM, 1);
+    $AX =~ tr/0-9//dc;
+    if ($type eq 'a') {
+      ($PTS, $TXT) = split(/\|/, $VAL);
+      $PTS =~ tr/0-9//dc;
+      $ASSESSMENT .= $AX . '|' . $TXT . '|' . $PTS . '&';
+    } elsif ($type eq 'r') {
+      $RES[$AX] = substr($VAL, 0, 1);
+      $CMTREQ = 1 if (substr($VAL, 0, 1) eq 'r');
+    } elsif ($type eq 'n') {
+      $VAL =~ tr/0-9//dc;
+      $VAL = 0 if ($VAL !~ /\S/);
+      $CTR[$AX] = $VAL;
+    }
+  }
+}
+
+chop $ASSESSMENT;
+$CMT = ' ' if ($CMT !~ /\S/);
+$RES  = join "','", @RES;
+$RES  = "'" . $RES . "'";
+$CTR  = join ',', @CTR;
+$VALS = $RES . ',' . $CTR;
+
+$DRS  = $IDB->select_row("SELECT site,grid,tb,first,last,ip,sess,dept,init FROM drs WHERE num=$USER");
+$SITE = $DRS->{site};
+IBEX::Utils::wlr('U') if ($DRS->{'grid'} eq '');
+$GRID = IBEX::Permission->new($DRS->{'grid'});
+if (($GRID->get_perm(IBEX::Permission::UAT()) ne IBEX::Permission::WRITE_PERM()) ||
+    ($GRID->get_perm(IBEX::Permission::CHANGE_DEPT()) ne IBEX::Permission::WRITE_PERM() &&
+      $DRS->{'dept'} ne $DEPT)) {
+  IBEX::Utils::wlr('G');
+}
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,maxdepts,root
+      FROM org WHERE site=$SITE");
+$ROOT = $ORG->{root};
+IBEX::Utils::wlr('K') if ($ORG->{maxdepts} < 2 || $ORG->{nct} ne 'Y');
+
+if ($SCORE eq 'Y') {
+  open my $TX, '>', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . 'bb04.txt';
+  print $TX $ASSESSMENT;
+  close $TX;
+  IBEX::Utils::loc('bb03.ibx?a=a&d=' . $DEPT);
+}
+
+if ($CMT !~ /\S/ && $CMTREQ) {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck($DRS, $ORG, 1, ['Comment required when any resource is red']);
+}
+
+my $res = $IDB->select_row("SELECT dept,name,trxdate FROM bbdep WHERE site=$SITE AND dept='$DEPT'");
+IBEX::Utils::wlr('K') if ($res->{'dept'} !~ /\S/);
+$TRXDATE  = $res->{'trxdate'};
+$DEPTNAME = $res->{'name'};
+$OLD = substr($IDB->select_row("SELECT color FROM bbtrx WHERE dept='$DEPT' AND site=$SITE AND trxdate='$TRXDATE'")->{'color'}, 2);
+
+$TRXDAY = (localtime)[6];
+($SS, $MN, $HH, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+$TRXDATE = IBEX::Time::timestamp();
+eval { $DUEDATE = timelocal($SS, $MN, $HH, $DD, $MM - 1, $YY); };
+
+$IDB->execute($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION');
+$IDB->execute(
+  "INSERT INTO bbtrx(site,dept,trxdate,thrudate,mins,trxday,usr,color,pts,cmt,$NAMS,assessment)
+    VALUES($SITE,'$DEPT','$TRXDATE','',0,$TRXDAY,$USER,'$COLOR',0,'$CMT',$VALS,'$ASSESSMENT')"
+);
+
+my $ERR = $IDB->error();
+unless ($ERR->num()) {
+  $IDB->execute(
+    "UPDATE bbdep SET trxdate='$TRXDATE',nab0='$NAB[0]',nab1='$NAB[1]',nab2='$NAB[2]',nab3='$NAB[3]'
+    WHERE dept='$DEPT' AND site=$SITE");
+  $ERR = $IDB->error();
+}
+if ($ERR->num()) {
+  $IDB->execute('ROLLBACK');
+  IBEX::Utils::wlr('F');
+}
+$IDB->execute('COMMIT');
+
+$IDB->execute(
+  "UPDATE bbpge SET pagedate='',maildate='' WHERE dept='$DEPT' AND site=$SITE AND (maildate>' ' OR pagedate>' ')"
+);
+$NEW = substr($COLOR, 2);
+if (($OLD ne $NEW) &&
+    ($OLD eq 'r' || $OLD eq 'o' || $NEW eq 'r' || $NEW eq 'o')) {
+  $CLR = ($NEW eq 'r') ? 'RED' :
+         ($NEW eq 'o') ? 'ORANGE' :
+         ($NEW eq 'y') ? 'YELLOW' :
+         ($NEW eq 'g') ? 'GREEN' : '';
+
+  $MSG = 'ResourceView reports ' . $DEPTNAME . ' is ' . $CLR;
+  my $SQL = "SELECT bbpge.mailnow,bbpge.mailthen,drs.email,
+       bbpge.pagenow,bbpge.pagethen,drs.apager,bbpge.num FROM bbpge,drs
+  WHERE bbpge.dept='$DEPT' AND bbpge.site=$SITE AND bbpge.num=drs.num";
+  while (my $res = $IDB->select_rows($SQL)) {
+    if ($res->{'mailnow'} eq 'Y' && $res->{'email'} =~ /\S/) {
+      que('e', $res->{'email'});
+    }
+    if ($res->{'pagenow'} eq 'Y' && $res->{'apager'} =~ /\S/) {
+      que('p', $res->{'apager'});
+    }
+    if (($NEW eq 'r' || $NEW eq 'o') &&
+        ($res->{'mailthen'} > 0 || $res->{'pagethen'} > 0)) {
+      push(@THN, $res);
+    }
+  }
+}
+
+foreach (@THN) {
+  my ($MAILDATE, $PAGEDATE);
+  if ($_->{'mailthen'} > 0) {
+    unless ($MAILKEY{ $_->{'email'} }) {
+      $MAILKEY{ $_->{'email'} } = 1;
+      $MAILDATE = IBEX::Time::timestamp($DUEDATE + ($_->{'mailthen'} * 60));
+    }
+  }
+  if ($_->{'pagethen'} > 0) {
+    unless ($PAGEKEY{ $_->{'apager'} }) {
+      $PAGEKEY{ $_->{'apager'} } = 1;
+      $PAGEDATE = IBEX::Time::timestamp($DUEDATE + ($_->{'pagethen'} * 60));
+    }
+  }
+  if ($MAILDATE || $PAGEDATE) {
+    $IDB->execute(
+      "UPDATE bbpge SET pagedate='$PAGEDATE',maildate='$MAILDATE',msg='$MSG'
+    WHERE dept='$DEPT' AND site=$SITE AND num=$_->{'num'}");
+  }
+}
+
+sub edt {
+  my $VAL = shift;
+  $VAL =~ tr/'"|^><//d;
+  $VAL =~ s/\n\n/<LF>/g;
+  $VAL =~ s/\n//g;
+  return $VAL;
+}
+
+sub que {
+  $KEY = $_[0] . $_[1];
+  return if ($QUEKEY{$KEY});
+  $QUEKEY{$KEY} = 1;
+  open my $QUE, '>', $ROOT . 'link' . $IBEX::DIR . 'uat' . $IBEX::DIR . $TRXDATE;
+  print $QUE $_[0], '|', $_[1], '|', $MSG, '|', $SITE;
+  close $QUE;
+  $TRXDATE++;
+}
+
+IBEX::Utils::loc("bb03.ibx?d=$DEPT");

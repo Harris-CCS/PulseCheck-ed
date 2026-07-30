@@ -1,0 +1,672 @@
+# Tests the IBEX::Formulary package for ability to add, remove, and check
+# drugs against the frm table.  Performs all it's work on the test site number
+# specified in the $SITE variable
+
+use strict;
+
+BEGIN {
+  *CORE::GLOBAL::exit = sub {};
+}
+
+use Test::More 'no_plan';
+use TestMethods;
+use Time::HiRes qw(tv_interval gettimeofday);
+
+my $SITE = 255;
+
+my @COLS = qw(dnum multum inpat outpat pyxis matching); #first column is ndc
+
+use_ok('IBEX::DB');
+use_ok('IBEX::AUTH');
+use_ok('IBEX::Formulary');
+use_ok('lib16');
+
+my $DB  = IBEX::DB->create('ibex');
+my $DM  = IBEX::DB->create('multum');
+my $DM2 = IBEX::DB->create('multum');
+
+ok ($DB, "'ibex' database open");
+ok ($DM, "'medication' database open");
+ok ($DM2, "'medication' database open");
+
+# in order to test properly, we need data from the database (Multum or FDB) that fits certain criteria
+my (%frm_drug, %possible_close, %possible_equivs, %possible_exacts, $sql);
+$sql = 'SELECT ndc,brand,multum,drug FROM multum_denorm WHERE ndc>?';
+while (my $res = $DM->select_rows($sql, '')) {
+  my %info = %{$res};
+
+  # select a drug that will not match in the frm
+  unless ($frm_drug{'ndc_exact_match'}) {
+    $frm_drug{'ndc_exact_match'} = \%info;
+    next;
+  }
+  next if $info{'drug'} eq $frm_drug{'ndc_exact_match'}->{'drug'};
+
+  # find a pair of drugs where it will be a close match
+  unless ($frm_drug{'close_match1'}) {
+    if ($possible_close{$info{'drug'}}) {
+      $frm_drug{'close_match1'} = \%info;
+      $frm_drug{'close_match2'} = $possible_close{$info{'drug'}};
+      next;
+    } else {
+      $possible_close{$info{'drug'}} = \%info;
+    }
+  }
+  next if $frm_drug{'close_match1'} && $info{'drug'} eq $frm_drug{'close_match1'}->{'drug'};
+
+  # find a pair of drugs that will be equivelant
+  unless ($frm_drug{'equiv_match1'}) {
+    if ($possible_equivs{$info{'multum'}} && ! $possible_equivs{$info{'multum'}}{$info{'brand'}}) {
+      $frm_drug{'equiv_match1'} = \%info;
+      my @brand = keys %{$possible_equivs{$info{'multum'}}};
+      $frm_drug{'equiv_match2'} = $possible_equivs{$info{'multum'}}{$brand[0]};
+    } else {
+      $possible_equivs{$info{'multum'}}{$info{'brand'}} = \%info;
+    }
+  }
+  next if $frm_drug{'equiv_match1'} && $info{'multum'} eq $frm_drug{'equiv_match1'}->{'multum'};
+
+  # find a pair of drugs with exact match where one is in the denorm and the other is by skip
+  unless ($frm_drug{'exact_match1'}) {
+    my $sql = "SELECT * FROM multum_ndc_codes WHERE ndc_code='$info{'ndc'}'";
+    my $res = $DM2->select_row($sql);
+    if ($res->{'ndc_skip'}) {
+      $frm_drug{'exact_match1'} = \%info;
+      my %skip_info = %info;
+      $skip_info{'ndc'} = $res->{'ndc_skip'};
+      $frm_drug{'exact_match2'} = \%skip_info;
+    }
+  }
+  next if $frm_drug{'exact_match1'} && $info{'ndc'} eq $frm_drug{'exact_match1'}->{'ndc'};
+
+  # find a pair of drugs with exact match where both are by by skip to a drug in the denorm
+  unless ($frm_drug{'skip_match1'}) {
+    my @skip_matches;
+    my $sql = "SELECT * FROM multum_ndc_codes WHERE ndc_code='$info{'ndc'}'";
+    while (my $res = $DM2->select_rows($sql)) {
+      push @skip_matches, $res->{'ndc_skip'};
+    }
+    if (@skip_matches > 1) {
+      $info{'ndc'} = $skip_matches[0];
+      $frm_drug{'skip_match1'} = \%info;
+      my %skip_info = %info;
+      $skip_info{'ndc'} = $skip_matches[1];
+      $frm_drug{'skip_match2'} = \%skip_info;;
+    }
+  }
+
+  # once one of each type is found, stop searching
+  if ($frm_drug{'close_match1'} && $frm_drug{'equiv_match1'} && $frm_drug{'exact_match1'} && $frm_drug{'skip_match1'}) {
+    my $valid = 1;
+    foreach my $k (keys %frm_drug) {
+      next if $k =~ /^exact_match/;
+      if ($frm_drug{$k}->{'brand'} eq $frm_drug{'exact_match1'}->{'brand'}) {
+        $valid = 0;
+        last;
+      }
+    }
+    if ($valid) {
+      last;
+    } else {
+      $frm_drug{'exact_match1'} = undef;
+    }
+  }
+}
+
+# find an obsolete but valid NDC
+my $sql = 'SELECT * FROM multum_ndcdnum';
+while (my $res = $DM->select_rows($sql)) {
+  my $sql2 = "SELECT ndc FROM multum_denorm WHERE ndc='$res->{'ndc'}'";
+  my $res2 = $DM2->select_row($sql2);
+  next if $res2->{'ndc'} ne '';
+  $frm_drug{'obsolete'} = $res;
+  last;
+}
+
+# Verify that all needed appropriate NDCs are available to perform the testing
+unless (ok ($frm_drug{'obsolete'} && $frm_drug{'close_match1'} && $frm_drug{'equiv_match1'} && $frm_drug{'exact_match1'} && $frm_drug{'skip_match1'},
+     'Medications for tests collected')) {
+  use Data::Dumper;
+  diag (Dumper(\%frm_drug));
+  exit;
+}
+
+# Start with a clean frm and formulary_match table
+$DB->execute('DELETE FROM frm WHERE site=?', $SITE);
+$DB->execute('DELETE FROM formulary_match WHERE site=?', $SITE);
+set_matches();
+
+# Test constructor errors
+my $F = IBEX::Formulary->new(undef, $DB, 0);
+is($F, undef, "No object returned with invalid site");
+ok(IBEX::Formulary::_has_fatal_errors(), "Package has fatal errors");
+my @errors = @IBEX::Formulary::ERROR;
+like($errors[0], qr/.*site.*not specified/i, 'Got package fatal errors without object instance');
+IBEX::Formulary::_clear_errors();
+is(IBEX::Formulary::_has_fatal_errors(), 0, 'Package errors are gone');
+my @errors = IBEX::Formulary::errors();
+unlike(join('', @errors), qr/\S/, 'Package errors cleared');
+
+my $expected_error = 'Error 1';
+my $expected_error2 = 'Error 2';
+IBEX::Formulary::_add_non_fatal_error($expected_error);
+ok(!IBEX::Formulary::_has_non_fatal_errors(), 'Cannot add package non-fatal errors');
+
+{
+  local *IBEX::DB::allocate = sub { 
+    return 0;
+  };
+  
+  IBEX::Formulary::_clear_errors();
+  my $F = IBEX::Formulary->new($SITE, undef, 0);
+  my @errors = IBEX::Formulary::errors();
+  like($errors[0], qr/cannot allocate.+database/i, 'Got db allocate failure error message');   
+  IBEX::Formulary::_clear_errors();  
+}
+
+my $F = IBEX::Formulary->new($SITE, $DB, 0);
+isa_ok ($F, 'IBEX::Formulary');
+$F->_add_fatal_error($expected_error);
+$F->_add_non_fatal_error($expected_error2);
+my @errors = $F->errors();
+is($errors[0], $expected_error, 'Got object fatal error with object instance');
+is($errors[1], $expected_error2, 'Got object non-fatal error with object instance');
+$F->_clear_errors();
+my @errors = $F->errors();
+unlike(join('', @errors), qr/\S/, 'Object errors cleared');
+
+is($F->_execute_sql("BAD SQL"), 0, 'SQL execute error returned 0');
+ok($F->_has_fatal_errors(), 'Object has fatal errors');
+ok(!$F->_has_non_fatal_errors(), 'Object does not have non-fatal errors');
+like(($F->errors())[0], qr/\S/, 'Errors returned from routine');
+
+my $F = IBEX::Formulary->new($SITE, '', 0);
+isa_ok($F->{'db'}, 'IBEX::DB', 'IBEX::DB created in constructor when not provided');
+
+my $F = IBEX::Formulary->new($SITE, $DB, 0);
+is (frm_count(), 0, "frm table is blank for test site");
+is($F->_load_formulary(), undef, 'Nothing done by _load_formulary() for site that does not have a formulary');
+
+# Test the enter_inpatient routine
+ok ($F->enter_inpatient ('internal', '', ''), "enter_inpatient routine with ndc 'internal'");
+is (frm_count(), 1, "enter_inpatient() testing... count should be 1");
+
+#verify that attempting to duplicate an entry does not
+ok ($F->enter_inpatient ('internal', '', ''), "duplicate enter_inpatient routine with ndc 'internal'");
+is (frm_count(), 1, "enter_inpatient() testing... count should be 1");
+
+# Test the remove_inpatient routine...
+ok ($F->remove_inpatient ('internal', 'inpat'), "remove_inpatient routine with ndc 'internal'");
+is (frm_count(), 0, "remove_inpatient() testing... count should be 0");
+
+# Test the enter routines by adding the same ndc 2 times and removing them separately
+ok ($F->enter_inpatient ('internal', '', ''), "enter_inpatient routine with ndc 'internal'");
+ok ($F->enter_outpatient ('internal', '', ''), "enter_outpatient routine with ndc 'internal'");
+is (frm_count(), 1, "enter_inpatient/outpatient() testing... count should be 1");
+ok ($F->remove_inpatient ('internal'), "remove_inpatient routine with ndc 'internal'");
+is (frm_count(), 1, "remove_inpatient() testing... count should be 1");
+ok ($F->remove_outpatient ('internal'), "remove_outpatient routine with ndc 'internal'");
+is (frm_count(), 0, "remove_outpatient() testing... count should be 0");
+
+# Check the various enter_<formulary>, remove_<formulary> and is_<formulary> functions
+ok ($F->enter_inpatient('internal'), "enter_inpatient('internal')");
+is (frm_count(), 1, "enter_inpatient() testing... count should be 1");
+ok ($F->is_inpatient('internal'), "is_inpatient('internal')");
+ok (! $F->is_outpatient('internal'), "! is_outpatient('internal')");
+ok (! $F->is_machine('internal'), "! is_machine('internal')");
+ok ($F->remove_inpatient('internal'), "remove_outpatient('internal')");
+is (frm_count(), 0, "remove_inpatient() testing... count should be 0");
+
+ok ($F->enter_outpatient('internal'), "enter_outpatient('internal')");
+is (frm_count(), 1, "enter_outpatient() testing... count should be 1");
+ok (! $F->is_inpatient('internal'), "! is_inpatient('internal')");
+ok ($F->is_outpatient('internal'), "! is_outpatient('internal')");
+ok (! $F->is_machine('internal'), "is_machine('internal')");
+ok ($F->remove_outpatient('internal'), "remove_outpatient('internal')");
+is (frm_count(), 0, "remove_outpatient() testing... count should be 0");
+
+ok ($F->enter_machine('internal'), "enter_machine('internal')");
+is (frm_count(), 1, "enter_machine() testing... count should be 1");
+ok (! $F->is_inpatient('internal'), "! is_inpatient('internal')");
+ok (! $F->is_outpatient('internal'), "! is_outpatient('internal')");
+ok ($F->is_machine('internal'), "is_machine('internal')");
+ok ($F->remove_machine('internal'), "remove_machine('internal')");
+is (frm_count(), 0, "remove_machine() testing... count should be 0");
+
+# Check the operation of the update method
+ok ($F->update('new_update', 'svc_update', 'alienkey_update', 'N', 'Y', 'N'), "new entry of new_update");
+is (frm_count(), 1, "update() testing... count should be 1");
+my $frm_sql = 'SELECT * FROM frm WHERE ndc=? AND site=?';
+my $update = $DB->select_row($frm_sql, 'new_update', $SITE);
+is ($update->{'svc'}, 'svc_update',"setting svc on new_update");
+is ($update->{'aliencode'}, 'alienkey_update',"setting alienkey on new_update");
+is ($update->{'inpat'}, 'Y',"setting inpat on new_update");
+is ($update->{'outpat'}, 'N',"setting outpat on new_update");
+is ($update->{'pyxis'}, 'N',"setting pyxis on new_update");
+ok ($F->update('new_update', '', '', 'Y', 'N', 'N'), "new_update change existing");
+is (frm_count(), 1, "update() testing... count should be 1");
+my $update = $DB->select_row($frm_sql, 'new_update', $SITE);
+is ($update->{'svc'}, '', "blanking svc on new_update");
+is ($update->{'aliencode'}, '', "blanking alienkey on new_update");
+is ($update->{'inpat'}, 'N',"setting inpat on new_update");
+is ($update->{'outpat'}, 'N',"setting outpat on new_update");
+is ($update->{'pyxis'}, 'Y',"setting pyxis on new_update");
+ok ($F->update('new_update', '', '', 'N', 'N', 'N'), "new_update change existing");
+is (frm_count(), 0, "update() testing... count should be 0");
+
+# verify that no drug info is added for invalid NDC
+ok ($F->update('bad ndc', '', '', 'N', 'Y', 'N'), "entry of 'bad ndc'");
+my $update = $DB->select_row($frm_sql, 'bad ndc', $SITE);
+ok ($update->{'brand'} eq '', "bad ndc contains no 'brand'");
+ok ($update->{'multum'} eq 0, "bad ndc contains no 'multum'");
+ok ($update->{'dnum'} eq '', "bad ndc contains no 'dnum'");
+ok ($F->update('bad ndc', '', '', 'N', 'N', 'N'), "remove of a 'bad ndc'");
+is (frm_count(), 0, "update() testing... count should be 0");
+
+# verify that multum and dnum, but no brand is loaded for info an obsolete drug in multum_ndcdnum
+ok ($frm_drug{'obsolete'}->{'ndc'}, 'obsolete ndc exists');
+my $ndc_sel = $frm_drug{'obsolete'};
+# the formulare flag order is: pyxis, inpat, outpat
+ok ($F->update($ndc_sel->{'ndc'}, '', '', 'N', 'Y', 'N'), "entry of a an obsolete ndc");
+my $update = $DB->select_row($frm_sql, $ndc_sel->{'ndc'}, $SITE);
+is ($update->{'multum'}, $ndc_sel->{'multum'}, "an obsolete ndc contains correct 'multum'");
+is ($update->{'dnum'}, $ndc_sel->{'dnum'}, "an obsolete ndc contains correct 'dnum'");
+ok ($F->update($ndc_sel->{'ndc'}, '', '', 'N', 'N', 'N'), "remove of an obsolete ndc");
+is (frm_count(), 0, "update() testing... count should be 0");
+
+# verify that multum and dnum and brand are loaded for info of a valid drug in multum_denorm
+my $ndc_sel = $frm_drug{'ndc_exact_match'};
+ok ($F->update($ndc_sel->{'ndc'}, '', '', 'N', 'Y', 'N'), "entry of a valid ndc");
+my $update = $DB->select_row($frm_sql, $ndc_sel->{'ndc'}, $SITE);
+ok ($update->{'brand'} eq $ndc_sel->{'brand'}, "a valid ndc contains the 'brand'");
+is ($update->{'multum'}, $ndc_sel->{'multum'}, "a valid ndc contains correct 'multum'");
+is ($update->{'dnum'}, $ndc_sel->{'drug'}, "a valid ndc contains correct 'dnum'");
+
+# verify that an update on the existing entry updates the info
+$DB->execute('UPDATE frm SET brand=? WHERE ndc=? AND site=?', '', $ndc_sel->{'ndc'}, $SITE);
+ok ($F->update($ndc_sel->{'ndc'}, '', '', 'Y', 'Y', 'N'), "update of an existing validd ndc");
+my $update = $DB->select_row($frm_sql, $ndc_sel->{'ndc'}, $SITE);
+is ($update->{'brand'}, $ndc_sel->{'brand'}, "_remove result contains 'brand'");
+is($F->_remove(''), 0, 'Nothing done by _remove() without ndc');
+is($F->_remove($ndc_sel->{'ndc'}), 0, 'Nothing done by _remove() without type');
+is($F->_remove($ndc_sel->{'ndc'}, '', '', 'nomatch'), 0, 'Nothing done by _remove() without valid type');
+
+# verify that an _enter on the existing entry updates the info
+$DB->execute('UPDATE frm SET brand=? WHERE ndc=? AND site=?', '', $ndc_sel->{'ndc'}, $SITE);
+ok ($F->_enter($ndc_sel->{'ndc'}, '', '', 'outpat'), "_enter of a a valid ndc");
+my $update = $DB->select_row($frm_sql, $ndc_sel->{'ndc'}, $SITE);
+is ($update->{'brand'}, $ndc_sel->{'brand'}, "_enter result contains the 'brand'");
+is($F->_enter(''), 0, 'Nothing done by _enter() without ndc');
+is($F->_enter($ndc_sel->{'ndc'}), 0, 'Nothing done by _enter() without type');
+is($F->_enter($ndc_sel->{'ndc'}, '', '', 'nomatch'), 0, 'Nothing done by _enter() without valid type');
+
+# verify that an _remove on the existing entry updates the info
+$DB->execute('UPDATE frm SET brand=? WHERE ndc=? AND site=?', '', $ndc_sel->{'ndc'}, $SITE);
+ok ($F->_remove ($ndc_sel->{'ndc'}, 'inpat'), "_remove on a ndc");
+my $update = $DB->select_row($frm_sql, $ndc_sel->{'ndc'}, $SITE);
+is ($update->{'brand'}, $ndc_sel->{'brand'}, "_remove result contains 'brand'");
+ok ($F->update($ndc_sel->{'ndc'}, '', '', 'N', 'N', 'N'), "remove of a valid ndc");
+is (frm_count(), 0, "update() testing... count should be 0");
+
+# Check for the proper 'flags' generation
+ok ($F->update($frm_drug{'ndc_exact_match'}->{'ndc'}, '', '', 'N', 'Y', 'N'), "entry of ndc_exact_match ndc '$frm_drug{'ndc_exact_match'}->{'ndc'}'");
+ok ($F->update($frm_drug{'close_match1'}->{'ndc'},    '', '', 'N', 'N', 'Y'), "entry of close_match ndc '$frm_drug{'close_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'equiv_match1'}->{'ndc'},    '', '', 'Y', 'N', 'N'), "entry of equiv_match ndc '$frm_drug{'equiv_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'exact_match1'}->{'ndc'},    '', '', 'N', 'Y', 'Y'), "entry of exact_match ndc '$frm_drug{'exact_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'skip_match1'}->{'ndc'},     '', '', 'Y', 'Y', 'Y'), "entry of skip_match ndc '$frm_drug{'skip_match1'}->{'ndc'}'");
+is (frm_count(), 5, "update() testing... count should be 5");
+
+$frm_drug{'ndc_exact_match'}->{'exp_flags'} = [ 0, 4, 0 ];
+$frm_drug{'close_match1'}->{'exp_flags'}    = [ 0, 0, 4 ];
+$frm_drug{'equiv_match1'}->{'exp_flags'}    = [ 4, 0, 0 ];
+$frm_drug{'exact_match1'}->{'exp_flags'}    = [ 0, 4, 4 ];
+$frm_drug{'skip_match1'}->{'exp_flags'}     = [ 4, 4, 4 ];
+$frm_drug{'close_match2'}->{'exp_flags'}    = [ 0, 0, 1 ];
+$frm_drug{'equiv_match2'}->{'exp_flags'}    = [ 2, 0, 0 ];
+$frm_drug{'exact_match2'}->{'exp_flags'}    = [ 0, 3, 3 ];
+$frm_drug{'skip_match2'}->{'exp_flags'}     = [ 3, 3, 3 ];
+
+$frm_drug{'ndc_exact_match'}->{'exp_icons'} = '(I)';
+$frm_drug{'close_match2'}->{'exp_icons'}    = '[o]';
+$frm_drug{'equiv_match2'}->{'exp_icons'}    = '&lt;M&gt;';
+$frm_drug{'exact_match2'}->{'exp_icons'}    = '(I) (O)';
+$frm_drug{'skip_match2'}->{'exp_icons'}     = '(M) (I) (O)';
+
+$frm_drug{'ndc_exact_match'}->{'exp_count'} = 3;
+$frm_drug{'close_match2'}->{'exp_count'}    = 3;
+$frm_drug{'equiv_match2'}->{'exp_count'}    = 3;
+$frm_drug{'exact_match2'}->{'exp_count'}    = 3;
+$frm_drug{'skip_match2'}->{'exp_count'}     = 3;
+
+$frm_drug{'ndc_exact_match'}->{'reason'} = 'in these formularies';
+$frm_drug{'close_match2'}->{'reason'}    = 'Similar drugs';
+$frm_drug{'equiv_match2'}->{'reason'}    = 'Equivalent drugs';
+$frm_drug{'exact_match2'}->{'reason'}    = 'Identical drugs';
+$frm_drug{'skip_match2'}->{'reason'}     = 'Identical drugs';
+
+foreach my $ndc (IBEX::Formulary::FREE_TEXT(), 0, undef) {
+  my @flags = $F->get_flags($ndc);
+  ok(eq_array(\@flags, [IBEX::Formulary::NON_MATCH(), IBEX::Formulary::NON_MATCH(), IBEX::Formulary::NON_MATCH()]), "All non-match on '$ndc' ndc");
+}
+my $formu = $F->{'has_formu'};
+$F->{'has_formu'} = 0;
+my @flags = $F->get_flags($frm_drug{'ndc_exact_match'}->{'ndc'});
+ok(eq_array(\@flags, [IBEX::Formulary::NON_MATCH(), IBEX::Formulary::NON_MATCH(), IBEX::Formulary::NON_MATCH()]), "All non-match on without formulary");
+$F->{'has_formu'} = $formu;
+
+foreach my $sel ('ndc_exact_match', 'close_match2', 'equiv_match2', 'exact_match2', 'skip_match2') {
+  my $ndc = $frm_drug{$sel}->{'ndc'};
+  my @exp_flags = @{$frm_drug{$sel}->{'exp_flags'}};
+  my $exp_icons = $frm_drug{$sel}->{'exp_icons'};
+  my $exp_count = $frm_drug{$sel}->{'exp_count'};
+  my $exp_reason = $frm_drug{$sel}->{'reason'};
+  my @flags = $F->get_flags($ndc);
+
+  ok (eq_array (\@flags, \@exp_flags), "ndc  $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+  my $t0 = [gettimeofday];
+  is ($F->get_text_formulary($ndc), $exp_icons, "text icon match");
+  my $t1 = [gettimeofday];
+  is ($F->get_text_formulary($ndc), $exp_icons, "text icon match a second time");
+  my $t2 = [gettimeofday];
+  cmp_ok(tv_interval($t0, $t1), '>', tv_interval($t1, $t2), 'Second call was faster. Seems cached.');
+  
+  my $t0 = [gettimeofday];  
+  my ($count, $iflags) = icon_count ($F->get_icon_formulary($ndc));
+  is ($count, $exp_count, "number of icons matches  '$ndc'");
+  my $t1 = [gettimeofday];  
+  my ($count, $iflags) = icon_count ($F->get_icon_formulary($ndc));
+  is ($count, $exp_count, "number of icons matches  '$ndc' a second time");  
+  my $t2 = [gettimeofday];  
+  cmp_ok(tv_interval($t0, $t1), '>', tv_interval($t1, $t2), 'Second call was faster. Seems cached.');  
+  ok($F->get_icon_info($ndc), 'Got icon info for ndc already pulled from get_icon_formulary');
+
+  my $t0 = [gettimeofday];  
+  my $reason = join ('', $F->get_reasons($ndc));
+  my $t1 = [gettimeofday];    
+  ok (index ($reason, $exp_reason) > 0, "reason for ndc '$ndc' contains '$exp_reason'");
+  my $t2 = [gettimeofday];
+  my $reason = join ('', $F->get_reasons($ndc));
+  my $t3 = [gettimeofday];
+  ok (index ($reason, $exp_reason) > 0, "reason for ndc '$ndc' contains '$exp_reason' a second time");      
+  cmp_ok(tv_interval($t0, $t1), '>', tv_interval($t2, $t3), 'Second call was faster. Seems cached.');    
+
+  $F->{'reasons'} = {};
+  my $reason = join('', $F->get_reasons($ndc, IBEX::Formulary::INPAT_REASON()));
+  like($reason, qr/${\IBEX::Formulary::INPAT_NAME()}/, "Formulary listing for '$ndc' contains '" . IBEX::Formulary::INPAT_NAME() . "'");
+}
+
+# Tests with GLPAGE to rx
+my @frm_ndc_list = (
+  $frm_drug{'ndc_exact_match'}->{'ndc'},
+  $frm_drug{'close_match1'}->{'ndc'},
+  $frm_drug{'equiv_match1'}->{'ndc'},
+  $frm_drug{'exact_match1'}->{'ndc'},
+  $frm_drug{'skip_match1'}->{'ndc'}
+);
+
+# Verify RX short and long lists
+set_field('org', "site=$SITE", 'rxexactmatch', 'Y');
+set_field('org', "site=$SITE", 'medexactmatch', 'Y');
+foreach ('ibex07', 'ibex73', 'ibex4w', 'ibex4x') {
+  $IBEX::AUTH::GLPAGE = $_;
+  $F = IBEX::Formulary->new ($SITE, $DB, 0, @frm_ndc_list);
+  foreach my $sel ('ndc_exact_match', 'exact_match2', 'skip_match2') {
+    my $ndc = $frm_drug{$sel}->{'ndc'};
+    my @flags = $F->get_flags($ndc);
+    my @exp_flags = @{$frm_drug{$sel}->{'exp_flags'}};
+    ok (eq_array (\@flags, \@exp_flags), "ndc  $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+  }
+  foreach my $sel ('close_match2', 'equiv_match2') {
+    my $ndc = $frm_drug{$sel}->{'ndc'};
+    my @flags = $F->get_flags($ndc);
+    ok (eq_array (\@flags, [ 0, 0, 0 ]), "ndc  $ndc = 0/0/0");
+  }
+}
+
+set_field('org', "site=$SITE", 'rxexactmatch', 'N');
+set_field('org', "site=$SITE", 'medexactmatch', 'N');
+foreach ('ibex07', 'ibex73', 'ibex4w', 'ibex4x') {
+  $IBEX::AUTH::GLPAGE = $_;
+  $F = IBEX::Formulary->new ($SITE, $DB, 0, @frm_ndc_list);
+  foreach my $sel ('ndc_exact_match', 'exact_match2', 'skip_match2') {
+    my $ndc = $frm_drug{$sel}->{'ndc'};
+    my @flags = $F->get_flags($ndc);
+    my @exp_flags = @{$frm_drug{$sel}->{'exp_flags'}};
+    ok (eq_array (\@flags, \@exp_flags), "ndc  $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+  }
+  foreach my $sel ('close_match2', 'equiv_match2') {
+    my $ndc = $frm_drug{$sel}->{'ndc'};
+    my @flags = $F->get_flags($ndc);
+    my @exp_flags = @{$frm_drug{$sel}->{'exp_flags'}};
+    ok (eq_array (\@flags, \@exp_flags), "ndc  $ndc =" . join ('', @exp_flags) . "/" . join ('', @flags));
+  }
+}
+
+set_field('org', "site=$SITE", 'rxexactmatch', 'Y');
+set_field('org', "site=$SITE", 'medexactmatch', 'Y');
+
+my $ndc_inpat  = $frm_drug{'ndc_exact_match'}->{'ndc'};
+my $ndc_outpat = $frm_drug{'close_match1'}->{'ndc'};
+my $ndc_pyxis  = $frm_drug{'equiv_match1'}->{'ndc'};
+
+set_field('org', "site=$SITE", 'rxinpat', 'N');
+set_field('org', "site=$SITE", 'rxoutpat', 'N');
+set_field('org', "site=$SITE", 'rxpyxis', 'N');
+set_field('org', "site=$SITE", 'rxexactmatch', 'N');
+ok ($F->in_formulary ($ndc_inpat, 'rx', org()), "no restriction check in_formulary for $ndc_inpat");
+ok ($F->in_formulary ($ndc_outpat, 'rx', org()), "no restriction check in_formulary for $ndc_outpat");
+ok ($F->in_formulary ($ndc_pyxis, 'rx', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'rxinpat', 'Y');
+set_field('org', "site=$SITE", 'rxoutpat', 'N');
+set_field('org', "site=$SITE", 'rxpyxis', 'N');
+set_field('org', "site=$SITE", 'rxexactmatch', 'N');
+ok ($F->in_formulary ($ndc_inpat, 'rx', org()), "no restriction check in_formulary for $ndc_inpat");
+ok (!$F->in_formulary ($ndc_outpat, 'rx', org()), "no restriction check in_formulary for $ndc_outpat");
+ok (!$F->in_formulary ($ndc_pyxis, 'rx', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'rxinpat', 'N');
+set_field('org', "site=$SITE", 'rxoutpat', 'Y');
+set_field('org', "site=$SITE", 'rxpyxis', 'N');
+set_field('org', "site=$SITE", 'rxexactmatch', 'N');
+ok (!$F->in_formulary ($ndc_inpat, 'rx', org()), "no restriction check in_formulary for $ndc_inpat");
+ok ($F->in_formulary ($ndc_outpat, 'rx', org()), "no restriction check in_formulary for $ndc_outpat");
+ok (!$F->in_formulary ($ndc_pyxis, 'rx', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'rxinpat', 'N');
+set_field('org', "site=$SITE", 'rxoutpat', 'N');
+set_field('org', "site=$SITE", 'rxpyxis', 'Y');
+set_field('org', "site=$SITE", 'rxexactmatch', 'N');
+ok (!$F->in_formulary ($ndc_inpat, 'rx', org()), "no restriction check in_formulary for $ndc_inpat");
+ok (!$F->in_formulary ($ndc_outpat, 'rx', org()), "no restriction check in_formulary for $ndc_outpat");
+ok ($F->in_formulary ($ndc_pyxis, 'rx', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'medinpat', 'N');
+set_field('org', "site=$SITE", 'medoutpat', 'N');
+set_field('org', "site=$SITE", 'medpyxis', 'N');
+set_field('org', "site=$SITE", 'medexactmatch', 'N');
+ok ($F->in_formulary ($ndc_inpat, 'med', org()), "no restriction check in_formulary for $ndc_inpat");
+ok ($F->in_formulary ($ndc_outpat, 'med', org()), "no restriction check in_formulary for $ndc_outpat");
+ok ($F->in_formulary ($ndc_pyxis, 'med', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'medinpat', 'Y');
+set_field('org', "site=$SITE", 'medoutpat', 'N');
+set_field('org', "site=$SITE", 'medpyxis', 'N');
+set_field('org', "site=$SITE", 'medexactmatch', 'N');
+ok ($F->in_formulary ($ndc_inpat, 'med', org()), "no restriction check in_formulary for $ndc_inpat");
+ok (!$F->in_formulary ($ndc_outpat, 'med', org()), "no restriction check in_formulary for $ndc_outpat");
+ok (!$F->in_formulary ($ndc_pyxis, 'med', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'medinpat', 'N');
+set_field('org', "site=$SITE", 'medoutpat', 'Y');
+set_field('org', "site=$SITE", 'medpyxis', 'N');
+set_field('org', "site=$SITE", 'medexactmatch', 'N');
+ok (!$F->in_formulary ($ndc_inpat, 'med', org()), "no restriction check in_formulary for $ndc_inpat");
+ok ($F->in_formulary ($ndc_outpat, 'med', org()), "no restriction check in_formulary for $ndc_outpat");
+ok (!$F->in_formulary ($ndc_pyxis, 'med', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+set_field('org', "site=$SITE", 'medinpat', 'N');
+set_field('org', "site=$SITE", 'medoutpat', 'N');
+set_field('org', "site=$SITE", 'medpyxis', 'Y');
+set_field('org', "site=$SITE", 'medexactmatch', 'N');
+ok (!$F->in_formulary ($ndc_inpat, 'med', org()), "no restriction check in_formulary for $ndc_inpat");
+ok (!$F->in_formulary ($ndc_outpat, 'med', org()), "no restriction check in_formulary for $ndc_outpat");
+ok ($F->in_formulary ($ndc_pyxis, 'med', org()), "no restriction check in_formulary for $ndc_pyxis");
+
+#
+# Check the 'update_formulary_match' method using the 'upload' option
+# set all formulary match to 0 after the drugs are created so that it operates like a
+# complete clear without a load was done, followed by a full 'update' of the formulary
+#
+
+my $F = IBEX::Formulary->new ($SITE, $DB, 0);
+ok ($F->update($frm_drug{'ndc_exact_match'}->{'ndc'}, '', '', 'N', 'Y', 'N'), "entry of ndc_exact_match ndc '$frm_drug{'ndc_exact_match'}->{'ndc'}'");
+ok ($F->update($frm_drug{'close_match1'}->{'ndc'},    '', '', 'N', 'N', 'Y'), "entry of close_match ndc '$frm_drug{'close_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'equiv_match1'}->{'ndc'},    '', '', 'Y', 'N', 'N'), "entry of equiv_match ndc '$frm_drug{'equiv_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'exact_match1'}->{'ndc'},    '', '', 'N', 'Y', 'Y'), "entry of exact_match ndc '$frm_drug{'exact_match1'}->{'ndc'}'");
+ok ($F->update($frm_drug{'skip_match1'}->{'ndc'},     '', '', 'Y', 'Y', 'Y'), "entry of skip_match ndc '$frm_drug{'skip_match1'}->{'ndc'}'");
+
+set_field('formulary_match', "site=$SITE", 'inpat', '0');
+set_field('formulary_match', "site=$SITE", 'outpat', '0');
+set_field('formulary_match', "site=$SITE", 'pyxis', '0');
+$F->update_formulary_match (
+  {
+    'type'  => 'upload',
+    'ndcs'  => {
+      $frm_drug{'ndc_exact_match'} ->{'ndc'} => 1,
+      $frm_drug{'close_match1'}->{'ndc'} => 1,
+      $frm_drug{'equiv_match1'}->{'ndc'} => 1,
+      $frm_drug{'exact_match1'}->{'ndc'} => 1,
+      $frm_drug{'skip_match1'}->{'ndc'} => 1
+    }
+  }
+);
+
+my $ndc = $frm_drug{'ndc_exact_match'}->{'ndc'};
+ok ($F->is_inpatient($ndc),   "is_inpatient('$ndc')");
+ok (!$F->is_outpatient($ndc), "! is_outpatient('$ndc')");
+ok (!$F->is_machine($ndc),    "! is_machine('$ndc')");
+my @flags = $F->get_flags($ndc);
+my @exp_flags = @{$frm_drug{'ndc_exact_match'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'ndc match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'close_match1'}->{'ndc'};
+ok (!$F->is_inpatient($ndc), "! is_inpatient('$ndc')");
+ok ($F->is_outpatient($ndc), "is_outpatient('$ndc')");
+ok (!$F->is_machine($ndc),   "! is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'close_match1'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'ndc match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'equiv_match1'}->{'ndc'};
+ok (!$F->is_inpatient($ndc),  "! is_inpatient('$ndc')");
+ok (!$F->is_outpatient($ndc), "! is_outpatient('$ndc')");
+ok ($F->is_machine($ndc),     "is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'equiv_match1'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'ndc match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'exact_match1'}->{'ndc'};
+ok ($F->is_inpatient($ndc),  "is_inpatient('$ndc')");
+ok ($F->is_outpatient($ndc), "is_outpatient($ndc')");
+ok (!$F->is_machine($ndc),   "! is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'exact_match1'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'ndc match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'skip_match1'}->{'ndc'};
+ok ($F->is_inpatient($ndc),  "is_inpatient('$ndc')");
+ok ($F->is_outpatient($ndc), "is_outpatient('$ndc')");
+ok ($F->is_machine($ndc),    "is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'skip_match1'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'ndc match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'close_match2'}->{'ndc'};
+ok (!$F->is_inpatient($ndc),  "! is_inpatient('$ndc')");
+ok (!$F->is_outpatient($ndc), "! is_outpatient($ndc')");
+ok (!$F->is_machine($ndc),    "is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'close_match2'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'close match'ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+# equivalent drugs are considered as being in the appropriate formulary (I disagree with this)
+$ndc = $frm_drug{'equiv_match2'}->{'ndc'};
+ok (!$F->is_inpatient($ndc),  "! is_inpatient('$ndc')");
+ok (!$F->is_outpatient($ndc), "! is_outpatient($ndc')");
+ok ($F->is_machine($ndc),     "is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'equiv_match2'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'equiv match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'exact_match2'}->{'ndc'};
+ok ($F->is_inpatient($ndc),  "is_inpatient('$ndc')");
+ok ($F->is_outpatient($ndc), "is_outpatient($ndc')");
+ok (!$F->is_machine($ndc),   "! is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'exact_match2'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'exact match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+$ndc = $frm_drug{'skip_match2'}->{'ndc'};
+ok ($F->is_inpatient($ndc),  "is_inpatient('$ndc')");
+ok ($F->is_outpatient($ndc), "is_outpatient('$ndc')");
+ok ($F->is_machine($ndc),    "is_machine('$ndc')");
+@flags = $F->get_flags($ndc);
+@exp_flags = @{$frm_drug{'skip_match2'}->{'exp_flags'}};
+ok (eq_array (\@flags, \@exp_flags), "'skip match' ndc $ndc = ". join ('', @exp_flags) . "/" . join ('', @flags));
+
+set_field('formulary_match', "site=$SITE", 'inpat', '0');
+set_field('formulary_match', "site=$SITE", 'outpat', '0');
+set_field('formulary_match', "site=$SITE", 'pyxis', '0');
+my $ndc = $frm_drug{'ndc_exact_match'} ->{'ndc'};
+my $args =  {
+  'type'  => 'ndc',
+  'ndcs'  => { $ndc => 1},
+};
+$F->update_formulary_match($args);
+ok($F->is_inpatient($ndc),   "is_inpatient('$ndc')");
+ok(!$F->is_outpatient($ndc), "! is_outpatient('$ndc')");
+ok(!$F->is_machine($ndc),    "! is_machine('$ndc')");
+
+$args = {'type' => 'site', 'site' => $SITE};
+is($F->update_formulary_match($args), 1, 'Expected return from update_formulary_match when provided site matches current site');
+
+$F->{'site'} = 254;
+$DB->execute('DELETE FROM formulary_match WHERE site=?', $F->{'site'});
+my $count = $DB->select_row('SELECT count(*) AS cnt FROM formulary_match WHERE site=?', $SITE)->{'cnt'};
+$args = {'type' => 'site', 'site' => $SITE};
+is($F->update_formulary_match($args), 1, 'Expected return from update_formulary_match when updating other site with same content as current site');
+my $new_count = $DB->select_row('SELECT count(*) AS cnt FROM formulary_match WHERE site=?', $SITE)->{'cnt'};
+is($count, $new_count, 'formulary_match count for site is unchanged');
+
+$F->{'site'} = $SITE;
+my $args = {'type' => 'reload', 'site' => $SITE};
+$DB->execute('UPDATE formulary_match SET inpat=?, outpat=?, pyxis=? WHERE site=?', '1', '1', '1', $SITE);
+is($F->update_formulary_match($args), 1, 'Expected return from update_formulary_match when updating other site with same content as current site');
+my $count = $DB->select_row('SELECT count(*) AS cnt FROM formulary_match WHERE site=? AND (inpat=? OR outpat=? OR pyxis=?)', $SITE, '1', '1', '1')->{'cnt'};
+is($count, 0, 'All match flags updated by reload');
+is($F->update_frm_drug_info(0), undef, 'Nothing done by update_frm_drug_info without ndc');
+is($F->_formulary_check($ndc, 'nomatch'), 0, 'Expected return from _formulary_check() with invalid type');
+
+sub frm_count {
+  return $DB->select_row('SELECT count(*) AS cnt FROM frm WHERE site=?', $SITE)->{'cnt'};
+}
+
+sub icon_count {
+  my $icon = shift;
+  my $icon_num = 0;
+  while ($icon =~ /\<IMG/gmi) {
+    $icon_num++;
+  }
+  $icon_num;
+}
+
+sub org {
+  return $DB->select_row('SELECT * FROM org WHERE site=?', $SITE);
+}
+
+sub set_matches {
+  foreach('rxinpat', 'rxoutpat', 'rxpyxis', 'rxexactmatch', 'medinpat', 'medoutpat', 'medpyxis', 'medexactmatch') {
+    set_field('org', "site=$SITE", $_, 'N'); 
+  }
+}

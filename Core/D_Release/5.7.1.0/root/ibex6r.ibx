@@ -1,0 +1,497 @@
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use lib58;
+
+require 'lib57.ibx';
+
+our ($USER, $DB, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex6r');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+our ($IBEX, $tmpl);
+my ($CHGINFO, %INP, @present_prob, $arrival_code, $dispo_code, $critical_code,
+    $rnassess_code, @order_code, @process_code, $locked_chart, %cpt_svc);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc
+  } elsif (substr($NAM, 0, 2) eq '^Q') {
+    $CHGINFO = $VAL;
+  } elsif (substr($NAM, 0, 12) eq 'present_prob') {
+    push(@present_prob, $VAL);
+  } elsif ($NAM eq 'arrival') {
+    $arrival_code = $VAL;
+  } elsif ($NAM eq 'disposition') {
+    $dispo_code = $VAL;
+  } elsif ($NAM eq 'critical') {
+    $critical_code = $VAL;
+  } elsif ($NAM eq 'rnassess') {
+    $rnassess_code = $VAL;
+  } elsif (substr($NAM, 0, 5) eq 'order') {
+    push(@order_code, $VAL);
+  } elsif (substr($NAM, 0, 7) eq 'process') {
+    push(@process_code, $VAL);
+  } elsif (substr($NAM, 0, 8) eq 'cpt_svc_') {
+    my $cpt = substr($NAM, 8);
+    $cpt_svc{$cpt} = $VAL;
+  } else {
+    $INP{$NAM} = $VAL;
+  }
+}
+
+IBEX::Utils::wlr('G') unless $MP->drs()->permissions()->is_write(IBEX::Permission::CHART_CODING());
+
+my $sysdate = IBEX::Time::timestamp();
+my $trxdate = substr($sysdate, 0, 12);
+
+my $submitted = ($INP{'submit_var'} == 1);
+my $DRS = $MP->drs()->get_all_fields();
+our $SITE = $DRS->{'site'};
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{'root'};
+
+my $patient = $MP->pat($IBEX);
+our $PAT = $patient->get_all_fields();
+if ($patient->archived() && !$submitted) {
+  require 'lib34.ibx';
+  $locked_chart = IBEX::CHARTING::chart_lock($ORG->{'chart_lk_period'}, $PAT->{'exitdate'});
+}
+
+require 'lib20.ibx';
+my $days_old = IBEX::Age::daysold($PAT->{'age'}, $PAT->{'ageunits'});
+
+my %pathash;
+my $ppobj = IBEX::LYNX::PROBLEM->new($IDB, { 'days_old' => $days_old, 'gender' => $PAT->{'gender'}, 'ibex' => $IBEX });
+if (@present_prob) {
+  $ppobj->save_problems({ 'write_to_chart' => ($INP{'prog'} ne 'ibex91'), 'problems' => \@present_prob });
+}
+my $chtobj = IBEX::Coding->new($SITE, $IBEX);
+
+unless ($submitted) {
+  require IBEX::Escape;
+  require IBEX::HTML::TEMPLATE;
+  require IBEX::Medication;
+  require IBEX::Patient;
+  require IBEX::Patient::Constants;
+  require IBEX::Permission;
+  require JSON;
+
+  my $svctype = $IDB->select_row("SELECT num FROM cde WHERE site=? AND status=? AND name=?", $ORG->{'svccs'}, 'A', 'Injections and Infusions')->{'num'};
+  my $sql = "SELECT DISTINCT cpt,name FROM svc WHERE svctype=? AND cpt>? AND status=? AND site=?";
+  my @cpt_svc_data;
+  while (my $res = $IDB->select_rows($sql, $svctype, '', 'A', $ORG->{'svccs'})) {
+    $cpt_svc{$res->{'cpt'}} = $res->{'name'};
+    push(@cpt_svc_data, $res);
+  }
+
+  $ORG->{'lynxaddr'} =~ s/([^A-Za-z0-9])/sprintf("%%%02X", ord($1))/seg;
+
+  my @override_reasons;
+  $sql = "SELECT misc2 FROM idx WHERE type='BI' AND site=$ORG->{'lorcs'} AND status='A' ORDER BY misc2";
+  while (my $res = $IDB->select_rows($sql)) {
+    $res->{'misc2_val'} = IBEX::Escape::html_escape($res->{'misc2'});
+    push(@override_reasons, $res);
+  }
+
+  require IBEX::DataItems;
+  my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::DISPOSITION()});
+
+  %pathash = (
+    'pat_num'            => $IBEX,
+    'pat_site'           => $SITE,
+    'rnassess_label'     => 'Nursing Assessment',
+    'criticalcare_label' => 'Critical Care',
+    'processmgmt_label'  => 'Process Management',
+    'ordermgmt_label'    => 'Order Management',
+    'ttransport_label'   => 'Mode of Arrival',
+    'disposition_label'  => 'Disposition',
+    'vscalc_txt'         => 'Visit Level Calculator',
+    'calc_txt'           => 'Calculate',
+    'enter_txt'          => 'Enter',
+    'pat_age'            => $days_old,
+    'sex_age'            => $patient->get_gender_age(),
+    'pat_gender'         => $PAT->{'gender'},
+    'prog'               => $INP{'prog'},
+    'lynxaddr'           => $ORG->{'lynxaddr'},
+    'footer_info'        => 'Powered by LYNX Medical Systems',
+    'patbar'             => $patient->get_header_bar({IBEX::Patient::Constants::NO_LINK() => 1, IBEX::Patient::Constants::CHART_LOCK() => $locked_chart})->get_display(IBEX::Patient::HTML()),
+    'pp_txt'             => 'Presenting Problem',
+    'age_txt'            => 'Age',
+    'sex_txt'            => 'Sex',
+    'override_reasons'   => \@override_reasons,
+    'override_item'       => $di_obj->get(IBEX::DataItems::LVL_OVERRIDE_REASON()),
+    'ii_txt'              => 'Infusions & Injections',
+    'iv_site_txt'         => 'Site',
+    'start_time_txt'      => 'Start Time',
+    'stop_time_txt'       => 'Stop Time',
+    'visitname'           => 'Results',
+    'rc_txt'              => 'Resource Categories',
+    'cpt_txt'             => 'IV Services Procedures',
+    'no_ii_txt'           => 'No infusions or injections given',
+    'cancel_followup_txt' => 'Click here to cancel follow up',
+    'med_name_txt'        => 'Medication Name',
+    'level_txt'           => $IDB->select_row("SELECT name from cde WHERE num='$ORG->{visitsvc}' AND status='A' and site=$ORG->{'svccs'}")->{'name'},
+    'cpt_svc_data'        => \@cpt_svc_data,
+    'no_svc_found_txt'    => 'No SVC found for CPT',
+    'critical_care_time'  => 30,
+  );
+
+  # Populate presenting problem information
+  my @pp_arr = $ppobj->get_selected();
+  $pathash{'pp_disp'} = $ppobj->get_picker(0, ($INP{'prog'} eq 'ibex91'), (map { $_->{'id'} } @pp_arr));
+  $pathash{'pps'} = \@pp_arr;
+
+  if ($locked_chart) {
+    $pathash{'locked'} = $locked_chart;
+    if ($DRS->{'type'} eq 'D') {
+      @pathash{'addendum_name','addendum_num'} = ('PHYSICIANADDENDUM','226');
+    } else {
+      @pathash{'addendum_name','addendum_num'} = ('ADDENDUM','225');
+    }
+  }
+  my $GRID = IBEX::Permission->new($DRS->{'grid'});
+  my $can_write_to_chart =
+    ($GRID->get_perm(IBEX::Permission::PHYSICIAN_CHART()) eq IBEX::Permission::WRITE_PERM() || $GRID->get_perm(IBEX::Permission::NURSE_CHART()) eq IBEX::Permission::WRITE_PERM());
+  my $med_svc_write_perm =
+    $GRID->get_perm( IBEX::Permission::MEDICATION_SVC() ) eq IBEX::Permission::WRITE_PERM();
+
+  ## Collect the Infusions & Injections medications for the E/Point Calculator
+  my (@ii_drugs, @losecs);
+  my $med_sql = "SELECT losecs FROM med WHERE ibex = ? AND status = ? AND site = ? AND iv_type<>'' AND give_date <> '' ORDER BY give_date";
+  while (my $ref = $IDB->select_rows($med_sql, $IBEX, 'A', $SITE)) {
+    push @losecs, $ref->{'losecs'};
+  }
+
+  my %med_info;
+  foreach my $losec (@losecs) {
+    my $med = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $losec);
+    my ($start_time, $start_time_websvc) = IBEX::Time::injection_infusion_date_times($med->{'give_date'});
+    my $med_full_name = IBEX::Escape::html_escape($med->get_full_name());
+    $med_full_name =~ s/&lt;(\/?B)&gt;/<$1>/gim; # Replace bold tags that may have been included for dose
+    my $med_name = IBEX::Escape::html_escape($med->get_name());
+    my %med_data = ('med_name'          => $med_full_name,
+                    'start_time'        => $start_time,
+                    'start_time_websvc' => $start_time_websvc,
+                    'med_name_websvc'   => $med_name,
+                    'iv_type_websvc'    => $med->{'iv_type'},
+                    'losecs'            => $med->{'losecs'},
+    );
+    if (lc $med->{'iv_type'} eq 'injection') {
+      $med_data{'stop_time_display'} = '<span title="Stop time is not applicable for injections">Not Applicable</span>';
+      $med_data{'stop_time_websvc'} = $med_data{'start_time_websvc'};
+    } else {
+      my ($link_title, $timestamp);
+      if (int($med->{'stop_date'}) > 0) {
+        ($med_data{'stop_time_display'}, $med_data{'stop_time_websvc'}) = IBEX::Time::injection_infusion_date_times($med->{'stop_date'});
+        $link_title = 'edit' if ($USER == $med->{'stop_usr'});
+        $timestamp = $med->{'stop_sysdate'};
+      } else {
+        $pathash{'ii_img'} = 'down';
+        $pathash{'ii_class'} = 'show';
+        $med_data{'stop_time_display'} = 'No Stop Time';
+        $med_data{'no_stop'} = 1;
+        $link_title = 'add';
+        $timestamp = $med->{'order_date'};
+      }
+      if ($can_write_to_chart && $med_svc_write_perm) {
+        $med_data{'stop_time_edit'} = '<a id="edit_' . $med->{'losecs'} . '" title="Click to change stop time" class="standard_link" href="" timestamp="' . $timestamp . '" onclick=\'displayFollowup(this, "' . IBEX::Escape::url_escape($med->get_name()) . '","' . $med->{'losecs'} . '","' . $med->{'iv_site'} . '");return false\'>' . $link_title . '</a>';
+      }
+    }
+
+    $med_data{'iv_site'} = '#' . $med->{'iv_site'} if ($med->{'iv_site'});
+    if ($med->{'iv_location'} =~ /\S/) {
+      $med_data{'iv_site'} .= ' - ' if ($med_data{'iv_site'} =~ /\S/);
+      $med_data{'iv_site'} .= $med->{'iv_location'};
+    }
+    $med_info{$med->{'losecs'}} = {
+        'med_name'   => $med_name,
+        'iv_site'    => $med_data{'iv_site'},
+        'iv_type'    => $med->{'iv_type'},
+        'start_time' => $start_time_websvc,
+    };
+    push @ii_drugs, \%med_data;
+  }
+  $pathash{'med_info'} = JSON::objToJson(\%med_info);
+  $pathash{'ii_drug'} = \@ii_drugs;
+
+  my $LYNXPAT = $IDB->select_row(
+    "SELECT TOP 1 assessment_group,arrival_group,disposition_group,
+                  critical_care01,orders_group01,orders_group02,orders_group03,
+                  orders_group04,orders_group05,process_group01,process_group02,
+                  process_group03,process_group04
+                  FROM lynx_pat
+                  WHERE ibex='$IBEX' AND site=$SITE ORDER BY trxdate desc"
+  );
+
+  my (@pat_order, @pat_process);
+  foreach (keys %{$LYNXPAT}) {
+    if (/^orders_group/) {
+      push @pat_order, $LYNXPAT->{$_} if ($LYNXPAT->{$_});
+    } elsif (/^process_group/) {
+      push @pat_process, $LYNXPAT->{$_} if ($LYNXPAT->{$_});
+    }
+  }
+  my $pat_order   = join(',', @pat_order);
+  my $pat_process = join(',', @pat_process);
+
+  my $obj = IBEX::LYNXCODES->new($IBEX, $SITE);
+  my @pat_rnassess_codes;
+  my @pat_service_codes = $obj->get_servicecode();
+  my ($pat_rnassess_code, $pat_rnassess_cnt) = $obj->get_rnassess();
+  push @pat_rnassess_codes, $pat_rnassess_code;
+  push(@pat_rnassess_codes, '54404') if (grep { $_ eq '54404' } @pat_service_codes);
+  $pat_rnassess_cnt ||= 0;
+  $pathash{'rnassess_cnt'} = $pat_rnassess_cnt;
+
+  display_codes('arrival',     [IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->ARRIVAL_TYPE)], [$obj->get_arrivalcode()],     $LYNXPAT->{arrival_group});
+  display_codes('disposition', [IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->DISPO_TYPE)],   [$obj->get_dispositioncode()], $LYNXPAT->{disposition_group});
+  display_codes('order',       [IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->ORDER_TYPE)],   \@pat_service_codes, $pat_order);
+  display_codes('process',     [IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->PROCESS_TYPE)], \@pat_service_codes, $pat_process);
+
+  my @ccare_codes = IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->CRITICAL_TYPE);
+  my @critical_codes;
+  my @rn_codes;
+  foreach (@ccare_codes) {
+    if ($_->{code_order} eq '1') {
+      push @critical_codes, $_;
+    } elsif ($_->{code_order} eq '2') {
+      $_->{code_order} = 5;
+      push @rn_codes, $_;
+    }
+  }
+  display_codes('critical', \@critical_codes, \@pat_service_codes, $LYNXPAT->{critical_care01});
+
+  my @rnassess_codes = IBEX::LYNXCODES::get_codes(IBEX::LYNXCODES->RNASSESS_TYPE);
+  push @rnassess_codes, @rn_codes;
+  display_codes('rnassess', \@rnassess_codes, \@pat_rnassess_codes, $LYNXPAT->{assessment_group});
+
+  my $leveldisp = $chtobj->get_sorted_rn_levels();
+  $tmpl = IBEX::HTML::TEMPLATE::create('ibex6r.tmpl');
+  $tmpl->param($leveldisp);
+  $pathash{'svc_lvl_sent'} = $chtobj->visit_lvl_sent();
+
+  # Set up the display of the previously calculated CPTs for Infusion/Injection
+  # The value stored in the database on the first display of the calculator
+  my (@cpts, @cpt_svc_errors);
+  my $ll = $IDB->select_row("SELECT cpt_losecslink FROM med WHERE ibex=? AND site=? AND cpt_losecslink>?", $IBEX, $SITE, 0)->{'cpt_losecslink'};
+  if ($ll =~ /\S/) {
+    my $sql = "SELECT cpt,qty FROM trx WHERE ibex=? AND site=? AND service=? AND type=? AND status IN(?,?,?) AND losecslink=? AND svctype<>? ORDER BY cpt DESC";
+    while ( my $res = $IDB->select_rows( $sql, $IBEX, $SITE, '210', 'Q', 'S', 'A', 'T', $ll , $ORG->{'visitsvc'}) ) {
+      my $cpt = substr($res->{'cpt'}, 0, 5);
+      my $modifier = substr($res->{'cpt'}, 5);
+      my $cpt_display = $cpt;
+      $cpt_display .= '-' . $modifier if $modifier;
+      my $display = $res->{'qty'} > 1 ? "$cpt_display x $res->{'qty'}" : $cpt_display;
+      if ($cpt_svc{$cpt} =~ /\S/) {
+        push @cpts, $display;
+      } else {
+        push @cpt_svc_errors, "$pathash{'no_svc_found_txt'} $display";
+      }
+    }
+  }
+  $pathash{'cpts'} = join ', ', @cpts;
+  $pathash{'cpt_svc_errors'} = join '<BR>', @cpt_svc_errors;
+}
+
+if ($CHGINFO) {
+  my $CHGKEY     = substr($CHGINFO,             0, 1);
+  my $TRXKEY     = substr($CHGINFO,             1);
+  my $CALC_LEVEL = substr($INP{'rnlvlsuggest'}, 1);
+  my ($TRXNAME, $TRXNUM, $TRX);
+
+  my $present_prob = join ',', map { "'$present_prob[$_]'" } (0 .. 4);
+  my $order_code   = join ',', map { "'$order_code[$_]'" }   (0 .. 4);
+  my $process_code = join ',', map { "'$process_code[$_]'" } (0 .. 3);
+
+  if ($CHGKEY eq 'I') {
+    $TRXNUM = 200;
+    $TRX    = $IDB->select_row("SELECT name FROM icd WHERE code='$TRXKEY'");
+  } elsif ($CHGKEY eq 'P') {
+    $TRXNUM = 201;
+    $TRX    = $IDB->select_row("SELECT name FROM icd WHERE code='$TRXKEY'");
+  } elsif ($CHGKEY eq 'S') {
+    $TRXNUM = 210;
+    $TRX    = $IDB->select_row("SELECT name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE code='$TRXKEY' AND site=$ORG->{svccs}");
+    if ($TRX->{'name'} =~ /\S/ &&
+        $ORG->{'visitsvc'} > 0 &&
+        $ORG->{'visitsvc'} == $TRX->{'svctype'}) {
+
+      # Remove the old Visit Level from the trx table
+      $IDB->execute("DELETE FROM trx WHERE ibex='$IBEX' AND site=$SITE AND svctype='$ORG->{'visitsvc'}' AND status='A' AND type='Q' AND (cr <> 'Y' AND cr <> 'R')");
+
+      ## Visit Levels should use the date of triage for the charge date
+      $TRX->{'trxdate'} = $IBEX;
+    }
+  } elsif ($CHGKEY eq 'C') {
+    $TRXNUM = 220;
+    $TRX    = $IDB->select_row("SELECT name,apc,lvlpts,rvu FROM cpt WHERE code='$TRXKEY'");
+  }
+  $TRX->{'name'} = substr $TRX->{'name'}, 0, 80;
+  $TRX->{'alienkey'} = $TRXKEY;
+
+  trx('Q', $TRXNUM, 0, $TRX);
+
+  # Store the suggested and selected level charges when appropriate
+  my $losecs = "NULL";
+  if ($INP{'rnlvlsuggest'} && $CHGINFO && $CHGINFO ne $INP{'rnlvlsuggest'}) {
+    # The suggested level could be different if using Lynx
+    $chtobj->set_suggested_level($INP{'rnlvlsuggest'});
+    $losecs = $chtobj->store_diff_level($CHGINFO, $USER, $PAT);
+  }
+
+  my $calc_level_status = ($INP{calc_level_status} eq 'OK')     ? 'A' : 'E';
+  my $calc_equal_pick   = ($INP{rnlvlsuggest}      eq $CHGINFO) ? 'Y' : 'N';
+
+  if (($INP{'rnlvlsuggest'})) {
+
+    # Inactivate all Injection/Infusion CPT entries associated with the most
+    # recent calculation.  If a med entry has a cpt_losecslink value, it has
+    # had a calculation performed through the calculator, and since all meds
+    # are calculated each time, meds will only either have a blank
+    # cpt_losecslink value or the value from the most recent calculation.
+    # Do not touch status 'T'.
+    my $ll = $IDB->select_row("SELECT cpt_losecslink FROM med WHERE ibex=? AND site=? AND cpt_losecslink>?", $IBEX, $SITE, 0)->{'cpt_losecslink'};
+    if ($ll =~ /\S/) {
+      $IDB->execute("UPDATE trx SET status=? WHERE ibex=? AND site=? AND service=? AND type=? AND losecslink=? AND status<>?", 'I', $IBEX, $SITE, $TRXNUM, 'Q', $ll, 'T');
+    }
+
+    # Insert data into the audit table lynx_pat
+    $INP{'override_reason'} = substr($INP{'override_reason'}, 0, 255);
+    $IDB->execute(
+      "INSERT INTO lynx_pat (
+        ibex,site,status,usr,problem_id01,problem_id02,problem_id03,
+        problem_id04,problem_id05,assessment_group,assessment_count,
+        arrival_group,disposition_group,critical_care01,orders_group01,
+        orders_group02,orders_group03,orders_group04,orders_group05,
+        process_group01,process_group02,process_group03,process_group04,
+        trxdate,calc_lynx_level,calc_level,pick_level,calc_equal_pick,
+        override_description,losecs
+      ) VALUES (
+        '$IBEX',$SITE,'$calc_level_status',$USER,$present_prob,
+        '$rnassess_code',$INP{rnassess_cnt},'$arrival_code','$dispo_code',
+        '$critical_code',$order_code,$process_code,'$trxdate',
+        '$INP{calc_cpt_level}','$CALC_LEVEL','$TRXKEY','$calc_equal_pick',
+        ?,$losecs
+      )", $INP{'override_reason'}
+    );
+  }
+
+  # Store any calculated CPT values for infusions/injections in the trx table
+  my ($losecs, $losecslink);
+  foreach my $val ( split ( ', ', $INP{'cpt_list'} ) ) {
+    my ( $cpt, $qty, $charge_date ) = split ( /\s+x\s+/, $val, 3 );
+    my $modifier = substr($cpt, 5, 2);
+    $modifier = '' unless int($modifier) > 0;
+    my $cpt = substr($cpt, 0, 5);
+    $qty =~ tr/0-9//dc;
+    my $status = ($cpt_svc{$cpt} =~ /\S/) ? 'A' : 'T';
+    my $svc_info = $IDB->select_row("SELECT code,face FROM svc WHERE cpt=? AND site=?", $cpt, $ORG->{'svccs'});
+    $losecs = trx('Q', 210, 0, {
+      'cpt'        => $cpt . $modifier,
+      'losecslink' => $losecslink,
+      'name'       => $cpt_svc{$cpt} || 'CPT with no SVC match',
+      'status'     => $status,
+      'qty'        => ($qty || 1),
+      'alienkey'   => $svc_info->{'code'} || '',
+      'face'       => $svc_info->{'face'} || '',
+      'trxdate'    => $charge_date,
+    });
+
+    # Store the first losecs return value we receive, use it to set trx.losecslink
+    # for all associated CPTs, and med.cpt_losecslink values, so that meds can be
+    # linked to trx entries.
+    unless ($losecslink) {
+      $losecslink = $losecs;
+    }
+  }
+  if ($losecs =~ /\S/) {
+    $IDB->execute("UPDATE trx SET losecslink=$losecslink WHERE ibex='$IBEX' AND site=$SITE AND losecs=$losecslink AND type='Q' AND service=210");
+    $IDB->execute("UPDATE med SET cpt_losecslink=$losecslink WHERE ibex='$IBEX' AND site=$SITE AND status='A' AND give_usr>0 AND (stop_usr>0 OR iv_type ='Injection')");
+  }
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Charge Calculator',
+  'onload'      => ($submitted ? 'window.close()' : 'get_calc_list()'),
+  'javascript'  => 'javascript/popup_iframe.js',
+  'no_fixed_header' => 1,
+);
+print $MP->get_display();
+unless ($submitted) {
+  $tmpl->param(%pathash);
+  print $tmpl->output();
+}
+print $MP->bottom();
+
+
+sub display_codes {
+  my ($code_name, $codes, $pat_code, $last_sel) = @_;
+  my @last_sel = split /,/, $last_sel;
+  my @sort_codes;
+
+  # Set a flag indicating we need to mark the first (lowest priority) value if
+  # the patient does not have one selected (e.g. mark Routine for Disposition
+  # if the patient does not have one)
+  my $need_first = 1;
+  foreach my $code (sort { $a->{'code_order'} cmp $b->{'code_order'} } @{$codes}) {
+    my $code_sel;
+    if (grep { $_ eq $code->{'code_val'} } @{$pat_code}) {
+      $code_sel = ' CHECKED ';
+
+      # We have a value to select, so we will not need to mark the lowest
+      # priority
+      $need_first = '';
+    }
+    my $last_code_sel = (grep { $_ eq $code->{'code_val'} } @last_sel) ? ' *' : '';
+    push @sort_codes, {
+        code_val      => $code->{'code_val'},
+        code_name     => $code->{'code_desc'},
+        code_sel      => $code_sel,
+        last_code_sel => $last_code_sel
+      };
+  }
+
+  # The lowest element radio button should be marked if we don't have
+  # anything else marked
+  $sort_codes[0]->{'need_first'} = $need_first;
+  $pathash{ $code_name . '_codes' } = \@sort_codes;
+}
+
+sub trx {
+  my ($type, $service, $mins, $trxdata) = @_;
+
+  # Define the default values for key entries that may be passed in $trxdata
+  my %TRX = (
+    'service' => $service,
+    'type'    => $type,
+    'mins'    => $mins,
+    'rvu'     => 0,
+    'trxdate' => $trxdate,
+  );
+
+  # Load the passed values to store them in place of the default values
+  foreach (keys %{$trxdata}) { $TRX{$_} = $trxdata->{$_}; }
+
+  # if the rvu does not exist and the charge code is service, try to get the rvu
+  if ( $service == 210 and $TRX{'rvu'} == 0 ) {
+    if ($TRX{'cpt'} =~ /\S/) {
+      $TRX{'rvu'} = $IDB->select_row( "SELECT rvu FROM cpt WHERE code='$TRX{cpt}'" )->{'rvu'};
+    }
+    # one more try to get the rvu
+    elsif ($TRX{'alienkey'} =~ /\S/) {
+      $TRX{'rvu'} = $IDB->select_row( "SELECT rvu FROM svc INNER JOIN cpt ON svc.cpt=cpt.code WHERE svc.code='$TRX{alienkey}'" )->{'rvu'};
+    }
+  }
+
+  IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, \%TRX);
+}

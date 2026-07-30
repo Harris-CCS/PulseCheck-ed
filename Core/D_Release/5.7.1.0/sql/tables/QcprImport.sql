@@ -1,0 +1,16 @@
+USE [ibex_archive]
+
+IF (not EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'QcprImport'))
+BEGIN
+	CREATE TABLE [dbo].[QcprImport](
+	[QcprImportId] [bigint] IDENTITY(1,1) NOT NULL,
+	[Json] [varchar](max) NOT NULL,
+	[Timestamp] [datetime] NOT NULL,
+	 CONSTRAINT [PK_QcprImport] PRIMARY KEY CLUSTERED 
+	(
+		[QcprImportId] ASC
+	)WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, IGNORE_DUP_KEY = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY]
+	) ON [PRIMARY] TEXTIMAGE_ON [PRIMARY]
+END
+
+ALTER TABLE [dbo].[QcprImport] ADD  CONSTRAINT [DF_QcprImport_Timestamp]  DEFAULT (getdate()) FOR [Timestamp]

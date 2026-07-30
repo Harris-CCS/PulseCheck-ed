@@ -1,0 +1,162 @@
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::OrgOptions;
+use IBEX::Report;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep58' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+require 'lib14.ibx';
+
+my $drs_ref = $IDB->select_row(
+  "SELECT * FROM drs WHERE num = $USER"
+);
+my $AUTOSCROLL = $drs_ref->{'autoscroll'} eq 'Y'
+                 ? q[onClick="reportLocationEnd()"]
+                 : '';
+my $SITE = $drs_ref->{ 'site' };
+my $GRID = IBEX::Permission->new( $drs_ref->{ 'grid' } );
+
+IBEX::Utils::wlr('G') if $GRID->get_perm(IBEX::Permission::USAGE_RPTS()) eq IBEX::Permission::EXCLUDE_PERM();
+
+my $org_ref = $IDB->select_row(
+  "SELECT opts, root, exitcs, sqllimit, name, gotrx, gotmeds, scanroot, gotmail FROM org WHERE site = $SITE"
+);
+
+my ($REPORT, $GRIDFILE, $FROMDATE, $THRUDATE, $FROMDATE_DT, $THRUDATE_DT, $status, $DOGRID);
+my $params = IBEX::Utils::get_params();
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'adfrom_val' ) { $FROMDATE = $VAL; }
+  elsif ( $NAM eq 'adthru_val' ) { $THRUDATE = $VAL; }
+  elsif ( $NAM eq 'adfrom_dt' || $NAM eq 'adfrom_dt' ) { $FROMDATE_DT = $VAL; }
+  elsif ( $NAM eq 'adthru_dt' || $NAM eq 'adthru_dt' ) { $THRUDATE_DT = $VAL; }
+  elsif ( $NAM eq 'status' )      { $status     = $VAL; }
+  elsif ($NAM eq 'dogrid')        { $DOGRID = $VAL; }
+}
+
+$GRIDFILE = $org_ref->{ 'root' } . 'temp' . $IBEX::DIR . $USER . 'rep58.grid';
+my $BASEURL = "rep58.ibx?dogrid=rep58&&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&status=$status";
+if ( $DOGRID ) {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  $REPORT->extract( $params );
+}
+else {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  my @header = ('Patient', 'Disposition Type', 'Disposition', 'Reconciliation', 'User', 'Attending MD', 'Primary RN', 'Triage', 'Time of Reconciliation', 'Discharge Date');
+
+  $REPORT->set_header(\@header);
+
+  my $sql = "Select hst.ibex, lname, fname, mname, suffix, exittype, exitcode, exitdate, medrecon_needed, trx.usr, sysdate, hst.doctor, hst.primarynurse
+            FROM hst
+            LEFT OUTER JOIN trx ON
+            hst.ibex_dt = trx.ibex_dt AND
+            trx.site = $SITE AND
+            type = 'M' AND service=100
+            WHERE hst.ibex_dt BETWEEN ? AND ? AND hst.site = ?";
+
+  if ($status eq 'both') {
+    $sql .= " AND medrecon_needed is not null";
+  } else {
+    $sql .= " AND medrecon_needed=". (($status eq 'comp') ? "'N'" : "'Y'");
+  }
+
+  $sql .= ' order by lname, fname, mname, sysdate DESC';
+
+  my (%users, @trx_entries, $res);
+  my $prev = '';
+  while ($res = $IDB->select_rows($sql, $FROMDATE_DT, $THRUDATE_DT, $SITE)) {
+    my $pat_num = $res->{'ibex'};
+      if (!$prev || ($prev =~ /\S/ && $pat_num ne $prev)) {
+      push @trx_entries, $res;
+      $users{$res->{'usr'}} = 1 if (!$users{$res->{'usr'}} && $res->{'usr'} =~ /\S/);
+      $users{$res->{'doctor'}} = 1 if (!$users{$res->{'doctor'}} && $res->{'doctor'} =~ /\S/);
+      $users{$res->{'primarynurse'}} = 1 if (!$users{$res->{'primarynurse'}} && $res->{'primarynurse'} =~ /\S/);
+    }
+    $prev = $pat_num;
+  }
+
+  $sql = "select init, num from drs where site = $SITE and num in (" .
+          (join ',', keys %users) .
+          ')';
+
+  my %user_inits;
+  while (my $res = $IDB->select_rows($sql)) {
+    $user_inits{$res->{'num'}} = $res->{'init'};
+  }
+
+  my (%dispo_type_name, %dispo_code_name);
+  $sql = "select name, id, type from idx where site = $org_ref->{'exitcs'} and type IN ('ET','E')";
+  while (my $res = $IDB->select_rows($sql)) {
+    $dispo_type_name{$res->{'id'}} = $res->{'name'} if (!$dispo_type_name{$res->{'id'}} && $res->{'type'} eq 'ET');
+    $dispo_code_name{$res->{'id'}} = $res->{'name'} if (!$dispo_code_name{$res->{'id'}} && $res->{'type'} eq 'E');
+  }
+
+  foreach (@trx_entries) {
+    my $row = $REPORT->add_row(IBEX::HEADER::patname($_),
+                               $dispo_type_name{$_->{'exittype'}},
+                               $dispo_code_name{$_->{'exitcode'}},
+                               ($_->{'medrecon_needed'} eq 'Y' ? 'Incomplete' : 'Complete'),
+                               $user_inits{$_->{'usr'}},
+                               $user_inits{$_->{'doctor'}},
+                               $user_inits{$_->{'primarynurse'}},
+                               $_->{'ibex'},
+                               $_->{'sysdate'},
+                               $_->{'exitdate'},
+                              );
+
+    $row->get_cell(0)->set_html_prefix(qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$_->{'ibex'}" $AUTOSCROLL>]);
+  }
+}
+
+IBEX::HEADER::top( $drs_ref, 'Medication Reconciliation Report', $org_ref );
+
+print '<center>',"\n";
+print '<span class="title_info">Status : ',($status eq 'comp' ? 'Complete' : 'Incomplete'),'</span><br>',"\n" if($status ne 'both');
+print IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), '<br>';
+
+print "<!--Output Start-->\n";
+print '<form name=forma action="ibex37.mpex" method="POST">';
+print '<table class="grid highlightable">', "\n";
+
+$REPORT->html_render( $BASEURL );
+
+print "<!--Output Stop-->\n";
+my $row_count;
+$row_count = $REPORT->row_count() if $REPORT;
+if ( $REPORT && $row_count > 0 ) {
+  print '<tr class="entry_row"><td colspan="10" class="grid">';
+  print IBEX::Report::enter_and_display_dropdowns($drs_ref->{'grid'}, $org_ref), '</td></tr>';
+}
+
+print '</table></form>','<div class="select_info">', "\n";
+
+if ( $REPORT && $row_count > 0 ) {
+  print $row_count . ' case' . ( $row_count > 1 ? 's' : '' );
+}
+else {
+  print 'No cases found';
+}
+
+print '</div>', "\n";
+
+if (    $row_count > 0
+     && $GRID->get_perm( IBEX::Permission::REPORT_EXTRACT() ) ne
+     IBEX::Permission::EXCLUDE_PERM() )
+{
+  IBEX::Report::extract_form('rep58.ibx',
+             undef,
+             IBEX::OrgOptions->new($org_ref->{ 'opts' })->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()),
+             'rep58');
+}
+
+print IBEX::HEADER::bottom();

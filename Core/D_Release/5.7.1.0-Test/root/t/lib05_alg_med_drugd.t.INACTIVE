@@ -1,0 +1,161 @@
+# Tests the 'drugd' method in the lib05 IBEX::ALG_MED package.
+# Yes, lib05 went away but we are keeping the use of it and its old package
+# names here for backwards-compatibility testing.
+
+use strict;
+use Test::More 'no_plan';
+use TestMethods;
+
+use_ok('IBEX::DB');
+use_ok('Data::Dumper');
+require_ok('lib05.ibx');
+
+my $db = IBEX::DB->create();
+my $drug_db_type = drug_db_info();
+
+my $result_length = 3;
+my $drug_length = 6;
+if ($drug_db_type eq TestMethods::FDB_DRUG_DB_TYPE) {
+  $result_length = 5;
+  $drug_length = 9;
+}
+
+my @CLASSES;
+my $sql = "SELECT DISTINCT class FROM multum..multum_alrlookup WHERE status<>'B' AND type IN ('D','M') ORDER BY class";
+while (my $res = $db->select_rows($sql)) {
+  push @CLASSES, $res->{'class'};
+}
+
+# Test the basic count of drugs under a class as if the class was selected
+foreach my $class (@CLASSES) {
+  my (%DRUGS, %MULTICOMPONENT);
+
+  # Gather the count of drugs under the 'class'
+  $sql = "SELECT * FROM multum..multum_alrlookup WHERE class=? AND status<>'B' AND type IN ('D','M')";
+  while (my $res = $db->select_rows($sql, $class)) {
+    $DRUGS{$res->{'drug'}} = $res->{'name'};
+    $MULTICOMPONENT{$res->{'drug'}} = 1 if $res->{'type'} eq 'M';
+  }
+
+  # Gather the component level of the drugs
+  if (%MULTICOMPONENT) {
+    $sql = "SELECT cdrug, name FROM multum..multum_mdrug WHERE drug IN ('" . join("','", keys %MULTICOMPONENT). "')";
+    while (my $res = $db->select_rows($sql)) {
+      $DRUGS{$res->{'cdrug'}} = $res->{'name'};
+    }
+  }
+
+  # Verify the count of drugs/components  for a class
+  my $count = scalar keys %DRUGS;
+  {
+    my %ALGREACT;
+    IBEX::ALG_MED::drugd(\%ALGREACT, $class, undef, undef, $db);
+    is((scalar keys %ALGREACT), $count, "results (" . sprintf("%${result_length}s", $count) . ") for class=$class");
+  }
+}
+
+# Locate a number of drugs not in the alrlookup table. These only show intolerance relationships within Allergies
+{
+  my %adrugs;
+  $sql = "SELECT drug FROM multum..multum_alrlookup";
+  while (my $res = $db->select_rows($sql)) {
+    $adrugs{$res->{'drug'}} = 1;
+  }
+
+  my %cdrugs;
+  $sql = "SELECT cdrug,name FROM multum..multum_mdrug";
+  while (my $res = $db->select_rows($sql)) {
+    next if exists $adrugs{$res->{'cdrug'}};
+    $cdrugs{$res->{'cdrug'}} = $res->{'name'};
+    last if scalar keys %cdrugs >= 20;
+  }
+
+  foreach my $cdrug (keys %cdrugs) {
+    my %ALGREACT;
+    my ($count, $info) = get_count($cdrug);
+    IBEX::ALG_MED::drugd(\%ALGREACT, undef, undef, $cdrug, $db);
+    is((scalar keys %ALGREACT), $count, "'intolerance' results (" . sprintf("%${result_length}s", $count) . ") for drug='$cdrug' named '$cdrugs{$cdrug}'");
+  }
+}
+
+# Test the count of drugs associated with other drugs which includes multiple class cross-sensitivity
+foreach my $class (@CLASSES) {
+  my (%type, @DRUGLIST, %tested);
+  $sql = "SELECT DISTINCT TOP 3 drug FROM multum..multum_alrlookup WHERE class=? AND drug <> ''";
+  while (my $res = $db->select_rows($sql, $class)) {
+    push @DRUGLIST, $res->{'drug'};
+    last unless substr($res->{'drug'}, 0, 1) ne 'd';
+  }
+  my @TESTDRUG;
+  foreach (@DRUGLIST) {
+    push @TESTDRUG, $_;
+    next if substr($_, 0, 1) eq 'd';
+    my %used;
+    $sql = 'SELECT drug FROM multum..multum_mdrug WHERE cdrug=?';
+    while (my $res = $db->select_rows($sql, $_)) {
+      my $key = substr($res->{'drug'}, 0, 1);
+      last if $used{'L'} && $used{'R'} && $used{'G'};
+      next if $used{'L'} && $key eq 'L';
+      next if $used{'R'} && $key eq 'R';
+      next if $used{'G'} && $key eq 'G';
+      $used{$key} = 1;
+      push @TESTDRUG, $res->{'drug'};
+    }
+  }
+
+  # Test the count of drugs when a drug is found for allergy
+  foreach my $drug (@TESTDRUG) {
+    next if $tested{$drug}++;
+
+    # Verify the count of drugs/components  for a class
+    my %ALGREACT;
+    my ($count, $info) = get_count($drug, $class);
+    IBEX::ALG_MED::drugd(\%ALGREACT, $class, undef, $drug, $db);
+    unless(is((scalar keys %ALGREACT), $count, "results (" . sprintf("%${result_length}s", $count) . ") for drug=" . sprintf("%${drug_length}s", $drug) . " in class=$class")) {
+      diag("ACTUAL:\n" . Dumper(\%ALGREACT));
+      diag("");
+      diag("EXPECTED:\n" . Dumper($info));
+    }
+  }
+}
+
+sub get_count {
+  my ($drug, $class) = @_;
+
+  my (%TESTDRUGS, @TESTCLASS, @MULT);
+  if ($drug) {
+    $TESTDRUGS{$drug} = 1;
+    push @MULT, $drug;
+    my $sql = "SELECT class FROM multum..multum_alrlookup WHERE drug=? AND status<>'B' AND type IN ('D','M')";
+    while (my $res = $db->select_rows($sql, $drug)) {
+      push @TESTCLASS, $res->{'class'};
+    }
+  } elsif ($class) {
+    push @TESTCLASS, $class;
+  }
+
+  if (@TESTCLASS) {
+    my $list = join(',', @TESTCLASS);
+    $sql = "SELECT name,drug,type FROM multum..multum_alrlookup WHERE type IN ('D', 'M') AND class IN ($list) AND status<>'B'";
+    while (my $res = $db->select_rows($sql)) {
+      $TESTDRUGS{$res->{'drug'}} = $res->{'name'};
+      push @MULT, $res->{'drug'} if ($res->{'type'} eq 'M');
+    }
+  }
+
+  if ($drug) {
+    my @cdrug_items;
+    $sql = "SELECT drug,cdrug,name FROM multum..multum_mdrug WHERE drug IN ('" . join("','", @MULT) . "')";
+    while (my $res = $db->select_rows($sql)) {
+      $TESTDRUGS{$res->{'cdrug'}} = $res->{'name'};
+      push @cdrug_items, $res->{'cdrug'} if $res->{'drug'} eq $drug;
+    }
+
+    $sql = "SELECT drug,name FROM multum..multum_mdrug WHERE cdrug in ('" . join("','", @cdrug_items) . "') AND swap='N'";
+    while (my $res = $db->select_rows($sql)) {
+      $TESTDRUGS{$res->{'drug'}} = $res->{'name'};
+    }
+  }
+
+  return (scalar keys %TESTDRUGS, \%TESTDRUGS);
+}

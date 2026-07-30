@@ -1,0 +1,557 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Utils;
+
+
+use constant {
+  ACTIVE_STATUS => 'A',
+  
+  ADMIN_TYPE   => 'A',
+  ALL_TYPE     => 'Z',
+  ASSOC_TYPE   => 'S',
+  CURRENT_TYPE => 'C',
+  DOCTOR_TYPE  => 'D',
+  EMAIL_TYPE   => 'E',
+  LIST_TYPE    => 'G',
+  NURSE_TYPE   => 'N',
+  PAGER_TYPE   => 'P',
+  ROLE_PREFIX  => 'S',
+};
+
+use constant {
+  TITLES => {
+    ALL_TYPE()     => 'All',
+    ADMIN_TYPE()   => 'Administrators',
+    ASSOC_TYPE()   => 'Associates',
+    CURRENT_TYPE() => 'Current',
+    DOCTOR_TYPE()  => 'Doctors',
+    NURSE_TYPE()   => 'Nurses',
+    PAGER_TYPE()   => 'Alpha Pagers',
+    EMAIL_TYPE()   => 'Internet Email',
+    LIST_TYPE()    => 'Mail Lists',
+  },
+};
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex60');
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 't') {
+    $SOME = $VAL;
+  }
+  elsif ($NAM eq 'r') {
+   $REPLY = $VAL;
+  }
+  elsif ($NAM eq 'f') {
+    $FORWARD = $VAL;
+  }
+  elsif ($NAM eq 's') {
+    $use_site = $VAL;
+  }
+  elsif ($NAM eq 'link') {
+    $LINK = $VAL;
+  }
+  elsif ($NAM eq 'db') {
+    $DASHBOARDS = 1;
+  }
+}
+
+$DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+$GRID = $DRS->permissions();
+$SITE = $DRS->get_field('site');
+$use_site = $SITE unless $use_site;
+
+$ORG = $MP->org();
+my $has_pulsemail = ($ORG->get_field('gotmail') =~ /^\d+$/);
+my $has_email     = ($ORG->get_field('smtpserver') =~ /\S/ && $DRS->get_field('email') =~ /\S/);
+unless($GRID->is_write(IBEX::Permission::MAIL()) && ($has_pulsemail || $has_email)) {
+  IBEX::Utils::wlr('G');
+}
+my $OPTS = $ORG->org_options();
+
+# On initial screen load or invalid input, default to using user's type as
+# the recipient group selection, unless the site is not using pulsemail, in
+# which case we use 'All', which will show external (internet email and
+# pager) selections
+if ($SOME !~ /\S/ || !exists TITLES->{substr($SOME, 0, 1)}) {
+  $SOME = $has_pulsemail ? $DRS->get_field('type') : ALL_TYPE;
+}
+
+my $AUTOFILL = $REPLY ? $REPLY : $FORWARD ? $FORWARD : '';
+if ($AUTOFILL =~ /\S/) {
+  my $res = $IDB->select_row("SELECT site,subject,fr FROM mal WHERE mid=? AND rec=? AND site=?", $AUTOFILL, $USER, $SITE);
+  $AUTO_SUBJECT =
+    ($res->{'subject'} =~ /^(?:re|fw):/i)
+    ? $res->{'subject'}
+    : ($REPLY ? 'Re: ' : $FORWARD ? 'Fw: ' : '') . $res->{'subject'};
+  $AUTO_FROM = $res->{'fr'};
+
+  $AUTO_SITE = $IDB->select_row("SELECT site FROM drs where num=?", $AUTO_FROM)->{'site'};
+
+  open my $MF, '<', $ORG->get_field('mailroot') . $IBEX::DIR . $USER . $IBEX::DIR . $AUTOFILL;
+  $AUTO_TEXT = join('', <$MF>);
+  close($MF);
+
+  $AUTO_TEXT = '>' . $AUTO_TEXT;
+  $AUTO_TEXT =~ s/\n/\n>/sg;
+}
+
+my $no_fixed_header = 0;
+my @javascript = ('/javascript/mail.js');
+if ($DASHBOARDS) {
+  $no_fixed_header = 1;
+  push(@javascript, 'client06.js');
+}
+
+$MP->set_all_params(
+  'screen_name'     => 'Mail',
+  'no_fixed_header' => $no_fixed_header,
+  'javascript'      => \@javascript,
+);
+
+print
+  $MP->get_display(),
+  '<center>', "\n",
+  '<form method="post" action="ibex61.ibx" name="forma">', "\n";
+  
+hid('some', undef, $SOME);
+hid('s',    undef, $use_site);
+hid('r',    undef, $AUTO_SITE);
+hid('db',   undef, $DASHBOARDS);
+
+# When doing dashboard mailing, the user sending the message automatically
+# receives a copy of the message being sent. Unless the site is not using
+# pulsemail.
+if ($has_pulsemail) {
+  hid('fromu', undef, ($DASHBOARDS ? $USER : $AUTO_FROM));
+}
+
+our (%users, @roles) = ();
+
+$malfile = $ORG->get_field('root') . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.mal';
+if (-e $malfile) {
+  open my $QFM, '<', $malfile;
+  while (<$QFM>) {
+    chomp;
+    my @FLDS = split /\|/, $_;
+    if ($FLDS[0] =~ /\S/) {
+      $users{LIST_TYPE()}->{'g~' . $FLDS[0]} = $FLDS[0];
+    }
+  }
+  close $QFM;
+}
+
+my (@emails, @pulsemails, @mail_lists);
+if ($DASHBOARDS) {
+  require 'lib26.ibx';
+  
+  my $sql = "SELECT num AS id, last + ', ' + first AS name,email FROM drs WHERE site=? AND status=? AND ordonly<>? ORDER BY last, first";
+  while(my $res = $IDB->select_rows($sql, $SITE, 'A', 'Y')) {
+    if ($res->{'email'} =~ /@/) {
+      my $mail_val = 'p~' . $res->{'email'};
+      push(@emails, {'id' => $mail_val, 'name' => $res->{'name'} . ' (' . $res->{'email'} . ')'});
+    }
+    push(@pulsemails, $res);
+  }
+  
+  foreach my $id (sort { lc $a cmp lc $b } keys %{$users{LIST_TYPE()}}) {
+    push(@mail_lists, {'id' => $id, 'name' => $users{LIST_TYPE()}->{$id}});
+  }
+  
+  print
+    '<script type="text/javascript">',
+    'var email_list = ', IBEX::AJAX::build_json_list(\@emails), ";\n",
+    'var pm_list    = ', IBEX::AJAX::build_json_list(\@pulsemails), ";\n",
+    'var ml_list    = ', IBEX::AJAX::build_json_list(\@mail_lists), ";\n",
+    '</script>',"\n";
+  
+  generate_mail_table();
+  print "</form>\n";
+  exit; 
+}
+
+my $sql = "SELECT site,name,rolecs,smtpserver,gotmail FROM org WHERE status=?";
+while ($res = $IDB->select_rows($sql, ACTIVE_STATUS)) {
+  next unless ($res->{'smtpserver'} =~ /\S/ || $res->{'gotmail'} =~ /^\d+$/);
+  $OTHERSITES{$res->{'site'}} = $res;
+}
+
+$sql = "SELECT name,id FROM idx WHERE type=? AND status=? AND site=? ORDER BY name";
+while ($res = $IDB->select_rows($sql, '7', ACTIVE_STATUS, $OTHERSITES{$use_site}->{'rolecs'})) {
+  push(@roles, $res);
+}
+
+if ($use_site == $SITE && $has_email) {
+  my $sql = "SELECT num,last,first,email,apager FROM fax WHERE (email LIKE '%@%' OR (apager IS NOT NULL AND apager LIKE '%@%')) AND status=? AND site=?";
+  my $faxsite = $ORG->get_field('faxsite');
+  while ($res = $IDB->select_rows($sql, ACTIVE_STATUS, $faxsite)) {
+    $NAME = $res->{'last'} . ' ' . $res->{'first'};
+    if (index($res->{'email'}, '@') > 0) {
+      $users{EMAIL_TYPE()}->{'e~' . $res->{'num'}} = $NAME;
+    }
+    if (index($res->{'apager'}, '@') > 0) {
+      $APAGER{$NAME} = $res->{'apager'};
+    }
+  }
+
+  $sql = "SELECT num,last,first,apager FROM drs WHERE apager IS NOT NULL AND apager LIKE '%@%' AND status=? AND site=?";
+  while ($res = $IDB->select_rows($sql, ACTIVE_STATUS, $SITE)) {
+    $NAME = $res->{'last'} . ' ' . $res->{'first'} . ' (user)';
+    $APAGER{$NAME} = $res->{'apager'};
+  }
+  foreach (keys %APAGER) {
+    $users{PAGER_TYPE()}->{'p~' . $APAGER{$_}} = $_;
+  }
+}
+
+if ($SOME eq CURRENT_TYPE) {
+  my $sql = "SELECT doctor,resident,primarynurse,extender,drextender FROM pat WHERE site=?";
+  while (my $res = $IDB->select_rows($sql, $use_site)) {
+    $CURR{$res->{$_}} = 1 foreach (keys %{$res});
+  }
+  $CURRENT = ' AND num IN (' . (join ',', keys %CURR) . ')';
+}
+
+my $SPECIFIC_TYPE;
+if ($SOME eq DOCTOR_TYPE || $SOME eq NURSE_TYPE || $SOME eq ASSOC_TYPE || $SOME eq ADMIN_TYPE) {
+  $SPECIFIC_TYPE = " AND type='$SOME'";
+} elsif ($SOME ne CURRENT_TYPE && $SOME ne ALL_TYPE) {
+  $SPECIFIC_TYPE = " AND ROLE<>'' AND ROLE<>' '";
+}
+
+$sql = "SELECT num,type,first,last,apager,role FROM drs WHERE site=? AND status=? AND ordonly<>? $CURRENT $SPECIFIC_TYPE";
+while (my $res = $IDB->select_rows($sql, $use_site, ACTIVE_STATUS, 'Y')) {
+  $NAME = $res->{'last'} . ' ' . $res->{'first'};
+  $ROLE = $res->{'role'};
+  if (!$ROLE) {
+    $users{$res->{'type'}}->{$res->{'num'}} = $NAME;
+  } else {
+    $users{ROLE_PREFIX() . $ROLE}->{$res->{'num'}} = $NAME;
+  }
+  if ($has_email && index($res->{'apager'}, '@') > 0) {
+    $APAGER{$NAME} = $res->{'apager'};
+  }
+}
+
+my @links;
+push(@links, lnk(CURRENT_TYPE)) if $has_pulsemail;
+push(@links, lnk(ALL_TYPE));
+if ($has_pulsemail) {
+  push(@links, lnk(DOCTOR_TYPE));
+  push(@links, lnk(NURSE_TYPE));
+  push(@links, lnk(ASSOC_TYPE));
+  push(@links, lnk(ADMIN_TYPE));
+  foreach my $role (@roles) {
+    if (%{$users{ROLE_PREFIX() . $role->{'id'}}} > 0) {
+      push(@links, lnk(ROLE_PREFIX() . $role->{'id'}, $role->{'name'}));
+    }
+  }
+}
+
+if ($use_site == $SITE) {
+  push(@links, lnk(EMAIL_TYPE)) if (%{$users{EMAIL_TYPE()}} > 0);
+  push(@links, lnk(PAGER_TYPE)) if (%{$users{PAGER_TYPE()}} > 0);
+  push(@links, lnk(LIST_TYPE))  if (%{$users{LIST_TYPE()}}  > 0);
+}
+
+print join('&nbsp;|&nbsp;', @links), "\n<br><br>\n";
+
+if (scalar keys %OTHERSITES > 1) {
+  my @site_links;
+  foreach $KEY (sort { lc $OTHERSITES{$a}->{'name'} cmp lc $OTHERSITES{$b}->{'name'}} keys %OTHERSITES) {
+    my $site_name = IBEX::Escape::html_escape($OTHERSITES{$KEY}->{'name'});
+    if ($use_site eq $KEY) {
+      push(@site_links, '<span style="font-weight:bold;white-space:nowrap">' . $site_name . '</span>');
+    } else {
+      push(@site_links, 
+        '<a class="standard_link" style="white-space:nowrap" HREF="ibex60.ibx?t=' . $SOME . '&s=' .
+        $KEY . ($FORWARD =~ /\S/ ? '&f=' . $FORWARD : '') . '">' . $site_name . '</a>');
+    }
+  }
+  print join('&nbsp;|&nbsp;', @site_links), "\n<br><br>\n";
+}
+
+unless ($REPLY) {
+  prt($_) foreach (DOCTOR_TYPE(), NURSE_TYPE(), ASSOC_TYPE());
+
+  foreach my $role (@roles) {
+    my $key = ROLE_PREFIX . $role->{'id'};
+    prt($key, $role->{'name'}) if (%{$users{$key}} > 0);
+  }
+
+  prt(ADMIN_TYPE);
+
+  if ($use_site == $SITE && $SOME ne CURRENT_TYPE) {
+    prt($_) foreach (EMAIL_TYPE(), PAGER_TYPE(), LIST_TYPE());
+  }
+
+  hid('ids', undef, join(',', @ids));
+}
+
+$BIS = '';
+$userfile = $ORG->get_field('root') . 'temp' . $IBEX::DIR . 'ibex61s' . $USER . '.txt';
+if ($ENV{'QUERY_STRING'} && !($REPLY || $FORWARD)) {
+  open my $FL, '<', "$userfile";
+  $BIS = <$FL>;
+  close $FL;
+  $AUTO_SUBJECT = $BIS if ($BIS);
+}
+else {
+  unlink $userfile;
+}
+$BIS = '';
+$userfile = $ORG->get_field('root') . 'temp' . $IBEX::DIR . 'ibex61t' . $USER . '.txt';
+if ($ENV{'QUERY_STRING'} && !($REPLY || $FORWARD)) {
+  local $/;    # set slurp mode
+  open my $FL, '<', "$userfile";
+  $BIS = <$FL>;
+  $BIS =~ tr#\n##s;    # Squash extra \n
+  close $FL;
+  $AUTO_TEXT = $BIS if ($BIS);
+}
+else {
+  unlink $userfile;
+}
+
+print '</table><br>', "\n\n";
+generate_mail_table();
+print "</form>\n";
+if ($has_pulsemail) {
+  print '<a href="ibex57.ibx?adv=y" class="standard_link">My Mail</a>&nbsp;|&nbsp;';
+}
+print
+  '<a href="ibex60.ibx?', $ENV{'QUERY_STRING'}, '" class="standard_link">Clear</a><br><br>', "\n",
+  '</center>', $MP->bottom();
+
+sub prt {
+  my ($TYPE, $TITLE) = @_;
+
+  if (($SOME ne $TYPE && $SOME ne CURRENT_TYPE && $SOME ne ALL_TYPE) || !defined $users{$TYPE}) {
+    return;
+  }
+
+  if ($TITLE !~ /\S/ && exists TITLES->{$TYPE}) {
+    $TITLE = TITLES->{$TYPE};
+  }
+  
+  my $SHOW_ALL = ($SOME eq CURRENT_TYPE || $SOME eq ALL_TYPE);
+  unless ($printed_header) {
+    print '<table class="grid" width="95%"', ($SHOW_ALL ? ' style="border-bottom:none"' : ''), ">\n";
+    if ($SHOW_ALL) {
+      print
+        qq(<tr class="grid_footer"><td colspan="6" style="padding-bottom:3px"><img src="/rmi/images/button_collapse_all.gif" title="Expand All" class="icon" onclick="accordian(this)"></td></tr>);
+      print '<tr height="1"><td colspan="6" bgcolor="black"></td></tr>';
+      $printed_header = 1;
+    }
+  }
+  push(@ids, $TYPE);
+  print '<tr';
+  print ' onclick="accordian(\'', $TYPE, '\')"' if $SHOW_ALL;
+  print
+    ' class="grid_footer"><td class="grid" colspan="6"><span class="title_info">',
+    "\n";
+    
+  $TITLE = IBEX::Escape::html_escape($TITLE);
+  
+  if ($TYPE eq LIST_TYPE) {
+    $TITLE = '<a href="javascript:openMailLists()">' . $TITLE . '</a>';
+  }
+  
+  if ($TYPE ne PAGER_TYPE) {
+    print '<input onclick="event.cancelBubble=true';
+    if (!$SHOW_ALL && $DRS->get_field('autoscroll') eq 'Y') {
+      print ';scrollDown(this)';
+    }
+    print '" type="checkbox" name="t" value="', $TYPE, '">&nbsp;'
+  } else {
+    print '<span style="width:23px;height:20px">&nbsp;</span>';
+  }
+  
+  if ($SHOW_ALL) {
+    print '<img id="', $TYPE, '" class="icon" src="/rmi/images/up.gif">&nbsp;';
+  }
+  print 'All ' if ($TYPE ne PAGER_TYPE);
+  $TITLE .= ' on Tracking Board' if ($SOME eq CURRENT_TYPE);
+  print "$TITLE</span></td></tr>\n";
+  
+  my @user_nums =
+    sort { $users{$TYPE}->{$a} cmp $users{$TYPE}->{$b} } keys %{$users{$TYPE}};
+
+  $CX = int(@user_nums / 6);
+  $CX++ if (@user_nums % 6 != 0);
+  for (my $IX = 0; $IX < $CX; $IX++) {
+    print
+      '<tr class="data_row0" id="', $TYPE, '_', $IX,
+      '" style="display:', ($SHOW_ALL ? 'none' : 'block'), '">', "\n";
+    $MX = $IX;
+    for (my $AX = $IX; $AX < ($IX + 6); $AX++) {
+      if ($users{$TYPE}->{$user_nums[$MX]} =~ /\S/) {
+        print
+          '<td class="grid"><input type="checkbox" name="u" value="',
+          IBEX::Escape::html_escape($user_nums[$MX]), '">', IBEX::Escape::html_escape($users{$TYPE}->{$user_nums[$MX]}),
+          '</td>', "\n";
+      } else {
+        print '<td class="grid">&nbsp;</td>';
+      }
+      $MX += $CX;
+    }
+    print '</tr>', "\n";
+  }
+
+  if ($SHOW_ALL) {
+    print '<tr height="1"><td colspan="6" bgcolor="black"></td></tr>';
+  }
+}
+
+sub generate_mail_table {
+  print '<table class="template">', "\n";
+  
+  if ($REPLY) {
+    my $name = $IDB->select_row("SELECT last+', '+first AS name FROM drs WHERE num=?", $AUTO_FROM)->{'name'};
+    print '<tr class="template_row">', "\n",
+      '<td class="rowlabel">To</td>', "\n",
+      '<td class="template">', IBEX::Escape::html_escape($name), '</td></tr>';
+  }
+
+  $runjs = (!$REPLY) ? ' onclick="return checkEnter();"' : '';
+  if ($DASHBOARDS) {
+    print  
+      '<tr class="template_row">',"\n",
+      '<td class="rowlabel" align="right" valign="middle" style="padding-right:5px"><span class="required_field">Send To:</span></td>',"\n",
+      '<td class="template">',"\n",
+        '<table cellpadding="1" cellspacing="0" class="template" style="border:none">',"\n";
+    if ($has_email) {
+      print
+        '<tr><td>Email:</td>',
+            '<td>',
+              '<span class="super_search" onclick="showOptions(\'email|disp\')">',
+              '<input type="text" style="color:#aaaaaa" size="59" value="Type to Search" placeholder="Type to Search" name="email|disp" id="email|disp" onfocus="clearSearch(this);InitQueryCode(this.name,email_list,null,\'email\',resetSearch,true)">',
+              '</span>',
+              hid('u', 'email'),
+            '</td>',
+        '</tr>',"\n";
+     }
+     if ($has_pulsemail) {
+      print
+        '<tr><td style="padding-right:5px">PulseCheck Mail:</td>',
+            '<td>',
+              '<span class="super_search" onclick="showOptions(\'pm|disp\')">',
+              '<input type="text" style="color:#aaaaaa" size="59" value="Type to Search" placeholder="Type to Search" name="pm|disp" id="pm|disp" onfocus="clearSearch(this);InitQueryCode(this.name,pm_list,null,\'pm\',resetSearch,true)">',
+              '</span>',
+              hid('u', 'pm'),
+            '</td>',
+        '</tr>',"\n";
+     }
+     if (@mail_lists) {
+      print
+        '<tr><td style="padding-right:5px">Mail List:</td>',
+            '<td>',
+              '<span class="super_search" onclick="showOptions(\'ml|disp\')">',
+              '<input type="text" style="color:#aaaaaa" size="59" value="Type to Search" placeholder="Type to Search" name="ml|disp" id="ml|disp" onfocus="clearSearch(this);InitQueryCode(this.name,ml_list,null,\'pm\',resetSearch,true)">',
+              '</span>',
+              hid('u', 'ml'),
+            '</td>',
+        '</tr>',"\n";      
+     }
+     print
+        '</table>',"\n",
+      '</td></tr>',"\n";
+      
+      $AUTO_TEXT = "To see the Dashboard that I want to share, log in to ED PulseCheck using the link below.";
+  }
+  print 
+    '<tr class="template_row">', "\n",
+    '<td class="rowlabel" align="right" style="padding-right:5px"><span class="required_field">Subject:</span></td>', "\n",
+    '<td class="template"><input size="80" maxlength="80" name="subject" value="',
+    IBEX::Escape::html_escape($AUTO_SUBJECT), '"></td></tr>', "\n",
+    '<tr class="template_row">',                    "\n",
+    '<td class="rowlabel" valign="top" align="right" style="padding-right:5px">Message:</td>', "\n",
+    '<td class="template"><textarea rows="8" cols="60" wrap="soft" name="text">',
+    IBEX::Escape::html_escape($AUTO_TEXT), '</textarea></td></tr>', "\n";
+  
+  if ($LINK =~ /\S/) {
+    print
+      '<tr class="template_row">', "\n",
+      '<td class="rowlabel" valign="top" align="right" style="padding-right:5px">Link:</td>', "\n",
+      '<td class="template">', hid('link', undef, $LINK), IBEX::Escape::html_escape($LINK), '</td></tr>', "\n";    
+  }
+  
+  print
+    '<tr class="template_footer">', "\n",
+    '<td class="template_footer"';
+  if ($DASHBOARDS) {
+    print '></td><td align="right" style="padding-right:1em">';
+  } else {
+    print ' colspan="2">', "\n";
+  }
+    
+  if ($DASHBOARDS) {
+    if ($has_pulsemail) {
+      print '<span style="float:left;padding-top:3px">You will be copied on the message.</span>',
+    }
+    print 
+      '<input type="submit" name="send"', $runjs, ' value="Send" class="btn btn_text size_med blank_mid_normal" onmousedown="btnMouseDown(this)">',"\n";
+  } else {
+    print  
+      '<input type="submit" value="Send" name="send"',     $runjs, ' class="btn btn_text size_med blank_mid_normal" onmousedown="btnMouseDown(this)">', "\n",
+      '<input type="submit" value="Repeat" name="repeat"', $runjs, ' class="btn btn_text size_med blank_mid_normal" onmousedown="btnMouseDown(this)">', "\n";
+    
+    if ($has_pulsemail) {
+      print '<input type="checkbox" name="rr" value="y"> Return Receipt?', "\n";
+    }
+  
+    if ($use_site == $SITE && !$REPLY) {
+      my $runjs = ' onclick="return checkMailList(this);"';
+      print
+        '<br><input type="submit" value="Add Mail List" name="aml"', $runjs, ' class="btn btn_text size_mlrg blank_mlrg_normal" onmousedown="btnMouseDown(this)">', "\n",
+        ' Mail List Name <input type="text" name="mln" size="10">', "\n";
+      if (%{$users{LIST_TYPE()}} > 0 && ($SOME eq ALL_TYPE || $SOME eq LIST_TYPE)) {
+        print '<input type="submit" name="rml" value="Remove Mail List"', $runjs, ' class="btn btn_text size_mlrg blank_mlrg_normal" onmousedown="btnMouseDown(this)">', "\n";
+      }
+    }
+  }
+  
+  print "</td></tr></table>";
+}
+
+sub hid {
+  my ($name, $id, $value) = @_;
+  
+  $id ||= $name;
+  
+  print '<input type="hidden" name="', $name, '" id="', $id, '" value="', IBEX::Escape::html_escape($value), '">', "\n";
+
+  return;
+}
+
+sub lnk {
+  my ($type, $text) = @_;
+  
+  if ($text !~ /\S/ && exists TITLES->{$type}) {
+    $text = TITLES->{$type}; 
+  }
+  
+  my $lnk;
+  if ($type ne $SOME) {
+    $lnk .= qq[<a class="standard_link" style="white-space:nowrap" href="ibex60.ibx?t=$type&s=$use_site];
+    
+    if ($REPLY =~ /\S/) {
+      $lnk .= '&r=' . $REPLY;
+    } elsif ($FORWARD =~ /\S/) {
+      $lnk .= '&f=' . $FORWARD;
+    }
+    $lnk .= '">' . $text . "</a>";
+  } else {
+    $lnk .= qq[<span style="font-weight:bold;white-space:nowrap">$text</span>];
+  }
+  
+  return $lnk;
+}

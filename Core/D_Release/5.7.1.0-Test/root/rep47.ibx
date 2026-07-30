@@ -1,0 +1,317 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+##################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep47' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+require 'lib14.ibx';
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,timeout,init,autoscroll FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ 'site' };
+$GRID = $DRS->{ 'grid' };
+my $usr_grid = IBEX::Permission->new( $GRID );
+
+IBEX::Utils::wlr( 'G' )
+  if ( $usr_grid->get_perm( IBEX::Permission::USAGE_RPTS() ) eq
+       IBEX::Permission::EXCLUDE_PERM() );
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,root,site,
+          reportproxy,altrepdb,exitcs,residents,staylong,staymed,
+          gotrx,gotmeds,scanroot,gotmail FROM org WHERE site=$SITE"
+                       );
+$ROOT = $ORG->{ 'root' };
+$EXTF = substr( $ORG->{ 'opts' }, 58, 1 );
+my $AUTOSCROLL = ( $DRS->{ 'autoscroll' } eq 'Y' ) ? 'onClick="reportLocationEnd()"' : '';
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+  }
+}
+
+my $SHOWFROM = IBEX::Time::date2str( $FROMDATE );
+my $SHOWTHRU = IBEX::Time::date2str( $THRUDATE );
+
+if ( $FROMDATE gt $THRUDATE ) {
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, ['Not a valid date range'] )
+}
+
+IBEX::HEADER::top( $DRS, 'Interval Report', $ORG );
+
+if ( $ORG->{ 'altrepdb' } =~ /\S/ ) {
+  require 'lib25.ibx';
+  altrepdb( $ORG->{ 'altrepdb' } );
+  print $PROXYERROR. "<BR>";
+}
+
+print '<CENTER>';
+
+require 'lib19.ibx';
+$GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep47.grid';
+$BASEURL =
+  "rep47.ibx?dogrid=rep47&adfrom_val=$FROMDATE&adthru_val=$THRUDATE";
+
+print "$SHOWFROM - $SHOWTHRU\n";
+print "<!--Output Start-->\n";
+print '<TABLE class="grid highlightable">', "\n";
+print
+  '<FORM NAME="forma" ACTION="ibex37.mpex" METHOD="POST" onSubmit="return window.CheckPatient ? CheckPatient() : true;">',
+  "\n";
+
+my @FLDNAMES = (
+  'Patient',
+  'Room to Dispo',
+  'Room to Handoff',
+  '1st Dr',
+  'Handoff to Dispo',
+  '2nd Dr',
+  'Dispo to Remove',
+  'Disposition Type',
+  'Disposition',
+  'Diagnosis',
+  'LOS',
+);
+if ( $DOGRID ) {
+
+  # Extract grid file to user's chosen format, if desired
+  lib19qs_extract( $GRIDFILE, $params );
+}
+else {
+  my %idx;
+  my %drs;
+
+  # Create new ibexgrid object, set column headings
+  $IBEXGRID = IBEX::GRID->new();
+  $IBEXGRID->set_header(\@FLDNAMES);
+
+  # Populate the id->name hashtable (hst.exitcode -> Dispositon)
+  my $sql =
+    "SELECT type,name,id from idx where site=$ORG->{'exitcs'} and type in('E', 'ET') and status<>'I'";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    $idx{$res->{'type'}}{$res->{'id'}} = $res->{ 'name' };
+  }
+
+  # Populate the dr num->initials hashtable
+  $sql = "SELECT init,num from drs where site=$SITE and status<>'I'";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    $DRS->{ $res->{ 'num' } } = $res->{ 'init' };
+  }
+
+  # Set the SQL query needed for this report's data
+  my $SQL =
+    "SELECT trx.ibex,hst.ibex,hst.lname,hst.fname,hst.mname,hst.suffix,
+               hst.diagnosis,trx.service,trx.doctor,trx.thrudate,
+               hst.exitdate,hst.losmins,hst.exittype,hst.exitcode
+              FROM hst,trx
+              WHERE hst.site=$SITE
+               AND trx.ibex BETWEEN '$FROMDATE' AND '$THRUDATE'
+               AND hst.ibex=trx.ibex
+               AND trx.type='S'
+               AND trx.service in (10,20,30,16614)
+               AND trx.status<>'I'
+              ORDER BY hst.lname,hst.fname,hst.mname";
+
+  $IBEXGRID->set_sqlquery( $SQL );
+
+  # Patient info hashtable...  Hash of hashes
+  my %patient_info;
+
+  while ( my $data = $IDB->select_rows( $SQL ) ) {
+    my $cur_ibex = $data->{ 'ibex' };
+
+    # Define the patient's hashtable if necessary
+    if ( !defined( $patient_info{ $data->{ 'ibex' } } ) ) {
+      $patient_info{ $cur_ibex } = ();
+    }
+
+    # Store thrudates for each service number we're interested in
+    if ( $data->{ 'service' } == 30 ) {
+      $patient_info{ $cur_ibex }{ 'Time to Disposition' } =
+        $data->{ 'thrudate' };
+    }
+    elsif ( $data->{ 'service' } == 10 ) {
+      $patient_info{ $cur_ibex }{ 'Time to Bed' } =
+        $data->{ 'thrudate' };
+    }
+    elsif ( $data->{ 'service' } == 20 ) {
+      $patient_info{ $cur_ibex }{ 'Time to Doctor' } =
+        $data->{ 'thrudate' };
+      $patient_info{ $cur_ibex }{ '1st Dr' } =
+        $DRS->{ $data->{ 'doctor' } } || "";
+    }
+    elsif ( $data->{ 'service' } == 16614 ) {
+      $patient_info{ $cur_ibex }{ 'Time to Second Doctor' } =
+        $data->{ 'thrudate' };
+      $patient_info{ $cur_ibex }{ '2nd Dr' } =
+        $DRS->{ $data->{ 'doctor' } } || "";
+    }
+
+    # Store the patient name if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'Patient' } ) ) {
+      $patient_info{ $cur_ibex }{ 'Patient' } =
+        IBEX::HEADER::patname( $data );
+    }
+
+    # Store the disposition, from idx via hst.exitcode, if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'Disposition Type' } ) ) {
+      $patient_info{ $cur_ibex }{ 'Disposition Type' } =
+        $idx{'ET'}{$data->{ 'exittype' }};
+    }
+
+    # Store the disposition, from idx via hst.exitcode, if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'Disposition' } ) ) {
+      $patient_info{ $cur_ibex }{ 'Disposition' } =
+        $idx{'E'}{$data->{ 'exitcode' }};
+    }
+
+    # Store the diagnosis if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'Diagnosis' } ) ) {
+      $patient_info{ $cur_ibex }{ 'Diagnosis' } =
+        IBEX::Escape::html_escape( $data->{ 'diagnosis' } );
+    }
+
+    # Store the exit date if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'Exitdate' } ) ) {
+      $patient_info{ $cur_ibex }{ 'Exitdate' } = $data->{ 'exitdate' };
+    }
+
+    # Store the LOS minutes if it has not been done already
+    if ( !defined( $patient_info{ $cur_ibex }{ 'LOSmins' } ) ) {
+      $patient_info{ $cur_ibex }{ 'LOSmins' } = $data->{ 'losmins' };
+    }
+  }
+
+  # Go through each patient calculate column values, and display row
+  foreach my $patient ( keys %patient_info ) {
+    my @report_cols;
+    my $time_to_bed = $patient_info{ $patient }->{ 'Time to Bed' };
+    my $time_to_disposition =
+      $patient_info{ $patient }->{ 'Time to Disposition' };
+    my $time_to_doctor_2 =
+      $patient_info{ $patient }->{ 'Time to Second Doctor' };
+    my $exitdate = $patient_info{ $patient }->{ 'Exitdate' };
+
+    my $room_to_dispo =
+      column_value( $time_to_bed, $time_to_disposition );
+    my $room_to_handoff =
+      column_value( $time_to_bed, $time_to_doctor_2 );
+    my $first_doctor = $patient_info{ $patient }->{ '1st Dr' };
+    my $handoff_to_dispo =
+      column_value( $time_to_doctor_2, $time_to_disposition );
+    my $second_doctor = $patient_info{ $patient }->{ '2nd Dr' };
+    my $dispo_to_remove =
+      column_value( $time_to_disposition, $exitdate );
+    my $disposition_type = $patient_info{ $patient }->{ 'Disposition Type' };
+    my $disposition = $patient_info{ $patient }->{ 'Disposition' };
+
+    push @report_cols,
+         $patient_info{ $patient }->{ 'Patient' },
+         $room_to_dispo,
+         $room_to_handoff,
+         $first_doctor,
+         $handoff_to_dispo,
+         $second_doctor,
+         $dispo_to_remove,
+         $disposition_type,
+         $disposition,
+         $patient_info{ $patient }->{ 'Diagnosis' };
+
+    $MINS     = $patient_info{ $patient }->{ 'LOSmins' };
+    $LOSHOURS = int( $MINS / 60 ) || "";
+    $LOSMINS  = ( $MINS % 60 );
+    push( @report_cols, "$LOSHOURS:" . sprintf( "%02d", $LOSMINS ) );
+
+    my $new_row = $IBEXGRID->add_row( @report_cols );
+    $new_row->get_cell( 0 )
+      ->set_html_prefix(   '<INPUT TYPE=RADIO NAME="ibex" VALUE="'
+                         . $patient . '" '
+                         . $AUTOSCROLL
+                         . '>' );
+    if ( $MINS >= $ORG->{ 'staylong' } ) {
+      $style = "grid_staylong";
+    }
+    elsif ( $MINS >= $ORG->{ 'staymed' } ) {
+      $style = "grid_staymed";
+    }
+    else {
+      $style = "grid_num";
+    }
+    $new_row->get_cell_by_name("LOS")->set_html_style($style);
+  }
+
+  my @footer_cols = ( "Average", '', '', '', '', '', '', '', '', '', '' );
+  my $new_foot = $IBEXGRID->add_footer( @footer_cols );
+  $new_foot->get_cell( 1 )->set_calculation( $IBEX::GRID::AVERAGE );
+  $new_foot->get_cell( 4 )->set_calculation( $IBEX::GRID::AVERAGE );
+  $new_foot->get_cell( 6 )->set_calculation( $IBEX::GRID::AVERAGE );
+  $new_foot->get_cell_by_name("LOS")->set_calculation($IBEX::GRID::AVERAGE);
+}
+
+# Render the grid file into a table
+lib19html_render( $GRIDFILE, $BASEURL );
+print '<!--Output Stop-->', "\n";
+if ( $IBEXGRID && $IBEXGRID->row_count() > 0 ) {
+  print '<TR class="entry_row"><TD COLSPAN=', scalar(@FLDNAMES), ' class="grid">', "\n";
+  print &lib19_dropdown( $GRID, $ORG );
+  print "</TD></TR>\n";
+}
+print "</FORM></TABLE>\n";
+
+print '<div class="select_info">';
+if ( $IBEXGRID && $IBEXGRID->row_count() > 0 ) {
+  print $IBEXGRID->row_count() . ' case'
+    . ( $IBEXGRID->row_count() > 1 ? 's' : '' );
+}
+else {
+  print 'No cases found';
+}
+print '</div>';
+
+# Display the extraction footer if necessary
+if (    $IBEXGRID
+     && $IBEXGRID->row_count() > 0
+     && $usr_grid->get_perm( IBEX::Permission::REPORT_EXTRACT() ) ne
+     IBEX::Permission::EXCLUDE_PERM() )
+{
+  lib19_form( 'rep47.ibx', undef, $EXTF, 'rep47' );
+}
+print IBEX::HEADER::bottom();
+
+# Returns the number of minutes between two dates represented by
+# YYYYMMDDHHmmSS timestamps, or 0, whichever is greater.
+sub column_value {
+  my $first_timestamp  = shift;
+  my $second_timestamp = shift;
+
+  if ( !( $first_timestamp && $second_timestamp ) ) {
+    return "";
+  }
+  elsif ( $second_timestamp < $first_timestamp ) {
+    return 0;
+  }
+  else {
+    return IBEX::Time::diff_minutes( $first_timestamp,
+                                     $second_timestamp );
+  }
+}

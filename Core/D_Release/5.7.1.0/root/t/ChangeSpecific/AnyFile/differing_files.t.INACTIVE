@@ -1,0 +1,181 @@
+#################################################################
+#                                                               #
+#                    differing_files.t                          #
+#                                                               #
+#   This program uses the Test::More module and VSS command     #
+#   line utility to find differences in the development file    #
+#   system and what exists in VSS.  Files present in the dev    #
+#   file system but not in VSS can be reported, and any         #
+#   files that exist in both places but differ are reported,    #
+#   along with the actual differences.                          #
+#                                                               #
+#   R. Rarey  12/03/2009                                        #
+#                                                               #
+#################################################################
+
+use strict;
+use Test::More 'no_plan';
+use_ok('IBEX::DB');
+use_ok('TestMethods');
+
+use constant {
+  # Flag to show local files not found in VSS
+  SHOW_NOT_FOUND => 0,
+};
+
+my $IDB = IBEX::DB->create();
+my $ORG = $IDB->select_row("SELECT * FROM org WHERE site=1");
+my $ROOT = $ORG->{'root'};
+
+my @dirs = (
+  {
+    'vss_dir'       => '$/Ibex Root/',
+    'local_dir'     => 'root',
+    'skip_docprogs' => ['apache', '.css', '.tmpl'],
+  },
+  {
+    'vss_dir'       => '$/Ibex Root/IBEX/',
+    'local_dir'     => 'root\IBEX',
+    'recursive'     => 1,
+    'skip_docprogs' => ['IBEX\\\\WS\\\\DDS\\\\', 'IBEX\\\\WS\\\\Pepid\\\\'],
+  },
+  {
+    'vss_dir'       => '$/Ibex Root/javascript/',
+    'local_dir'     => 'root\javascript',
+  },
+#  {
+#    'vss_dir'       => '$/Picis Rules Engine/4.1/',
+#    'local_dir'     => 'link\RulesEngine\InSightED',
+#    'recursive'     => 1,
+#    'skip_docprogs' => ['link'],
+#  },
+);
+
+if (@ARGV) {
+  foreach my $file_to_test (@ARGV) {
+    foreach( sort { length($b->{'local_dir'}) <=> length($a->{'local_dir'}) } @dirs) {
+      my $check_file = fix_separators($file_to_test);
+      my $check_dir = quotemeta(fix_separators('\\' . $_->{'local_dir'}));
+      if ($check_file =~ /^.+$check_dir/) {
+        $check_file =~ s/^.+$check_dir\W+//;
+        push(@{$_->{'file_list'}}, $check_file);
+        last;
+      }
+    }
+  }
+
+  @dirs = grep { exists $_->{'file_list'} } @dirs;
+}
+
+# Attempt to ping the 7 machine. A 100% loss on these pings should mean that
+# this machine is not on the VPN/actual network, and thus cannot access VSS,
+# so these tests cannot be run.
+my $results = `ping -n 2 192.168.224.7`;
+if ($results =~ /\Q(100% loss)/) {
+  exit;
+}
+
+foreach my $entry (@dirs) {
+  $entry->{'vss_dir'} .= '/' unless $entry->{'vss_dir'} =~ /\/$/;
+
+  my (@files, $skip_diff);
+  if ($entry->{'file_list'}) {
+    @files = @{$entry->{'file_list'}};
+
+    # When provided with a list of files from the command line, we are assuming
+    # that this test is being run by a developer checking their own work. That
+    # means they probably have not checked changes in, so the diff will fail.
+    # Might as well skip it then.
+    $skip_diff = 1;
+  } elsif ($entry->{'recursive'}) {
+    load_files($ROOT, $entry->{'local_dir'}, \@files);
+  } else {
+    opendir(DIR, $ROOT . '\\' . $entry->{'local_dir'});
+    @files = readdir(DIR);
+    closedir(DIR);
+  }
+
+  $entry->{'skip_docprogs'} ||= [''];
+  my $skip_re = join('|', map { "\Q$_\E" } @{$entry->{'skip_docprogs'}});
+  $skip_re = qr/$skip_re/i;
+
+  foreach(@files) {
+    next unless /\.(?:css|gra|ibx|js|mpex|pl|pm|t|tmpl)$/i;
+
+    my $vss_file = $_;
+    $vss_file =~ s/^.+(?:IBEX|link\\RulesEngine)\W//;
+    $vss_file = $entry->{'vss_dir'} . $vss_file;
+    $vss_file =~ tr/\\/\//s;
+
+    $_ = $ROOT . $entry->{'local_dir'} . '\\' . $_ unless (/\Q$ROOT/);
+    next if (-d $_ || /\.(?:scc|txt)$/);
+
+    $_ = fix_separators($_);
+
+    my $local_file = $_;
+
+    # Build the VSS get command and get the file differences
+    my $results = join("\n",
+      grep { !/^Diffing:/i && !/^Against:/i }
+      vss_command('Diff', undef, undef, '-DU70X1 "' . $vss_file . '" "' . $local_file . '"')
+    );
+
+    my $found = ($results =~ /File or project not found/) ? 0 : 1;
+    $local_file =~ s/\Q$ROOT\E(\\*root\\*)?//;
+
+    if (SHOW_NOT_FOUND && !$found) {
+      ok($found, "$local_file exists in VSS");
+      diag("$local_file not found in VSS");
+    }
+
+    if ($found) {
+      next if (($results =~ /error/i ||
+                $results =~ /Unable to open user login file/)
+               && $results !~ /\Q********/);
+
+      # Make sure this file is in docprogs
+      unless (lc $local_file =~ $skip_re) {
+        unless(ok(get_file_description($local_file), "$local_file is in docprogs.txt")) {
+          diag($local_file . vss_last_modified($local_file, 1) . ' is not in $/Ibex Dev/docprogs.txt in VSS');
+        }
+      }
+
+      next if $skip_diff;
+
+      unless(like($results, qr/no differences/i, "$local_file matches VSS file")) {
+        my $checkout_results = join(' ', vss_command('Status', undef, undef, '"' . $vss_file . '"'));
+        my ($file, $user, $date, $to) = split(/\s{2,}/, $checkout_results);
+        diag("\n$local_file differs from $vss_file in VSS" . vss_last_modified($local_file, 1));
+        if ($user =~ /\S/) {
+          diag("$vss_file is currently checked out by $user, since $date");
+        } else {
+          diag("$vss_file is not currently checked out!");
+        }
+      }
+    }
+  }
+}
+
+sub fix_separators {
+  my $path = shift;
+
+  $path =~ tr/\\\//\\\\/s;
+  $path =~ s/\\/\\\\/g;
+
+  return $path;
+}
+
+sub load_files {
+  my ( $root, $dir, $list ) = @_;
+
+  opendir my $DIR, "$root/$dir";
+  foreach my $file ( readdir $DIR ) {
+    next if $file =~ /^\./;
+    if ( -d "$root/$dir/$file" ) {
+      load_files ( $root, "$dir/$file", $list );
+    } else {
+      push(@{$list}, "$root/$dir/$file");
+    }
+  }
+  closedir $DIR;
+}

@@ -1,0 +1,215 @@
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::DB;
+use IBEX::Patient;
+use IBEX::MasterPage::Constants;
+use IBEX::Utils;
+use IBEX::WS::ERx;
+use IBEX::DrugDB;
+
+use XML::Simple;
+
+use JSON;
+
+my ($mode, $command, %input, $ibex, @ndcs);
+
+for ( IBEX::Utils::get_params() ) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+
+     if ($name eq 'command') { $command = $value; }
+  elsif ($name eq 'p') { $ibex = $value; }
+  elsif ($name eq 'ndc') { push @ndcs, $value; }
+  else                 { $input{$name} = $value; }
+}
+
+## print the header up here so we can exit early, if need be
+print IBEX::MasterPage::Constants::HTTP_CONTENT_JSON()."\n".
+      IBEX::MasterPage::Constants::HTTP_NO_CACHE()."\n\n";
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex0a');
+
+my $patient = IBEX::Patient->new({'ibex' => $ibex});
+my $store_data = $patient;## default to be $patient because most of the ones that save need the IBEX::Patient object
+
+my $drugdb  = IBEX::DrugDB->new();
+my %ndc_mapping;
+
+my @erx_group;
+my $response;
+
+if ($command eq 'send_patient') {
+	push @erx_group, {
+    'patients' => [$patient],
+	};
+}
+if ($command eq 'check_epcs_state_drug_permissions') {
+  for my $res ( $drugdb->get_alternate_ndcs ( @ndcs ) ) {
+    $ndc_mapping{$res->{'ndc_skip'}} = $res->{'med_id'} || $res->{'ndc_code'};
+  }
+  $store_data = \%ndc_mapping;
+	my $count = 0;
+	my @alt_ndcs;
+	for ( keys %ndc_mapping ) {
+		push @alt_ndcs, [ $_ ];
+		if ( @alt_ndcs == 50 ) {
+			push @erx_group, {
+				'drug_list' => [ @alt_ndcs ],
+				'pharmacy_rcopia' => $input{'pharmacyRcopiaID'},
+				'provider_state' => $input{'providerState'},
+			};
+			@alt_ndcs = ();
+		}
+	}
+	if ( @alt_ndcs ) {
+		push @erx_group, {
+			'drug_list' => [ @alt_ndcs ],
+			'pharmacy_rcopia' => $input{'pharmacyRcopiaID'},
+			'provider_state' => $input{'providerState'},
+		};
+	}
+}
+if ($command eq 'epcs_get_prescriber_status') {
+	push @erx_group, {
+		'providers' => [$input{'username'}],
+	};
+}
+elsif ($command eq 'update_drug_history' || $command eq 'update_eligibility') {
+  unless ( $response = check_stored_response($patient->get_field('rcopia')) ) {
+    push @erx_group, {
+      'patient' => $patient,
+    }
+  }
+}
+elsif ($command eq 'search_pharmacy') {
+  unless ( $response = check_stored_response($input{'rcopia'}) ) {
+    my %erx_data;
+    $erx_data{$_} = $input{$_} foreach keys %input;
+    push @erx_group, \%erx_data;
+  }
+}
+elsif ($command eq 'check_drug_formulary') {
+  my @formularies;
+  my $insurance = $input{'insurance'} || $patient->get_field('insurance');
+
+  unless ($insurance) {
+    ## fake a DrFirst error
+    my %response = (
+      'Status' => 'error',
+      'Error' => {
+        'Text' => 'Insurance required for patient-specific formulary information',
+      },
+    );
+    print to_json(\%response);
+    exit;
+  }
+
+  while (my $res = $IDB->select_rows('SELECT DISTINCT formulary_rcopia_id, srcNetwork, publisherID, type, externalID FROM rcopia_formularies WHERE ibex = ? AND insurance_check_id = ?', $ibex, $insurance)) {
+    push @formularies, $res;
+  }
+  my %erx_data;
+  $erx_data{'formularies'} = \@formularies;
+  $erx_data{'alt'} = IBEX::WS::ERx::YES();
+  $erx_data{'alt_form'} = IBEX::WS::ERx::YES();
+
+  for my $res ( $drugdb->get_alternate_ndcs ( @ndcs ) ) {
+    $ndc_mapping{$res->{'ndc_skip'}} = $res->{'ndc_code'};
+  }
+  $store_data = \%ndc_mapping;
+  $erx_data{'ndcs'} =  [keys %ndc_mapping];
+  push @erx_group, \%erx_data;
+}
+
+my $num  = 0;
+for my $erx_data ( @erx_group ) {
+  $erx_data->{'org'} = $MP->org();
+	my $erx = IBEX::WS::ERx->new($IDB, $erx_data);
+	my $data = $erx->send_command($command, $ibex);
+	$num++;
+
+	if ($command eq 'check_epcs_state_drug_permissions') {
+	  if ( $response ) {
+		  for ( @{ $data->{'StateEpcsDrugPermissionsList'}->{'StateEpcsDrugPermission'} } ) {
+				push @{ $response->{'StateEpcsDrugPermissionsList'}->{'StateEpcsDrugPermission'} }, $_;
+			}
+		}
+		else {
+		  $response = $data;
+		}
+	}
+	elsif ($command eq 'update_drug_history') {
+	  $data->{'gothie'} = $MP->org()->get_field('gothie');
+		my %ndc_list;
+		for ( @{ $data->{'MedicationList'}->{'Medication'} } ) {
+			my $drug = $_->{'Sig'}->{'Drug'};
+			$ndc_list{$drug->{'SourceNDCID'}} = 1 if $drug->{'SourceNDCID'};
+			$ndc_list{$drug->{'NDCID'}} = 1 if $drug->{'NDCID'};
+		}
+		my %erx_ndc_to_ndc;
+		for my $res ( $drugdb->get_brand_form_id_by_drug_ndc ( keys %ndc_list ) ) {
+			$erx_ndc_to_ndc{$res->{'erx_ndc'}} = $res->{'ndc'};
+		}
+		for ( @{ $data->{'MedicationList'}->{'Medication'} } ) {
+			my $drug = $_->{'Sig'}->{'Drug'};
+			$drug->{'ndc'} = $erx_ndc_to_ndc{$drug->{'SourceNDCID'}} || $erx_ndc_to_ndc{$drug->{'NDCID'}};
+		}
+	  $response = $data;
+	}
+	else {
+		$response = $data;
+	}
+}
+
+if ( $response->{'Status'} ) {
+  # store the response information based on the command processed.
+  my $path = 'IBEX/WS/ERx/' . $command . '.pm';
+  eval { require $path };
+  if (! $@ ) {
+    my $class = 'IBEX::WS::ERx::' . $command;
+    my $store_object = $class->new($IDB);
+
+    $store_object->{'db'} = $IDB;
+    $store_object->{'org'} = $MP->org();
+    $store_object->store($response, $store_data);
+  }
+}
+else {
+  $response->{'Status'} = 'Error';
+  $response->{'Error'}->{'Text'} = 'e-Rx is not available; please contact support';
+}
+
+# Add some info to the response for use in the javascript
+if ($command eq 'update_eligibility') {
+  $response->{'Patient'}->{'RcopiaID'} = $patient->get_field('rcopia');
+}
+elsif ($command eq 'check_epcs_state_drug_permissions') {
+  $response->{'Patient'}->{'RcopiaID'} = $patient->get_field('rcopia');
+  $response->{'ndcMap'} = \%ndc_mapping;
+}
+
+print to_json($response);
+
+# Find an existing response
+use constant {
+  NEED_ARRAY => {
+    'check_drug_formulary' => ['Reaction', 'Warning', 'Alternative', 'CoPay'],
+    'search_pharmacy' => ['Pharmacy'],
+    'update_drug_history' => ['Diagnosis'],
+    'update_eligibility' => ['Insurance', 'Formulary', 'CoPay'],
+  }
+};
+
+sub check_stored_response {
+  my $rcopia = shift;
+  my $res = $IDB->select_row('SELECT * FROM ibex..rcopia_erx_log WHERE command=? AND ibex=? AND rcopia=?', $command, $ibex || '', $rcopia);
+  my $response;
+  if ( $res->{'xml_received'} ) {
+    my $response_string = $res->{'xml_received'};
+    my $response_xml_part = (split /xml=/, $response_string, 2)[1] || $response_string;
+    $response = eval {XMLin($response_xml_part, 'suppressempty' => '', 'ForceArray' => NEED_ARRAY()->{$command})};
+  }
+  return $response->{'Response'};
+}

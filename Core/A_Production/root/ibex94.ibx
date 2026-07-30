@@ -1,0 +1,1570 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use feature 'state';
+
+use IBEX::die_handler;
+
+use Encode;
+use File::Copy;
+use IBEX::AUTH;
+use IBEX::AlgMed::CurrentMeds::Reconciliation;
+use IBEX::Drug::Rx;
+use IBEX::DrugDB;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Print;
+use IBEX::Printout;
+use IBEX::Printout::Procedures;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use constant {
+  COPYWRIGHT       => 'Copyright Picis, Inc.',
+  MAX_BUFFER_SIZE  =>  200000,
+  SITE_CREATED_INSTRUCTION => 1,
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex94' );
+
+require 'lib34.ibx';
+
+# Since DCIs can be quite long, bump up the buffer size of the DB object
+$IDB->{'LongReadLen'} = MAX_BUFFER_SIZE;
+
+# The content for these DCI vendors are in PostScript
+my %FILEVENDOR = ( 'C' => 1, 'D' => 1, 'J' => 1, 'K' => 1, 'M' => 1);
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+IBEX::Utils::wlr( 'U' ) unless $DRS->{ 'grid' };
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my %INP = ('prn' => $DRS->{'disprn'}); # initialize to allow prints form Alg/Med/Rec as well as Dispo when not part of input
+
+my $ORG    = $MP->org()->get_all_fields();
+my $ROOT   = $ORG->{ 'root' };
+my $opts   = IBEX::OrgOptions->new( $ORG->{'opts'} );
+my $VENDOR = $opts->get_option(IBEX::OrgOptions::DCI_VENDOR());
+my ($pharmacy, $IBEX, @LEAFLET, @LEAFLETNAME, @DRUG, @LANG, $SPECIAL, @INST, @DCTR);
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  my $inst;
+  if ( $NAM eq 'l' ) {
+    $inst = $VAL;
+  }
+
+  if ( $NAM eq 'inst_collect_string' ) { idf( $VAL, 1 ); next; }
+  if ( $NAM eq 'drug_collect_string' ) { idf( $VAL, 2 ); next; }
+  if ( $NAM eq 'fc_collect_string' )   { idf( $VAL, 3 ); next; }
+
+  if ( $NAM eq 'leaflet' ) {
+    my ( $NDC, $DNAM ) = split( /\|/, $VAL );
+    if ( $NDC =~ /\S/ && $NDC =~ /\S/ ) {
+      push @LEAFLET,     $NDC;
+      push @LEAFLETNAME, $DNAM;
+    }
+    next;
+  }
+  if ( $NAM eq 'prt' ) {
+    push @INST, $VAL;
+    next;
+  }
+  if ( $NAM eq 'drg' ) {
+    push @DRUG, $VAL;
+    next;
+  }
+  if ( $NAM eq 'dcinst' ) {
+    $SPECIAL = Encode::decode_utf8( $VAL );
+    next;
+  }
+  if ( $NAM eq 'forms' )  { $VAL = 'Y'; }
+  if ( $NAM eq 'delete' ) { $VAL = 'Y'; }
+  if ( $NAM eq 'lang' ) { push @LANG, $VAL; }
+  if ($NAM eq 'pharm_val') {
+    $pharmacy = $VAL;
+    next;
+  }
+  $INP{ $NAM } = $VAL;
+}
+
+my $IS_FILE_VENDOR = exists $FILEVENDOR{$VENDOR};
+
+if ( !$INP{'lang'} ) {
+  push @LANG, 'english';
+}
+
+# User is printing procedures and tests from their Toolbar/All blowout
+if ($INP{'proctest_only'}) {
+  unless($GRID->is_at_least_read(IBEX::Permission::INSTRUCTIONS()) &&
+         $opts->is_YES(IBEX::OrgOptions::PROCEDURES_AND_TESTS())) {
+    IBEX::Utils::wlr('G');
+  }
+
+# User is printing med reconciliation from the reconciliation screen.
+} elsif ($INP{'mr_only'}) {
+  IBEX::Utils::wlr('G') unless $GRID->is_at_least_read(IBEX::Permission::MED_RECONCILIATION());
+
+# User is doing something from the DCI screen
+} else {
+  # User has selected the "Procedures and Tests" checkbox on the DCI screen
+  # before printing. TODO: Should this also include an $INP{'pt'} eq 'yes'
+  # check?
+  if ($INP{'prt_proctest'}) {
+    IBEX::Utils::wlr('G') unless $opts->is_YES(IBEX::OrgOptions::PROCEDURES_AND_TESTS());
+  }
+  # User has selected the "Medication Reconciliation" checkbox on the DCI screen
+  # before printing. TODO: Should this also include an $INP{'pt'} eq 'yes'
+  # check?
+  if ($INP{'prt_medrec'}) {
+    IBEX::Utils::wlr('G') unless $GRID->is_at_least_read(IBEX::Permission::MED_RECONCILIATION());
+
+  # Default permissions check
+  } elsif (!$GRID->is_write(IBEX::Permission::INSTRUCTIONS())) {
+    IBEX::Utils::wlr('G');
+  }
+}
+
+my $deleted_rows;
+if ( $INP{'rpr'} !~ /\S/ ) {
+  ## When it is not a reprint:
+  ## clear out any instructions so the lists can be made again
+  ## followup contacts are handled separately now
+  $deleted_rows = $IDB->execute('DELETE FROM trx WHERE ibex=? AND site=? AND type=?', $IBEX, $SITE, 'A');
+}
+
+my $SYSDATE = IBEX::Time::timestamp();
+
+my $ESC   = chr( 27 );
+my $TITLE = $ESC . '(f3'; # used to fit the section title + a line of text at the bottom or move to the next page
+my $BOLD = $ESC . '(s1B';
+my $NORM = $ESC . '(s0B';
+
+my ($PRINTER_STATUS, $PTYPE);
+my $res = $IDB->select_row('SELECT ptype,status FROM dvc WHERE site=? AND num=?', $SITE, $INP{'prn'});
+if ( $res->{ 'ptype' } =~ /\S/ ) {
+  $PTYPE = $res->{ 'ptype' };
+  $PRINTER_STATUS = $res->{'status'};
+}
+else {
+  IBEX::Utils::wlr( 'K' );
+}
+
+my ( @PTTL, $PATNAME, $AGE, $GENDER, $PAT, $rx_count );
+
+if ( $IBEX eq '' ) {
+  $PAT->{ 'fullname' } = $PATNAME = $INP{ 'name' };
+  $PAT->{ 'age' }      = $AGE     = $INP{ 'age' };
+  $PAT->{ 'gender' }   = $GENDER  = $INP{ 'gender' };
+} else {
+  my $patient = $MP->pat($IBEX);
+  IBEX::Utils::wlr('K') unless $patient->get_field('ibex');
+
+  my $rx = IBEX::Drug::Rx->new({'db' => $IDB, 'site' => $SITE, 'ibex' => $IBEX, 'org' => $MP->org()});
+  @PTTL   = @{ $rx->get_rx_print_out() };
+  $rx_count = $rx->get_count();
+  $PAT = $patient->get_all_fields();
+  $PAT->{ 'drextender' } = $PAT->{ 'drextender' } || 0;
+  $PATNAME = $patient->get_name({'truncate' => 1});
+  $GENDER = $patient->get_gender(1);
+  $AGE = $patient->get_age();
+  $PAT->{ 'bed' }  = ' ' if ( $PAT->{ 'bed' } !~ /\S/ );
+  $PAT->{ 'ward' } = ' ' if ( $PAT->{ 'ward' } !~ /\S/ );
+  $PAT->{ 'dept' } = ' ' if ( $PAT->{ 'dept' } !~ /\S/ );
+  $patient->set_fields('pharmacy', $pharmacy) if $pharmacy;
+}
+
+my $plural = @DCTR;
+$plural++ if ( $INP{ 'fuwspc' } );
+$plural++ if ( $INP{ 'fuwpcp' } );
+my $REF;
+if ( $plural ) {
+  $REF =
+      $TITLE . "\n"
+    . $BOLD
+    . 'FOLLOWUP CONTACT'
+    . ( ( $plural > 1 ) ? 'S' : '' )
+    . $NORM . "\n";
+}
+
+my (@FOLL, @FAX, @DCNAM);
+if ( @DCTR ) {
+  my $sql = 'SELECT name, id from idx WHERE site=? AND type=?';
+  my %countrycodes;
+  while ( my $res = $IDB->select_rows( $sql, $SITE, 'BG') ) {
+    $countrycodes{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+
+  my %specialties;
+  while ( my $res = $IDB->select_rows( $sql, $ORG->{'faxcs'}, 'C' ) ) {
+    $specialties{ $res->{ 'id' } } = ucfirst( $res->{ 'name' } );
+  }
+
+  foreach ( @DCTR ) {
+    my $faxlist = $IDB->select_row(
+      'SELECT
+         first,last,addr1,addr2,addr3,city,state,zip,
+         country,phone,fax,email,faxtype,
+         cmt,cmtinst
+       FROM
+         fax
+       WHERE
+         num=? AND site=?', $_, $ORG->{'faxsite'});
+
+    my $ADR    = $faxlist->{ 'addr1' };
+    my $FAXTYP = $faxlist->{ 'faxtype' };
+    my $NME;
+    if ($faxlist->{'first'} or $faxlist->{'last'}) {
+      $NME = join ', ', $faxlist->{'last'}, $faxlist->{'first'};
+      $NME .= ", $specialties{$FAXTYP}" if exists $specialties{ $FAXTYP };
+    }
+    elsif ($ADR) {
+      $NME = $FAXTYP ? "$ADR, $specialties{$FAXTYP}" : $ADR;
+      $ADR = '';
+    }
+    elsif ($FAXTYP) {
+      $NME = $specialties{$FAXTYP};
+    }
+
+    $FLW = '';
+    $REF .= "\n";
+    fxd( $NME );
+    fxd( $ADR );
+    fxd( $faxlist->{ 'addr2' } );
+    fxd( $faxlist->{ 'addr3' } );
+    my $csz =
+        $faxlist->{ 'city' } . ' '
+      . $faxlist->{ 'state' } . ' '
+      . $faxlist->{ 'zip' };
+    $csz =~ tr/ / /s;
+    fxd( $csz );
+    fxd( $countrycodes{ $faxlist->{ 'country' } } );
+    fxd( $faxlist->{ 'phone' }, 'Phone' );
+    fxd( $faxlist->{ 'email' }, 'Email' );
+
+    if ( $faxlist->{ 'cmtinst' } eq 'Y' ) {
+      fxd( $faxlist->{ 'cmt' }, 'Comment' );
+    }
+    if ($FLW) {
+      push @FOLL, {
+        'type' => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+        'value' => $FLW,
+      };
+    }
+    push @FAX,   $faxlist->{ 'fax' };
+    push @DCNAM, $NME;
+  }
+  $REF .= "\n";
+}
+if ( $INP{ 'fuwspc' } =~ /\S/ || $INP{ 'fuwpcp' } =~ /\S/ ) {
+  $REF .= "\n";
+  if ( $INP{ 'fuwpcp' } =~ /\S/ ) {
+    fxd("Follow up with Primary Care Physician $INP{'fuwpcp'}");
+    push @FOLL, {
+      'label' => 'Follow up with Primary Care Physician',
+      'type' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'javascript' => 'fuv0',
+      'value' => $INP{'fuwpcp'},
+    };
+  }
+
+  if ( $INP{ 'fuwspc' } =~ /\S/ ) {
+    fxd("Follow up with Specialist $INP{'fuwspc'}");
+    push @FOLL, {
+      'label' => 'Follow up with Primary Specialist',
+      'type' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'javascript' => 'fuv1',
+      'value' => $INP{'fuwspc'},
+    };
+  }
+
+  $REF =~ s/\^fuv\d=/ /g;
+}
+
+my $PSNAME  = 'Name: ' . $PATNAME . '  Age: ' . $AGE . "  $gender_system_label: " . $GENDER;
+$PSNAME .= '  Acct: ' . $PAT->{ 'acctnum' } . ' ' if ($PAT->{'acctnum'} =~ /\S/);
+$PSNAME .= ' MR: ' . IBEX::Print::mask_medrec($PAT->{ 'medrec' });
+
+my $PREP = '  '
+  . ( $INP{ 'rpr' } ? 'Reprinted' : 'Prepared' ) . ': '
+  . IBEX::Time::datetime_str() . ' by '
+  . $DRS->{ 'init' };
+
+my @pcl_args = ($PSNAME, $PREP, COPYWRIGHT, $ORG->{'name'});
+my @ps_args  = ($PSNAME, $PREP, $ORG->{'name'});
+
+my $OUTFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'fin.txt';
+unlink $OUTFILE;
+
+my ($EMR, @CHART);
+if ($IBEX) {
+  $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+  @CHART = @{$EMR->get_emr_lines()};
+}
+
+if ( $INP{ 'rpr' } && exists $INP{ 'prn' } ) {
+  my $RPR;
+  my ($sys_time, $user) = split(/:/, $INP{'rpr'});
+  foreach (@CHART) {
+    if (substr($_->{'sys_time'},0,12) eq substr($sys_time,0,12) &&
+        $_->{'user'} eq $user &&
+        $_->{'nct'}  eq IBEX::EMR::NCT_INSTRUCTION() &&
+        $_->{'part'} eq 'INSTRUCTIONS'
+    ) {
+      $RPR = $_->{'data'};
+      last;
+    }
+  }
+
+  IBEX::Utils::wlr('K') unless $RPR =~ /\S/;
+  $RPR = IBEX::Escape::chart_unescape($RPR);
+  $RPR =~ s/<BR>\s*/\n/g;
+  $RPR =~ s/<B>/$BOLD/g;
+  $RPR =~ s/<\/B>/$NORM/g;
+  $RPR =~ s/<SPAN [^>]*>/$BOLD/g;
+  $RPR =~ s/<\/SPAN>/$NORM/g;
+  $RPR =~ s/<br><br>\e\(s1B([^<]*)\e\(s0B<br><br>/\n$ESC<NEWPAGE-$1>/g;
+
+  # My initial reaction was to turn this loop into 3 lines of code, but it turns
+  # out that doing this loop with the $blank flag accomplishes two things:
+  #  1) Maintains blank lines that may appear before text
+  #  2) Compresses multiple sequential blank lines into 1.
+  my $blank = 0;
+  my @MID;
+  foreach my $text ( split /\n/, $RPR ) {
+    foreach my $line (split /\n/, IBEX::Print::wrap($PTYPE, $text, 78, 0)) {
+      if ($line !~ /\S/) {
+        next if $blank;
+        $blank = 1;
+      } else {
+        $blank = 0;
+      }
+      push @MID, $line;
+    }
+  }
+  open my $OUT, '>:utf8', $OUTFILE;
+  binmode $OUT, ":utf8";
+  if ( $PTYPE ne 'P' ) {
+    print $OUT IBEX::Print::text2pcl(\@MID, @pcl_args, 'DISCHARGE INSTRUCTIONS');
+  }
+  else {
+    print $OUT IBEX::Print::text2ps(\@MID, @ps_args, 'DISCHARGE INSTRUCTIONS', $ORG, $PAT, 2);
+  }
+
+  my @DATFILE;
+  my $sql = 'select riskred from trx where ibex = ? and status = ? and type = ? and alienkey <> ?';
+  while (my $trx_info = $IDB->select_rows($sql, $IBEX, 'A', 'A', '')) {
+    push @DATFILE, $ROOT . $trx_info->{'riskred'};
+  }
+
+  foreach my $file (@DATFILE) {
+    print $OUT @{create_print_data($file, $file eq $DATFILE[-1])};
+  }
+
+  close $OUT;
+
+  IBEX::Print::make_print( $INP{ 'prn' }, $OUTFILE, $ORG->{ 'exitcopy' } );
+  log_printout_to_trx('PRINT_DCI');
+  unlink $OUTFILE;
+  IBEX::Utils::loc( "ibex70.mpex?f=d&n=f&p=$IBEX" );
+}
+
+# Generate a Medication Reconciliation report
+# print it by itself if from the Medication Reconciliation page
+# print it after the Instructions/Receipt page if selected
+
+my @MEDREC_REPORT;
+
+if ( $INP{ 'mr_only' } || $INP{ 'prt_medrec' } ) {
+  @MEDREC_REPORT = @{
+    IBEX::AlgMed::CurrentMeds::Reconciliation::get_med_rec_print(
+      $SITE, $PAT, $ORG, $DRS, \@CHART,
+    )
+  };
+  if ( $INP{ 'mr_only' } ) {
+    open my $OUT, '>', $OUTFILE;
+    if ( $PTYPE ne 'P' ) {
+      print $OUT IBEX::Print::text2pcl( \@MEDREC_REPORT, @pcl_args,
+                                       IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION() );
+    }
+    else {
+      print $OUT IBEX::Print::text2ps( \@MEDREC_REPORT, @ps_args,
+                                      IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION(),
+                                      $ORG, $PAT, 2 );
+    }
+    close $OUT;
+    IBEX::Print::make_print( $INP{ 'prn' }, $OUTFILE, 1 );
+    $EMR->write_lines(make_chart_line({
+      'nct' => IBEX::EMR::NCT_CHART_PRINT(),
+      'section' => IBEX::EMR::SECT_ADMIN(),
+      'part' => IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION() . ' PRINT',
+    }));
+    bye();
+  }
+}
+
+my (@proctest_data, @proctest_chart_data);
+if ( $INP{ 'proctest_only' } || $INP{ 'prt_proctest' } ) {
+  my $proctest_obj = IBEX::Printout::Procedures->new(
+    'site'      => $SITE,
+    'ibex'      => $IBEX,
+    'org'       => $ORG,
+    'drs'       => $DRS,
+    'pat'       => $PAT,
+    'type'      => $PTYPE,
+    'IDB'       => $IDB,
+    'prepline'  => $PREP,
+    'patline'   => $PSNAME,
+    'hospital'  => $ORG->{ 'name' },
+    'copyright' => COPYWRIGHT(),
+    'title'     => IBEX::Printout::Procedures::PROCEDURES_TESTS(),
+  );
+
+  @proctest_data = $proctest_obj->get_printout_lines;
+
+  # Need to generate PCL content for the chart. If PCL content was just
+  # generated, work is done. Otherwise, change output type to PCL and
+  # store the PCL content.
+  if ($PTYPE eq IBEX::Printout::PCL_PRINT_TYPE()) {
+    @proctest_chart_data = @proctest_data;
+  } else {
+    $proctest_obj->set_type(IBEX::Printout::PCL_PRINT_TYPE());
+    @proctest_chart_data = $proctest_obj->get_printout_lines;
+  }
+
+  # If only printing procedures and tests, print the content and update the
+  # Instructions->Procedures and Tests subsection of the chart with new content,
+  # possibly inactivating a previous entry
+  if ( $INP{ 'proctest_only' } ) {
+    open  my $OUT, '>', $OUTFILE;
+    print $OUT @proctest_data;
+    close $OUT;
+    IBEX::Print::make_print( $INP{ 'prn' }, $OUTFILE, 1 );
+
+    if (@proctest_chart_data) {
+      my @ia;
+      foreach(@CHART) {
+        if ($_->{'nct'}    == IBEX::EMR::NCT_INSTRUCTION() &&
+            $_->{'status'} ne IBEX::EMR::INACTIVE() &&
+            $_->{'part'}   eq IBEX::Printout::Procedures::PROCEDURES_TESTS()) {
+          push @ia, $_->{'line_number'};
+        }
+      }
+
+      if (@ia) {
+        $EMR->inactive(@ia);
+        $EMR->reload_emr();
+      }
+
+      my $midinfo = join "\n", @proctest_chart_data;
+      $EMR->write_lines(make_chart_line({
+        'part' => IBEX::Printout::Procedures::PROCEDURES_TESTS(),
+        'data' => print_data_for_chart($midinfo),
+      }));
+    }
+
+    bye();
+  }
+}
+
+my $DIS_INFO = get_dis_info([@INST, @DRUG], \@LANG);
+
+my %DIS_LANGS;
+my $sql = 'select type, description from dis_languages where vendor = ? and type in(' . (join ',', ('?') x @LANG) . ')';
+while (my $res = $IDB->select_rows($sql, $VENDOR, @LANG)) {
+  $DIS_LANGS{$res->{'type'}} = $res->{'description'};
+}
+
+my %missing_titles;
+## Check if we need updated content from the web service
+if ( $VENDOR eq IBEX::OrgOptions::EXITWRITER_WEB() ) {
+  require IBEX::WS::DCI::ExitWriter;
+  foreach my $inst (@INST) {
+    ## skip the ones that are custom
+    next if $DIS_INFO->{$inst}->{'vendor'} ne IBEX::OrgOptions::EXITWRITER_WEB();
+
+    my $updates = IBEX::WS::DCI::ExitWriter::update_content({
+      'db' => $IDB,
+      'org' => $MP->org,
+      'current_info' => $DIS_INFO->{$inst},
+      'id' => $DIS_INFO->{$inst}->{'alienkey'},
+      'languages' => \@LANG,
+    });
+
+    foreach my $lang (keys %{$updates}) {
+      $DIS_INFO->{$inst}->{$lang} = $updates->{$lang};
+    }
+  }
+}
+# Start of code that generates the Discharge Instructions
+
+#
+# Store the temporary input in the @TMP array.
+# Keep the info needed for writing to the chart in @langchart
+# Each array entry is a line of text to be printed.
+#
+# when wrapping each line (in lib03), the indent is based on the number of spaces at the start of the whole line.
+# This is done to make the output more readable.
+#
+# the use of the $ESC(f<number> in a line identifies that the <number> of lines must be available on the page
+# or else the following line will be placed at the start of a new page. $TITLE is used for section headers to
+# assure that the header will not appear at the bottom of the page with no associated text. This is also used
+# to assure that the end text (which may include signature lines) does not wrap across multiple pages.
+#
+my ( @TMP, @langchart, $dont_have_ps_instruction );
+$dont_have_ps_instruction = 1;
+$prev_lang = '';
+
+my (%ITTL, %IUSG);
+foreach my $lang ( @LANG ) {
+  @TMP       = ();
+  @DTTL      = ();
+  @INST_RCPT = ();
+  @VFILE     = ();
+
+  if ( $prev_lang =~ /\S/ ) {
+    push @TMP, "$ESC<NEWPAGE>";
+  }
+  $prev_lang = $lang;
+
+  $INC = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR;
+
+  if ( open my $TX, '<:utf8', $INC . 'top' . change_language($lang) . '.txt' ) {
+    push @TMP, <$TX>;
+    close $TX;
+    push @TMP, '';
+  }
+
+  if ( $INP{ 'final' } eq 'Y' ) {
+    if ( $INP{ 'fin' } ) {
+      push @TMP, $TITLE, ttl( 'FINAL DIAGNOSIS' ), ' ' . $INP{ 'fin' }, '';
+    }
+    if ( $INP{ 'adds' } ) {
+      push @TMP, $TITLE, ttl( 'ADDITIONAL DIAGNOSIS' );
+      foreach ( split( /\|/, $INP{ 'adds' } ) ) {
+        push @TMP, ' ' . $_;
+      }
+      push @TMP, '';
+    }
+  }
+
+  my (@doclist, @rnlist);
+
+  my $treatby = $opts->get_option(IBEX::OrgOptions::DCI_TREATED_BY());
+  if ( $treatby ne IBEX::OrgOptions::NONE() ) {
+    my %StaffName;
+    my @drs_nums = (grep { $_ > 0 } @{$PAT}{'doctor','resident','drextender','primarynurse','extender'});
+    if (@drs_nums) {
+      my $sql = 'SELECT num,init,first,last FROM drs WHERE site=?  AND num IN (' . join(',', (('?') x @drs_nums)) . ')';
+      while ( my $res = $IDB->select_rows( $sql, $SITE, @drs_nums ) ) {
+        $StaffName{$res->{'num'}} = $res->{'last'} . ', ' . $res->{'first'};
+      }
+    }
+
+    push @TMP, $TITLE, ttl( 'TREATED BY:' );
+    my %dr_type = (
+     'doctor'     => 'Attending Physician',
+     'resident'   => 'Resident',
+     'drextender' => ( $ORG->{ 'drextname' } || 'Dr. Extender' ),
+    );
+    if ( $treatby eq IBEX::OrgOptions::ALL_DOCTORS() || $treatby eq IBEX::OrgOptions::ALL_STAFF() ) {
+      foreach ( 'doctor', 'resident', 'drextender' ) {
+        if ( $PAT->{ $_ } ) {
+          push @doclist, $dr_type{ $_ } . ' - ' . $StaffName{ $PAT->{ $_ } };
+        }
+      }
+      if ( @doclist ) {
+        push @TMP, join( '; ', @doclist );
+      }
+    }
+    if ( $treatby eq IBEX::OrgOptions::ALL_NURSES() ||
+         $treatby eq IBEX::OrgOptions::ALL_STAFF() ) {
+      foreach ( 'primarynurse', 'extender' ) {
+        if ( $PAT->{ $_ } ) {
+          push @rnlist, $StaffName{ $PAT->{ $_ } };
+        }
+      }
+      if ( @rnlist ) {
+        push @TMP, ' Primary Nurse(s)' . "  - " . join( '; ', @rnlist );
+      }
+    }
+    if ( $treatby eq IBEX::OrgOptions::ATTENDING_DOC() ||
+         $treatby eq IBEX::OrgOptions::ATTENDING_AND_PRIMARY() ) {
+      push @TMP, ' Attending Physician' . "  - "
+        . $StaffName{ $PAT->{ 'doctor' } };
+    }
+    if ( $treatby eq IBEX::OrgOptions::PRIMARY_NURSE() ||
+         $treatby eq IBEX::OrgOptions::ATTENDING_AND_PRIMARY() ) {
+      push @TMP, ' Primary Nurse' . "  - "
+        . $StaffName{ $PAT->{ 'primarynurse' } };
+    }
+    push @TMP, '';
+  }
+
+  if ( $REF =~ /\S/ ) {
+    push @TMP, split( /\n/, $REF ), '';
+  }
+
+  if ( $SPECIAL =~ /\S/ ) {
+    push @TMP, $TITLE, ttl( 'SPECIAL INSTRUCTIONS' );
+    foreach ( split /\n/, $SPECIAL ) {
+      push @TMP, ' ' . $_;
+    }
+    push @TMP, '';
+  }
+
+  if ( @INST ) {
+    foreach my $inst (@INST) {
+      my ( $ittl, $vendinfo, $iusg ) = usg($inst, $lang);
+
+      next unless $ittl;
+
+      my $info = $DIS_INFO->{$inst};
+      if (exists $FILEVENDOR{$DIS_INFO->{$inst}->{'vendor'}} && ! -e get_file_location($lang, appropriate_file_name($info, $lang))) {
+        $missing_titles{$info->{'title'}}->{$lang} = 1;
+        next;
+      }
+
+      $ITTL{$ittl} = 1;
+      $IUSG{$iusg->{'title'}} = $iusg;
+      if (!exists $FILEVENDOR{$DIS_INFO->{$inst}->{'vendor'}}) {
+        state $have_done_heading = 0;
+        unless ($have_done_heading) {
+          push @TMP, $TITLE, ttl( 'MEDICAL INSTRUCTIONS' ), '';
+          $have_done_heading = 1;
+        }
+
+        push @TMP, '  ' . $BOLD . $ittl . $NORM;
+        foreach ( split /\n/, $vendinfo ) {
+          push @TMP, ($PTYPE ne 'P' ? '   ' : '') . $_;
+        }
+      }
+      else {
+        $dont_have_ps_instruction = 0;
+      }
+      push @TMP, ' '
+    }
+  }
+
+  if ( @PTTL ) {
+    push @TMP, $TITLE, ttl( 'PRESCRIPTIONS (' . $rx_count . ')' ), '', @PTTL;
+  }
+
+  if ( @DRUG ) {
+    push @TMP, $TITLE, ttl( 'PHARMACY INSTRUCTIONS' ), '';
+    foreach my $drug ( @DRUG ) {
+      my ( $dttl, $vendinfo, $dusg ) = usg($drug, $lang);
+      push @DTTL, $dttl;
+      push @DUSG, $dusg;
+      push @TMP,  $TITLE, ' ' . $dttl;
+      if (!exists $FILEVENDOR{$DIS_INFO->{$drug}->{'vendor'}}) {
+        foreach ( split /\n/, $vendinfo ) {
+          push @TMP, '  ' . $_;
+        }
+      }
+      else {
+        $dont_have_ps_instruction = 0;
+      }
+      push @TMP, '';
+    }
+  }
+
+  if ( @LEAFLET ) {
+    my $drugdb = IBEX::DrugDB->new( $SITE, $IDB );
+    push @TMP, $TITLE, ttl( ( uc $drugdb->vendor_name() ) . ' PHARMACY INSTRUCTIONS' ), '';
+    $WT = ( $lang eq 'english' ) ? 'a1' : 'a3';
+    foreach my $leaflet( @LEAFLET ) {
+      push @TMP, $drugdb->get_leaflet( $leaflet, $WT ), '';
+    }
+  }
+
+  open my $TX, '<:utf8', $INC . 'end' . change_language($lang) . '.txt';
+  push @TMP, <$TX>;
+  close $TX;
+
+  if ($opts->is_YES(IBEX::OrgOptions::INSTRUCTION_RECEIPT())) {
+    my $distxt = $INC . 'distop.txt';
+    if ( open my $TX, '<:utf8', $distxt ) {
+      push @INST_RCPT, <$TX>;
+      close $TX;
+      push @INST_RCPT, '';
+    }
+    if ( $INP{ 'final' } eq 'Y' ) {
+      if ( $INP{ 'fin' } ) {
+        push @INST_RCPT, $TITLE, ttl( 'FINAL DIAGNOSIS' ), ' ' . $INP{ 'fin' }, '';
+      }
+      if ( $INP{ 'adds' } ) {
+        push @INST_RCPT, $TITLE, ttl( 'ADDITIONAL DIAGNOSIS' );
+        foreach ( split( /\|/, $INP{ adds } ) ) {
+          push @INST_RCPT, ' ' . $_;
+        }
+        push @INST_RCPT, '';
+      }
+    }
+    if ($treatby eq IBEX::OrgOptions::ALL_STAFF()) {
+      push @INST_RCPT, $TITLE,
+        ttl( 'YOU WERE TREATED DURING YOUR VISIT BY:' );
+      if ( @doclist ) {
+        push @INST_RCPT, ' Attending ' . join( '; ', @doclist );
+      }
+      if ( @rnlist ) {
+        push @INST_RCPT,
+          ' Attending Nurse(s) - ' . join( '; ', @rnlist );
+      }
+      push @INST_RCPT, '';
+    }
+    if ( $REF =~ /\S/ ) {
+      push @INST_RCPT, split( /\n/, $REF ), '';
+    }
+    print TMP $REF;
+
+    if ( $SPECIAL =~ /\S/ ) {
+      push @INST_RCPT, $TITLE,
+        ttl( 'THE FOLLOWING SPECIAL INSTRUCTIONS WERE GIVEN' );
+      foreach ( split( /\n/, $SPECIAL ) ) {
+        push @INST_RCPT, ' ' . $_;
+
+      }
+      push @INST_RCPT, ' ';
+    }
+    if ( @INST ) {
+      push @INST_RCPT, $TITLE, ttl( 'THE FOLLOWING MEDICAL INSTRUCTIONS WERE GIVEN' );
+      foreach (keys %ITTL) {
+        push @INST_RCPT, ' ' . $_;
+      }
+      push @INST_RCPT, '';
+    }
+    if ( @proctest_data ) {
+      push @INST_RCPT, $TITLE,
+        ttl( 'A Summary of the Procedures and Tests was given' );
+      push @INST_RCPT, '';
+    }
+    if ( @PTTL ) {
+      push @INST_RCPT, $TITLE,
+        ttl( 'THE FOLLOWING PRESCRIPTIONS WERE GIVEN' ), '', @PTTL;
+    }
+    if ( @DRUG ) {
+      push @INST_RCPT, $TITLE,
+        ttl( 'THE FOLLOWING PHARMACY INSTRUCTIONS WERE GIVEN' );
+      foreach ( @DTTL ) {
+        push @INST_RCPT, ' ' . $_;
+      }
+      push @INST_RCPT, '';
+    }
+
+    push @INST_RCPT, "____________________", '';
+
+    my @disend;
+    if ( open my $IN, '<:utf8', $INC . 'disend.txt' ) {
+      @disend = <$IN>;
+      close $IN;
+      push @INST_RCPT, $ESC . '(f' . scalar @disend;
+      push @INST_RCPT, @disend;
+    }
+  }
+
+  if ( $INP{ 'delete' } ne 'Y' && $INP{ 'pt' } eq 'yes' && exists $INP{ 'prn' } ) {
+    prt($lang);
+  }
+  push @langchart, @TMP;
+}    # end foreach @LANG
+
+if ( ( exists $INP{ 'prn' } ) && $INP{ 'prn' } != $DRS->{ 'disprn' } ) {
+  $IDB->execute('UPDATE drs SET disprn=? WHERE num=?', $INP{'prn'}, $USER);
+}
+
+$DIR = $ROOT . 'temp';
+opendir( DR, $DIR );
+my $ibex82 = 'ibex82.' . $IBEX;
+my @EDITS = grep /^$ibex82/, readdir DR;
+closedir DR;
+foreach my $edit ( @EDITS ) {
+  @FLDS = split( /\./, $edit );
+  next if $KEEPS{ $FLDS[2] };
+  my $delfile = $DIR . $IBEX::DIR . $edit;
+  unlink $delfile;
+}
+
+# update the trx table for the followup contact changes
+update_trx(\@DCTR, \@FAX, \@DCNAM);
+
+my $have_new_data =  @INST
+                  || @DRUG
+                  || @PTTL
+                  || @LEAFLET
+                  || @FOLL
+                  || $SPECIAL =~ /\S/
+                  || @DCTR
+                  || $INP{ 'delete' } eq 'Y';
+
+if ($IBEX && ($have_new_data || $deleted_rows > 0) || @proctest_chart_data){
+  my @ia;
+  foreach (@CHART) {
+    if ($_->{'nct'} eq IBEX::EMR::NCT_DIG_SIG()) {
+      $SIGNS{$_->{'user'}} = $_->{'sys_time'};
+    }
+  }
+  foreach (@CHART) {
+    if ($_->{'nct'} eq IBEX::EMR::NCT_INSTRUCTION() && $_->{'status'} ne IBEX::EMR::INACTIVE() && $_->{'part'} ne IBEX::EMR::SECT_FLOWSHEET()) {
+      if ($SIGNS{$_->{'user'}} < $_->{'sys_time'}) {
+        $UEDF{$_->{'sys_time'}} = 1;
+      }
+      push @ia, $_->{'line_number'};
+    }
+  }
+  if ( $INP{ 'delete' } eq 'Y' || ($deleted_rows > 0 && !$have_new_data)) {
+    if (@ia) {
+      $EMR->inactive(@ia);
+    }
+    del();
+    bye();
+  }
+
+  {
+    use locale;
+    @IUSG = sort { $a->{'title'} cmp $b->{'title'} } values %IUSG;
+    @DUSG = sort { $a->{'title'} cmp $b->{'title'} } @DUSG;
+  }
+
+  my @instruction_losecs_list;
+  foreach (@IUSG) {
+    push @instruction_losecs_list, instruction_trx($_, \@LANG);
+  }
+
+  foreach (@DUSG) {
+    instruction_trx($_, \@LANG);
+  }
+
+  foreach my $cnt (0 .. $#LEAFLET) {
+    trx({
+      'service' => 0,
+      'type' => 'A',
+      'name' => $LEAFLETNAME[$cnt],
+      'alienkey' => $LEAFLET[$cnt],
+    });
+  }
+
+  # Write to the chart only the info that is selected on the screen
+  my @new_lines;
+  if ( @INST ) {
+    push @new_lines, make_chart_line({
+      'losecs' => join('&', @instruction_losecs_list),
+      'part' => 'DISCHARGE',
+      'no_link' => $dont_have_ps_instruction,
+      'data' => [map { {'type' => IBEX::EMR::Line::DataSegment::TYPE_TEXT(), 'value' => $_}} keys %ITTL],
+    });
+  }
+
+  if ( @DRUG || @LEAFLETNAME ) {
+    push @new_lines, make_chart_line({
+      'losecs' => join('&', @instruction_losecs_list),
+      'part' => 'PHARMACY',
+      'no_link' => $dont_have_ps_instruction,
+      'data' => [map { {'type' => IBEX::EMR::Line::DataSegment::TYPE_TEXT(), 'value' => $_}} (@DTTL, @LEAFLETNAME)],
+    });
+  }
+
+  # Followup information generation is a mess, but it should already be
+  # properly chart-escaped by the time it gets here.
+  if ( @FOLL ) {
+    push @new_lines, make_chart_line({
+      'part' => 'FOLLOWUP',
+      'data' => \@FOLL,
+    });
+  }
+
+  if ( $SPECIAL =~ /\S/ ) {
+    push @new_lines, make_chart_line({
+      'losecs' => join('&', @instruction_losecs_list),
+      'part' => 'SPECIAL',
+      'data' => [{'type' => IBEX::EMR::Line::DataSegment::TYPE_TEXT(), 'value' => $SPECIAL}],
+    });
+  }
+
+  my $midinfo = join "\n", @langchart;
+  if (@INST_RCPT) {
+    $midinfo .= join( "\n",
+      "$ESC<NEWPAGE-DISCHARGE INSTRUCTIONS RECEIPT>",
+      @INST_RCPT
+    );
+  }
+  if ($INP{'prt_medrec'}) {
+    $midinfo .= join( "\n",
+      "$ESC<NEWPAGE-" . IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION() . ">",
+      @MEDREC_REPORT
+    );
+  }
+  if ( $ORG->{ 'gottriadt' } eq 'Y' && $IBEX =~ /\S/ ) {
+    my $path = join($IBEX::DIR, $ROOT, 'link', 'tri', '');
+    foreach my $type ('A16', '94_') {
+      open my $queue_file, '>>', $path . $type . $IBEX;
+      print $queue_file $midinfo, "\n\n";
+      close $queue_file;
+    }
+  }
+  push @new_lines, make_chart_line({
+    'losecs' => join('&', @instruction_losecs_list),
+    'part' => 'INSTRUCTIONS',
+    'data' => print_data_for_chart($midinfo),
+  });
+
+  if (@proctest_chart_data) {
+    my $midinfo = join("\n", @proctest_chart_data);
+    push @new_lines, make_chart_line({
+      'losecs' => join('&', @instruction_losecs_list),
+      'part' => IBEX::Printout::Procedures::PROCEDURES_TESTS(),
+      'data' => print_data_for_chart($midinfo),
+    });
+  }
+  
+  $EMR->write_lines(@new_lines);
+  if (@ia) {
+    $EMR->reload_emr();
+    $EMR->inactive(@ia);
+  }
+  IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG);
+
+  del();
+}
+
+bye(\%missing_titles);
+
+sub print_data_for_chart {
+  my $data = shift;
+
+  $data =~ s/\&/<AMP>/g;
+  $data =~ s/\|/<PIPE>/g;
+  $data =~ s/\n/<BR>/g;     # change the remaining newlines to html
+  $data =~ s/$ESC[(]f(\d+)//eg;
+  $data =~ s/$ESC<NEWPAGE-([^>]*)>/<br><br>$BOLD$1 $NORM<br><br>/ig;
+  $data =~ s/\Q$BOLD/<SPAN CLASS="title_info">/g;
+  $data =~ s/\Q$NORM/<\/SPAN>/g;
+  $CR = chr( 13 );
+  $data =~ s/$CR//g;
+
+  return $data;
+}
+
+sub prt {
+  my $lang = shift;
+
+  open my $OUT, '>', $OUTFILE;
+
+  if ( $PTYPE ne 'P' ) {
+    print $OUT IBEX::Print::text2pcl(\@TMP, @pcl_args, 'DISCHARGE INSTRUCTIONS');
+    if ( $INP{ 'prt_medrec' } && @MEDREC_REPORT ) {
+      print $OUT
+        IBEX::Print::text2pcl(\@MEDREC_REPORT, @pcl_args,
+          IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION(),
+        );
+    }
+    if ( $INP{ 'prt_proctest' } && @proctest_data ) {
+      print $OUT @proctest_data;
+    }
+    if ( @INST_RCPT ) {
+      print $OUT IBEX::Print::text2pcl(\@INST_RCPT, @pcl_args, 'DISCHARGE INSTRUCTIONS RECEIPT');
+    }
+  }
+  else {
+    my @ps_out;
+    @ps_out = IBEX::Print::text2ps(
+                                    \@TMP,
+                                    @ps_args,
+                                    'DISCHARGE INSTRUCTIONS',
+                                    $ORG,
+                                    $PAT,
+                                    2
+                                  );
+    if ( $INP{ 'prt_medrec' } && @MEDREC_REPORT ) {
+      push @ps_out,
+        IBEX::Print::text2ps(
+                              \@MEDREC_REPORT,
+                              @ps_args,
+                              IBEX::AlgMed::CurrentMeds::Reconciliation::MEDICATION_RECONCILIATION(),
+                              $ORG,
+                              $PAT,
+                              2
+                            );
+    }
+    if ( $INP{ 'prt_proctest' } && @proctest_data ) {
+      push @ps_out, @proctest_data;
+    }
+
+    if ( @INST_RCPT ) {
+      push @ps_out,
+        IBEX::Print::text2ps(
+                              \@INST_RCPT,
+                              @ps_args,
+                              'DISCHARGE INSTRUCTIONS RECEIPT',
+                              $ORG,
+                              $PAT,
+                              2
+                            );
+
+    }
+
+    print $OUT @ps_out;
+    my $disin =
+        $ROOT . 'temp'
+      . $IBEX::DIR
+      . $IBEX . '-'
+      . $SYSDATE
+      . '-Discharge_Instructions.';
+    if ( $IBEX && $ORG->{'gotdsign'} eq 'Y' ) {
+      open my $DS_OUT, '>', $disin . 'uedf';
+      print $DS_OUT @ps_out;
+      close $DS_OUT;
+    }
+    my ($type, @languages);
+    if ($IS_FILE_VENDOR) {
+      my (@add_out, $results, $selected_rows);
+
+      my @files = map { get_file_location($lang, $_->{'file'}) } @VFILE;
+
+      foreach my $file (@files) {
+        my $data_ref = create_print_data($file, $file eq $VFILE[-1] && $lang eq $LANG[-1]);
+        push @add_out, @{$data_ref};
+      }
+
+
+      print $OUT @add_out;
+
+      if ( $IBEX && $ORG->{ 'gotdsign' } eq 'Y' && @add_out ) {
+        open my $ADD_OUT, '>', $disin . 'add';
+        print $ADD_OUT @add_out;
+        close $ADD_OUT;
+      }
+    }
+  }
+
+  if ($INP{'prt_flowsheet'}) {
+    require IBEX::Flowsheet;
+    IBEX::Flowsheet::flowsheet($PAT,
+                               $ORG,
+                               $OUT,
+                               $DRS->{ 'init' },
+                               0,
+                               $PTYPE
+                              );
+    $EMR->write_lines(make_chart_line({'part' => IBEX::EMR::SECT_FLOWSHEET(),
+                                       'data' => {'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                                                  'value'        => "Flowsheet printed by $DRS->{'init'} on " . IBEX::Time::date2str($SYSDATE),
+                                                 },
+                                      }));
+  }
+
+  close $OUT;
+
+  return IBEX::Print::make_print(
+                           $INP{ 'prn' },
+                           $OUTFILE,
+                           $ORG->{ 'exitcopy' },
+                           undef,
+                           ($ORG->{'exitcopy'} == 0 || ($INP{'pt'} eq 'no' && !$INP{'prt_medrec'} && !$INP{'prt_proctest'})) ? 1 : 0
+                         );
+}
+
+sub bye {
+  my $missing_titles = shift;
+
+  unlink $OUTFILE;
+
+  # Add print transaction to trx table when the action is not 'Delete'.
+  if ($IBEX && $INP{'delete'} ne 'Y' && $PRINTER_STATUS eq 'Y') {
+    if ($INP{'proctest_only'} || ($INP{'prt_proctest'} && $INP{'pt'} eq 'yes')) {
+      log_printout_to_trx('PRINT_PROC_AND_TEST');
+    }
+    if ($INP{'mr_only'} || ($INP{'prt_medrec'} eq 'Y' && $INP{'pt'} eq 'yes')) {
+      log_printout_to_trx('PRINT_MED_RECON');
+    }
+    if ($INP{'prt_flowsheet'} eq 'Y' && $INP{'pt'} eq 'yes') {
+      log_printout_to_trx('PRINT_FLOWSHEET');
+    }
+    if ($INP{'pt'} eq 'yes') {
+      log_printout_to_trx('PRINT_DCI');
+    }
+  }
+
+  if ($IBEX && $INP{'forms'} eq 'Y') {
+    $LOC = "ibex5b.mpex?w=f&form=full&p=$IBEX";
+  }
+  elsif ($IBEX && $ENV{'HTTP_REFERER'} =~ /\/hand\w\w\.ibx/i) {
+    $LOC = $DRS->{'handhome'};
+  }
+  else {
+    $LOC = $DRS->{'home'};
+  }
+
+  if (%{$missing_titles}) {
+    require IBEX::RenderObject::Element;
+
+    my $body = IBEX::RenderObject::Element->new('div');
+
+    $body->append_child('div', {
+      'class'     => 'edit_check',
+      'innerHTML' => 'Edit Check: Discharge Instructions',
+    });
+
+    my $error = $body->append_child( 'div', {
+      'class' => 'edit_check_message',
+    });
+
+    my $message = '<br>';
+    if ($VENDOR eq IBEX::OrgOptions::EXITWRITER_WEB()) {
+       $message .= 'The DCI web service is currently down; the following instructions are not available:';
+    }
+    else {
+      $message .= 'The following instructions are not available:';
+    }
+
+    my @titles_list;
+    foreach my $title (sort keys %{$missing_titles}) {
+      foreach my $lang (keys %{$missing_titles->{$title}}) {
+        push @titles_list, make_title($title, $lang);
+      }
+    }
+
+    $message .= '<ul>' . join('', map { "<li>$_</li>" } @titles_list) . '</ul>Please use normal downtime procedures. If this problem persists, contact support.<br>';
+
+    $error->append_child('#text', {'text'=> $message});
+    $error->append_child('br');
+
+    $body->append_child('div', {
+      'class'     => 'back',
+      'children'  => [
+        ['input', {
+          'class'   => 'back',
+          'type'    => 'button',
+          'value'   => 'Continue',
+          'onClick' => "document.location='/$LOC';",
+        }]
+      ]
+    });
+
+    $MP->body_content($body);
+    print $MP->get_display();
+    print $MP->bottom();
+    exit;
+  }
+  else {
+    IBEX::Utils::loc($LOC);
+  }
+}
+
+sub del {
+  if ( $ORG->{ 'gotdsign' } eq 'Y' ) {
+    foreach ( keys %UEDF ) {
+      $UED =
+          $ROOT . 'temp'
+        . $IBEX::DIR
+        . $IBEX . '-'
+        . $_
+        . '-Discharge_Instructions.';
+      my $uedfun = $UED . 'uedf';
+      unlink $uedfun;
+      $addun = $UED . 'add';
+      unlink $addun;
+    }
+  }
+
+  return;
+}
+
+sub fxd {
+  my ($print_value, $print_label) = @_;
+
+  return unless $print_value =~ /\S/;
+
+  $FLW .= ', ' if $FLW =~ /\S/ and $print_value =~ /\S/;
+  $FLW .= $print_value;
+
+  $print_value =~ s/\n/\n /g;
+
+  $REF .= ' ' .$print_label . ': ' if $print_label =~ /\S/;
+  $REF .= $print_value . "\n";
+
+  return;
+}
+
+sub idf {
+  my ($instruction_string, $instruction_type) = @_;
+
+  my @COLS = split( /\|/, $instruction_string );
+  foreach ( @COLS ) {
+    $NUM = ( split( /\^/, $_ ) )[1];
+    next unless $NUM =~ /\d+/;
+
+    if ( $instruction_type == 1 && !$IKEY{ $NUM } ) {
+      $IKEY{ $NUM } = 1;
+      push( @INST, $NUM );
+    }
+    if ( $instruction_type == 2 && !$DKEY{ $NUM } ) {
+      $DKEY{ $NUM } = 1;
+      push( @DRUG, $NUM );
+    }
+    if ( $instruction_type == 3 && !$FKEY{ $NUM } ) {
+      $FKEY{ $NUM } = 1;
+      push( @DCTR, $NUM );
+    }
+  }
+
+  return;
+}
+
+sub log_printout_to_trx {
+  my $prt_name = shift;
+  my %print_svc_num = (
+   'PRINT_DCI'           => 10,
+   'PRINT_MED_RECON'     => 20,
+   'PRINT_PROC_AND_TEST' => 30,
+   'PRINT_FLOWSHEET'     => 40,
+  );
+
+  my $trx = {
+    'service' => $print_svc_num{$prt_name},
+    'type'    => 'X',
+    'name'    => $prt_name,
+    'svctype' => '0',
+  };
+
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, $trx);
+}
+
+sub trx {
+  my $trx_info = shift;
+
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, $trx_info);
+}
+
+sub ttl {
+  my $title = shift;
+
+  return $BOLD . $title . $NORM;
+}
+
+sub usg {
+  my ($keepval, $language) = @_;
+
+  $KEEPS{ $keepval } = 1;
+  $res = $DIS_INFO->{$keepval};
+
+  $TTL = $res->{'title'};
+  $TTL =~ tr/a-z/A-Z/;
+
+  my $vendinfo;
+  if (exists $FILEVENDOR{$res->{'vendor'}}) {
+    return unless $res->{$language};
+    push @VFILE, {'file' => appropriate_file_name($res, $language), 'title' => $TTL};
+  }
+  else {
+    ## We can have a weird scenario with the custom DCIs that store the English and Spanish in columns english and spanish,
+    ## but the ExitWriter Web ones use en and es, so do a mapping
+    my $current_language = change_language($language);
+
+   return unless $res->{$current_language};
+
+    my $ksfile =
+        $ROOT . 'temp'
+      . $IBEX::DIR
+      . 'ibex82.'
+      . $IBEX . '.'
+      . $keepval . '.'
+      . $current_language . '.txt';
+
+    if ( -e $ksfile ) {
+      open my $MYDX, '<:utf8', $ksfile;
+      while ( <$MYDX> ) {
+        $vendinfo .= $_;
+      }
+      close $MYDX;
+    }
+    else {
+      $vendinfo = $res->{$current_language};
+    }
+
+    print TMP $vendinfo, "\n\n";
+  }
+
+  return (
+    $TTL,
+    $vendinfo,
+    {'title' => $res->{'title'}, 'alienkey' => ($res->{'usg'} || $res->{'alienkey'}), 'service' => $keepval, 'vendor' => $res->{'vendor'}},
+  );
+}
+
+## Method: appropriate_file_name
+##
+## Purpose: Get a correct name for a DCI file, and possibly update dis if it doesn't have an appropriate one
+##
+## Parameters: 0 - A hash ref of the current information for the DCI
+##             1 - the language whose file we need
+##
+## Returns: A timestamp-versioned name of the file
+sub appropriate_file_name {
+  my $current_info = shift;
+  my $language = shift;
+
+  my $current_file_name = $current_info->{$language};
+
+  ## Check if the current file name starts of with a timestamp
+  ## If it does, it's current and can be used
+  if ($current_file_name =~ /^\d{12}_/) {
+    return $current_file_name;
+  }
+
+  ## If we don't have a timestamp in the file name, then a DCI update was done and we need to copy the file
+  ## and update the dis table.
+  my $new_file_name = IBEX::Time::timestamp_no_seconds() . '_' . $current_file_name;
+
+  $IDB->execute("update dis set $language = ? where alienkey = ? and vendor = ?", $new_file_name, $current_info->{'alienkey'}, $current_info->{'vendor'});
+
+  File::Copy::copy(get_file_location($language, $current_info->{$language}), get_file_location($language, $new_file_name));
+
+  return $current_info->{$language} = $new_file_name;
+}
+
+## Method: get_dis_info
+##
+## Purpose: Get information about the discharge instructions
+##
+## Parameters: 0 - the host of the url (org.dci_web_url)
+##             1 - the actual HTML content of the DCI
+##
+## Returns: None
+sub get_dis_info {
+  my $instructions = shift;
+  my $languages = shift;
+
+  return {} unless @{$instructions} && @{$languages};
+
+  ## always get English and Spanish, just in case
+  my %dis_info;
+  my $sql = 'select ' . (join ', ', @{$languages}) . ', english, spanish, vendor, num, title, usg, alienkey from dis where num in(' . (join ',', ('?') x @{$instructions}) . ')';
+  while (my $res = $IDB->select_rows($sql, @{$instructions})) {
+    $dis_info{$res->{'num'}} = $res;
+  }
+  return \%dis_info;
+}
+
+## Method: get_file_location
+##
+## Purpose: Get the complete location of a file, based off language
+##
+## Parameters: 0 - the language of the file
+##             1 - the file name
+##
+## Returns: The full location of the file
+sub get_file_location {
+  return $ROOT. get_file_location_base_path(@_);
+}
+
+## Method: get_file_location_base_path
+##
+## Purpose: Get the path of a DCI file (without $ROOT), based off language
+##
+## Parameters: 0 - the language of the file
+##             1 - the file name
+##
+## Returns: the path of the file
+sub get_file_location_base_path {
+  my $lang = shift;
+  my $file = shift;
+
+  return 'exit'
+      . $IBEX::DIR
+      . $VENDOR
+      . $IBEX::DIR
+      . $lang
+      . $IBEX::DIR
+      . $file;
+}
+
+## Method: instruction_trx
+##
+## Purpose: Create trx entries for an instruction, one per language
+##
+## Parameters: 0 - the instruction's information, pipe-delimited
+##             1 - an array ref of the languages that were selected
+##
+## Returns: a list of the losecs that were done for the instruction
+sub instruction_trx {
+  my $instruction_data = shift;
+  my $languages = shift;
+
+  my @losecs;
+  my $service = $instruction_data->{'service'};
+
+  foreach my $language (@{$languages}) {
+    my $full_title = make_title($instruction_data->{'title'}, $language);
+    my $lang = $DIS_INFO->{$service}->{'vendor'} eq SITE_CREATED_INSTRUCTION ? change_language($language) : $language;
+
+    next unless $DIS_INFO->{$service}->{$lang} && !(exists $missing_titles{$full_title} && exists $missing_titles{$full_title}->{$lang});
+    my %trx_info = (
+      'service' => $service,
+      'type' => 'A',
+      'name' => $full_title,
+      'alienkey' => $instruction_data->{'alienkey'},
+      'riskgreen' => $lang,
+    );
+
+    if ($instruction_data->{'vendor'} ne SITE_CREATED_INSTRUCTION && $IS_FILE_VENDOR) {
+      $trx_info{'riskred'} = get_file_location_base_path($lang, $DIS_INFO->{$service}->{$lang});
+    }
+    push @losecs, trx(\%trx_info);
+  }
+
+  return @losecs;
+}
+
+## Method: make_chart_line
+##
+## Purpose: Create trx IBEX::EMR::Line object for the instruction
+##
+## Parameters: 0 - a hash ref of information about the new line
+##
+## Returns: an IBEX::EMR::Line object
+sub make_chart_line {
+  my $additional_line_info = shift;
+
+  my %line_info = (
+    'sys_time' => $SYSDATE,
+    'user' => $USER,
+    %{$additional_line_info},
+  );
+
+  $line_info{'nct'} = IBEX::EMR::NCT_INSTRUCTION() unless exists $line_info{'nct'};
+  $line_info{'section'} = IBEX::EMR::SECT_INSTRUCTION() unless exists $line_info{'section'};
+
+  if (exists($line_info{'data'}) && ref($line_info{'data'})) {
+    return IBEX::EMR::Line->new(\%line_info);
+  } else {
+    return \%line_info; # Do not send (plain text) output of print_data_for_chart through EMR::Line, as that invokes EMR::Line::DataSegment;
+                        # calls to chart_escape and chart_unecape made in EMR::Line::DataSegment can interfere with formatting done in print_data_for_chart).
+  }
+}
+
+## Method: make_title
+##
+## Purpose: Make the title for the trx entry
+##
+## Parameters: 0 - the DCIs title
+##             1 - the code for the language being used
+##
+## Returns: a string that can be used for the trx entry
+sub make_title {
+  my $title = shift;
+  my $language = shift;
+
+  return "$title - $DIS_LANGS{$language}";
+}
+
+## Method: create_print_data
+##
+## Purpose: Get the data from the post scritp files so they can be printed
+##
+## Parameters: 0 - the file's location
+##             1 - a booleani indicating this is the last file
+##
+## Returns: an array ref of the ps file's content
+sub create_print_data {
+  my $dfile = shift;
+  my $last_file = shift;
+
+  my (@data_out);
+  if (open my $INP, '<', $dfile) {
+    while (read $INP, $INDATA, 16384) {
+      # ASCII code 4 (End of Transmission) drops tray config (and possibly
+      # other info) while still allowing the printouts to work.  So
+      # instructions may end up printing to multiple (incorrect) trays when
+      # more than one instruction is printed and a non-default tray is
+      # specified.  Strip this character from all but the last discharge
+      # instruction, since it is sometimes required in order to spit out
+      # the last page of the document.
+      $INDATA =~ s/\x04//g unless $last_file;
+      push @data_out, $INDATA;
+    }
+    close $INP;
+  }
+  return (\@data_out);
+}
+
+## Method: change_language
+##
+## Purpose: Handle the way we assumed there was a defined set of languages
+##
+## Parameters: 0 - the language's code
+##
+## Returns: text that can be used to find a footer or header
+sub change_language {
+  my $lang = shift;
+  return $lang eq 'en' ? 'english'
+       : $lang eq 'es' ? 'spanish'
+       : $lang;
+}
+
+## Method: update_trx
+##
+## Purpose: Update the trx table based upon the followup contact changes
+##
+## Parameters: 0 - arrayref of PCP fax nums/trx alienkeys 
+##             1 - arrayref of fax info
+##             2 - arrayref of PCP names
+##
+## Returns: None
+sub update_trx {
+  my $pcp = shift;
+  my $fax = shift;
+  my $pcp_name = shift;
+
+  my (%doctor_info, %found);
+  my $sql = 'SELECT name,alienkey,riskred FROM trx WHERE site=? AND service=? AND type=? AND ibex=?';
+  while ( my $res = $IDB->select_rows( $sql, $SITE, '0', 'F', $IBEX ) ) {
+    $doctor_info{ $res->{ 'alienkey' } } = $res->{ 'name' };
+    $found{ $res->{ 'alienkey' } } = 1 if $res->{ 'riskred' } eq 'FUD';
+  }
+
+  foreach my $cnt ( 0 .. $#{$pcp} ) {
+    my $num = $pcp->[$cnt];
+    my $name = $pcp_name->[$cnt];
+    $name =~ tr/'//d;
+
+    if ( $doctor_info{$num} ) {
+      # followup is still there
+      # Update riskred from existing entry just in case riskred not set
+      $IDB->execute('UPDATE trx SET riskred=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND alienkey=?',
+                    'FUD',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$num);
+    } else {
+      # followup is added
+      # Add new entry
+      my %trx_dflt = ('alienkey'=>$num, 'name'=>$name, 'service'=>0, 'type'=>'F', 'riskred'=>'FUD', 'dispense'=>($fax->[$cnt] =~ /\S/ ? '1' : ''));
+      $trx_losecs = IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, \%trx_dflt);
+    }
+    delete $found{$num} if $found{$num};
+  }
+
+  # find the followup contacts that were removed
+  foreach my $num ( keys %found ) {
+      # followup is removed
+      # Update riskred from existing entry
+      $IDB->execute('UPDATE trx SET riskred=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND alienkey=?',
+                    '',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$num);
+  }
+
+  return;
+}

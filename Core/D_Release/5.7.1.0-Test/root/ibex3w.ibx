@@ -1,0 +1,132 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::Audit;
+use IBEX::AUTH;
+use IBEX::Constants;
+use IBEX::Event;
+use IBEX::OrgOptions;
+use IBEX::Time;
+use IBEX::Utils;
+use lib52;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex3w', 'c');
+
+my ($PWSTAT, $OLD, $NEW, $BIS);
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+
+  if ($NAM eq 'pwstat') {
+    $PWSTAT = $VAL;
+  } elsif ($NAM eq 'old') {
+    $OLD = $VAL;
+  } elsif ($NAM eq 'new') {
+    $NEW = $VAL;
+  } elsif ($NAM eq 'bis') {
+    $BIS = $VAL;
+  }
+}
+
+our $DRS  = $MP->drs();
+our $SITE = $DRS->get_field('site');
+
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+
+our $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $use_case_sensitive = $OPTS->is_YES(IBEX::OrgOptions::CASE_SENSITIVE_PWD());
+
+unless ($use_case_sensitive) {
+  $BIS =~ tr/a-z/A-Z/;
+  $NEW =~ tr/a-z/A-Z/
+}
+$NEW =~ tr/ //d;
+$BIS =~ tr/ //d;
+
+my @ED_MESSAGES;
+push(@ED_MESSAGES, 'You must repeat the new password.') if $NEW ne $BIS;
+
+my $minlength = $ORG->get_field('pw_minlength') || 5;
+my $maxlength = IBEX::Constants::PASSWORD_MAXLENGTH();
+my $message = 'Password must be %i to %i characters long.';
+if ($minlength == $maxlength) {
+  $message = 'Password must be %i characters long.';
+}
+if (length($NEW) < $minlength) {
+  push(@ED_MESSAGES, sprintf($message, $minlength, $maxlength));
+}
+
+if ($OPTS->is_YES(IBEX::OrgOptions::COMPLEX_PASSWORD())) {
+  push(@ED_MESSAGES, 'Password must contain at least one number.')
+    unless $NEW =~ /[0-9]+/;
+
+  push(@ED_MESSAGES, 'Password must contain at least one letter.')
+    unless $NEW =~ /[a-zA-Z]+/;
+}
+
+if ($NEW eq ($use_case_sensitive ? $OLD : uc($OLD))) {
+  push(@ED_MESSAGES, 'New password cannot be same as old password.');
+}
+
+if ($DRS->get_field('ctr') >= $ORG->get_field('retry')) {
+  push(@ED_MESSAGES, 'Retry limit exceeded.');
+}
+
+my $SLT; ##for some reason, declaring $SLT and passing it to crypt works differently than passing it '' directly
+$NEW = IBEX::LOGIN::CRYPT::encrypt_pw($NEW, $SLT);
+my $REUSE = $OPTS->get_option(IBEX::OrgOptions::PWD_REUSE());
+$REUSE = 1 if $REUSE eq 'X';
+if ($REUSE > 1) {
+  my $IX;
+  my $sql = 'SELECT parms FROM aud WHERE site=? AND prog=? AND audkey=? AND dte>? ORDER BY dte DESC';
+  while (my $res = $IDB->select_rows($sql, $SITE, 'ibex3w', $USER, '0')) {
+    if ($NEW eq substr($res->{'parms'}, 9, 13)) {
+      push(@ED_MESSAGES, "Password cannot be same as last $REUSE passwords.");
+      last;
+    }
+
+    last if ++$IX > $REUSE;
+  }
+}
+
+top(\@ED_MESSAGES) if @ED_MESSAGES;
+
+eval {
+  my $login_obj = IBEX::LOGIN::CRYPT->new_from_num($USER, $IDB);
+  $login_obj->login($OLD);
+};
+
+if ($@) {
+  my $mess = $@;
+  my $error = IBEX::LOGIN->new($SITE, $IDB);
+  $error->error_audit($USER);
+  top($mess);
+}
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $TODAY = substr($SYSDATE, 0, 8);
+my $SYSDAY = (localtime)[6];
+
+$IDB->execute('UPDATE drs SET password=?,ctr=?,forcepw=?,datestamp=? WHERE num=?', $NEW, 0, 'N', $TODAY, $USER);
+IBEX::Event::log($USER, $SITE, 'ibex3w', 'N');
+my $AUDITINPUT = 'password=' . $NEW;
+IBEX::Audit::audit($IDB, $SITE, $SYSDATE, $USER, $ENV{'REMOTE_ADDR'}, 'ibex3w', $USER, $AUDITINPUT);
+
+my $Cookie;
+($Cookie, undef) = IBEX::AUTH::setcookie('u', $USER, $ORG->get_field('generic'));
+printf("Set-Cookie: %s\n", $Cookie);
+
+IBEX::Utils::loc('index.mpex');
+
+sub top {
+  my $messages = shift;
+  
+  $MP->editchecks($messages);
+  print $MP->get_display(), $MP->bottom();
+  exit 0;
+}

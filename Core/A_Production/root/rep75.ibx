@@ -1,0 +1,542 @@
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant {
+  MEDSVC => 'M',
+  RX     => 'P',
+  ALL    => 'all',
+
+  BY_USER        => 'enter_by',
+  BY_ORDERING_DR => 'order_by',
+};
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep75');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS  = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+my $autoscroll = '';
+$autoscroll = ' onclick="reportLocationEnd()"' if ($DRS->get_field('autoscroll') eq 'Y');
+
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $sqllimit = $ORG->get_field('sqllimit');
+my $max_pediatric_age = $ORG->get_field('pedage') || 18;
+(my $limit = $sqllimit) =~ tr/0-9//dc;
+
+my ($type, $mode, $age, $drc_all_sites, @drc_status, $drc_status_all, @site,
+    $adthru_dt, $adfrom_dt, $adfrom_val, $adthru_val, $sql, $prog, $dogrid1,
+    $total, $enter_by_usr, $order_by_usr, $drc_status_clause, $site_clause,
+    $age_clause,
+);
+our (%drs_cache) = ();
+
+my $params = IBEX::Utils::get_params();
+$params = IBEX::Utils::grid_params($params);
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ($NAM eq 'adfrom_dt') {
+    $adfrom_dt = $VAL;
+    $adfrom_dt =~ tr/+/ /;
+  } elsif ($NAM eq 'adthru_dt') {
+    $adthru_dt = $VAL;
+    $adthru_dt =~ tr/+/ /;
+  } elsif ($NAM eq 'adfrom_val') {
+    $adfrom_val = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $adthru_val = $VAL;
+  } elsif ($NAM eq 'mode') { # medication || enter_by || order_by
+    $mode = $VAL;
+  } elsif ($NAM eq 'age') {
+    $age = $VAL;
+  } elsif ($NAM eq 'enter_by_usr') {
+    $enter_by_usr = $VAL;
+  } elsif ($NAM eq 'order_by_usr') {
+    $order_by_usr = $VAL;
+  } elsif ($NAM eq 'drc_status') { # 0=>all,  -1=>not checked
+    if ($VAL eq '0') {
+      $drc_status_all = 'All DRC Status';
+    } elsif ($VAL eq '-1') {
+      push @drc_status, '';
+    } else {
+      push @drc_status, $VAL;
+    }
+  } elsif ($NAM eq 'type') { # 'all, medsvc, rx'
+    $type = $VAL;
+  } elsif ($NAM eq 'site') {
+    if ($VAL eq '0') {
+      $drc_all_sites = 'All Sites';
+      $site_clause = '';
+    } else {
+      push @site, $VAL;
+    }
+  } elsif ($NAM eq 'dogrid') {
+    $prog = $VAL;
+  } elsif ($NAM eq 'dogrid1') {
+    $dogrid1 = 1;
+  }
+}
+
+$mode = 'medication' if ($enter_by_usr || $order_by_usr);
+IBEX::Utils::loc($prog . ".ibx?$params") if $prog;
+
+if (@drc_status && !defined $drc_status_all) {
+  $drc_status_clause = "status IN ('". join("','", @drc_status). "') ";
+}
+
+if (@site && !defined $drc_all_sites) {
+  $site_clause = 'site IN ('. join(',', @site). ') ';
+}
+
+if ($age eq 'all_age') {
+  $age_clause = '';
+} elsif ($age eq 'adult_only') {
+  $age_clause = "hst.ageunits = 'Y' AND hst.age > ". $max_pediatric_age;
+} elsif ($age eq 'pediatric_only') {
+  $age_clause = "(hst.ageunits<>'Y' OR (hst.ageunits = 'Y' AND hst.age <= ". $max_pediatric_age . "))";
+}
+
+my $title = 'Dose Range Checking Report';
+$MP->set_all_params({'screen_name' => $title});
+print $MP->get_display();
+
+if ($enter_by_usr) {
+  $title .= '<br>Entered by: '. drsinfo($enter_by_usr)->{'name'};
+} elsif ($order_by_usr) {
+  $title .= '<br>Ordered by: '. drsinfo($order_by_usr)->{'name'};
+} elsif ($mode eq BY_USER) {
+  $title .= '<br>Summary by User';
+} elsif ($mode eq BY_ORDERING_DR) {
+  $title .= '<br>Summary by Ordering Physician';
+}
+
+print '<center><span class="title_info">', $title, '</span><br>', "\n";
+if ($drc_all_sites) {
+  print $drc_all_sites, '<br>';
+} elsif ($site_clause) {
+  my @site_names;
+  my $sql = "SELECT name FROM org WHERE $site_clause ORDER BY site";
+  while(my $res = $IDB->select_rows($sql)) {
+    push(@site_names, $res->{'name'});
+  }
+  print join(', ', @site_names), '<br>';
+}
+
+print IBEX::Time::date2str($adfrom_val) . ' - ' . IBEX::Time::date2str($adthru_val);
+print '<table class="grid highlightable">', "\n";
+if ($mode eq 'medication') {
+  print '<form name="forma" action="ibex37.mpex" method="post" onsubmit="return window.CheckPatient ? CheckPatient() : true;">', "\n";
+} else {
+  print '<form name="reggen" action="rep75.ibx" method="post">', "\n";
+}
+
+my $report = IBEX::Report->new($ROOT . 'temp' . $IBEX::DIR . $USER . 'rep75.grid');
+print "<!--Output Start-->\n";
+if ($mode eq BY_USER || $mode eq BY_ORDERING_DR) {
+  # rep75 take cares of all kind of scenarios of drc report
+  if ($dogrid1) {
+    $report->extract($params);
+
+  # Generate the Dose Range Checking summary reports
+  } else {
+
+    # Group query by patient, enter_by or order_by
+    my %drc_summary;
+
+    my ($drc_med_sql, $drc_rx_sql, $rx_trx_table);
+    my $hst_table = 'hst as hst_table';
+    if ($age_clause) {
+      $hst_table = "(SELECT * FROM hst WHERE ". $age_clause. ') as hst_table';
+    }
+    if ($mode eq BY_USER) {
+      $rx_trx_table = "(SELECT rx.usr AS usr, ibex, site, losecs FROM rx
+                        WHERE ibex BETWEEN '$adfrom_val' AND '$adthru_val') as rx_trx";
+      $drc_med_sql = "SELECT $sqllimit drc_results.usr, COUNT(drc_results.status) as cnt, drc_results.status
+                      FROM drc_results, $hst_table
+                      WHERE drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+                      AND drc_results.type = '" . MEDSVC . "'
+                      AND drc_results.ibex = hst_table.ibex
+                      AND drc_results.site = hst_table.site";
+    } elsif ($mode eq BY_ORDERING_DR) {
+      $rx_trx_table = "(SELECT rx.usr, ibex, site, losecs
+                        FROM rx
+                        WHERE ibex BETWEEN '$adfrom_val' AND '$adthru_val') as rx_trx";
+
+      # if the report is for ordering physician, need to find usr from med.order_for_usr
+      $drc_med_sql = "SELECT $sqllimit usr, count(status) as cnt, status
+                      FROM (SELECT drc_results.status, med.order_for_usr as usr
+                            FROM drc_results, med, $hst_table
+                            WHERE drc_results.num = med.losecs
+                            AND   drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+                            AND   drc_results.type = '" . MEDSVC . "'
+                            AND   drc_results.ibex = med.ibex
+                            AND   drc_results.site = med.site
+                            AND   drc_results.ibex = hst_table.ibex";
+    }
+
+    $drc_med_sql .= ' AND drc_results.'. $site_clause if $site_clause;
+    $drc_med_sql .= ' AND drc_results.'. $drc_status_clause if $drc_status_clause;
+
+    if ($mode eq BY_USER) {
+      $drc_med_sql .= " GROUP BY drc_results.usr, drc_results.status";
+    } elsif ($mode eq BY_ORDERING_DR) {
+      $drc_med_sql .= ") as tmptable";
+      $drc_med_sql .= ' GROUP BY tmptable.usr, tmptable.status';
+    }
+
+    $drc_rx_sql = "SELECT $sqllimit rx_trx.usr, COUNT(drc_results.status) as cnt, drc_results.status
+                   FROM drc_results, $rx_trx_table, $hst_table
+                   WHERE drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+                   AND drc_results.type = '" . RX . "'
+                   AND drc_results.num  = rx_trx.losecs
+                   AND drc_results.ibex = hst_table.ibex AND drc_results.ibex = rx_trx.ibex
+                   AND drc_results.site = hst_table.site AND drc_results.site = rx_trx.site";
+
+    if ($site_clause) {
+      $drc_rx_sql  .= ' AND drc_results.'. $site_clause;
+    }
+    if ($drc_status_clause) {
+      $drc_rx_sql  .= ' AND drc_results.'. $drc_status_clause;
+    }
+    $drc_rx_sql  .= ' GROUP BY rx_trx.usr, drc_results.status';
+
+    my @drc_types;
+    # Med Svc
+    if ($type eq MEDSVC || $type eq ALL) {
+      while(my $res = $IDB->select_rows($drc_med_sql)) {
+        $res->{status} = 'Not Checked' if !$res->{status};
+        $drc_summary{$res->{usr}}->{$res->{status}} = $res->{cnt};
+      }
+      push(@drc_types, MEDSVC);
+    }
+
+    # Prescription
+    if ($type eq RX || $type eq ALL) {
+      while(my $res = $IDB->select_rows($drc_rx_sql)) {
+        $res->{status} = 'Not Checked' if !$res->{status};
+        $drc_summary{$res->{usr}}->{$res->{status}} += $res->{cnt};
+      }
+      push(@drc_types, RX);
+    }
+
+    # Add the staff name
+    foreach (keys %drc_summary) {
+      $drc_summary{$_}->{staff} = drsinfo($_)->{'name'};
+    }
+
+    # count patient and med orders for each usr
+    # In by user mode, we can just count patients number and medication number from drc_results table
+    # In by ordering by physician mode, we can count RX order from drc_results table and Med Svc order from med table.
+    my $ibex_sql;
+
+    # The user or ordering doctor distinction only applies to Med Services; if we are doing Prescriptions then we just do the user search.
+    if ($type eq RX || $mode eq BY_USER) {
+      $ibex_sql = "SELECT drc_results.usr, COUNT(DISTINCT drc_results.ibex) as pat_cnt, COUNT(drc_results.num) as med_cnt
+                           FROM drc_results, $hst_table
+                           WHERE drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+                           AND drc_results.ibex = hst_table.ibex
+                           AND drc_results.site = hst_table.site";
+      $ibex_sql .= "  AND drc_results.$site_clause" if $site_clause;
+      $ibex_sql .= "  AND drc_results.type IN ('" . join("','", @drc_types) . "')" if @drc_types;
+      $ibex_sql .= "  GROUP BY drc_results.usr";
+    } elsif ( $mode eq BY_ORDERING_DR) {
+      # For ordering by physician mode, need to dig into drc_results and med table to find out the
+      # ordering usr, so now combine these two sets first.
+	  $ibex_sql = "select usr, COUNT(DISTINCT ibex) as pat_cnt, COUNT(num) as med_cnt
+	               FROM (SELECT rx.usr AS usr,
+	                            drc_results.num, drc_results.type, drc_results.site, drc_results.ibex
+                         FROM   drc_results, $hst_table, rx
+                         WHERE  drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+						 AND drc_results.ibex = hst_table.ibex AND drc_results.ibex = rx.ibex
+                         AND    drc_results.site = hst_table.site AND drc_results.site = rx.site
+                         AND    drc_results.num  = rx.losecs
+                         AND    drc_results.type = ". "'". RX ."'".
+						     "\nUNION\n".
+                        "SELECT med.order_for_usr as usr, drc_results.num, drc_results.type, drc_results.site, drc_results.ibex
+                         FROM   drc_results, $hst_table, med
+                         WHERE  drc_results.ibex BETWEEN '$adfrom_val' AND '$adthru_val'
+						 AND    drc_results.ibex = hst_table.ibex AND drc_results.ibex = med.ibex
+                         AND    drc_results.site = hst_table.site AND drc_results.site = med.site
+                         AND    drc_results.num  = med.losecs
+                         AND    drc_results.type = ". "'". MEDSVC. "'". ') as union_table';
+      if ($site_clause || @drc_types) {
+        $ibex_sql .= " WHERE ";
+        $ibex_sql .= " $site_clause" if $site_clause;
+        if ($site_clause && @drc_types) {
+          $ibex_sql .= " AND type IN ('" . join("','", @drc_types) . "')" if @drc_types;
+        }
+        elsif (@drc_types) {
+          $ibex_sql .= " type IN ('" . join("','", @drc_types) . "')";
+        }
+      }
+      $ibex_sql .= " GROUP BY usr";
+    }
+
+    while (my $res = $IDB->select_rows($ibex_sql)) {
+      if (defined $drc_summary{$res->{usr}}) {
+        $drc_summary{$res->{usr}}->{patients} = $res->{pat_cnt};
+        $drc_summary{$res->{usr}}->{medications} = $res->{med_cnt};
+      }
+    }
+
+    my @header = ('Staff', 'Patient', 'Medications', 'Passed', 'Failed', 'Unable to Check', 'Not Checked', 'Percent Passed');
+    my $head_row = $report->set_header(\@header);
+
+    my $name = $mode. '_usr';
+    my ($sum_patients, $sum_medications, $sum_passed, $sum_failed, $sum_unabletocheck, $sum_not_checked, $sum_percent_passed);
+    foreach my $user (sort {lc $drc_summary{$a}->{staff} cmp lc $drc_summary{$b}->{staff}} (keys %drc_summary)) {
+      my $res = $drc_summary{$user};
+      next unless $res->{'patients'};
+      my @row;
+      my $percent_passed = sprintf("%.3f", 100*$res->{passed}/$res->{medications}) if $res->{medications};
+      my $not_checked = $res->{'Not Checked'} + $res->{timedout} || '';
+      push @row, $res->{staff}, $res->{patients}, $res->{medications}, $res->{passed}, $res->{failed}, $res->{unabletocheck}, $not_checked, $percent_passed;
+      # Because sql limit can be set, so we can only adding this up for the last summary row. This way, the patient number is off its meaning actually.
+      $sum_patients      += $res->{patients};
+      $sum_medications   += $res->{medications};
+      $sum_passed        += $res->{passed};
+      $sum_failed        += $res->{failed};
+      $sum_unabletocheck += $res->{unabletocheck};
+      $sum_not_checked   += $res->{'Not Checked'} + $res->{timedout};
+      my $new_row = $report->add_row(@row);
+      my $usr_cell = $new_row->get_cell(0);
+      $usr_cell->set_html_prefix('<INPUT TYPE=RADIO NAME='.$name. ' VALUE="'. $user. '"'. $autoscroll. ' >');
+      my $link = "rep75.ibx?$params&mode=medication&$name=$user";
+      $usr_cell->set_html_href($link);
+    }
+
+    # Display empty string instead of 0, except for the cell of passed.
+    $sum_passed        = 0  if !$sum_passed;
+    $sum_failed        = '' if !$sum_failed;
+    $sum_unabletocheck = '' if !$sum_unabletocheck;
+    $sum_not_checked   = '' if !$sum_not_checked;
+    $sum_percent_passed = sprintf("%.3f", 100*$sum_passed/$sum_medications) if $sum_medications;
+    # Add footer
+    my @footer = ('Totals', $sum_patients, $sum_medications, $sum_passed, $sum_failed, $sum_unabletocheck, $sum_not_checked, $sum_percent_passed);
+    $report->add_footer(@footer);
+
+    if ($mode eq BY_USER) {
+      $report->add_submit('Drill Down', 'enter_by_usr');
+    } elsif ($mode eq BY_ORDERING_DR) {
+      $report->add_submit('Drill Down', 'order_by_usr');
+    }
+  }
+
+# Not enter_by or order_by
+} else {
+  if ($dogrid1 && !($enter_by_usr || $order_by_usr)) {
+    $report->extract($params);
+  } else {
+    require IBEX::Patient;
+
+    # Define or find description for medicationtype, dose range checking status, medication units and routes for display
+    my %type = (MEDSVC() => 'Medication Services', RX() => 'Prescription');
+    my %drc_status = ('failed' => 'Failed', 'unabletocheck' => 'Unable to Check', 'passed' => 'Passed', '-1'=>'Not Checked', 'timedout'=>'Timedout');
+
+    my @cs_cols = qw(medroutecs medunitcs exitcs);
+    my $cs_sql = "SELECT " . join(',',@cs_cols) . " FROM org WHERE status='A'";
+    $cs_sql .= " AND $site_clause" if $site_clause;
+    my %cs_sites;
+    while(my $res = $IDB->select_rows($cs_sql)) {
+      $cs_sites{@{$res}{@cs_cols}} = 1;
+    }
+    my $ids_sql = "SELECT id, name, site, type from idx WHERE type IN ('AC', 'BE', 'E') AND site in(" . join(',',keys(%cs_sites)) . ")";
+    my $route_desc = {};
+    my $unit_desc = {};
+    my $dispo_desc = {};
+    while (my $res = $IDB->select_rows($ids_sql)) {
+      if ($res->{type} eq 'AC') {
+        $route_desc->{$res->{site}}->{$res->{id}} = $res->{name};
+      } elsif ($res->{type} eq 'BE') {
+        $unit_desc->{$res->{site}}->{$res->{id}} = $res->{name};
+      } elsif ($res->{type} eq 'E') {
+        $dispo_desc->{$res->{site}}->{$res->{id}} = $res->{name};
+      }
+    }
+
+    # Create a new report
+    my @header = ('Patient');
+    if (@site > 1 || defined $drc_all_sites) {
+      push @header, 'Site';
+    }
+
+    push @header, $gender_system_label, 'Age', 'Medications', 'Dose Ordered', 'Unit', 'Route', 'Dose Range Check Status',
+                   'Message', 'Percent Exceeded', 'Override Rationale', 'Entered By', 'Ordering Physician',
+                   'Time', 'Type', 'Medication Status', 'Disposition';
+
+    $report->set_header(\@header);
+    my $clause = ($site_clause ? " AND dr.$site_clause " : '').
+                 ($drc_status_clause ? " AND dr.$drc_status_clause " : '').
+                 ($age_clause ? " AND $age_clause " : '');
+
+    my $msql = "SELECT $sqllimit hst.lname, hst.fname, hst.mname, hst.suffix, gender, gender_system, age, ageunits, hst.exitcode,
+                  md.brand_name, md.active_name, md.drug_form, md.drug_strength, md.drug_route,
+                  med.dose, med.unit, med.route, med.order_date, med.cancel_date, med.delete_date, give_date,
+                  med.ibex, med.type, org.name as site_name, org.medunitcs, org.medroutecs, org.exitcs, org.opts,
+                  dr.message, dr.percent_over, dr.override_description, dr.status, dr.site,
+                  drs1.init as order_usr_init, drs2.init as order_for_usr_init
+                FROM med, drc_results as dr, hst, med_details as md, drs as drs1, drs as drs2, org
+                WHERE med.ibex = dr.ibex and hst.ibex = dr.ibex and md.ibex = dr.ibex
+                AND hst.ibex_dt BETWEEN '$adfrom_dt' and '$adthru_dt'
+                AND med.order_usr = drs1.num
+                AND med.order_for_usr = drs2.num
+                AND dr.site = org.site
+                AND dr.num = med.losecs AND med.losecs = md.losecs". $clause;
+
+    if ($enter_by_usr) {
+      $msql .= " AND med.order_usr = $enter_by_usr";
+    } elsif ($order_by_usr) {
+      $msql .= " AND med.order_for_usr = $order_by_usr";
+    }
+
+    my $psql = "SELECT $sqllimit hst.lname, hst.fname, hst.mname, hst.suffix, gender, gender_system, age, ageunits, hst.exitcode,
+                  rx.name as med_name, rx.dose as dose, rx.unit as unit, '' as route, '' as med_status,
+                  rx.ibex, 'P' AS type, rx.sysdate as order_date,
+                  dr.message, dr.percent_over, dr.override_description, dr.status,
+                  drs.init as order_usr_init, rx.usr,
+                  org.name as site_name, org.medunitcs, org.medroutecs,org.exitcs, org.opts, dr.site
+                FROM rx, drc_results as dr, hst, drs, org
+                WHERE rx.ibex = dr.ibex and hst.ibex = dr.ibex
+                AND hst.ibex_dt BETWEEN '$adfrom_dt' and '$adthru_dt'
+                AND rx.usr = drs.num
+                AND rx.usr = dr.usr
+                AND dr.site = org.site
+                AND dr.num = rx.losecs". $clause;
+
+    if ($enter_by_usr) {
+      $psql .= " AND rx.usr = $enter_by_usr";
+    } elsif ($order_by_usr) {
+      $psql .= " AND rx.usr = $order_by_usr";
+    }
+
+    my @drc_ref_array;
+    if ($type eq MEDSVC || $type eq ALL) {
+      while (my $res = $IDB->select_rows($msql)) {
+        $res->{'med_name'} = $res->{'brand_name'}
+              .($res->{'active_name'} ne $res->{'brand_name'} ? ' ('.$res->{'active_name'}.')' : '')
+              .($res->{'drug_strength'} ? ' :'.$res->{drug_strength} : '')
+              .($res->{drug_form} ? ' '. $res->{'drug_form'} : '')
+              .((defined $res->{'drug_route'} && $res->{'drug_route'} !~ /^NULL$/i) ? ' : '.$res->{'drug_route'} : '');
+        $res->{med_status} = med_status($res);
+        push @drc_ref_array, $res;
+      }
+    }
+    if ($type eq RX || $type eq ALL) {
+      while (my $res = $IDB->select_rows($psql)) {
+        push @drc_ref_array, $res;
+      }
+    }
+
+    foreach my $res (sort { $a->{'ibex'} <=> $b->{'ibex'} || lc $a->{'med_name'} cmp lc $b->{'med_name'} } @drc_ref_array) {
+      my @row;
+      # Combine age and ageunit to display
+      $res->{'drc_age'} = $res->{'age'} ? $res->{'age'}. $res->{'ageunits'} : '';
+      # If the status is empty string, set it to '-1', so it can be linked to "Not Checked"
+      $res->{'status'} = $res->{'status'} || '-1';
+      $res->{'checking_status'} = $drc_status{$res->{'status'}};
+      # Display unit and route description if it exists
+      $res->{unit} = $unit_desc->{$res->{medunitcs}}->{$res->{unit}} || $res->{unit};
+      $res->{route} = $route_desc->{$res->{medroutecs}}->{$res->{route}} || $res->{route};
+      $res->{disposition} = $res->{exitcode} =~ /\S/ ? $dispo_desc->{$res->{exitcs}}->{$res->{exitcode}} : '';
+      $res->{percent_over} = '' if $res->{percent_over} == 0;
+      if ($res->{'doctor'}) {
+        $res->{'order_for_usr_init'} = drsinfo($res->{'doctor'})->{'init'};
+      }
+      my $patient = IBEX::Patient->new({'ibex' => $res, 'site' => {'opts' => $res->{'opts'}}});
+      push @row, IBEX::Escape::html_escape($patient->get_name());
+      # For multiple sites report, display site column
+      if (@site > 1 || $drc_all_sites) {
+        push @row, IBEX::Escape::html_escape($res->{site_name});
+      }
+      push @row, $patient->get_gender(1), $res->{drc_age},
+                 IBEX::Escape::html_escape($res->{med_name}), $res->{dose},
+                 IBEX::Escape::html_escape($res->{unit}),
+                 IBEX::Escape::html_escape($res->{route}),
+                 $res->{checking_status}, $res->{message}, $res->{percent_over},
+                 IBEX::Escape::html_escape($res->{override_description}),
+                 $res->{order_usr_init},
+                 $res->{order_for_usr_init}, substr($res->{order_date}, 0, 12),
+                 $type{$res->{type}}, $res->{med_status}, IBEX::Escape::html_escape($res->{disposition});
+
+      my $new_row = $report->add_row(@row);
+      # Only put link and radio button before the entry that belongs to current site.
+      if ($res->{'site'} eq $SITE) {
+        $report->results_from_current_site(1);
+        my $ibex_cell = $new_row->get_cell(0);
+        $ibex_cell->set_html_prefix('<INPUT TYPE=RADIO NAME="ibex" VALUE="'. $res->{'ibex'}. '"'. $autoscroll. ' >');
+      }
+    }
+  }
+}
+
+my $baseurl = "rep75.ibx?dogrid1=rep75&adfrom_val=$adfrom_val"
+            . "&adfrom_dt=$adfrom_dt&adthru_val=$adthru_val&adthru_dt=$adthru_dt"
+            . "&type=$type&mode=$mode&age=$age"
+            . ($drc_all_sites ? '&site=0' : '&'. join('&', map { "site=$_" } @site))
+            . ($drc_status_all ? '&drc_status=0' : '&'. join('&', map { "drc_status=$_"} @drc_status));
+$report->html_render($baseurl);
+
+print '<!--Output Stop-->', "\n";
+
+if ($report && $report->row_count() > 0) {
+  $total = $report->row_count() . ' case' . ($report->row_count() > 1 ? 's' : '');
+    if ($mode eq 'medication' && $report->has_results_from_current_site()) {
+      print '<tr class="entry_row"><td colspan="33" class="grid">', "\n";
+      print IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG->get_all_fields());
+      print "</td></tr>\n\n";
+    }
+} else {
+  $total = "No cases found";
+}
+
+print '</form></table>', "\n";
+print '<div class="select_info">', $total, "<div>\n";
+
+if ($sqllimit && $report && $report->row_count() >= $limit) {
+  print '&nbsp;&nbsp;<span class="moderate_info">Only ' . $sqllimit . ' rows are displayed</span>', "\n";
+}
+
+if ($report && $report->row_count() && $GRID->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep75.ibx', undef, $ORG->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep75');
+}
+print $MP->bottom();
+
+sub drsinfo {
+  my $num = shift;
+  unless(defined($drs_cache{$num})) {
+    my $sql = "SELECT init, last + ' ' + first AS name FROM drs WHERE num=?";
+    my $res = $IDB->select_row($sql, $num);
+    $drs_cache{$num} = {
+      'init' => IBEX::Escape::html_escape($res->{'init'}),
+      'name' => IBEX::Escape::html_escape($res->{'name'}),
+    };
+  }
+  return $drs_cache{$num};
+}
+
+sub med_status {
+  my $res = shift;
+
+  return $res->{delete_date} ? 'Deleted' :
+         $res->{cancel_date} ? 'Canceled' :
+         $res->{give_date}   ? 'Given' : 'Ordered';
+}

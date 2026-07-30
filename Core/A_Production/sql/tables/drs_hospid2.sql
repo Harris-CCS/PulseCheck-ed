@@ -1,0 +1,1 @@
+ALTER TABLE drs ALTER COLUMN hospid2 varchar(256)

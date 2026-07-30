@@ -1,0 +1,2021 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::CodeSystem;
+use IBEX::CodeSystem::Searcher;
+use IBEX::Constants;
+use IBEX::DisplayOptions;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Interfaces::Trigger;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::RenderObject::Element;
+use IBEX::Table;
+use IBEX::Table::Constants qw(:all);
+use IBEX::Table::Column;
+use IBEX::Table::Field;
+use IBEX::Table::Format;
+use IBEX::Table::Row;
+use IBEX::Table::Row::Group;
+use IBEX::Time;
+use IBEX::UserPreferences;
+use IBEX::Utils;
+use IBEX::Settings::Site;
+
+
+require 'lib57.ibx';
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex91' );
+
+use constant {
+  CPT_SIGNOFF => 25,
+  TABLE_ID    => 'charge_table',
+
+  TYPE_BED          => 'B',
+  TYPE_CHART        => 'I',
+  TYPE_IMAGE        => 'K',
+  TYPE_MED          => 'M',
+  TYPE_RX           => 'P',
+  TYPE_CHARGE       => 'Q',
+  TYPE_AUTO_TIMER   => 'S',
+  TYPE_MANUAL_TIMER => 'T',
+
+  DIAGNOSTIC_CODES => [
+    IBEX::CodeSystem::ICD9_DIAG(),
+    IBEX::CodeSystem::ICD10_DIAG(),
+    IBEX::CodeSystem::CUSTOM_DIAGNOSIS(),
+  ],
+
+  SERVICE_CHARGE => 210,
+  SERVICE_CPT    => 220,
+  SERVICE_NURSE  => 230,
+  
+  GROUP_CHARGES => 'Charges',
+  GROUP_DIAGS   => 'Diagnoses',
+
+  FACILITY => 'f',
+  PROFEE   => 'p',
+};
+
+use constant ORDER_BY => {
+  SORT_ASC()  => 'asc',
+  SORT_DESC() => 'desc',
+};
+
+use constant INCTYPES => {
+  TYPE_BED()          => 'Beds',
+  TYPE_CHART()        => 'Charts',
+  TYPE_IMAGE()        => 'Images',
+  TYPE_MED()          => 'Medications',
+  TYPE_RX()           => 'Prescriptions',
+  TYPE_CHARGE()       => 'Charges',
+  TYPE_AUTO_TIMER()   => 'Auto Timers',
+  TYPE_MANUAL_TIMER() => 'Manual Timers',
+};
+
+use constant ALL_VIEWS => [
+  'bed',
+  'chart',
+  'cpt', 
+  'icd',
+  'image',
+  'nurse',
+  'rx', 
+  'svc',
+  'timer', 
+];
+
+use constant CODER_SIGNUP => {
+  FACILITY() => {
+    'field' => 'facilitycoder',
+    'label' => 'Facility Coder',
+  },
+  PROFEE() => {
+    'field' => 'profeecoder',
+    'label' => 'Profee Coder',
+  },
+};
+
+# supersearch constants
+use constant SUPER_SEARCH_WIDTH   => 100;
+use constant SUPER_SEARCH_LIMIT   => 100;
+use constant DIAGNOSIS_CODE_ICD9  => 'ICD9';
+use constant DIAGNOSIS_CODE_ICD10 => 'ICD10';
+
+my (
+  $DX_TYPE, $IBEX, $REVERSE, %PATCPT, %LMRCPT, %PATSTAFF, $SENDCHG, $SENDBIL, $SENDECD,
+  $SENDCCD, $ICDLINK, @UL, $CPT_SIGNOFF, $updated_sort_order, $updated_sort_col, $CODER,
+  $TYPE, $UNSIGN, $CODE_ERR, @CPTERR, $CPTERR, $FINDIAG, $ADMDIAG, @ICD, $ICDERR,
+  $PFINDIAG, @PROFICD, $PROFICDERR, @SVCERR, $SVCERR, $INVALID_ICD, $send_msg,
+  $CHARGES_SENT, $refreshed, %ICDTRACK, @SVCQTY,
+);
+
+my $CODER_SIGNUP;
+
+my $last_row;
+my $last_sort;
+my $last_filter;
+
+my @COLUMN_SORTS;
+my %COLUMN_FILTER;
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'r' ) {
+    $REVERSE = 1;
+  }
+  elsif ( $NAM eq 'sort_column' ) {
+    $last_sort = $VAL;
+  }
+  elsif ( $NAM eq 'sort_order' ) {
+    if ($last_sort && $VAL) {
+      push @COLUMN_SORTS, {$last_sort => $VAL};
+    }
+  }
+  elsif ( $NAM eq 'filter_column' ) {
+    $last_filter = $VAL;
+    $COLUMN_FILTER{$last_filter} = [];
+  }
+  elsif ( $NAM eq 'filter_value' ) {
+    if ($last_filter && $VAL =~ /\S/) {
+      push @{$COLUMN_FILTER{$last_filter}}, $VAL;
+  }
+  }
+  elsif ( $NAM eq 'chg' ) {
+    $SENDCHG = 1;
+    $send_msg = 'Charges sent at ';
+  }
+  elsif ( $NAM eq 'bil' ) {
+    $SENDBIL = 1;
+    $send_msg = 'Codes sent at ';
+  }
+  elsif ( $NAM eq 'ecd' ) {
+    $SENDECD = 1;
+    $send_msg = 'Chart sent to E/Code at ';
+  }
+  elsif ( $NAM eq 'ccd' ) {
+    $SENDCCD = 1;
+    $send_msg = 'CCD sent at ';
+  }
+  elsif ( $NAM eq 'icdlnk' ) {
+    $ICDLINK = $VAL;
+  }
+  elsif ( $NAM eq 'ul' ) {
+    push @UL, int( $VAL );
+  }
+  elsif ( $NAM eq 'cpt_signoff' ) {
+    $CPT_SIGNOFF = 1;
+  }
+  elsif ( $NAM =~ /^(f|p)(coder|unsign)$/ ) {
+    $CODER_SIGNUP = {
+      'type' => $1,
+      'sign' => $2 eq 'coder',
+    };
+  }
+  elsif ( substr( $NAM, 0, 4 ) eq 'err_' ) {
+    $CODE_ERR = 1;
+    my $err_type = substr( $NAM, 4 );
+    if ( $err_type eq 'cpt' ) {
+      @CPTERR = split( /,/, $VAL );
+      # duplicate code entries won't be displayed
+      my %CPTERR = map { $_ => 1 } @CPTERR;
+      # holds all invalid cpt codes
+      $CPTERR = join( ", ", keys %CPTERR );
+    }
+    elsif ( $err_type eq 'icd' ) {
+      my @ICDERR = split( /,/, $VAL );
+      foreach ( @ICDERR ) {
+        if ( $_ =~ /^fin(.*)/ ) {
+          $FINDIAG = $1;
+          $_ =~ s/^fin//;
+        }
+        elsif ( $_ =~ /^adm(.*)/ ) {
+          $ADMDIAG = $1;
+          $_ =~ s/^adm//;
+        }
+        else {
+          push @ICD, $_;
+        }
+      }
+      # duplicate code entries won't be displayed
+      my %ICDERR = map { $_ => 1 } @ICDERR;
+      # holds all invalid facility icd codes
+      $ICDERR = join( ", ", keys %ICDERR );
+    }
+    elsif ( $err_type eq 'proficd' ) {
+      my @PROFICDERR = split( /,/, $VAL );
+      foreach ( @PROFICDERR ) {
+        if ( $_ =~ /^fin(.*)/ ) {
+          $PFINDIAG = $1;
+          $_ =~ s/^fin//;
+        }
+        else {
+          push @PROFICD, $_;
+        }
+      }
+      # duplicate code entries won't be displayed
+      my %PROFICDERR = map { $_ => 1 } @PROFICDERR;
+      # holds all invalid profee icd codes
+      $PROFICDERR = join( ", ", keys %PROFICDERR );
+    }
+    elsif ( $err_type eq 'svc' ) {
+      # SVC error returns...  Format: "CODE|QUANTITY" (quantity from svcqty[1-3] textbox)
+      @SVCERR = split( /,/, $VAL );
+      foreach ( @SVCERR ) {
+        my ( $code, $qty ) = split( /\|/, $_ );
+        push @SVCQTY, $qty;
+        $_ = $code;
+      }
+      # duplicate code entries won't be displayed
+      my %SVCERR = map { $_ => 1 } @SVCERR;
+      # holds all invalid svc codes
+      $SVCERR = join( ", ", keys %SVCERR );
+    }
+    elsif ( $err_type eq 'valid' ) {
+      my @INVALID_ICD = split( /,/, $VAL );
+      foreach ( @INVALID_ICD ) {
+        s/^valid//;
+        if ( $_ =~ /^fin(.*)/ ) {
+          $FINDIAG  = $1;
+          $_ =~ s/^fin//;
+        }
+        elsif ( $_ =~ /^adm(.*)/ ) {
+          $ADMDIAG  = $1;
+          $_ =~ s/^adm//;
+        }
+        elsif ( $_ =~ /^pfin(.*)/ ) {
+          $PFINDIAG = $1;
+          $_ =~ s/^pfin//;
+        }
+        elsif ( $_ =~ /^prof(.*)/ ) {
+          $_ =~ s/^prof//;
+          push @PROFICD, $_;
+        }
+        else {
+          push @ICD, $_;
+        }
+      }
+      # duplicate code entries won't be displayed
+      my %INVALID_ICD = map { $_ => 1 } @INVALID_ICD;
+      # holds all incomplete icd codes which need a 4th or 5th digit
+      $INVALID_ICD = join( ", ", keys %INVALID_ICD );
+    }
+  }
+  elsif ($NAM eq 'dx_type') {
+    $DX_TYPE = $VAL;
+  }
+  elsif ($NAM eq 'refresh') {
+    $refreshed = 1; 
+  }
+}
+
+
+my $DRS = $MP->drs();
+my $SHW = $DRS->display_options();
+if ( $CPT_SIGNOFF ) {
+  $SHW->set_option(IBEX::DisplayOptions::CHART_CODING_CPT_AGREEMENT(), IBEX::DisplayOptions::YES());
+  $SHW->save_options($DRS->user(), $IDB);
+}
+my $SITE = $DRS->get_field('site');
+my $PERM = $DRS->permissions();
+
+IBEX::Utils::wlr( 'G' ) if $PERM->is_exclude(IBEX::Permission::CHART_CODING());
+my $WRITE_PERM = $PERM->is_write(IBEX::Permission::CHART_CODING());
+
+my $PAT = $MP->pat($IBEX);
+IBEX::Utils::wlr('K') unless $PAT->get_field('ibex');
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $OPTS = $ORG->org_options();
+
+
+my $site_settings = IBEX::Settings::Site->new({
+  'site' => $SITE,
+  'db' => $IDB
+});
+
+
+my $GOTLYNX           = $OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $GOT_I_AND_I       = $OPTS->is_I_AND_I(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $CHARGE_INTERFACE  = $OPTS->is_YES(IBEX::OrgOptions::CHG_INF_BUTTON());
+my $BILLING_INTERFACE = $OPTS->is_YES(IBEX::OrgOptions::BIL_INF_BUTTON());
+my $ECODE_INTERFACE   = $OPTS->is_YES(IBEX::OrgOptions::ECODE_INF_QUE_MANUAL());
+my $PROFEE_BILLING    = $OPTS->is_YES(IBEX::OrgOptions::PROFEE_BILLING());
+
+foreach my $clinician (qw(doctor resident drextender primarynurse extender)) {
+  $PATSTAFF{ $PAT->get_field($clinician) } = 1;
+}
+
+my $DRS_NAMES = {
+  $USER => { 'first' => $DRS->get_field('first'), 'last' => $DRS->get_field('last') },
+};
+
+my $LINK_FIELD    = IBEX::Table::Field->new('name' => 'icdlink');
+my $REVERSE_FIELD = IBEX::Table::Field->new('name' => 'rev');
+my $TYPE_DISPLAY  = IBEX::Table::Field->new('name' => 'type');
+my $CODE_FIELD    = IBEX::Table::Field->new('name' => 'code');
+my $DESCRIPTION   = IBEX::Table::Field->new('name' => 'name');
+my $FULL_DESCRIPTION = IBEX::Table::Field->new('name' => 'full_name');
+my $QUANTITY     = IBEX::Table::Field->new('name' => 'qty');
+my $POINTS       = IBEX::Table::Field->new('name' => 'pts');
+my $INTERVENTION = IBEX::Table::Field->new('name' => 'lvl');
+my $CHARGE_DATE = IBEX::Table::Field->new('name' => 'trxdate');
+my $SYSTEM_DATE = IBEX::Table::Field->new('name' => 'system_date');
+my $LOSECS      = IBEX::Table::Field->new('name' => 'losecs');
+my $LOSECS_LINK = IBEX::Table::Field->new('name' => 'losecslink');
+my $TRX_STATUS  = IBEX::Table::Field->new('name' => 'trx_status');
+my $TRX_TYPE    = IBEX::Table::Field->new('name' => 'trx_type');
+my $CPT_MOD     = IBEX::Table::Field->new('name' => 'cptmod');
+my $MODIFIABLE  = IBEX::Table::Field->new('name' => 'modifiable');
+my $TRX_SERVICE = IBEX::Table::Field->new('name' => 'service');
+my $ENTRY_USER  = IBEX::Table::Field->new('name' => 'entry_user');
+my $LINKED_ICD  = IBEX::Table::Field->new('name' => 'linked_icd');
+my $CREDIT      = IBEX::Table::Field->new('name' => 'credit');
+my $ROW_CLASS   = IBEX::Table::Field->new('name' => 'row_class');
+
+queue_file('chg', $IBEX) if ($SENDCHG);
+queue_file('bil', $IBEX) if ($SENDBIL);
+queue_file('ecd', $IBEX) if ($SENDECD);
+queue_file('hie', $IBEX) if ($SENDCCD);
+
+if ( $UL[0] > 0 && $UL[1] > 0 ) {
+  $IDB->execute('UPDATE trx SET losecslink=? WHERE ibex=? AND site=? AND losecs IN (?,?) AND losecslink > ?',
+                 0, $IBEX, $SITE, (@UL)[0,1], 0);
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex91.tmpl' );
+my %param_hash = (
+                   'patnum'       => $IBEX,
+                   'calc_target'  => ( $GOTLYNX ? 'ibex6r' : 'i_and_i' ),
+                   'signup_label' => 'Sign Up',
+                   'unsign_label' => 'Unsign',
+                   'notify_label' => 'Notify',
+                   'enter_label'  => 'Enter',
+                   'acctnum_lbl'  => 'Go to Account Number: ',
+                   'charge_date_label' => 'Charge Date',
+                   'resultLimit' => SUPER_SEARCH_LIMIT,
+                 );
+
+if ( $SHW->get_option(IBEX::DisplayOptions::CHART_CODING_CPT_AGREEMENT()) ne IBEX::DisplayOptions::YES() ) {
+  open my $SIGNOFF, '<',  $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'cpt_signoff.txt';
+  my $signoff_txt = join( '', <$SIGNOFF> );
+  close $SIGNOFF;
+  $param_hash{ 'signoff_txt' } = $signoff_txt;
+  $param_hash{ 'agree_text' }  = "I Agree";
+  $tmpl->param( %param_hash );
+}
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+
+if ($CODER_SIGNUP) {
+  my $data = CODER_SIGNUP()->{$CODER_SIGNUP->{'type'}};
+  my $set_user = 0;
+  if ($CODER_SIGNUP->{'sign'}) {
+    $set_user = $USER;
+    $EMR->write_lines(IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'nct'      => 9,
+        'section'  => 'ADMIN',
+        'part'     => 'PATIENT DATA CHANGE',
+        'data'     => {'chart_writer' => 's',
+                       'value'        => $data->{'label'} . ': ' . $DRS->get_name(),
+                      },
+      }));
+  }
+  $PAT->set_fields({$data->{'field'} => $set_user});
+}
+
+$param_hash{ 'icdlink' } = $ICDLINK;
+
+my $HOSPSTATE = $ORG->get_field('hospstate');
+if ($HOSPSTATE =~ /\S/ ) {
+  my %PATICD;
+  my $sql = 'SELECT service,status,alienkey,cpt FROM trx WHERE ibex=? AND site=? AND type=? AND status NOT IN (?,?)';
+  while ( my $res = $IDB->select_rows( $sql, $IBEX, $SITE, TYPE_CHARGE, IBEX::Constants::STATUS_INACTIVE(), IBEX::Constants::STATUS_DO_NOT_SEND()) ) {
+    my $alienkey = $res->{ 'alienkey' };
+    my $cpt      = $res->{ 'cpt' };
+    my $service  = $res->{ 'service' };
+    if ( $alienkey =~ /\S/ ) {
+      if (is_row_facility_diagnosis($service)) {
+        $PATICD{ $alienkey } = 1;
+      }
+      elsif ( is_row_an_svc_or_cpt($service) ) {
+        $LMRCPT{ substr( $alienkey, 0, 5 ) } = 1;
+      }
+      $LMRCPT{ substr( $cpt, 0, 5 ) } = 1 if ( $cpt =~ /\S/ );
+    }
+  }
+
+  if ( keys %PATICD ) {
+    my @icds = keys %PATICD;
+    $sql = 'SELECT DISTINCT cpt FROM lmr WHERE type=? AND icd IN (' . join(',', (('?') x @icds)) . ')';
+    while (my $res = $IDB->select_rows($sql, $HOSPSTATE, @icds)) {
+      $PATCPT{$res->{'cpt'}} = 1;
+    }
+    my @cpts = keys %LMRCPT;
+    undef %LMRCPT;
+    $sql = 'SELECT DISTINCT cpt FROM lmr WHERE type=? AND cpt IN (' . join(',', (('?') x @cpts)) . ')';
+    while (my $res = $IDB->select_rows($sql, $HOSPSTATE, @cpts)) {
+      $LMRCPT{ $res->{ 'cpt' } } = 1;
+    }
+  }
+}
+
+my $CODING = IBEX::Coding->new( $SITE, $IBEX );
+$CODING->hide_md_level_buttons(!$WRITE_PERM);
+
+my $EM_LEVEL_CALC_ALL = $OPTS->is_YES( IBEX::OrgOptions::EM_LEVEL_CALC_ALL() );
+my $EM_LEVEL_CALC_POINT_ADDITION = $OPTS->is_POINT_ADDITION( IBEX::OrgOptions::EM_LEVEL_CALC() );
+
+my ($has_lvlpts, $has_lvl, %idx_lvl, %lvl_calc_type);
+
+my $idx_sql = 'SELECT id, name, misc2 FROM idx WHERE type = ? and site = ?';
+while ( my $res = $IDB->select_rows($idx_sql, 'LV', 1)) {
+  $idx_lvl{ $res->{'id'} } = $res->{'name'};
+  $lvl_calc_type{ $res->{'misc2'} } = undef unless exists $lvl_calc_type{ $res->{'misc2'} };
+}
+
+# set diagnosis code type hash values
+my %dx_code_disp;
+my @codeSystems;
+foreach my $code_id ( @{DIAGNOSTIC_CODES()} ) {
+  if ($code_id eq IBEX::CodeSystem::CUSTOM_DIAGNOSIS() && !is_custom_diagnosis_enabled()) {
+    next;
+  }
+
+  if ($code_id ne IBEX::CodeSystem::CUSTOM_DIAGNOSIS() && $OPTS->is_ICD_NONE(IBEX::OrgOptions::ICD_REVISION())) {
+    next;
+  }
+
+  if ($code_id eq IBEX::CodeSystem::ICD9_DIAG() && $OPTS->is_ICD10(IBEX::OrgOptions::ICD_REVISION())) {
+    next;
+  }
+
+
+  my $codeSystem = IBEX::CodeSystem->new($code_id);
+
+  $dx_code_disp{$code_id} = $codeSystem->get_display();
+ 
+  push @codeSystems, {
+    'display' => $codeSystem->get_display(),
+    'id' => $codeSystem->get_id(),
+    'name' => $codeSystem->get_name(),
+    'value' => get_code_system_value($code_id),
+    'default' => determine_default_code_system($code_id),
+    'html_id' => get_code_system_html_id($codeSystem)
+  };
+}
+
+if (scalar @codeSystems > 1) {
+  $param_hash{'show_code_systems'} = 1;
+  $param_hash{'code_systems'} = \@codeSystems;
+}
+
+
+
+$param_hash{'create_js_codes'} = create_code_js(@codeSystems);
+$param_hash{'dx_type_lbl'} = 'Diagnosis Code';
+
+
+my $default_code_system = get_default_code_system(@codeSystems);
+
+
+my $opt_icd10 = $OPTS->is_ICD10(IBEX::OrgOptions::ICD_REVISION());
+my $default_icd10 = $opt_icd10 || $DX_TYPE eq IBEX::OrgOptions::ICD10() || is_dflt_icd10();
+my $default_icd_display = $default_code_system->{'display'};
+my $default_dx_type = $default_code_system->{'value'};
+
+$param_hash{'default_code_system_display'} = $default_icd_display;
+
+$param_hash{'dx_type'} = $default_dx_type;
+
+
+my $SQL = "SELECT service,t.type,t.name,trxdate,qty,tid,t.status,t.amt,t.face,losecs,
+          alienkey,t.svctype,dispense,t.lvlpts,t.cpt,cr,losecslink,doctor,nurse,
+          resident,extender,drextender, riskgreen, riskred, svc_level.id as svc_level_id, t.sysdate, t.usr
+          FROM (trx as t LEFT JOIN svc ON t.name = svc.name AND svc.site = " . $ORG->get_field('svccs') . " and t.alienkey = svc.code)
+          LEFT JOIN svc_level ON svc_level.code = svc.code AND svc_level.site = svc.site
+          where t.ibex= '$IBEX' AND t.site= $SITE";
+
+# Trx entries to skip and not display in the table. trx.type->trx.service
+# structure, or set trx.type->ALL to skip all services for a particular type.
+my %skips = (
+  TYPE_CHART() => {
+    303 => 1,    
+  },
+);
+my $DIAGNOSIS_SYSTEMS = {};
+my @trx_rows;
+
+if ( $ICDLINK ) {
+  ## create lists to keep the icd codes separate from the others
+  my ( @icdlist, @nonicdlist );
+  while ( my $trx_row = $IDB->select_rows( $SQL, $ORG->get_field('svccs'), $IBEX, $SITE ) ) {
+    if (
+         $trx_row->{ 'type' } eq 'Q'
+         && (    $trx_row->{ 'service' } == 200
+              || $trx_row->{ 'service' } == 201
+              || $trx_row->{ 'service' } == 203
+              || $trx_row->{ 'service' } == 300
+              || $trx_row->{ 'service' } == 301 )
+       )
+    {
+      ## icd codes will need to come first when we're linking
+      push @icdlist, $trx_row;
+    }
+    else {
+      push @nonicdlist, $trx_row;
+    }
+  }
+  push @trx_rows, @icdlist, @nonicdlist;
+}
+else {
+	while ( my $trx_row = $IDB->select_rows( $SQL ) ) {
+	  if(exists $skips{$trx_row->{'type'}}->{$trx_row->{'service'}} || 
+	     exists $skips{$trx_row->{'type'}}->{'ALL'}) {
+	    next;
+	  }
+	  push @trx_rows, $trx_row;
+	}
+}
+my @charges;
+foreach my $trx_row (@trx_rows) {
+  if (my $charge = display_trx($trx_row)) {
+    push @charges, $charge;
+  }
+}
+
+my @points;
+if (my $level_points = $CODING->get_level_pts()) {
+  push @points, {
+    'label' => 'Level Points',
+    'id'    => 'level_points',
+    'value' => $level_points,
+  };
+}
+if (my $flowsheet_points = $CODING->get_level_pts('flow')->{'flow'}) {
+  push @points, {
+    'label' => 'Flowsheet Points',
+    'id'    => 'flowsheet_points',
+    'value' => $flowsheet_points,
+  };
+}
+$param_hash{'points'} = \@points;
+
+if ($WRITE_PERM) {
+  $param_hash{'coding_write_perm'} = 1;
+}
+
+if ( !$ICDLINK ) {
+  my $coderem = $ROOT . $IBEX::DIR . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'chartcoderem.txt';
+  my @reminder_lines;
+
+  if ( -e $coderem ) {
+    open my $TX, '<', $coderem;
+    while ( <$TX> ) {
+      chomp;
+      push @reminder_lines, { 'line' => $_ } if ( /\S/ );
+    }
+    close $TX;
+    $param_hash{ 'code_remind' } = \@reminder_lines;
+  }
+
+  if ( !$REVERSE ) {
+    $param_hash{ 'active' } = 1;
+
+    # Displays error message showing all invalid codes
+    if ($CODE_ERR ) {      
+      if ($ICDERR) {
+        $param_hash{'facicd_err'} = "Invalid Facility ICD: $ICDERR";
+      }
+      if ($SVCERR) {
+        $param_hash{'svc_err'} = "Invalid SVC: $SVCERR";
+      }
+      if ($PROFICDERR) {
+        $param_hash{'proficd_err'} = "Invalid Profee ICD: $PROFICDERR";
+      }
+      if ($CPTERR) {
+        $param_hash{'cpt_err'} = "Invalid CPT: $CPTERR";
+      }
+      if ($INVALID_ICD) {
+        $param_hash{'icd_invalid'} = "Incomplete ICD code; a more specific code is required: $INVALID_ICD";
+        $param_hash{'invicd_chk'}  = 'Enter Incomplete ICD codes';
+      }
+      
+      $param_hash{'has_error'} = 1;
+    }
+    
+    require lib54;
+    $param_hash{'charge_date_widget'} = IBEX::LocalizedDateTimeEntry::long_widget({
+      'beg_year'   => substr($IBEX, 0, 4),
+      'datetime'   => $IBEX,
+      'min'        => $IBEX,
+      'split_time' => 1,
+      'prefix'     => 'charge_date',
+      'no_blanks'  => 1,      
+      'type'       => $IBEX::LocalizedDateTimeEntry::FREE_TEXT,
+      'expand_ymd' => 1,
+    });
+
+    my $SQL = 'SELECT num, name FROM cde WHERE type=? AND site=? AND status=? AND name LIKE ? ORDER BY name';
+    my %inchash;
+    while ( my $res = $IDB->select_rows( $SQL, 'G', $ORG->get_field('svccs'), 'A', 'IBEX91%' ) ) {
+      $inchash{ $res->{ 'num' } } = $res->{ 'name' };
+    }
+    my @cde;
+    foreach my $incnum ( keys %inchash ) {
+      my $h;
+      my $incname = $inchash{ $incnum };
+      if ( substr( $incname, 6, 1 ) eq 'A' ) {
+        my @grp;
+        my $SQL = 'SELECT type,code,name FROM grp WHERE num=? AND site=? ORDER BY type DESC,name';
+        while ( my $res = $IDB->select_rows( $SQL, $incnum, $SITE ) ) {
+          push(
+                @grp,
+                {
+                  code_type => $res->{ 'type' },
+                  grp_code  => $res->{ 'code' },
+                  code_name => substr( $res->{ 'name' }, 0, 50 ),
+                  grp_name =>
+                    substr( $incname, index( $incname, ' ' ) + 1, 16 )
+                }
+              );
+        }
+        $h->{ 'grp_data' } = \@grp;
+        $h->{ 'grp_cnt' } = 1 if @grp;
+        push @cde, $h;
+      }
+    }
+    $param_hash{ 'cde_data' } = \@cde if @cde;
+
+    my @coder_fields = (FACILITY());
+    push @coder_fields, PROFEE() if $PROFEE_BILLING;
+    my @coder_users;
+
+    foreach my $coder_field (@coder_fields) {
+      my $coder = $PAT->get_field(CODER_SIGNUP()->{$coder_field}->{'field'});
+      my $coder_user = {
+        'label' => CODER_SIGNUP()->{$coder_field}->{'label'},
+      };
+      if ($coder) {
+        $coder_user->{'name'} = drs_name($coder);
+      }
+      if ($WRITE_PERM) {
+        if ($coder != $USER) {
+          $coder_user->{'link'} = 'ibex91.ibx?'.$coder_field.'coder=y&p='.$IBEX.'#SIGNUP';
+          $coder_user->{'title'} = 'Sign Up';
+          $coder_user->{'name'} = 'Sign Up' if $coder_user->{'name'} !~ /\S/;
+        }
+        else {
+          $coder_user->{'link'} = 'ibex91.ibx?'.$coder_field.'unsign=y&p='.$IBEX.'#SIGNUP';
+          $coder_user->{'title'} = 'Unsign';
+        }
+      }
+      push @coder_users, $coder_user;
+    }
+    $param_hash{'coder_users'} = \@coder_users;
+
+    my $code_system = $default_icd10 ? IBEX::CodeSystem::ICD10_DIAG() : IBEX::CodeSystem::ICD9_DIAG();
+    $param_hash{'ficd_icd9'} = ($code_system == IBEX::CodeSystem::ICD9_DIAG()) ? $dx_code_disp{IBEX::CodeSystem::ICD9_DIAG()} : '';
+    $param_hash{'ficd_icd10'} = ($code_system == IBEX::CodeSystem::ICD10_DIAG()) ? $dx_code_disp{IBEX::CodeSystem::ICD10_DIAG()} : '';
+
+    $param_hash{ 'ficd_href' }   = 'ibex50.ibx?t=i&f=f&p=' . $IBEX . '&dx_type=' . $default_dx_type;
+    $param_hash{ 'ficd_target' } = 'right';
+
+    # diagnostic code params/constants
+    $param_hash{ 'diag_code_icd9' }  = DIAGNOSIS_CODE_ICD9;
+    $param_hash{ 'diag_code_icd10' } = DIAGNOSIS_CODE_ICD10;
+                   
+    #If codes entered are invalid or incomplete,the Chart Coding screen will display all data in the
+    #entry fields so they can make corrections and not have to reenter all data.
+    my $adm_diag_search = IBEX::Autocomplete->new(
+                            'name'              => 'admdiag',
+                            'value'             => $ADMDIAG,
+                            'api_path'          => '/pcng/api/diagnosiscodes/',
+                            'search_term'       => 'searchString',
+                            'width'             => SUPER_SEARCH_WIDTH,
+                            'min_length'        => 1,                          
+                            'select_action'     => 'convert_results',
+                            'remote_params'     => 'getRemoteParams',
+                            'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                    {'template' => 'description', 'item' => 'name'}],
+                            'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                            'value_key'         => 'code',
+    );
+    $param_hash{'adm_diag_search'} = $adm_diag_search->render();
+
+    my $fin_diag_search = IBEX::Autocomplete->new(
+                            'name'              => 'findiag',
+                            'value'             => $FINDIAG,
+                            'api_path'          => '/pcng/api/diagnosiscodes/',
+                            'search_term'       => 'searchString',
+                            'width'             => SUPER_SEARCH_WIDTH,
+                            'min_length'        => 1,                          
+                            'select_action'     => 'convert_results',
+                            'remote_params'     => 'getRemoteParams',
+                            'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                    {'template' => 'description', 'item' => 'name'}],
+                            'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                            'value_key'         => 'code',
+    );
+    $param_hash{'fin_diag_search'} = $fin_diag_search->render();
+    
+    my $icd_max_length = $IDB->select_row("select max_length from sys.columns where object_id = OBJECT_ID('icd') and name = ?", 'code')->{'max_length'};
+    my @ficd;
+    for my $cnt ( 1 .. 4 ) {
+      my $searcher = IBEX::Autocomplete->new(
+                       'name'              => 'icd' . $cnt,
+                       'value'             => $ICD[$cnt - 1],
+                       'api_path'          => '/pcng/api/diagnosiscodes/',
+                       'search_term'       => 'searchString',
+                       'width'             => SUPER_SEARCH_WIDTH,
+                       'min_length'        => 1,                          
+                       'select_action'     => 'convert_results',
+                       'remote_params'     => 'getRemoteParams',
+                       'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                               {'template' => 'description', 'item' => 'name'}],
+                       'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                       'value_key'         => 'code',
+      );    
+      push @ficd, { 'ficd_searcher' => $searcher->render() };
+    }
+    $param_hash{'ficd_lbl'}       = 'Facility ' . $default_icd_display;
+    $param_hash{'admdiag_lbl'}    = 'Admit: ';
+    $param_hash{'findiag_lbl'}    = 'Final: ';
+    $param_hash{'ficdadd_lbl'}    = 'Additional: ';
+    $param_hash{'ficd_add'}       = \@ficd;
+    $param_hash{'icd_max_length'} = $icd_max_length;
+
+    unless ( $param_hash{ 'svc_removed' } = $PERM->is_exclude(IBEX::Permission::SERVICES()) ) {
+      my @svc;
+      for my $cnt ( 1 .. 3 ) {
+        my $autocmplt = IBEX::Autocomplete->new(
+                          'name'              => 'svc' . $cnt,
+                          'value'             => $SVCERR[$cnt-1],
+                          'api_path'          => '/pcng/api/allservices/coding',
+                          'search_term'       => 'value',
+                          'width'             => SUPER_SEARCH_WIDTH,
+                          'min_length'        => 1,                          
+                          'select_action'     => 'convert_results',
+                          'remote_params'     => { 'resultLimit' => SUPER_SEARCH_LIMIT },
+                          'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                  {'template' => 'description', 'item' => 'name'}],
+                          'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                          'value_key'         => 'code',
+        );
+        push @svc, {
+          'svc_val'    => $SVCQTY[$cnt-1] || 1,
+          'svc_cnt'    => $cnt,
+          'svc_search' => $autocmplt->render(),
+        };
+      }
+
+      $param_hash{ 'svc_codes' }  = \@svc;
+      $param_hash{ 'svc_lbl' }    = 'SVC Codes';
+      $param_hash{ 'svc_href' }   = 'ibex95.mpex?f=f&p=' . $IBEX;
+      $param_hash{ 'svc_target' } = 'right';
+    }
+
+    if ($PROFEE_BILLING) {
+      $param_hash{ 'picd_lbl' }     = 'Profee ' . $default_icd_display;
+      $param_hash{ 'pfindiag_lbl' } = 'Final: ';
+      $param_hash{ 'picdadd_lbl' }  = 'Additional: ';
+
+      my $pro_fin_diag_search = IBEX::Autocomplete->new(
+                                  'name'              => 'proffindiag',
+                                  'value'             => $PFINDIAG,
+                                  'api_path'          => '/pcng/api/diagnosiscodes/',
+                                  'search_term'       => 'searchString',
+                                  'width'             => SUPER_SEARCH_WIDTH,
+                                  'min_length'        => 1,                          
+                                  'select_action'     => 'convert_results',
+                                  'remote_params'     => 'getRemoteParams',
+                                  'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                          {'template' => 'description', 'item' => 'name'}],
+                                  'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                                  'value_key'         => 'code',
+      );
+      $param_hash{'pro_fin_diag_search'} = $pro_fin_diag_search->render();
+
+      my @picd;
+      for my $cnt ( 1 .. 4 ) {
+        my $searcher = IBEX::Autocomplete->new(
+                         'name'              => 'proficd' . $cnt,
+                         'value'             => $PROFICD[$cnt - 1],
+                         'api_path'          => '/pcng/api/diagnosiscodes/',
+                         'search_term'       => 'searchString',
+                         'width'             => SUPER_SEARCH_WIDTH,
+                         'min_length'        => 1,                          
+                         'select_action'     => 'convert_results',
+                         'remote_params'     => 'getRemoteParams',
+                         'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                 {'template' => 'description', 'item' => 'name'}],
+                         'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                         'value_key'         => 'code',
+        );    
+        push @picd, { 'picd_search' => $searcher->render() };
+      }
+      $param_hash{ 'picd_add' } = \@picd;
+    }
+
+    unless ( $param_hash{ 'cpt_removed' } = $PERM->is_exclude(IBEX::Permission::CODES()) || $PERM->is_exclude(IBEX::Permission::CPT_CODES()) ) {
+      my @cpt;
+      for my $cnt ( 1 .. 3 ) {
+        my $autocmplt = IBEX::Autocomplete->new(
+                          'name'              => 'cpt' . $cnt,
+                          'value'             => $CPTERR[$cnt-1],
+                          'api_path'          => '/pcng/api/procedurecodes/',
+                          'search_term'       => 'search',
+                          'width'             => SUPER_SEARCH_WIDTH,
+                          'min_length'        => 1,
+                          'select_action'     => 'convert_results',
+                          'remote_params'     => { 'resultLimit' => SUPER_SEARCH_LIMIT },
+                          'presentation_keys' => [{'template' => 'text', 'item' => 'code'},
+                                                  {'template' => 'description', 'item' => 'name'}],
+                          'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                          'value_key'         => 'code',
+        );
+        push @cpt, { 'cpt_search' => $autocmplt->render() };
+      }
+      $param_hash{ 'cpt_codes' }  = \@cpt;
+      $param_hash{ 'cpt_lbl' }    = 'CPT Codes';
+      $param_hash{ 'cpt_href' }   = 'ibex50.ibx?t=c&f=f&p=' . $IBEX;
+      $param_hash{ 'cpt_target' } = 'right';
+    }
+
+    my ( %bilstatus, %profbilstatus, @bilstat );
+    my $idx_sql = 'SELECT id,name,type FROM idx WHERE type IN (?,?) AND site=? AND status=? ORDER BY name';
+    while ( my $res = $IDB->select_rows( $idx_sql, 'AI', 'BD', $ORG->get_field('bilstatcs'), 'A' ) ) {
+      my $biltype = $res->{ 'type' };
+      if ( $biltype eq 'AI' ) {
+        $bilstatus{ $res->{ 'id' } } = $res->{ 'name' };
+        push(
+              @bilstat,
+              {
+                opt_name => $res->{ 'name' },
+                opt_val  => $res->{ 'id' },
+                opt_sel => ($res->{ 'id' } eq $PAT->get_field('bilstatus'))
+              }
+            );
+      }
+      elsif ( $biltype eq 'BD' ) {
+        $profbilstatus{ $res->{ 'id' } } = $res->{ 'name' };
+      }
+    }
+    $param_hash{ 'bilstat_lbl' }   = 'Billing Status';
+    $param_hash{ 'bilstat_fac' }   = 'Facility: ';
+    $param_hash{ 'bilstat_prof' }  = 'Profee: ';
+    $param_hash{ 'bilstat_notes' } = $PAT->get_field('bilstatusnotes');
+    $param_hash{ 'bilstat' }       = \@bilstat if @bilstat;
+
+    # Display profee billing status and notes only if profee billing is enabled in the admin-sites
+    if ($PROFEE_BILLING) {
+      my @profbilstat;
+      foreach ( sort { lc $profbilstatus{$a} cmp lc $profbilstatus{$b} } keys %profbilstatus ) {
+        push(
+              @profbilstat,
+              {
+                opt_name => $profbilstatus{ $_ },
+                opt_val  => $_,
+                opt_sel  => ( ( $_ eq $PAT->get_field('bilstatus2') ) ? 1 : 0 )
+              }
+            );
+      }
+      $param_hash{ 'profbilstat' } = \@profbilstat if @profbilstat;
+      $param_hash{ 'bilstat2_notes' } = $PAT->get_field('bilstatusnotes2');
+      $param_hash{ 'prof_bill' } = 1;
+    }
+
+    if ( $GOTLYNX && $WRITE_PERM ) {
+      $param_hash{'vslvl_txt'}   = 'Visit Level';
+      $param_hash{'vscalc_txt'}  = 'Charge Calculator';
+    }
+    if ( $GOT_I_AND_I && $WRITE_PERM ) {
+      use IBEX::IandI;
+      my $i_and_i = IBEX::IandI->new($IDB);
+      $i_and_i->get_coding_status( \%param_hash, $IBEX );
+    }
+    $tmpl->param( $CODING->get_sorted_rn_levels() );
+    $tmpl->param( $CODING->get_sorted_md_levels() );
+
+    if ($WRITE_PERM && $ORG->get_field('gotmail') ne 'N') {
+      # Create checkboxes for assigned providers
+      my @assigned;
+      foreach ( keys %PATSTAFF ) {
+        next if $_ == 0 || $_ == $USER;
+        $param_hash{ 'pat_staff' } = 1;
+        my $name = drs_name($_, 1);
+        if ($name) {
+          $name =~ s/ /&nbsp;/g;
+          push @assigned, { 'chk_val' => $_, 'chk_name' => $name };
+        }
+      }
+      $param_hash{ 'asg_notify' } = \@assigned if ( @assigned );
+      # Create dropdown for all documenting providers
+      my (@documented,%doc_hash);
+      my @chart_lines = @{ $EMR->get_emr_lines() };
+      foreach my $line ( @chart_lines ) {
+        # skip appropriate lines: chart views, system users, user is self,
+        #  assigned users, previously added users
+        next if ( $line->{'nct'} == IBEX::EMR::NCT_CHART_VIEW() ||
+                  $PATSTAFF{ $line->{'user'} } || $doc_hash{ $line->{'user'} } ||
+                  !$line->{'user'} || $line->{'user'} == $USER );
+        $doc_hash{$line->{'user'}} = 1;
+        #  Check the mail permissions
+        next unless mail_perm_check( $line->{'user'} );
+        my $name = drs_name($line->{'user'}, 1);
+        if ($name) {
+          $name =~ s/ /&nbsp;/g;
+          push @documented, { 'chk_val' => $line->{'user'}, 'chk_name' => $name };
+        }
+      }
+      if ( @documented ) {
+        $param_hash{ 'doc_notify' }     = \@documented;
+        $param_hash{ 'assigned_lbl' }   = 'Assigned: ' if ( @documented );
+        $param_hash{ 'documented_lbl' } = 'Contributors: ' if ( @assigned );
+        if ( @documented > 3 ) {
+          my @first_grp = splice(@documented,0,3);
+          $param_hash{ 'more_label' }    = 'More&raquo;';
+          $param_hash{ 'more_title' }    = 'More Contributors';
+          $param_hash{ 'doc_first_grp' } = \@first_grp;
+          $param_hash{ 'doc_secnd_grp' } = \@documented;
+        }
+      }
+      if ( @assigned || @documented ) {
+        $param_hash{ 'notify' } = 1;
+      }
+    }
+  }
+}
+
+$tmpl->param( %param_hash );
+
+my $LINK_EDITABLE = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&is_charge_sent,
+    'data'     => $TRX_STATUS,
+  },
+  'data' => [1, $LOSECS_LINK],
+);
+
+my $LINK_COLUMN = IBEX::Table::Column->new(
+  'type'   => 'Radio',
+  'fields' => $LINK_FIELD,
+  'hidden' => $LINK_EDITABLE,
+);
+
+my $LINK_GROUP = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&is_row_an_svc_or_cpt,
+    'data'     => $TRX_SERVICE,
+  },
+  'data' => [GROUP_CHARGES, GROUP_DIAGS],
+);
+
+my $REVERSE_COLUMN = IBEX::Table::Column->new(
+  'type'   => 'Checkbox',
+  'selectable' => 1,
+  'fields' => $REVERSE_FIELD,
+);
+
+my $TYPE_FORMAT = IBEX::Table::Format->new(
+  'type' => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&is_charge_sent,
+    'data'     => $TRX_STATUS,
+  },
+  'data' => [
+    { 'type' => 'Join',
+      'data' => [$TYPE_DISPLAY, '*'],
+    },
+    $TYPE_DISPLAY,
+  ],
+);
+
+my $ICD_LINK_FORMAT = IBEX::Table::Format->new(
+  'type' => 'Link',
+  'href' => {
+    'type' => 'Join',
+    'data' => ['ibex91.ibx?icdlnk=1&p=',$IBEX,'&ul=',$LOSECS_LINK,'&ul=',$LOSECS],
+  },
+  'data' => $LINKED_ICD,
+);
+
+my $TYPE_AND_LINK_FORMAT = IBEX::Table::Format->new(
+  'type' => 'Condition',
+  'condition' => $LINKED_ICD,
+  'data' => [
+    { 'type' => 'Join', 
+      'data' => [
+        $TYPE_DISPLAY,
+        ' (',
+        $ICD_LINK_FORMAT,
+        ')',
+      ],
+    },
+    $TYPE_FORMAT,
+  ],
+);
+
+my $TYPE_COLUMN = IBEX::Table::Column->new(
+  'header'   => 'Type',
+  'type'     => 'TextField',
+  'fields'   => $TYPE_DISPLAY,
+  'sortable' => !$ICDLINK,
+  'display'  => $TYPE_AND_LINK_FORMAT,
+  'filters'  => !$ICDLINK && !$REVERSE ? get_type_filters() : [],
+);
+
+my $STATUS_DISPLAY = IBEX::Table::Format->new(
+  'type'  => 'Remap',
+  'remap' => IBEX::Constants::STATUS_DISPLAY(),
+  'data'  => $TRX_STATUS,
+);
+
+my $STATUS_COLUMN = IBEX::Table::Column->new(
+  'header'   => 'Status',
+  'type'     => 'TextField',
+  'fields'   => $TRX_STATUS,
+  'sortable' => !$ICDLINK,
+  'display'   => $STATUS_DISPLAY,
+  'filters'   => !$ICDLINK && !$REVERSE ? get_status_filters() : [],
+  'filter_on' => $STATUS_DISPLAY,
+);
+
+my $CODE_AND_MODIFIER = IBEX::Table::Format->new(
+  'type' => 'Condition',
+  'condition' => $MODIFIABLE,
+  'data' => [1, 0],
+);
+
+my $CODE_COLUMN = IBEX::Table::Column->new(
+  'header'     => 'Code',
+  'type'       => 'TextField',
+  'fields'     => $CPT_MOD,
+  'display'    => $CODE_FIELD,
+  'sortable'   => !$ICDLINK,
+  'editable'   => $CODE_AND_MODIFIER,
+  'edit_label' => $CODE_FIELD,
+  'maxlength'  => 8,
+);
+
+my $DESCRIPTION_TEXT = IBEX::Table::Format->new(
+  'type' => 'TextField',
+  'data' => $DESCRIPTION,
+);
+
+my $DESCRIPTION_ONCLICK = IBEX::Table::Format->new(
+  'type' => 'Join',
+  'data' => [
+    qq[ow('$IBEX','],
+    $LOSECS,
+    q[')]
+  ],
+);
+
+my $DESCRIPTION_LINK = IBEX::Table::Format->new(
+  'type' => 'Link',
+  'data' => $DESCRIPTION,
+  'onclick' => $DESCRIPTION_ONCLICK,
+);
+
+my $DESCRIPTION_DISPLAY = IBEX::Table::Format->new(
+  'type' => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&is_row_an_image,
+    'data'     => $TRX_TYPE,
+  },
+  'data' => [$DESCRIPTION_LINK, $DESCRIPTION_TEXT],
+);
+
+my $ENTRY_USER_LOOKUP = IBEX::Table::Format->new(
+  'type' => 'User',
+  'data' => $ENTRY_USER,
+);
+
+my $SYSTEM_DATE_DISPLAY = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => $SYSTEM_DATE,
+  'data'      => {
+    'type' => 'Join',
+    'data' => [
+      ' at ',
+      {
+        'type'      => 'Date',
+        'data'      => $SYSTEM_DATE,
+        'full_date' => 1,
+      }
+    ],
+  },
+);
+
+my $DESCRIPTION_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Description',
+  'fields'    => $DESCRIPTION,
+  'sortable'  => !$ICDLINK,
+  'display'   => $DESCRIPTION_DISPLAY,
+  'hover'     => $FULL_DESCRIPTION,
+);
+
+my $QUANTITY_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Qty',
+  'type'      => 'TextField',
+  'fields'    => $QUANTITY,
+  'sortable'  => !$ICDLINK,
+  'display'   => $QUANTITY,
+);
+
+my $POINTS_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Pts',
+  'type'      => 'TextField',
+  'fields'    => $POINTS,
+  'sortable'  => !$ICDLINK,
+  'display'   => $POINTS,
+);
+
+my $INTERVENTION_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Intervention Level',
+  'type'      => 'TextField',
+  'fields'    => $INTERVENTION,
+  'sortable'  => !$ICDLINK,
+  'display'   => $INTERVENTION,
+);
+
+my $CHARGE_DATE_DISPLAY = IBEX::Table::Format->new(
+  'type'      => 'Date',
+  'data'      => $CHARGE_DATE,
+  'full_date' => 1,
+);
+
+my $CHARGE_DATE_EDITABLE = IBEX::Table::Format->new(
+  'type'  => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&is_row_an_svc_or_cpt,
+    'data'     => $TRX_SERVICE,
+  },
+  'data' => [1, 0],
+);
+
+my $CHARGE_DATE_COLUMN = IBEX::Table::Column->new(
+  'display'    => $CHARGE_DATE_DISPLAY,
+  'editable'   => $CHARGE_DATE_EDITABLE,
+  'fields'     => $CHARGE_DATE,
+  'header'     => 'Charge Date',
+  'sortable'   => !$ICDLINK,
+  'start_date' => $IBEX,
+  'time'       => 1,
+  'type'       => 'Date',
+  'calendar'   => 1,
+  'no_blanks'  => 1,
+  'hover'      => {
+    'type' => 'Join',
+    'data' => ['Entered by ',$ENTRY_USER_LOOKUP,$SYSTEM_DATE_DISPLAY],
+  },
+);
+
+my $ROW_CHARGE = IBEX::Table::Format->new(
+  'type'     => 'Function',
+  'function' => \&is_row_charge,
+  'data'     => $TRX_TYPE,
+);
+my $ROW_ACTIVE = IBEX::Table::Format->new(
+  'type'     => 'Function',
+  'function' => \&is_row_active,
+  'data'     => $TRX_STATUS,
+);
+my $ROW_CREDIT = IBEX::Table::Format->new(
+  'type'     => 'Function',
+  'function' => \&is_row_not_credit,
+  'data'     => $CREDIT,
+);
+my $ROW_EDITABLE = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => $ROW_CHARGE,
+  'data'      => {
+    'type'      => 'Condition',
+    'condition' => $ROW_ACTIVE,
+    'data'      => {
+      'type'      => 'Condition',
+      'condition' => $ROW_CREDIT,
+      'data'      => !$ICDLINK,
+    }
+  }
+);
+
+my @COLUMNS = (
+  $TYPE_COLUMN,
+  $CODE_COLUMN,
+  $STATUS_COLUMN,
+  $DESCRIPTION_COLUMN,
+  $QUANTITY_COLUMN,
+  $CHARGE_DATE_COLUMN,
+);
+
+unshift @COLUMNS, $REVERSE_COLUMN if $REVERSE;
+unshift @COLUMNS, $LINK_COLUMN if $ICDLINK;
+splice @COLUMNS, -1, 0, $POINTS_COLUMN if $has_lvlpts;
+splice @COLUMNS, -1, 0, $INTERVENTION_COLUMN if $has_lvl;
+
+my $charges_table = get_charges_table_display(\@charges);
+
+if ($refreshed) {
+  require IBEX::RenderObject;
+
+  my $ajax_response = IBEX::RenderObject->new();
+  $charges_table->action('replace', TABLE_ID());
+  $ajax_response->append_tree([$charges_table]);
+  $ajax_response->send_json();
+}
+else {
+  $MP->set_all_params(
+    'screen_name'          => 'Chart Coding',
+    'calendar'             => 1,
+    'header_content'       => toolbar(),
+    'no_pulsecheck_header' => 1,
+    'javascript'           => {'javascript/super_search.js' => 'load'},
+    'stylesheets'           => ['stylesheet/coding.css']
+  );
+  print $MP->get_display();  
+  $tmpl->param('table_display' => $charges_table->get_html());
+  print $tmpl->output();  
+  print $MP->bottom();
+}
+
+if ($ORG->get_field('gotdemo') eq 'Y' && $SENDCHG && $CHARGE_INTERFACE) {
+  require $ROOT . 'link' . $IBEX::DIR . 'chgdemo.ibx';
+  chg_demo( $IBEX, $SITE );
+}
+
+sub cpt_conv {
+  my $cpt = shift;
+
+  if ( length( $cpt ) > 5 ) {
+    return ( substr( $cpt, 0, 5 ) . '-' . substr( $cpt, 5 ) );
+  } else {
+    return ( $cpt );
+  }
+}
+
+sub create_code_js {
+  my @code_systems = @_;
+
+
+  my $return_js = "var myDXTypes = {};\n";
+
+  for my $code_system (@code_systems) {
+    $return_js .= "myDXTypes['$code_system->{'id'}'] = '$code_system->{'display'}';\n";
+  }
+
+  return $return_js;
+}
+
+sub display_trx {
+  my $trxhash = shift;
+
+  my $TPE    = $trxhash->{ 'type' };
+  my $trx_status = $trxhash->{ 'status' };
+  $CHARGES_SENT = 1 if ( $trxhash->{ 'status' } eq IBEX::Constants::STATUS_SENT() );
+  my $SVC    = $trxhash->{ 'service' };
+
+  my $is_hidden;
+
+  if ( !exists INCTYPES()->{$TPE} ) {
+    $is_hidden = 1;
+  }
+
+  if ( $trx_status ne IBEX::Constants::STATUS_INACTIVE() ) {
+    $PATSTAFF{ $trxhash->{ 'doctor' } }     = 1;
+    $PATSTAFF{ $trxhash->{ 'resident' } }   = 1;
+    $PATSTAFF{ $trxhash->{ 'nurse' } }      = 1;
+    $PATSTAFF{ $trxhash->{ 'extender' } }   = 1;
+    $PATSTAFF{ $trxhash->{ 'drextender' } } = 1;
+  }
+
+  my ($LINK, $CODE, $QTY);
+  $LINK = $trxhash->{ 'losecslink' };
+  $CODE = $trxhash->{ 'alienkey' };
+  $QTY  = $trxhash->{ 'qty' };
+  my ($PTS, $LVL);
+
+  # Entry was points-based, store points.  Store level if showing all.
+  if ( $trxhash->{'lvlpts'} && !exists $lvl_calc_type{ $trxhash->{'riskgreen'} } ) {
+
+    # Type 'I' entries are special - since they use riskred and riskgreen to
+    # store risk values, we don't know whether the site was using points or
+    # levels at the time the entry was made.  Because of this, these entries
+    # do not follow the "show what was true at the time" idea of the other
+    # entries.  So type 'I' entries will display their points if the site is
+    # currently using points or if the "Show All" setting is turned on.
+    if ($TPE ne TYPE_CHART || $EM_LEVEL_CALC_POINT_ADDITION || $EM_LEVEL_CALC_ALL) {
+      $PTS = $trxhash->{'lvlpts'};
+      $has_lvlpts = 1 if ($trxhash->{'lvlpts'});
+    }
+    if ($EM_LEVEL_CALC_ALL) {
+      $LVL = $idx_lvl{ $trxhash->{'svc_level_id'} };
+      $has_lvl = 1 if $LVL =~ /\S/;
+    }
+  }
+  # Entry was level-based, store level.  Store points if showing all.
+  elsif ( exists $lvl_calc_type{ $trxhash->{'riskgreen'} } ) {
+    if($EM_LEVEL_CALC_ALL) {
+      $PTS = $trxhash->{'lvlpts'};
+      $has_lvlpts = 1 if ($trxhash->{'lvlpts'});
+    }
+    $LVL = $idx_lvl{ $trxhash->{'riskred'} };
+    $has_lvl = 1 if $LVL =~ /\S/;
+  }
+
+  if ( $TPE eq TYPE_CHARGE && $SVC == SERVICE_CHARGE() && $trxhash->{ 'cpt' } =~ /\S/ ) {
+    $CODE .= ' ' . &cpt_conv( $trxhash->{ 'cpt' } );
+  }
+  elsif ( $TPE eq TYPE_CHARGE && $SVC == SERVICE_CPT() ) {
+    $CODE .= $trxhash->{ 'dispense' };
+    $CODE = &cpt_conv( $CODE );
+  }
+  elsif ( ( $TPE eq TYPE_RX || $TPE eq TYPE_MED ) && $QTY == 0 ) {
+    $QTY = $trxhash->{ 'amt' };
+  }
+  elsif ( $QTY < 1 ) {
+    $QTY = 1;
+  }
+
+  $PTS = '' if $PTS == 0;
+  $QTY = '' if $QTY == 0 || $QTY == 1;
+
+  my %row_info;
+
+  if (
+    ($REVERSE && (
+        $TPE ne TYPE_CHARGE() ||
+        $SVC != SERVICE_CHARGE() ||
+        $trx_status ne IBEX::Constants::STATUS_SENT() ||
+        ($trxhash->{'face'} && $trxhash->{'face'} =~ /\S/ && $trxhash->{ 'face' } ne 'S') ||
+        $trxhash->{'cr'} eq 'Y' ||
+        $trxhash->{'cr'} eq 'R'
+      )
+    ) ||
+    ($ICDLINK && (
+        $CODE !~ /\S/ ||
+        $trxhash->{'cr'} eq 'Y' ||
+        $trxhash->{'cr'} eq 'R' ||
+        (!$LINK && $trxhash->{'svctype'} && $trxhash->{'cpt'} !~ /\S/)
+      )
+    )
+  ) {
+    $is_hidden = 1;
+  }
+
+  $row_info{'full_name'} = $trxhash->{'name'};
+
+  my @desc_parts = ($trxhash->{'name'});
+  push @desc_parts, '(' . $trxhash->{'tid'} . ')' if ($TPE eq TYPE_CHART && $trxhash->{'tid'} =~ /\S/);
+  $row_info{'desc_title'} = join(' ', @desc_parts);
+  ##there is no real logic behind choosing 35 characters
+  $desc_parts[0] = substr($desc_parts[0], 0, 34) . '...' if (length($desc_parts[0]) > 35);
+  $row_info{'name'} = join(' ', @desc_parts);
+
+  my $CLR;
+  if ($trx_status eq IBEX::Constants::STATUS_INACTIVE()) {
+    $CLR = 'data_row_inactive';
+  }
+  elsif ($trxhash->{ 'cr' } eq 'Y') {
+    $CLR = 'credit';
+  }
+  elsif ( $TPE eq TYPE_CHARGE ) {
+    if ( $SVC == 201 ) {
+      $CLR = 'final_diagnosis';
+    }
+    elsif ( $SVC == 203 ) {
+      $CLR = 'admit_diagnosis';
+    }
+    if ($HOSPSTATE =~ /\S/) {
+      my $CPT;
+      if ( $SVC == SERVICE_CPT() ) {
+        $CPT = $trxhash->{ 'alienkey' };
+      }
+      elsif ( $SVC == SERVICE_CHARGE() ) {
+        $CPT = $trxhash->{ 'cpt' };
+      }
+      if ( $CPT =~ /\S/ && exists $LMRCPT{ $CPT } ) {
+        $row_info{'lm_func'} = 1;
+        $row_info{'has_js'}  = 1;
+        $row_info{'cpt'}     = $CPT;
+        if ($PATCPT{$CPT}) {
+          $row_info{'row_title'} = 'Meets medical necessity as defined by LMRP';
+          $CLR = 'lmrp';
+        }
+      }
+    }
+  }
+
+  $row_info{'row_class'} = $CLR;
+  $row_info{'losecs'}    = $trxhash->{ 'losecs' };
+  my $printval;
+  my ( $codeval, $codenam );
+  if ( $TPE eq TYPE_CHART ) {
+    $printval = 'Chart';
+    if (    $SVC == 5000
+         && substr( $trxhash->{ 'alienkey' }, -4 ) eq '.pdf'
+         && $PERM->is_at_least_read(IBEX::Permission::FORMS()) )
+    {
+      $row_info{'pdf_func'} = 1;
+      $row_info{'has_js'}   = 1;
+    }
+  }
+  elsif ( $TPE eq TYPE_RX || $TPE eq TYPE_MED ) {
+    $printval = 'Rx';
+  }
+  elsif ( $TPE eq TYPE_AUTO_TIMER || $TPE eq TYPE_MANUAL_TIMER ) {
+    $printval = 'Timer';
+  }
+  elsif ( $TPE eq TYPE_BED ) {
+    $printval = 'Bed';
+  }
+  elsif ( $TPE eq TYPE_CHARGE ) {
+    my $display;
+    if (is_row_diagnosis($SVC)) {
+      my $code_search = IBEX::CodeSystem::Searcher::find_by_diagnosis({
+        'code_system' => $trxhash->{'riskgreen'},
+        'code'        => $trxhash->{'alienkey'},
+        'description' => $trxhash->{'name'},
+      });
+
+      $display = $code_search->get_display();
+      ## Check to see if there are different code systems, because we want to let the users
+      ## know they're using multiple systems. Free text dx does not count.      
+      if (!$display) {
+        $display = 'ICD';
+      }
+      elsif ($trx_status ne IBEX::Constants::STATUS_INACTIVE()) {
+        $DIAGNOSIS_SYSTEMS->{$display}++;
+      }
+    }
+
+    if (is_row_facility_diagnosis($SVC)) {
+      $printval = $display;
+      $codenam  = 'icdlink';
+      $codeval  = 'icd'
+    }
+    elsif ($SVC == SERVICE_CHARGE()) {
+      if ($trxhash->{'cr'} eq 'Y') {
+        $printval = 'Rev';
+      }
+      else {
+        $printval = 'SVC';
+      }
+      $codenam  = 'svccptlink';
+      $codeval  = 'svc';
+    }
+    elsif ($SVC == SERVICE_CPT()) {
+      $printval = 'CPT';
+      $codenam  = 'svccptlink';
+      $codeval  = 'cpt';
+    }
+    elsif ($SVC == SERVICE_NURSE()) {
+      $printval = 'Nurse';
+    }
+    elsif (is_row_profee_diagnosis($SVC)) {
+      $printval = 'Pro ' . $display;
+      $codenam  = 'icdlink';
+      $codeval  = 'pro';
+    }
+  }
+  elsif ( $TPE eq TYPE_IMAGE ) {
+    $printval = 'Image';
+    if ( $PERM->is_at_least_read(IBEX::Permission::IMAGING()) ) {
+      $row_info{'ow_func'} = 1;
+      $row_info{'has_js'}  = 1;
+    }
+  }
+  
+  ## After we know the diagnosis code systems, we can continue the loop if 
+  ## we shouldn't show this row
+  return if $is_hidden;
+
+  
+  $row_info{'type'} = $printval;
+  $row_info{'codeval'} = $codeval || $printval;
+  $row_info{'codenam'} = $codenam;
+
+  if ( $ICDLINK ) {
+    if (!$LINK && $trxhash->{ 'svctype' } && $trxhash->{ 'cpt' } !~ /\S/) {
+      return;
+    }
+    $row_info{'icdlink'} = 1;
+    if ($LINK) {
+      if ( substr($printval, 0, 3) eq 'ICD' || substr($printval, 0, 7) eq 'Pro ICD' ) {
+        $ICDTRACK{ $LINK } = $CODE;
+      }
+      elsif (($printval eq 'CPT' || $printval eq 'SVC') && $ICDTRACK{$trxhash->{'losecs'}}) {
+        $row_info{'link'}       = $LINK;
+        $row_info{'linked_icd'} = $ICDTRACK{ $trxhash->{ 'losecs' } };
+      }
+    }
+  }
+  $row_info{'code'} = $CODE;
+
+  if ($TPE eq TYPE_CHARGE && $trx_status eq IBEX::Constants::STATUS_ACTIVE() && $trxhash->{'cr'} ne 'Y' && !$ICDLINK &&
+       (($SVC == SERVICE_CPT() && $PAT->get_field('bill') ne 'Y' && length $CODE <= 5) ||
+        ($SVC == SERVICE_CHARGE() && length $trxhash->{'cpt'} <= 5 && length $trxhash->{'cpt'} > 0)
+       )
+  ) {
+    $row_info{'modifiable'} = $WRITE_PERM;
+  }
+
+  $row_info{'qty'}         = $QTY;
+  $row_info{'pts'}         = $PTS;
+  $row_info{'lvl'}         = $LVL;
+  $row_info{'date'}        = IBEX::Time::date2str( $trxhash->{ 'trxdate' } );
+  $row_info{'trxdate'}     = $trxhash->{'trxdate'};
+  $row_info{'system_date'} = $trxhash->{'sysdate'};
+  $row_info{'entry_user'}  = $trxhash->{'usr'};
+  $row_info{'gotlynx'}     = $GOTLYNX;
+  $row_info{'trx_status'}  = $trx_status;
+  $row_info{'trx_type'}    = $TPE;
+  $row_info{'service'}     = $SVC;
+  $row_info{'losecslink'}  = $LINK;
+  $row_info{'credit'}      = $trxhash->{'cr'};
+
+  return \%row_info;
+}
+
+sub drs_name {
+  my $num = shift;
+  my $reverse = shift;
+
+  if (!exists $DRS_NAMES->{$num}) {
+    my $res = $IDB->select_row('SELECT first, last FROM drs WHERE num=? AND site=?', $num, $SITE);
+    $DRS_NAMES->{$num} = $res;
+  }
+
+  my $name = $DRS_NAMES->{$num};
+  return if !$name;
+  return $reverse ? $name->{'last'}.', '.$name->{'first'} : $name->{'first'}.' '.$name->{'last'};
+}
+
+sub is_dflt_icd10 {
+  return ($IBEX gt $ORG->get_field('icd10date'));
+}
+
+sub toolbar {
+  my @links;
+
+  my $toolbar = IBEX::RenderObject::Element->new('div', {
+      'style' => {'text-align' => 'right'},
+  });
+  if ($WRITE_PERM) {
+    $toolbar->append_child('a', {
+        'class'     => 'toolbar',
+        'href'      => 'ibex91.ibx?z=z&p=' . $IBEX,
+        'target'    => 'left',
+        'innerHTML' => 'Chart Coding',
+      });
+    $toolbar->append_child('a', {
+        'class'     => 'toolbar',
+        'href'      => 'ibex91.ibx?r=r&p=' . $IBEX,
+        'target'    => 'left',
+        'innerHTML' => 'Credit',
+      }) if $ORG->get_field('gotchg') eq 'Y';
+    $toolbar->append_child('a', {
+        'class'     => 'toolbar',
+        'href'      => 'ibex91.ibx?icdlnk=1&p=' . $IBEX,
+        'target'    => 'left',
+        'innerHTML' => 'Link Codes',
+      });
+  }
+
+  if ($PERM->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART()) || $PERM->is_at_least_read(IBEX::Permission::NURSE_CHART())) {
+    $toolbar->append_child('a', {
+        'class'     => 'toolbar',
+        'href'      => 'ibex4c.mpex?f=f&s=s&p=' . $IBEX,
+        'target'    => 'right',
+        'innerHTML' => 'Chart',
+      });
+    $toolbar->append_child('a', {
+        'class'     => 'toolbar',
+        'href'      => 'ibex5b.mpex?w=F&m=n&p=' . $IBEX,
+        'target'    => 'right',
+        'innerHTML' => 'Score',
+      });
+  }
+  $toolbar->append_child('a', {
+      'class'     => 'toolbar',
+      'href'      => 'ibex3t.ibx?w=m',
+      'target'    => 'right',
+      'style'     => {'border-right'=>'0px'},
+      'innerHTML' => 'Modifier Lookup',
+    });
+
+  $toolbar->append_child('a', {
+      'href'     => '#end',
+      'title'    => 'Go to bottom of screen',
+      'children' => [
+        ['img', {
+            'class'  => 'icon',
+            'border' => 0,
+            'src'    => 'rmi/images/button_bottom_page.gif',
+          }]
+      ],
+    });
+
+  return $toolbar;
+}
+
+sub queue_file {
+  my ($dir, $IBEX) = @_;
+  
+  # Write to new trigger file
+  my $arguments = {
+    interface => $dir,
+    ibex      => $IBEX,
+    userid    => $DRS->get_field('num'),
+    source    => '91',
+    org       => $ORG
+  };
+  if ($dir eq 'hie') {
+    $arguments->{ text } = sprintf ('91|%s|%s', $DRS->get_field('type') eq 'D' ? 'D' : 'A', $USER);
+    $arguments->{ site } = $SITE;
+  }
+  my $error = IBEX::Interfaces::Trigger::create( $arguments );
+  die $error if ($error);
+  
+
+  return;
+}
+
+sub get_charges_table_display {
+  my $charges = shift;
+
+  my $ibex_query = 'p='.$IBEX;
+  my $refresh_param = ($REVERSE) ? "&r=r" : "&icdlnk=$ICDLINK";
+  my $charges_table = IBEX::Table->new(
+    'table_id'      => 'charge_table',
+    'table_title'   => $PAT->get_name().' (Acct Num: '.$PAT->get_field('acctnum').')',
+    'id_field'      => $LOSECS,
+    'editable'      => $WRITE_PERM,
+    'columns'       => \@COLUMNS,
+    'id_field'      => $LOSECS,
+    'url'           => 'ibex92.ibx',
+    'url_refresh'   => 'ibex91.ibx',
+    'query_save'    => $ibex_query,
+    'query_refresh' => $ibex_query . $refresh_param . "&refresh=1",
+    'query_remove'  => $ibex_query . '&inactivate=1',
+  );
+  $charges_table->row(
+    'class'    => $ROW_CLASS,
+    'buttons'  => [IBEX::Table::Row::SAVE(), IBEX::Table::Row::CANCEL(), IBEX::Table::Row::INACTIVATE()],
+    'editable' => $ROW_EDITABLE,
+  );
+
+  $charges_table->add_links(IBEX::RenderObject::Element->new('a', {
+    'href'      => '#',
+    'onclick'   => 'displayReport('.$IBEX.')',
+    'innerHTML' => 'Audit',
+  }));
+  
+  if ($REVERSE) {
+    $charges_table->save_label('Credit'); 
+    $charges_table->add_rows($charges);
+  }
+  elsif ($ICDLINK) {
+    $charges_table->save_label('Link');
+    @COLUMN_SORTS = ({$DESCRIPTION->name() => SORT_ASC()});
+    $charges_table->group(
+      'expanded'     => 1,
+      'sort_reverse' => 1,
+      'switch'       => 1,
+    );
+    # Create groups manually
+    my $charge_group = IBEX::Table::Row::Group->new(
+      'title'     => GROUP_CHARGES(),
+      'group_key' => GROUP_CHARGES(),
+    );
+    my $diagnosis_group = IBEX::Table::Row::Group->new(
+      'title'     => GROUP_DIAGS(),
+      'group_key' => GROUP_DIAGS(),
+    );
+    foreach my $charge (@{$charges}) {
+      if (is_row_charge($charge->{'trx_type'}) && !is_row_inactive($charge->{'trx_status'})) {
+        if (is_row_an_svc_or_cpt($charge->{'service'})) {
+          $charge_group->add_rows($charge);
+        }
+        elsif (is_row_diagnosis($charge->{'service'})) {
+          $diagnosis_group->add_rows($charge);
+        }
+      }
+    }
+    $charges_table->add_groups($charge_group,$diagnosis_group);
+  }
+  else {
+    my $USER_PREFS = IBEX::UserPreferences->new($IDB, $USER);
+    if ($refreshed) {
+      # save user entered sorts/filters
+      $USER_PREFS->set(IBEX::UserPreferences::CHART_CODING_SORT(), \@COLUMN_SORTS);
+      $USER_PREFS->set(IBEX::UserPreferences::CHART_CODING_TYPE(), $COLUMN_FILTER{$TYPE_DISPLAY->name()});
+      $USER_PREFS->set(IBEX::UserPreferences::CHART_CODING_STATUS(), $COLUMN_FILTER{$TRX_STATUS->name()});
+      $USER_PREFS->save();
+    }
+    else {
+      # retrieve user entered sorts/filters
+      @COLUMN_SORTS = @{$USER_PREFS->get(IBEX::UserPreferences::CHART_CODING_SORT())};
+      if (!@COLUMN_SORTS) {
+        @COLUMN_SORTS = ({$DESCRIPTION->name() => SORT_ASC()});
+      }
+      my $type_filters = $USER_PREFS->get(IBEX::UserPreferences::CHART_CODING_TYPE());
+      if (@{$type_filters}) {
+        $COLUMN_FILTER{$TYPE_DISPLAY->name()} = $type_filters;
+      }
+      my $status_filters = $USER_PREFS->get(IBEX::UserPreferences::CHART_CODING_STATUS());
+      if (@{$status_filters}) {
+        $COLUMN_FILTER{$TRX_STATUS->name()} = $status_filters;
+      }
+    }
+    $charges_table->add_rows($charges);
+  }
+  
+  $charges_table->sorts(@COLUMN_SORTS);
+  $charges_table->filters(%COLUMN_FILTER);
+
+  if ($WRITE_PERM) {
+    my (@send_btns, $onclick);
+    if (keys %{$DIAGNOSIS_SYSTEMS} > 1) {
+      $onclick = 'if (!confirmMixedCodes()) {return false};';
+    }
+    $onclick .= "window.location.href = 'ibex91.ibx?p=" . $IBEX . '&';
+    if ($CHARGE_INTERFACE) {
+      my $btn_text = ($CHARGES_SENT ? '*' : '') . 'Send Charges' . ($CHARGES_SENT ? '*' : '');
+      push @send_btns, ['button', {'id'        => 'send_charges_button',
+                                   'name'      => 'send_charges_button',
+                                   'innerHTML' => $btn_text,
+                                   'onclick'   => $onclick . "chg=y';" }];
+    }
+    if ($BILLING_INTERFACE) {
+      push @send_btns, ['button', {'id'        => 'send_codes_button',
+                                   'name'      => 'send_codes_button',
+                                   'innerHTML' => 'Send Codes',
+                                   'onclick'   => $onclick . "bil=y';" }];
+    }
+    if ($ECODE_INTERFACE) {
+      push @send_btns, ['button', {'id'        => 'send_ecode_button',
+                                   'name'      => 'send_ecode_button',
+                                   'innerHTML' => 'Send to E/Code',
+                                   'onclick'   => $onclick . "ecd=y';" }];
+    }
+    if ($ORG->get_field('gothie') eq 'Y' && $OPTS->is_YES(IBEX::OrgOptions::CCD_QUE_MANUAL())) {
+      push @send_btns, ['button', {'id'        => 'send_ccd_button',
+                                   'name'      => 'send_ccd_button',
+                                   'innerHTML' => 'Send CCD',
+                                   'onclick'   => $onclick . "ccd=y';" }];
+    }
+
+    if (@send_btns) {
+      if ($send_msg) {
+        unshift @send_btns, ['div', {'innerHTML' => $send_msg . IBEX::Time::datetime_str()}];
+      }
+      $charges_table->add_buttons(IBEX::RenderObject::Element->new('div', {
+          'id'        => 'send_buttons',
+          'children'  => \@send_btns,
+        })
+      );
+    }
+  }
+
+  return $charges_table->get_display();
+}
+
+sub is_row_charge {
+  my $type = shift;
+  return $type eq TYPE_CHARGE();
+}
+
+sub is_row_active {
+  my $status = shift;
+  return $status eq IBEX::Constants::STATUS_ACTIVE();
+}
+
+sub is_row_inactive {
+  my $status = shift;
+  return $status eq IBEX::Constants::STATUS_INACTIVE();
+}
+
+sub is_row_not_credit {
+  my $credit = shift;
+  return $credit ne 'Y';
+}
+
+sub is_row_an_image {
+  my $row_type = shift;
+
+  return $row_type eq TYPE_IMAGE;
+}
+
+sub is_charge_sent {
+  my $charge_status = shift;
+  
+  return $charge_status eq IBEX::Constants::STATUS_SENT(); 
+}
+
+sub is_row_an_svc_or_cpt {
+  my $trx_service = shift;
+
+  return $trx_service == SERVICE_CHARGE || $trx_service == SERVICE_CPT;
+}
+
+sub is_row_profee_diagnosis {
+  my $trx_service = shift;
+  return grep {$trx_service == $_} (300,301);
+}
+
+sub is_row_facility_diagnosis {
+  my $trx_service = shift;
+  return grep {$trx_service == $_} (200,201,203);
+}
+
+sub is_row_diagnosis {
+  my $trx_service = shift;
+  return is_row_facility_diagnosis($trx_service) || is_row_profee_diagnosis($trx_service);
+}
+
+sub mail_perm_check {
+  my $drs_num = shift;
+
+  my $sql = 'SELECT substring(grid,' . (IBEX::Permission::MAIL()+1) . ",1) AS 'mail' FROM drs WHERE num=?";
+  my $res = $IDB->select_row($sql, $drs_num);
+
+  return $res->{'mail'} ne IBEX::Permission::EXCLUDE_PERM();
+}
+
+sub get_type_filters {
+  my @filters = (
+    { 'text' => 'Bed',
+      'value' => 'bed',
+      'match' => qr/Bed/,
+    },
+    { 'text' => 'Chart',
+      'value' => 'chart',
+      'match' => qr/Chart/,
+    },
+    { 'text' => 'CPT',
+      'value' => 'cpt',
+      'match' => qr/CPT/,
+    },
+    { 'text' => 'ICD',
+      'value' => 'icd',
+      'match' => qr/(?:ICD|ICD-9|ICD-10)\*?/,
+    },
+    { 'text' => 'Image',
+      'value' => 'image',
+      'match' => qr/Image/,
+    },
+    { 'text' => 'Nurse',
+      'value' => 'nurse',
+      'match' => qr/Nurse/,
+    },
+    { 'text' => 'Rx',
+      'value' => 'rx',
+      'match' => qr/Rx/,
+    },
+    { 'text' => 'SVC',
+      'value' => 'svc',
+      'match' => qr/SVC\*?|Rev/,
+    },
+    { 'text' => 'Timer',
+      'value' => 'timer',
+      'match' => qr/Timer/,
+    },
+  );
+  if (is_custom_diagnosis_enabled()) {
+    my $custom_diagnosis = $site_settings->get('custom_diagnosis_title');
+    push @filters , {
+      'text' => $custom_diagnosis,
+      'value' => 'custom_diagnosis',
+      'match' => qr/$custom_diagnosis/,
+    };
+  }
+  return \@filters;
+}
+
+sub get_status_filters {
+  my @filters;
+  foreach my $status (IBEX::Constants::STATUS_ACTIVE(), IBEX::Constants::STATUS_SENT(), IBEX::Constants::STATUS_INACTIVE()) {
+    my $text = IBEX::Constants::STATUS_DISPLAY()->{$status};
+    push @filters, {
+      'text'  => $text,
+      'value' => $status,
+      'match' => $text,
+    };
+  }
+  return \@filters;
+}
+
+
+sub is_custom_diagnosis_enabled {
+  if (!$OPTS->is_YES(IBEX::OrgOptions::CANADIAN())) {
+    return 0;
+  }
+
+  if ($site_settings->get("custom_diagnosis") ne '1') {
+    return 0;
+  }
+
+  return 1;
+}
+
+
+sub get_code_system_value {
+  my $code_id = shift;
+
+  if ($code_id eq IBEX::CodeSystem::ICD9_DIAG()) {
+    return IBEX::OrgOptions::ICD9();
+  }
+  elsif ($code_id eq IBEX::CodeSystem::ICD10_DIAG()) {
+    return IBEX::OrgOptions::ICD10();
+  }
+  else {
+    return 'custom';
+  }
+}
+
+
+sub determine_default_code_system {
+  my $code_id = shift;
+
+  if ($code_id eq IBEX::CodeSystem::CUSTOM_DIAGNOSIS() && is_custom_diagnosis_enabled()) {
+    return 1;
+  }
+  elsif (is_custom_diagnosis_enabled()) {
+    return 0;
+  }
+  elsif ($code_id eq IBEX::CodeSystem::ICD10_DIAG()) {
+    if ($OPTS->is_ICD10(IBEX::OrgOptions::ICD_REVISION())) {
+      return 1;
+    }
+
+    if ($OPTS->is_ICD10_TRANSITION(IBEX::OrgOptions::ICD_REVISION())) {
+      return 1;
+    }
+
+    if ($DX_TYPE eq IBEX::OrgOptions::ICD10()) {
+      return 1;
+    }
+
+    if (is_dflt_icd10()) {
+      return 1;
+    }
+  }
+  elsif ($code_id eq IBEX::CodeSystem::ICD9_DIAG()) {
+    if ($OPTS->is_ICD9(IBEX::OrgOptions::ICD_REVISION())) {
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+sub get_default_code_system {
+  my @code_systems = @_;
+
+  for my $code_system (@code_systems) {
+    if ($code_system->{'default'} == 1) {
+      return $code_system;
+    }
+  }
+}
+
+sub get_code_system_html_id {
+  my $codeSystem = shift;
+
+  if ($codeSystem->get_id() eq IBEX::CodeSystem::ICD9_DIAG()) {
+    return 'icd9';
+  }
+
+  if ($codeSystem->get_id() eq IBEX::CodeSystem::ICD10_DIAG()) {
+    return 'icd10';
+  }
+
+  if ($codeSystem->get_id() eq IBEX::CodeSystem::CUSTOM_DIAGNOSIS()) {
+    return 'custom_diagnosis';
+  }
+}

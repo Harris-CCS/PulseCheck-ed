@@ -1,0 +1,705 @@
+use strict;
+use DBI;
+use Fcntl qw(:DEFAULT :flock);
+
+our $ROOT;
+our $MVERSION;
+our $DB;
+BEGIN {
+  use DBI;
+  $DB = DBI->connect('dbi:ODBC:ibex');
+  my $sth = $DB->prepare('SELECT root,mversion FROM ibex..org WHERE site=1');
+  $sth->{ChopBlanks} = 1;
+  $sth->execute();
+  my $res = $sth->fetchrow_hashref();
+  $sth->finish();
+  $ROOT = $res->{'root'};
+  $MVERSION = $res->{'mversion'};
+  $ROOT =~ s/\\\\/\\/g;
+  $ROOT =~ s/^\\/\\\\/;
+  unshift @INC, $ROOT . '\\root\\';
+}
+
+my $SERVERNAME;
+
+print "MVERSION = '$MVERSION'\n";
+my $db_name;
+if ( $MVERSION ge '0505' ) {
+  $db_name = 'fdb' if -e "tables\\fdb";
+  $db_name = 'fdb_ca' if -e "tables\\fdb_ca";
+  $db_name = 'vantagerx' if -e "tables\\vantagerx";
+  $db_name = 'vantagerx_ca' if -e "tables\\vantagerx_ca";
+}
+else {
+  $db_name = 'multum' if -e "tables\\multum";
+}
+die "Unable to confirm Drug Database information\n" unless $db_name;
+print "db_name = '$db_name'\n";
+
+my $res = do_sql_hash( "SELECT * FROM $db_name..database_info" );
+my $data_version = $res->{'data_version'};
+my $db_vendor;
+my $change_date = $res->{'change_date'};
+my $domain = $res->{'domain_name'};
+if ( $MVERSION ge '0505' ) {
+  $db_vendor = $res->{'vendor'};
+}
+else {
+  $db_vendor = $data_version =~ /^\d+$/ ? 'Multum' : $data_version;
+}
+
+check_dirs($db_vendor);
+my ($SS,$MN,$HH,$DD,$MM,$YY) = (localtime(time()))[0..5];
+my $update_time = sprintf ( "%4d%02d%02d%02d%02d%02d", $YY+1900, $MM+1, $DD, $HH, $MN, $SS );
+my $log_dir = "$ROOT\\logs\\$db_vendor Update\\";
+my $file_prefix = $log_dir . $update_time;
+$file_prefix =~ s/\\\\/\\/g;
+$file_prefix =~ s/^\\/\\\\/;
+
+print "Logging to = '", $file_prefix, "_shortupd.log\n";
+open my $LOG, '>', $file_prefix . '_shortupd.log';
+logit(
+  'Update  - ', $db_vendor, ' / ', $data_version, ' / ', $change_date, ' / ', $domain, "\n",
+  'Started - ', scalar(localtime), "\n\n",
+  'PulseCheck vesion - ', int( substr $MVERSION, 0, 2 ), '.', int ( substr $MVERSION, 2 ), "\n\n"
+);
+
+# The lock file will be used by the Drug Database 'install.ibx' program to
+# determine when the file lock is released which will identify when this
+# script has completed execution.
+# When this script is complete, it will write 'DONE'.
+# If the lock is released, and the file is empty, the script failed for some reason
+open my $LOCK, '>', $ROOT.'\\temp\\shortupd_execution.lck';
+flock $LOCK, LOCK_EX;
+
+if ( $ARGV[0] !~ /\S/ ) {
+  my $res = do_sql_hash('SELECT @@servername as server');
+  unless ( $res->{'server'} ) {
+    logit("Could not get servername from sql server query");
+    my_die("Could not get the servername despite all possible efforts.");
+  }
+  else {
+    $SERVERNAME = lc $res->{'server'};
+  }
+}
+else {
+  logit("Passed $ARGV[0] as servername from install.ibx");
+  $SERVERNAME = lc $ARGV[0];
+}
+
+my $bcp_hostparm = $SERVERNAME =~ /\S/ ? '-S'.$SERVERNAME : '';
+if ( $ENV{'IBEX_DB_SERVER'} ) {
+  $bcp_hostparm = '-S"'.$ENV{'IBEX_DB_SERVER'}.'"';
+  logit("Using IBEX_DB_SERVER '$ENV{'IBEX_DB_SERVER'}'");
+}
+
+# Check for the existance of a 'form_id' column in the 'grp' table, and create it if it doesn't exist
+unless ( exec_sql(
+ "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('grp') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT id FROM syscolumns WHERE name = 'form_id' and id = object_id('grp')) IS NULL
+        BEGIN
+          ALTER TABLE ibex..grp ADD form_id INT
+        END
+    END"
+  ) ) {
+  my_die( "Failed to create Formulation ID storage column in 'grp' table" );
+}
+
+# Check for the existance of a 'obsolete' column in the 'rxl' table, and create it if it doesn't exist
+unless ( exec_sql(
+ "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('rxl') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT id FROM syscolumns WHERE name = 'obsolete' and id = object_id('rxl')) IS NULL
+        BEGIN
+          ALTER TABLE ibex..rxl ADD obsolete CHAR(1)
+        END
+    END"
+  ) ) {
+  my_die( "Failed to create Obsolete ID storage column in 'rxl' table" );
+}
+
+# check the length of the ndc column in the 'rxl' table and adjust it if necessary
+unless ( exec_sql(
+ "IF (SELECT length FROM syscolumns WHERE name = 'ndc' and id = object_id('rxl')) < 12
+    BEGIN
+      IF  EXISTS (SELECT * FROM sys.indexes WHERE object_id = OBJECT_ID(N'[dbo].[rxl]') AND name = N'MassUploadindex')
+        DROP INDEX [MassUploadindex] ON [dbo].[rxl] WITH ( ONLINE = OFF );
+      IF (SELECT length FROM syscolumns WHERE name = 'ndc' and id = object_id('rxl')) < 12
+        BEGIN
+          ALTER TABLE ibex..rxl ALTER COLUMN ndc VARCHAR(12);
+          UPDATE ibex..rxl SET ndc = LTRIM(RTRIM(ndc))
+        END
+      CREATE NONCLUSTERED INDEX [MassUploadindex] ON [dbo].[rxl] 
+      (	[site] ASC,
+        [ndc] ASC,
+        [num] ASC
+      ) WITH (PAD_INDEX  = OFF, STATISTICS_NORECOMPUTE  = OFF, SORT_IN_TEMPDB = OFF, IGNORE_DUP_KEY = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS  = ON, ALLOW_PAGE_LOCKS  = ON) ON [PRIMARY]
+     END"
+  ) ) {
+  my_die( "Failed to create Formulation ID storage column in 'grp' table" );
+}
+
+# change the size of the NDC in the 'rxl' and 'grp' tables to allow for 11 digit NDC processing
+# by stripping the '-' character on entries with a force to obsolete
+exec_sql ( "UPDATE rxl SET ndc=substring(ndc,2,11) WHERE ndc LIKE'-%'");
+exec_sql ( "UPDATE grp SET code=substring(code,2,11) WHERE code LIKE'-%' AND type='M'");
+
+# Back-up the tables
+logit( 'Back up tables' );
+system( qq[bcp ibex..rxl out "${file_prefix}_rxl.bcp" -E $bcp_hostparm -n -T] );
+system( qq[bcp ibex..cde out "${file_prefix}_cde.bcp" -E $bcp_hostparm -n -T] );
+system( qq[bcp ibex..grp out "${file_prefix}_grp.bcp" -E $bcp_hostparm -n -T] );
+system( qq[bcp ibex..frm out "${file_prefix}_frm.bcp" -E $bcp_hostparm -n -T] );
+
+
+my ( $site_where, @site_list, $use_org );
+unless ( $db_name eq 'multum' ) {
+  require IBEX::Org;
+  require IBEX::OrgOptions;  
+
+  # Use the first 'org' info from the sites assigned to the database being updated
+  # for gathering the drug info to be used by the update
+  my $sth = $DB->prepare('SELECT * FROM ibex..org');
+  $sth->{ChopBlanks} = 1;
+  $sth->execute();
+  while ( my $res = $sth->fetchrow_hashref() ) {
+    my $check_org = IBEX::Org->new($res);
+    my $drug_db_vendor = $check_org->get_org_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+    if ( ( $db_name eq 'fdb' && $drug_db_vendor eq IBEX::OrgOptions::FDB() ) ||
+         ( $db_name eq 'fdb_ca' && $drug_db_vendor eq IBEX::OrgOptions::CAN_FDB() ) ||
+         ( $db_name eq 'vantagerx' && $drug_db_vendor eq IBEX::OrgOptions::MULTUM() ) ||
+         ( $db_name eq 'vantagerx_ca' && $drug_db_vendor eq IBEX::OrgOptions::MULTUM() )
+    ) {
+      $use_org = $check_org unless $use_org;
+      push @site_list, $res->{'site'};
+    }
+  }
+  $sth->finish();
+  
+  unless ( @site_list ) {
+    # no sites are defined for this selection
+    print $LOCK "DONE\n";
+    close $LOCK;
+    close $LOG;
+    exit 1;
+  }
+  
+  $site_where = ' AND site IN (' . (join ',', ('?') x @site_list) . ')';  
+}
+
+# Gather the info for each of the tables being updated.
+my %list;
+my ( %denorm, %current_ndc_code, %previous_ndc_code, %matched_ndc_code );
+
+logit( 'Load frm table' );
+$list{'frm'} = do_sql_list(
+  'SELECT DISTINCT site,brand,ndc,multum,dnum FROM ibex..frm WHERE ndc<>?' . $site_where,
+  '', @site_list
+);
+
+logit( 'Load rxl table' );
+$list{'rxl'} = do_sql_list(
+  'SELECT DISTINCT type,brand,ndc,multum,dnum,doseform,strength,route FROM ibex..rxl WHERE type<>? AND ndc<>?' . $site_where,
+  'A', 'ft', @site_list
+);
+for my $rxl ( @{$list{'rxl'}} ) {
+  if ( $rxl->{'type'} eq 'C' ) {
+    my ( $doseform, $strength, $route_pkg, $alt_route ) = ( split ' : ', $rxl->{'doseform'} )[1..4];
+    $rxl->{'doseform'} = $doseform;
+    $rxl->{'strength'} = $strength;
+    $rxl->{'strength'} = ' : ' . $route_pkg if $alt_route;
+    $rxl->{'route'}    = $alt_route || $route_pkg;
+  } else {
+    my ( $strength, $packaging ) = split ' : ', $rxl->{'doseform'};
+    $rxl->{'strength'} = $strength; # remove packaging info
+  }
+}
+
+logit( 'Load grp table' );
+$list{'grp'} = do_sql_list(
+  'SELECT DISTINCT num,site,name,code AS ndc,form_id AS multum FROM ibex..grp WHERE type=?' . $site_where . ' ORDER BY site',
+  'M', @site_list
+);
+for my $grp ( @{$list{'grp'}} ) {
+  my ( $brand, $doseform, $strength, $route_pkg, $alt_route ) = ( split ' : ', $grp->{'name'} );
+  $grp->{'brand'}    = $brand;
+  $grp->{'doseform'} = $doseform;
+  $grp->{'strength'} = $strength;
+  $grp->{'strength'} = ' : ' . $route_pkg if $alt_route;
+  $grp->{'route'}    = $alt_route || $route_pkg;
+}
+my %dds_drug_route;
+if ( $db_name eq 'multum' ) {
+  # Gather the 'grp' information that we will want to update
+  # This is a hack to get drug gcn_seqno/multum codes that should have beens saved
+  # in the 'grp' table when drugs are added to a group, but weren't.  
+  logit( "Update missing formulation codes in 'grp' table" );
+  my %ndc_multum;
+  for my $sel ( @{$list{'grp'}} ) {
+    next if $sel->{'multum'} || $ndc_multum{$sel->{'ndc'}};
+    my $res = do_sql_hash('
+      SELECT ndc,multum FROM  multum..previous_denorm
+      LEFT JOIN multum..previous_ndc_codes ON previous_ndc_codes.ndc_code = previous_denorm.ndc
+      WHERE ndc=? OR ndc_skip=?',
+      $sel->{'ndc'}, $sel->{'ndc'}
+    );
+    next unless $res->{'multum'};
+    $sel->{'multum'} = $res->{'multum'};
+    $ndc_multum{$sel->{'ndc'}} = $res->{'multum'};
+  }
+  # Fill in the form_id field with the formulation (multum) code when missing.
+  my %ndc_done;
+  for my $ndc ( keys %ndc_multum ) {
+    do_sql('
+      UPDATE ibex..grp SET form_id=?
+      WHERE type = ? AND code = ? AND ( form_id IS NULL OR form_id = ? )',
+      $ndc_multum{$ndc}, 'M', $ndc, 0 );
+  }
+
+  logit( 'Gather DDS drug route info' );
+  for my $res ( @{ do_sql_list('SELECT * FROM multum..drug_routes') } ) {
+    $dds_drug_route{ $res->{'route_id'} } = $res->{'route_desc'};
+  }
+  
+  logit( 'Gather drug denorm info' );
+  # Gather the current denorm info for all NDCs
+  my %ndc_done;
+  for my $sel ( @{$list{'rxl'}}, @{$list{'grp'}}, @{$list{'frm'}} ) {
+     next if exists $ndc_done{ $sel->{'ndc'} };
+     $ndc_done{ $sel->{'ndc'} } = 1;
+     my $res = do_sql_hash(
+      'SELECT * FROM multum..multum_denorm WHERE ndc=? OR ndc=(SELECT ndc_code FROM multum..multum_ndc_codes WHERE ndc_skip=?)',
+      $sel->{'ndc'}, $sel->{'ndc'}
+    );
+    if ( $res->{'ndc'} ) {
+      $denorm{$res->{'ndc'}} = $res;
+      $current_ndc_code{ $sel->{'ndc'} } = $res->{'ndc'};
+      next;
+    }
+    
+    $res = do_sql_hash(
+      'SELECT * FROM multum..multum_denorm ' .
+      'WHERE ndc=(SELECT ndc_code FROM multum..previous_ndc_codes WHERE ndc_skip=?) OR' .
+      ' ndc IN (SELECT ndc_skip FROM multum..previous_ndc_codes WHERE ndc_code=?)',
+      $sel->{'ndc'}, $sel->{'ndc'} );
+    if ( $res->{'ndc'} && $res->{'multum'} eq $sel->{'multum'} ) {
+      $denorm{$res->{'ndc'}} = $res;
+      $previous_ndc_code{ $sel->{'ndc'} } = $res->{'ndc'};
+      next;
+    }
+    
+    $res = do_sql_hash(
+      'SELECT ndc,brand,multum,drug,dose,strength,route FROM multum..multum_denorm WHERE brand=? AND multum=?',
+      $sel->{'brand'}, $sel->{'multum'}
+    );
+    if ( $res->{'ndc'} ) {
+      $denorm{$res->{'ndc'}} = $res;
+      $matched_ndc_code{ $sel->{'ndc'} } = $res->{'ndc'};
+      next;
+    }
+  }
+}
+
+else {
+  require IBEX::DrugDB;
+  my $drugdb = IBEX::DrugDB->new( $use_org );
+  logit( 'Proessing for sites: ' . join ( ', ', @site_list ) );
+  
+  logit( 'Gather DDS drug route info' );
+  %dds_drug_route = %{ $drugdb->get_routes() };
+ 
+  logit( 'Gather drug denorm info' );
+  # Gather the current denorm info for all NDCs
+  my %ndc_done;
+  my %ndc_list;
+  for my $sel ( @{$list{'rxl'}}, @{$list{'grp'}}, @{$list{'frm'}} ) {
+    next unless $sel->{'ndc'};
+    next if exists $ndc_done{ $sel->{'ndc'} };
+    $ndc_done{ $sel->{'ndc'} } = 1;
+		my $ndc_info = $MVERSION ge '0507' ? [ $sel->{'ndc'} ] : $sel->{'ndc'};
+    my $res = $drugdb->get_drug_info_by_ndc( $ndc_info )->[0];
+    if ( $res->{'ndc'} ) {
+      $res->{'ndc'} = $res->{'base_ndc'} if $res->{'base_ndc'};
+      $denorm{$res->{'ndc'}} = $res;
+      $current_ndc_code{ $sel->{'ndc'} } = $res->{'ndc'};
+      next;
+    }
+    $res = $drugdb->get_drug_info_by_brand_formulation_id( $sel->{'brand'}, $sel->{'multum'} )->[0];
+    if ( $res->{'ndc'} ) {
+      $res->{'ndc'} = $res->{'base_ndc'} if $res->{'base_ndc'};
+      $denorm{$res->{'ndc'}} = $res;
+      $matched_ndc_code{ $sel->{'ndc'} } = $res->{'ndc'};
+    }
+  }
+}
+
+
+# Check the DDS route cross-references in PulseCHeck
+my %idx_route;
+my %med_route_issues;
+for my $res ( @{ do_sql_list( 'SELECT * FROM ibex..idx WHERE type = ?' . $site_where . ' ORDER BY site', 'AC', @site_list ) } ) {
+  $idx_route{$res->{'site'}}{$res->{'misc4'}} = $res->{'name'} if exists $res->{'misc4'} && $res->{'misc4'} =~ /\S/;
+  next if exists $dds_drug_route{ $res->{'misc4'} };
+  logit( "\nUnsupported DDS Route association for site $res->{'site'}" ) unless $med_route_issues{$res->{'site'}};
+  $med_route_issues{$res->{'site'}} = 1;
+  logit( " - Route name '$res->{'name'}' - DDS Route ID '$res->{'misc4'}" );
+  print $LOCK "DDS: The drug route associated with medication route $res->{'name'} on site $res->{'site'} is no longer supported.\n";
+}
+
+
+# Group translations require that the site/group information be included in the report to assist
+# users in manually updating drug selections that may have changes that affect the ability to 
+# place orders. Gather additional info to report this.
+$res = do_sql_list( 'SELECT num,site,name FROM ibex..cde WHERE type=?', 'G' );
+my ( %cde_hash );
+for my $info ( @{$res} ) {
+  $cde_hash{$info->{'num'}} = $info;
+}
+$res = do_sql_list( 'SELECT num,code,type,name,site FROM ibex..grp WHERE type=?', 'X' );
+for my $info ( @{$res} ) {
+  $cde_hash{$info->{'code'}} = $info; # fake the Combo Med code as a 'cde' id
+}
+
+
+# set up the error message storage
+my ( %cnt, 
+   %matched_ndc, %changed_ndc, %changed_brand, %changed_both,
+   %bad_ndc, %obsolete_ndc, %changed_multum, %changed_dnum, @bad_group, @formulary_fill );
+for my $sel ( 'rxl', 'frm', 'grp' ) {
+  $matched_ndc{$sel}    = 0;
+  $bad_ndc{$sel}        = [];
+  $obsolete_ndc{$sel}   = [];
+  # the following are cross-referenced ndc output
+  $changed_both{$sel}  = [];
+  $changed_ndc{$sel}  = [];
+  $changed_brand{$sel}  = [];
+  
+  $changed_multum{$sel} = [];
+  $changed_dnum{$sel}   = [];
+}
+
+
+for my $table ( 'rxl', 'grp' ) {
+  logit( "Process '$table' information" );
+  for my $sel ( @{ $list{$table} } ) {
+    #
+    # Quick List entries will be updated with the current brand name if the NDC and formulation id (multum) code match.
+    #
+    # If the NDC in the Quick List is no longer supported, attempt to find a match to the current codes.
+    #
+    #  Report all updates to lower level drug codes.
+    #
+    my $ndc   = $sel->{'ndc'};
+    my $brand = (split ' : ', $sel->{'brand'})[0];
+
+    my $change_info;
+    if ( $table eq 'grp' ) {
+      my $cde_info = $cde_hash{$sel->{'num'}};
+      if ( $cde_info ) {
+        $change_info = " - site: $cde_info->{'site'} - group: '$cde_info->{'name'}'";
+      } else {
+        $change_info = " - site $sel->{'site'} - group: <cannot identify group>";
+      }
+    }
+    
+    my $info = $denorm{$ndc};
+    if (    $info->{'ndc'}    eq $ndc
+         && $info->{'brand'}  eq $brand
+         && $info->{'multum'} eq $sel->{'multum'}
+         && $info->{'drug'}   eq $sel->{'dnum'} ) {
+      $matched_ndc{$table}++;
+      next;
+    }
+    
+    # Determine NDC swapping or obsolete condition
+    my ( $swap_ndc, $ndc_info, $swap_brand, $brand_info, $dnum_info );
+    if ( $info = $denorm{$ndc} ) {
+      $ndc_info = "ndc: '$ndc'";
+    } elsif ( $info = $denorm{$current_ndc_code{$ndc}} ) {
+      $swap_ndc = 1;
+      $ndc_info = "ndc swap: '$ndc' => '$current_ndc_code{$ndc}'";
+    } elsif ( $info = $denorm{$previous_ndc_code{$ndc}} ) {
+      $swap_ndc = 1;
+      $ndc_info = "obsolete ndc swap: '$ndc' => '$previous_ndc_code{$ndc}'";
+    } elsif ( $info = $denorm{$matched_ndc_code{$ndc}} ) {
+      $swap_ndc = 1;
+      $ndc_info = "obsolete ndc match: '$ndc' => '$matched_ndc_code{$ndc}'";
+    } else {
+      push @{$obsolete_ndc{$table}}, $change_info . " - $ndc - '$brand'\n";
+      next;
+    }
+    
+    $brand_info = "   brand: '$brand'";
+    if ( $info->{'multum'} eq $sel->{'multum'} ) {
+      if ( $info->{'brand'} ne $brand ) {
+        $swap_brand = 1;
+        $brand_info = "   brand swap: '$brand' => '$info->{'brand'}'";
+      }
+      if ( $table eq 'rxl' && $info->{'drug'} ne $sel->{'dnum'} ) {
+        $dnum_info = "   drug code change: '$sel->{'dnum'}' => '$info->{'drug'}'\n";
+      }
+      if ( $table eq 'rxl' ) {
+        if ( $info->{'type'} eq 'C' ) {
+          my $rxl_doseform = ' : ' . join ( ' : ', $info->{'dose'}, $info->{'strength'}, $info->{'route'} ); 
+          do_sql( 'UPDATE ibex..rxl SET ndc=?,brand=?,dose=?,dnum=? WHERE ndc=? AND multum=?' . $site_where,
+                  $info->{'ndc'}, $info->{'brand'}, $rxl_doseform, $info->{'drug'}, $ndc, $sel->{'multum'}, @site_list );
+        }
+        else {
+          do_sql( 'UPDATE ibex..rxl SET ndc=?,brand=?,dnum=? WHERE ndc=? AND multum=?' . $site_where,
+                  $info->{'ndc'}, $info->{'brand'}, $info->{'drug'}, $ndc, $sel->{'multum'}, @site_list );
+        }
+      } elsif ( $table eq 'grp' ) {
+        my $grp_name = join ' : ', $info->{'brand'}, $info->{'dose'}, $info->{'strength'}, $info->{'route'}; 
+        do_sql( 'UPDATE ibex..grp SET code=?,name=? WHERE code=? AND form_id=? AND site=?' . $site_where,
+                $info->{'ndc'}, $grp_name, $ndc, $sel->{'multum'}, $sel->{'site'}, @site_list );
+      }
+      
+      if ( $swap_ndc && $swap_brand ) {
+        push @{$changed_both{$table}},  "$change_info - $ndc_info\n$brand_info\n$dnum_info\n";
+      } elsif ( $swap_ndc ) {
+        push @{$changed_ndc{$table}},   "$change_info - $ndc_info\n$brand_info\n$dnum_info\n";
+      } elsif ( $swap_brand ) {
+        push @{$changed_brand{$table}}, "$change_info - $ndc_info\n$brand_info\n$dnum_info\n";
+      } elsif ( $dnum_info ) {
+        # this only occurs in FDB when a routing designation changes where the formulation stays the same
+        # It does not affect interaction/allergy checking.
+        push @{$changed_dnum{'frm'}}, "$change_info - $ndc_info\n$brand_info\n$dnum_info\n";
+      }
+
+    } else {
+      # unsafe changes will be 'treat as obsolete'
+      # identify formulation changes
+      my @extra;
+      if ( $sel->{'doseform'} ne $info->{'dose'} ) {
+        push @extra, "   dose form: '$sel->{'doseform'}' => '$info->{'dose'}'";
+      }
+      if ( $sel->{'strength'} ne $info->{'strength'} ) {
+        push @extra, "   strength: '$sel->{'strength'}' => '$info->{'strength'}'";
+      }
+      if ( $sel->{'route'} ne $info->{'route'} ) {
+        push @extra, "   route: '$sel->{'route'}' => '$info->{'route'}'";
+      }
+      if ( lc $sel->{'active'} ne lc $info->{'active'} ) {
+        push @extra, "   ingredient(s): '$sel->{'active'}' => '$info->{'active'}'";
+      }
+      push @{$changed_multum{$table}},
+        "$change_info\n   '$ndc' - '$brand'\n   formulation id: '$sel->{'multum'}' => '$info->{'multum'}'\n" .
+        join ( "\n", @extra ) . "\n\n";
+      if ( $table eq 'rxl' ) {
+        do_sql( 'UPDATE ibex..rxl SET obsolete=? WHERE ndc=? AND multum=?' . $site_where,
+                'Y', $ndc, $sel->{'multum'}, @site_list );
+        do_sql( 'UPDATE ibex..rxl SET ndc=? WHERE ndc=? AND multum=? AND type=?' . $site_where,
+                '-'.$ndc, $ndc, $sel->{'multum'}, 'M', @site_list );
+      } else {
+        do_sql( 'UPDATE ibex..grp SET code=? WHERE code=? AND ( form_id IS NULL OR form_id=? ) AND site=?' . $site_where,
+                '-'.$ndc, $ndc, $sel->{'multum'}, $sel->{'site'}, @site_list );
+      }
+    }
+  }
+}
+
+logit( "Process 'frm' information" );
+for my $sel ( @{ $list{'frm'} } ) {
+  #
+  # The formulary always loads the current drug database information.
+  # This is due to the fact that there are no 'ndc' swaps and each valid ndc needs
+  # to reflect the related info (code/skip) in the multum_denorm table.
+  #
+  my $ndc   = $sel->{'ndc'};
+  my $brand = $sel->{'brand'};
+  my $info = $denorm{$current_ndc_code{$ndc}};
+  my $change_info = "Site: $sel->{'site'}"; 
+
+  if (    $info->{'brand'}
+       && $info->{'brand'}    eq $brand
+       && $info->{'multum'}   eq $sel->{'multum'}
+       && $info->{'drug'}     eq $sel->{'dnum'}
+     ) {
+    $matched_ndc{'frm'}++;
+    next;
+  }
+  
+  #
+  # If all of the info (primarily brand name/ingredient names) isn't changed, Formulary
+  # match searches may attempt to go to the order page where there may be no drugs that
+  # match the selected name.
+  #
+  # Update and report any discrepancies between what was stored and the new info
+  # update the formulary info and report differences
+  #
+  if ( $info->{'brand'} ) {
+    # Information for the NDC exists in the database.
+    
+    if ( $brand ) {
+      # Report the name, and the new name if it is changed
+      my $brand_info = "'$brand'";
+      if ( $brand ne $info->{'brand'} ) {
+        $brand_info .= " => '$info->{'brand'}'";
+      }
+    
+      my ( $changed_multum, $changed_dnum );
+      if ( $info->{'multum'} ne $sel->{'multum'} ) {
+        # Report the formulation change, but don't report the associated drug ID change.
+        $changed_multum = " - Formulation id: '$sel->{'multum'}' => '$info->{'multum'}'\n";
+
+      } elsif ( $info->{'drug'} ne $sel->{'dnum'} ) {
+        # this only occurs in FDB when a routing designation changes where the formulation stays the same
+        # It does not affect interaction/allergy checking.
+        $changed_dnum = " - Drug id: '$sel->{'dnum'}' => '$info->{'drug'}'\n";
+      }
+      
+      if ( $changed_multum ) {
+        push @{$changed_both{'frm'}}, "$change_info - $ndc - $brand_info\n$changed_multum";  
+      } elsif ( $changed_dnum ) {
+        push @{$changed_dnum{'frm'}},   "$change_info - $ndc - $brand_info\n$changed_dnum";
+      } else {
+        push @{$changed_brand{'frm'}}, "$change_info - $ndc - $brand_info\n";  
+      }
+      
+    } else {
+      # This can occur when a user/interface entry creates the NDC/formulary flags before
+      # the medication becomes supported in the drug database so that it will be searchable
+      # after its inclusion in the vendor supplied drug database.
+      push @formulary_fill,          "$change_info - $ndc - '$info->{'brand'}'\n";
+    }
+    
+  } else {
+    # When an NDC becomes unsupported, clear the drug information.
+    # These are always reported as obsolete/un-orderable until a user/interface operation
+    # removes the NDC from the Formulary.
+    if ( $brand ) {
+      push @{$obsolete_ndc{'frm'}}, "$change_info - $ndc - '$brand' name cleared\n";
+    } else {
+      push @{$bad_ndc{'frm'}}, "$change_info - $ndc\n";
+    }
+  }
+  
+  do_sql( 'UPDATE ibex..frm SET brand=?,multum=?,dnum=?,active=?,drugcat=? WHERE ndc=?' . $site_where,
+      $info->{'brand'}, $info->{'multum'}, $info->{'drug'} || '', $info->{'active'}, $info->{'drugcat'},
+      $ndc, @site_list );
+}
+
+
+foreach my $sel ( 'rxl', 'grp', 'frm' ) {
+  logit( "\n------------------------------------------------------\n" );
+  logit( "\n\n'$sel' update statistics for $cnt{$sel} ndc entries.\n" );
+  logit( "$matched_ndc{$sel} exact match ndc values found.\n" );
+  
+  # The following items in the report are informational.
+  # These drugs are orderable in PulseChech and if the updater is re-executed
+  # they will be reported in the count of exact matches.
+  logit( ( @{$changed_both{$sel}} + @{$changed_ndc{$sel}} + @{$changed_brand{$sel}} + @{$changed_both{$sel}} + @{$changed_dnum{$sel}} ),
+       ' entries with drug information changes', "\n",
+       @{$changed_both{$sel}}, @{$changed_ndc{$sel}}, @{$changed_brand{$sel}}, @{$changed_dnum{$sel}} );
+  logit( scalar @formulary_fill,   " ndc(s) where drug info was filled in\n", @formulary_fill ) if $sel eq 'frm';
+  logit( scalar @{$changed_dnum{$sel}},   " ndc(s) with component id updated\n", @{$changed_dnum{$sel}} );  
+  
+  logit( "\nThe following drugs will be reported as obsolete/un-orderable in PulseCheck\n" );
+  logit( scalar @{$changed_multum{$sel}},  " unsafe brand/formulation id change\n", @{$changed_multum{$sel}} ) if $sel ne 'frm';
+  logit( @{$bad_ndc{$sel}} + @{$obsolete_ndc{$sel}},   " ndc values not found in $db_vendor\n", @{$bad_ndc{$sel}}, @{$obsolete_ndc{$sel}} );
+}
+
+
+do_sql( "UPDATE ibex..rxl SET interactions=''" );
+do_sql( "DELETE FROM ibex..formulary_match" );
+
+print $LOCK "DONE\n";
+close $LOCK;
+close $LOG;
+exit 1;
+
+
+sub adjust_for_match {
+  my $brand = shift;
+  $brand =~ s/\-/ /g; #  when retreived, the brand name will have the hyphen characters as blanks
+  $brand =~ s/'//g;   #' when retreived, the brand name will have the single quote characters stripped
+  return lc $brand;
+}
+
+sub my_die {
+  logit( @_ );
+  close $LOG;
+  print $LOCK "FAIL\n";
+  exit 0;
+}
+
+sub do_sql {
+  if ( my $sth = exec_sql ( @_ ) ) {
+    $sth->finish;
+  }
+}
+  
+sub do_sql_hash {
+  my $res;
+  if ( my $sth = exec_sql ( @_ ) ) {
+    $res = $sth->fetchrow_hashref();
+    $sth->finish();
+  }
+  return $res;
+}
+
+sub do_sql_list {
+  my @list;
+  if ( my $sth = exec_sql ( @_ ) ) {
+    while ( my $res = $sth->fetchrow_hashref() ) {
+      push @list, $res;
+    }
+    $sth->finish();
+  }
+  return \@list;
+}
+
+sub exec_sql {
+  my ( $sql, @parms ) = @_;
+  my $error_str;
+  if ( my $sth = $DB->prepare( $sql ) ) {
+    $sth->{ChopBlanks} = 1;
+    if ( $sth->execute( @parms ) ) {
+      return $sth;
+    } else {
+      $error_str = $sth->errstr;
+      $sth->finish();
+    }
+  } else {
+    $error_str = $DB->errstr;
+  }
+  my $parm_list = @parms ? "\n            " . join ( ', ', map { "'$_'" } @parms ) : '';
+  my_die ( "Sql failed: '$sql'$parm_list\n - $error_str" );
+  return 0;
+}
+
+sub logit{
+  print @_,"\n";
+  print $LOG @_,"\n";
+}
+
+sub check_dirs {
+  my $db_vendor = shift;
+
+  unless ( -d "$ROOT\\logs" ) {
+    unless ( mkdir "$ROOT\\logs" ) {
+      die "Cannot create the log directory!";
+    }
+  }
+
+  unless ( -d "$ROOT\\logs\\$db_vendor Update\\" ) {
+    unless ( mkdir "$ROOT\\logs\\$db_vendor Update\\" ) {
+      die "Cannot create the db vendor directory!";
+    }
+  } else {
+    # If UNC path then try to write a file in the directory to verify write access
+    if ( $ROOT =~ /^[\\\/]+([^\\\/]*)/ ) {
+      # dir exists so check if user has write perms by attempting to write
+      if ( open my $dir_check, '>', "$ROOT\\logs\\$db_vendor Update\\dir_check.txt" ) {
+        close $dir_check;
+        unlink "$ROOT\\logs\\$db_vendor Update\\dir_check.txt";
+      } else {
+        # user doesn't have write perms so script will fail
+        die "User permission failure! Cannot write to $ROOT\\logs\\$db_vendor Update\\";
+      }
+    }
+  }
+
+  return;
+}

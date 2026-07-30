@@ -1,0 +1,178 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::AuditLog;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::die_handler;
+use IBEX::Escape;
+
+# Define action constants
+use constant {
+  ACTION_ACCESSED => 'ACCESSED',
+  ACTION_CREATED  => 'CREATED',
+  ACTION_MOD_DEL  => 'MOD/DEL',
+  ACTION_PRINTED  => 'PRINTED',
+};
+
+# Define non-human users
+use constant {
+  INTERFACE_USER => 'Interface',
+  SYSTEM_USER    => 'System',
+};
+
+# Name of chart view part under admin section, for logging chart views made from this report;
+# and text to add to chart entry made for such a view;
+# and doctor portion of sql query from ibex4c for preparing partial chart views
+use constant {
+  CHART_VIEW => 'CHART VIEW',
+  PARTIAL_CHART_VIEW => 'Partial Chart View',
+  SEARCH => 'SEARCH - ',
+  DRS_COLS => "last+', '+first AS name, init, type, num",
+};
+
+my %param_of_action = (
+  ACTION_ACCESSED() => 'a',
+  ACTION_CREATED()  => 'c',
+  ACTION_MOD_DEL()  => 'md',
+  ACTION_PRINTED()  => 'p',
+);
+
+
+my %action_of_param;
+@action_of_param{ @param_of_action{ keys %param_of_action }} = keys %param_of_action;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep74');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, $limited);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID      = $VAL; }
+}
+
+my $DRS = $MP->drs();
+my $ORG = $MP->org();
+my $SITE = $MP->site();
+my $PERM = $DRS->permissions();
+
+( $FROMDATE, $THRUDATE ) = ( $THRUDATE, $FROMDATE ) if ( $FROMDATE > $THRUDATE );
+my $GRIDFILE = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep74.grid';
+my $BASEURL  = "rep74.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&dogrid=rep74";
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+
+if ($DOGRID) {
+  $REPORT->extract($params);
+}
+else {
+
+  # get limit value
+  my $limit = $ORG->get_field('sqllimit');
+  $limit =~ tr/0-9//dc;
+
+  ## Make the header
+  $REPORT->set_header([qw(Patient MR# Account# Action Data Date Time User)]);
+
+  my @ibex_list = IBEX::EMR::get_ibex_with_entries({'only'     => 'archive',
+                                                    'sys_time' => [$FROMDATE, $THRUDATE],
+                                                    'site'     => [$SITE],
+                                                   });
+
+  # Retrieve the patients; 'site' is arguably redundant here or just above, but can't hurt
+  my @patients;
+  my $sql = 'SELECT * FROM hst WHERE ibex IN (' . join(', ', ('?') x @ibex_list) . ') AND site = ? ORDER BY lname, fname, mname';
+  while (my $pat = $IDB->select_rows($sql, @ibex_list, $SITE)) {
+    push @patients, $pat;
+  }
+
+  # repeat for each patient found
+  my @rows;
+  foreach my $pat (@patients) {
+    my $audit_log = IBEX::AuditLog->new({
+      'pat' => $pat,
+      'drs' => $DRS,
+    });
+    my $entries = $audit_log->get_full_log();
+    push @rows, grep {$FROMDATE < $_->{'sys_time'} && $_->{'sys_time'} < $THRUDATE} @{$entries};
+    if (@rows > $limit) {
+      splice @rows, $limit;
+      $limited = $limit;
+      last;
+    }
+  }
+
+  ## Add the data/rows
+  foreach my $row (@rows) {
+    my $section = $row->{'section'};
+    if (my $link = $row->{'link'}) {
+      $section = '<span onclick="openDetails(\''.$link.'\')" name="'.$section.'" class="link">'.$section.'</span>';
+    }
+    my $new_row = $REPORT->add_row(
+      $row->{'pat_name'},
+      $row->{'medrec'},
+      $row->{'acctnum'},
+      $row->{'action'},
+      $section,
+      $row->{'date'},
+      $row->{'time'},
+      $row->{'user_name'},
+    );
+  }
+}
+
+$MP->javascript('javascript/popup_iframe.js');
+print $MP->get_display(). '<script type="text/javascript">
+function openDetails(link){
+  var detailsPopup = popup({
+    url: link,
+    size: POPUP_MINIMUM
+  });
+}
+</script>';
+
+
+print '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="rep74.ibx" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+$REPORT->html_render($BASEURL) if $row_count;
+
+print '</table>', "<!--Output Stop-->\n";
+
+my $cases = '1 case';
+if ($row_count > 1) {
+  $cases = $row_count . ' cases';
+}
+elsif ($row_count < 1) {
+  $cases = 'No cases found';
+}
+print '<div class="select_info">', $cases, '</div>';
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited . ' rows are displayed</SPAN>', "\n";
+}
+
+print '</form>';
+
+if ($row_count && $PERM->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep74.ibx', undef, undef, 'rep74');
+}
+
+print $MP->get_bottom();
+

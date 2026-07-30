@@ -1,0 +1,263 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Constants;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant {
+  NUM => 'Numerator',
+  DEN => 'Denominator',
+  PER => 'Percent',
+
+  NOTE => 'Note',
+
+  FOUND     => 'Meets Criteria',
+  NOT_FOUND => 'Does not meet Criteria',
+};
+
+use constant DESCRIPTIONS => {
+  NUM() => 'Number of patients in the denominator with a structured data entry for one or more first-degree relatives (parents, siblings, and offspring) or "none" or "unknown".',
+  DEN() => 'Total unique patients for the specified date range with a Disposition Type or Disposition as selected on the previous page.',
+};
+
+use constant NOTES => [
+  'Drill-down totals may not match initial totals because the drill-down page displays all visits of a patient that is included in the numerator.',
+];
+
+use constant REQUIRED => {
+  'exittype' => 1,
+  'exitcode' => 1,
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep88');
+
+my $row_count;
+my $drill_downs = {};
+my @DISPOS;
+my $col;
+my ($FROMDATE, $FROMDATE_DT, $THRUDATE, $THRUDATE_DT, $DOGRID, $drilling, $criteria, $legend);
+
+my $params = IBEX::Utils::get_params();
+foreach my $param (IBEX::Utils::parse_params($params)) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if    ($name eq 'adfrom_val')     { $FROMDATE    = $value; }
+  elsif ($name eq 'adfrom_dt')      { $FROMDATE_DT = $value; }
+  elsif ($name eq 'adthru_val')     { $THRUDATE    = $value; }
+  elsif ($name eq 'adthru_dt')      { $THRUDATE_DT = $value; }
+  elsif ($name eq 'dogrid')         { $DOGRID      = $value; }
+  elsif ($name eq 'drillb')         { $drilling    = $value; }
+  elsif ($name eq 'criteria')       { $criteria    = $value; }
+  elsif ($name eq 'legend')         { $legend      = $value; }
+  elsif (substr($name, -2) eq 'rp') { $drill_downs->{substr( $name, 0, -2)} = 1; }
+  elsif ($name eq 'exittype' || $name eq 'exitcode') {
+    push @DISPOS, $value if !grep {$value eq $_} @DISPOS;
+    $col = $name;
+  }
+}
+
+if (!@DISPOS) {
+  $MP->editchecks('Disposition Type or Disposition is required.');
+  print $MP->get_display();
+  exit(1);
+}
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $DRS = $MP->drs();
+
+my $OPTS = $ORG->org_options();
+my $VISIT_ID = $OPTS->is_MEDREC(IBEX::OrgOptions::VISIT_HIST_ID()) ? 'medrec' : 'person';
+my $ROOT = $ORG->get_field('root');
+my $ORG_HASH = $ORG->get_all_fields();
+my $SQLLIMIT = $ORG->get_field('sqllimit');
+
+my $PERM = $DRS->permissions();
+
+my $grid_file_name = 'rep88' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . $grid_file_name . '.grid';
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+my $form = 'ibex37.mpex';
+my $url  = 'rep88.ibx';
+my $query = "?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&".join('&', map {"$col=$_"} @DISPOS);
+
+## Handle getting the data for both the drill down and pre-drill down pages at the same time,
+## since the same logic is needed for both of them. This will mean we are creating arrays that
+## will not always be used, but I'm hoping that's not an issue.
+my ($sql, $sql_params) = get_sql();
+
+my @patients;
+my $found = {};
+my $counts = {
+  'found'     => 0,
+  'not_found' => 0,
+};
+while (my $pat = $IDB->select_rows($sql, @{$sql_params})) {
+  push @patients, $pat;
+  my $visit_id = $pat->{$VISIT_ID};
+  if ($visit_id =~ /\S/) {
+    $found->{$visit_id} += $pat->{'count'};
+  }
+  else {
+    if ($pat->{'count'}) {
+      $counts->{'found'}++;
+    }
+    else {
+      $counts->{'not_found'}++;
+    }
+  }
+}
+
+# initial count
+if (!$drilling) {
+  $form = 'rep88.ibx';
+  $query .= "&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT";
+
+  foreach my $visit_id (keys %{$found}) {
+    if ($found->{$visit_id}) {
+      $counts->{'found'}++;
+    }
+    else {
+      $counts->{'not_found'}++;
+    }
+  }
+  my $found = $counts->{'found'};
+  my $not_found = $counts->{'not_found'};
+  my $total = $row_count = $found+$not_found;
+
+  # add rows
+  $REPORT->set_header(['',NUM(),DEN(),PER()]);
+  my $found_row = $REPORT->add_row(FOUND(), $found, $total, percent($found, $total));
+  my $not_found_row = $REPORT->add_row(NOT_FOUND(), $not_found, $total, percent($not_found, $total));
+
+  # add drill down options
+  $found_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" checked value="'.FOUND().'">');
+  $not_found_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" value="'.NOT_FOUND().'">');
+  $REPORT->add_submit('Drill Down');
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  # filters and sorts
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  # drill down
+  else {
+    $REPORT->drill_header($IDB, $drill_downs, $SITE, \$legend, 'N', ['Family History'], 'rep88', REQUIRED());
+
+    my ($which, $limit) = split /\s/, $SQLLIMIT;
+    foreach my $pat (@patients) {
+      my $visit_id = $pat->{$VISIT_ID};
+      my $count = $visit_id =~ /\S/ ? $found->{$visit_id} : $pat->{'count'};
+      if ($criteria eq FOUND() xor !$count) {
+        $pat->{'has'} = $pat->{'count'} ? IBEX::Constants::YES() : IBEX::Constants::NO();
+        $REPORT->drill_output($pat, undef, $DRS->get_all_fields(), 'N', 0, ['has'], 'rep88');
+        last if !--$limit;
+      }
+    }
+  }
+
+  $row_count = $REPORT->row_count();
+  $query .= "&dogrid=rep88&drillb=$drilling";
+  $query .= "&legend=$legend" if $legend;
+}
+
+print $MP->get_display, '<center>',
+  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), '<br><br>';
+
+if (!$drilling) {
+  print '<span style="font-weight:bold">',NUM(),' (',FOUND(),')</span>: ',DESCRIPTIONS()->{NUM()},'<br>';
+  print '<span style="font-weight:bold">',DEN(),'</span>: ',DESCRIPTIONS()->{DEN()},'<br><br>';
+  foreach my $note (@{NOTES()}) {
+    print NOTE(), ": $note<br>";
+  }
+}
+print '<form name="forma" action="',$form,'" method="POST">', '<table class="grid highlightable">', "\n";
+
+if ($row_count || $DOGRID) {
+  $REPORT->html_render($url.$query);
+
+  if ($drilling) {
+    print '<tr class="entry_row"><td colspan="60" class="grid">';
+    IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG_HASH);
+    print '</td></tr>';
+  }
+}
+print '</table>';
+
+if ($drilling || !$row_count) {
+  my $cases = $row_count || 'No';
+  $cases .= ' case';
+  $cases .= 's' if $row_count != 1;
+  $cases .= ' found' unless $row_count;
+
+  print '<div class="select_info">',$cases,'</div>';
+
+  my ($which, $limit) = split /\s/, $SQLLIMIT;
+  if ($limit && $row_count >= $limit) {
+    print '<div class="moderate_info">Only ',$which,' ',$limit,' rows are displayed</div>', "\n";
+  }
+  print "<br>$legend\n" if $legend =~ /\S/ && $row_count;
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep88', $USER, $ORG_HASH );
+}
+print '</form>';
+
+if ($row_count && $PERM->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep88.ibx', undef, undef, $grid_file_name);
+}
+print '</center>',$MP->bottom;
+
+sub percent {
+  my $value = shift;
+  my $total = shift;
+
+  return 0 unless $total;
+  return 100 * ($value/$total);
+}
+
+sub get_sql {
+  my $fields = 'hst.site, hst.ibex, hst.lname, hst.fname, hst.mname, hst.suffix, hst.ageunits, hst.'.$VISIT_ID.',';
+  my @params = (3, 'FAMILY HISTORY', $FROMDATE_DT, $THRUDATE_DT, $SITE, @DISPOS);
+  my $dispos = join(',',(('?') x @DISPOS));
+  if ($drilling) {
+    foreach my $field (keys %{$drill_downs}, keys %{REQUIRED()}) {
+      $fields .= " hst.$field," if index($fields, "hst.$field,") < 0;
+    }
+  }
+
+  chop $fields;
+  my $sql = <<SQL;
+    SELECT $fields, count(cmap.code) AS count
+      FROM hst
+ LEFT JOIN clinical_id cid
+        ON hst.ibex = cid.ibex
+       AND hst.site = cid.site
+       AND cid.nct_num=?
+       AND cid.hname=?
+ LEFT JOIN clinical_id_info cinfo
+        ON cid.id = cinfo.clinical_id
+       AND cid.site = cinfo.site
+ LEFT JOIN clinical_id_mapping cmap
+        ON cinfo.id = cmap.clinical_key
+     WHERE hst.ibex_dt BETWEEN ? AND ?
+       AND hst.site=?
+       AND hst.$col IN ($dispos)
+  GROUP BY $fields
+  ORDER BY hst.lname, hst.fname, hst.mname, hst.ibex
+SQL
+
+  return ($sql, \@params);
+}

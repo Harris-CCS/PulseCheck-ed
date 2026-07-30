@@ -1,0 +1,1124 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Interfaces::Settings;
+use IO::Socket;
+use IBEX::Time;
+use IBEX::Utils;
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex69', undef, undef, 1);
+
+use Socket;
+use Win32::Service;
+use XML::Simple;
+
+use constant {
+  'FAIL' => 'failed',
+  'SUCCESS' => 'successful',
+  'DB_SUCCESS' => 50000,
+  'SERVICE_BROKER' => 'sbq',
+  'YES' => 'y',
+  'OFF' => 0,
+  'ON' => 1,
+};
+
+use constant INTERFACE_STATE => {
+
+    'OFF' => 0,
+    'ON' => 1,
+};
+
+use constant MAIN_HSF_SERVICES => {
+
+  'pie200' => 'FACILITY_BILLING',
+  'pie300' => 'EMR_TEXT',
+  'pie400' => 'PHYSICIAN_BILLING',
+  'pie500' => 'MEDICATION_SERVICES',
+};
+
+use constant INTERFACE_XML => {
+
+  200 => 'FACILITY_BILLING_XML',
+  300 => 'EMR_TEXT_XML',
+  400 => 'PHYSICIAN_BILLING_XML',
+  500 => 'MEDICATION_SERVICES_XML',
+};
+
+use constant ACTION => {
+    'start' => 'ON',
+    'stop' => 'OFF',
+};
+
+my %interface_data = (
+    'name' => '',
+    'instance' => '',
+    'state' => '',
+    'action' => '',
+    'main_interface_service' => 1,
+);
+
+my (%OPTNUMS, $pienum, %org_updates, %settings);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'l') {
+    $LOG = $VAL;
+    $FNAM = $LOG =~ /^digsig/ ? 'digsig' :
+            $LOG eq 'txtidx'  ? 'txtidx' :
+            substr($VAL, 8);
+  }
+  if ($NAM eq 'l2') {
+    $LOG    = 'pie' . $IBEX::DIR . 'logs' . $IBEX::DIR . $VAL;
+    $FNAM   = 'pie' . substr($VAL, -4);
+    $pienum = substr($VAL, 9, 1);
+  }
+  if ($NAM eq 't') {
+    $FNAM = $VAL;
+
+    $interface_data{'name'} = $VAL; 
+    $interface_data{'name'} =~s/^pp//;
+
+    if ( substr($VAL, 0, 3) eq 'pie') {
+      $pienum = substr($VAL, 3);
+      $interface_data{'instance'} = $pienum;
+    }
+  }
+  if ($NAM eq 'stop' || $NAM eq 'start' || $NAM eq 'enable' || $NAM eq 'disable') {
+    $ACT = $NAM;
+  }
+  if ( $NAM eq 'stop' || $NAM eq 'start' ) {
+    $interface_data{'action'} = $VAL;
+    $interface_data{'state'} = $NAM;
+  }
+  if ($NAM eq 'action') {
+    $ACTION = $VAL;
+  }
+  if ( substr($NAM, 0, 1) eq 'q') {
+    $OPTLOG = substr($NAM, 1, 3);
+    $OPTNUM = substr($NAM, 4);
+    $OPTVAL = $VAL;
+  }
+  if ( substr($NAM, 0, 1) eq 'o') {
+    $OPTNUMS{ $NAM } = $VAL;
+  }
+  if ($NAM eq 'b') {
+    $start = $VAL;
+  }
+  if ($NAM eq 'f') {
+    $FACE = $VAL;
+  }
+  if ($NAM eq 'i') {
+    $IP = $VAL;
+  }
+  if ($NAM eq 'txtdd') {
+    $TXTDD = $VAL;
+  }
+  if ($NAM eq 'p') {
+    $PORT = $VAL;
+  }
+  if ($NAM eq 'fopts') {
+    $FOPTS = $VAL;
+  }
+  if ($NAM eq 'updttrig') {
+    $UPDATETRIG = 1;
+  }
+  if ($NAM eq 'p2') {
+    $port2 = $VAL;
+  }
+  if ($NAM eq 'n') {
+    $pienum = $VAL;
+    $interface_data{'instance'} = $VAL;
+  }
+  if ($NAM eq 'p3') {
+    $INPORT = $VAL;
+  }
+  if ($NAM eq 'i2') {
+    $OUTIP = $VAL;
+  }
+  if ($NAM eq 'p4') {
+    $OUTPORT = $VAL;
+  }
+  if ($NAM eq 'pq') {
+    $PQ = 1;
+    $interface_data{'main_interface_service'} = $VAL;
+  }
+  if ($NAM eq 'relay') {
+    $RELAY = 1;
+  }
+  if ( substr($NAM, 0, 2) eq 'fv') {
+    $FVALS{ substr($NAM, 2) } = $VAL;
+  }
+  if ($NAM eq 'rules_ip' || $NAM eq 'rules_port' || $NAM eq 'bio_ip' || $NAM eq 'bio_port') {
+    $org_updates{$NAM} = $VAL;
+  }
+  elsif (substr($NAM,0,7) eq 'setting') {
+    $settings{substr($NAM, 7)} = $VAL;
+  }
+}
+
+$DRS  = $MP->drs()->get_all_fields();
+$SITE = $DRS->{'site'};
+$GRID = $DRS->{'grid'};
+IBEX::Utils::wlr('U') unless $GRID;
+
+# Check Interfaces Permission
+my $perm = substr($GRID, 25, 1);
+my $interfacePermIsW = ($perm eq 'W');
+
+IBEX::Utils::wlr('G') if ($perm eq 'X');
+
+$ORG  = $MP->org()->get_all_fields();
+$ROOT = $ORG->{'root'};
+$OPTS = $ORG->{'opts'};
+
+
+# Update ON/OFF status in hsf interface tables
+# Depending on parameters turn ON/OFF all interfaces of a certain type or just one particular interface
+if( defined MAIN_HSF_SERVICES()->{ $interface_data{'name'} } || defined INTERFACE_XML()->{ $interface_data{'instance'} } ){
+  update_hsf_interface_table( \%interface_data );
+}
+
+# Turn ON/OFF Service Broker Queue
+if( $interface_data{'name'} eq SERVICE_BROKER() && $interface_data{'action'} eq YES() ){
+
+  my $status = set_service_broker_queue_status( $interface_data{'state'} );
+
+  my $message =  'Service Broker Queue ' . $interface_data{'state'} . ' ' . $status;
+
+  log_entry( $interface_data{'name'}, $message, undef );
+}
+
+require "${ROOT}link${IBEX::DIR}pie${IBEX::DIR}modules${IBEX::DIR}session_core.pm";
+my $session_info = PIE::SESSIONINFO->new();
+
+if ($port2) {
+  my $xml = XMLin(
+    $FACE,
+    'ForceArray'    => 1,
+    'SuppressEmpty' => '',
+    'KeepRoot'      => 1,
+    'KeyAttr'       => [''],
+  );
+  $xml->{'instance'}[0]->{'listener'}[0]->{'port'} = $port2;
+  $xml = XMLout(
+    $xml,
+    'OutputFile' => $FACE,
+    'KeepRoot'   => 1,
+  );
+}
+
+if (%org_updates) {
+  my $sql = 'UPDATE org SET ' . join(',', map { "$_=?" } keys %org_updates) . ' WHERE site=?';
+  $IDB->execute($sql, values %org_updates, 1);
+  IBEX::Utils::loc('ibex68.ibx?s=c');
+}
+
+## Currently only updating IP and PORT changes
+##
+if ($ACTION =~ /update/i) {
+    my $xml = XMLin(
+      $FACE,
+      'ForceArray'    => 1,
+      'SuppressEmpty' => '',
+      'KeepRoot'      => 1,
+      'KeyAttr'       => [''],
+    );
+    $session_info->send_request($pienum.'|stop|'.$FNAM);
+
+  if ($OUTPORT =~ /\d+/ || $OUTIP =~ /\d+/) {
+    ## Send stop command for session
+    ##
+    $xml->{'instance'}->[0]->{'outbound'}->[0]->{'paths'}->[0]->{$FNAM}->[0]->{'module'}->[0]->{'options'}->[0]->{'hostport'}->[0]->{'val'}    = $OUTPORT;
+    $xml->{'instance'}->[0]->{'outbound'}->[0]->{'paths'}->[0]->{$FNAM}->[0]->{'module'}->[0]->{'options'}->[0]->{'hostaddress'}->[0]->{'val'} = $OUTIP;
+  } elsif ($INPORT =~ /\d+/) {
+    $xml->{'instance'}->[0]->{'paths'}->[0]->{$FNAM}->[0]->{'listener'}->[0]->{'port'} = $INPORT;
+  }
+
+  $session_info->send_request($pienum.'|start|'.$FNAM);
+
+  my $xmlres = XMLout(
+    $xml,
+    'KeepRoot'   => 1,
+    'RootName'   => '',
+    'OutputFile' => "$FACE",
+  );
+  IBEX::Utils::loc('ibex68.ibx?s=c');
+}
+
+if ( ($LOG =~ /cpy\d*$/) || ($LOG =~ /hl7\d*$/) ) {
+  # Download of an HL7 log file requested
+  my $fname = "$LOG.txt";
+  my $file  = $ROOT . 'link' . "$IBEX::DIR$fname";
+  if ( substr($fname, 0, 3) eq 'pie') {
+    $fname = substr($fname, 11);
+  }
+
+  open FILE, $file;
+  binmode FILE;
+  binmode STDOUT;
+
+  print "Content-Disposition: file; filename=$fname\n";
+  print "Content-Type: application/ibex\n\n";
+  my $buf;
+  print $buf while read FILE, $buf, 4 * 1024;
+
+  close FILE;
+  exit;
+}
+
+if ($UPDATETRIG == 1 || $OPTNUM =~ /\S/) {
+  IBEX::Utils::wlr('G') unless $interfacePermIsW;
+
+  my %OPT = (
+    'otxt90'  => 'REMOVE',
+    'otxt91'  => 'MANUAL',
+    'otxt92'  => 'CHART',
+    'otxt158' => 'MD SIGN',
+    'otxt210' => 'CHART ENTRY',
+    'ochg104' => 'REMOVE',
+    'ochg105' => 'MANUAL',
+    'ochg106' => 'CHART',
+    'ochg108' => 'ORDERS',
+    'obil113' => 'REMOVE',
+    'obil114' => 'MANUAL',
+    'obil211' => 'CHART',
+    'obil212' => 'CHART',
+    'obil213' => 'MD SIGN',
+    'ocln227' => 'REMOVE',
+    'ocln228' => 'CHART ENTRY',
+    'ocln231' => 'CHART',
+    'ocln232' => 'MD SIGN',
+    'ocln216' => 'VITALS',
+    'oecd246' => 'REMOVE',
+    'oecd247' => 'MANUAL',
+    'oecd250' => 'ARCHIVE',
+    'oecd249' => 'CHART SIGN',
+    'oecd248' => 'MD SIGN',
+    'occd196' => 'REMOVE',
+    'occd197' => 'MANUAL',
+    'occd198' => 'ARCHIVE',
+    'occd199' => 'MD SIGN',
+  );
+
+  my %allowed = (
+    'bil' => 1,
+    'ccd' => 1,
+    'chg' => 1,
+    'cln' => 1,
+    'ecd' => 1,
+    'txt' => 1,
+  );
+
+  if ($UPDATETRIG == 1) {
+    foreach my $nam (sort keys %OPT) {
+      my $optlog = substr($nam, 1, 3);
+      my $optnum = substr($nam, 4);
+      my $optval = $OPTNUMS{$nam};
+      $TTL = $OPT{$nam};
+      $ACT = 'on';
+      if ($optval ne 'Y') {
+        $ACT    = 'off';
+        $optval = 'N';
+      }
+
+      IBEX::Utils::wlr('K') unless($allowed{$optlog});
+      substr($OPTS, $optnum, 1, $optval);
+      $FNAM = $optlog;
+      $FNUM = '';
+      log_message($pienum);
+    }
+  }
+  else {
+    $TTL = $OPT{'o' . $OPTLOG . $OPTNUM };
+    if ($TTL !~ /\S/) {
+      IBEX::Utils::wlr('K');
+    }
+    if ($OPTVAL eq 'Y') {
+      $ACT = 'on';
+    }
+    elsif ($OPTVAL eq 'N') {
+      $ACT = 'off';
+    }
+    else {
+      IBEX::Utils::wlr('K');
+    }
+    IBEX::Utils::wlr('K') unless($allowed{$OPTLOG});
+
+    substr($OPTS, $OPTNUM, 1) = $OPTVAL;
+    $FNAM = $OPTLOG;
+    $FNUM = '';
+    log_message($pienum);
+  }
+  $IDB->execute('UPDATE org SET opts=? WHERE site=?', $OPTS, $SITE);
+  IBEX::Utils::loc('ibex68.ibx?s=t');
+}
+
+if ($FACE || $TXTDD || $FOPTS) {
+  IBEX::Utils::wlr('G') unless $interfacePermIsW;
+
+  if (exists IBEX::Interfaces::Settings::SETTINGS()->{$FACE}) {
+    IBEX::Interfaces::Settings::save_settings($SITE, $FACE, \%settings, $IDB);
+  }
+  else {
+    my $XMLPATH = $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'ip.xml';
+    my $XML = XMLin(
+      $XMLPATH,
+      'ForceArray'    => 1,
+      'SuppressEmpty' => '',
+    );
+    if ( defined $FACE ) {
+      my $face = ($FACE ne 'bio') ? 'ibex' . $FACE : undef;
+      if ( defined $XML->{'interface'}[0]->{'face'}->{$face} ) {
+        if (defined $IP) {
+          $XML->{'interface'}[0]->{'face'}->{$face}->{'ipaddr'}[0] = $IP;
+        }
+        if (defined $PORT) {
+          $XML->{'interface'}[0]->{'face'}->{$face}->{'port'}[0] = $PORT;
+        }
+      }
+    }
+    if ( defined $FOPTS ) {
+      my $OPTION = $XML->{'options'}[0]->{ $FOPTS }[0]->{'set'};
+      foreach my $opt ( keys %FVALS ) {
+        $OPTION->{ $opt }->{'val'}[0] = $FVALS{ $opt };
+      }
+    }
+    if ( defined $TXTDD ) {
+      $XML->{'interface'}[0]->{'face'}->{'ibextxt'}->{'delaytrig'}[0] = $TXTDD;
+    }
+    $XML = XMLout(
+      $XML,
+      'XMLDecl'    => 1,
+      'RootName'   => 'iptxt',
+      'OutputFile' => $XMLPATH,
+    );
+  }
+  IBEX::Utils::loc('ibex68.ibx?s=' . ($TXTDD ? 't' : 'c'));
+}
+
+$FNUM = substr($FNAM, -1);
+if ( ($FNUM lt '2' || $FNUM gt '9') && ($FNAM !~ /^pie./) ) {
+  $FNUM = '';
+}
+elsif ($FNAM !~ /^pie./) {
+  chop $FNAM unless ($PQ);
+}
+$DIR       = 'link';
+$EXT       = '.txt';
+$CONTENT   = 'html';
+$log_limit = 3000;
+
+my %titles = (
+  'adt'    => 'ADT',
+  'erx'    => 'eRx Status Monitor',
+  'ord'    => 'Laboratory Results',
+  'rad'    => 'Radiology Results',
+  'chg'    => 'Charges',
+  'snd'    => 'Order Entry',
+  'txt'    => 'Text',
+  'itr'    => 'Outbound ADT',
+  'tri'    => 'Outbound ADT',
+  'pix'    => 'PIX Query',
+  'pdq'    => 'PDQ Query',
+  'cln'    => 'Discrete HL7',
+  'med'    => 'Medication',
+  'pas'    => 'Indoor Positioning System',
+  'mon'    => 'Patient Monitors',
+  'bil'    => 'Physician Billing',
+  'ecd'    => 'E/Code Outbound Billing',
+  'mfu'    => 'Master File Update',
+  'trn'    => 'Transcription',
+  'que'    => 'Print Queue',
+  'uat'    => 'Resource View Mailer',
+  'rul'    => 'InSight ED Rules',
+  'rcr'    => 'Meditech History',
+  'digsig' => 'Digital Signature',
+  'adm'    => 'Admission Request',
+  'dia'    => 'Diagnostic Monitor',
+  'txtidx' => 'Chart Index',
+  'sbq'    => 'Service Broker Queue',
+);
+
+if (exists $titles{$FNAM}) {
+  $TTL = $titles{$FNAM} . $FNUM;
+} elsif ($FNAM =~ /pie./) {
+  $TTL = 'Ibex ' . $pienum;
+} elsif ($FNAM =~ /^pp\w+/) {
+  my $pathdata = $session_info->send_request($pienum.'|info|' . substr($FNAM, 2));
+  $TTL = $pathdata->{substr($FNAM, 2)}{'description'};
+} else {
+  IBEX::Utils::wlr('K');
+}
+
+my $logfile_name = $LOG;
+if ($FNAM eq 'digsig') {
+  $EXT = '.log';
+} elsif ($FNAM eq 'dia') {
+  $DIR          = 'utils';
+  $CONTENT      = 'csv';
+  $logfile_name = 'ps_win32_' . substr($LOG, 0, 8);
+  $EXT          = '.log';
+}
+
+use Win32::TieRegistry(TiedHash => '%reg');
+unless ($ENV{'IBEX_INTERFACE'}) {
+  my $registry_key =
+    "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\\IBEX_INTERFACE";
+  $ENV{'IBEX_INTERFACE'} = $reg{ $registry_key };
+}
+if ($ACT =~ /\S/ && $ENV{'IBEX_INTERFACE'}) {
+  my $interface_ip = $ENV{'IBEX_INTERFACE'};
+  chomp($interface_ip);
+  my $paddr = sockaddr_in( 80, inet_aton($interface_ip));
+  if ( !$paddr ) { $ERR .= 'Bad IP: ' . $interface_ip . '<BR>'; }
+  if ( !socket( SOCK, PF_INET, SOCK_STREAM, getprotobyname('tcp') ) ) {
+    $ERR .= 'Socket error: ' . $! . '<BR>';
+  }
+  select SOCK;
+  $| = 1;
+  select( STDOUT);
+  if ( !connect( SOCK, $paddr ) ) {
+    $ERR .= 'Connect fail to: ' . $interface_ip . '<BR>';
+  }
+  if ( !$ERR ) {
+    my $proxy = '/ibex69.ibx';
+    if ($ENV{'QUERY_STRING'} =~ /\S/) {
+      $proxy .= '?' . $ENV{'QUERY_STRING'};
+    }
+    $proxy = $ENV{'REQUEST_METHOD'} . ' ' . $proxy . ' HTTP/1.0' . "\n";
+    foreach (keys %ENV) {
+      next unless /^HTTP/;
+      $key = $_;
+      s/^HTTP\_//;
+      $proxy .= ucfirst( lc($_ ) ) . ':' . $ENV{ $key } . "\n";
+    }
+    $proxy .= "\n";
+    print SOCK $proxy;
+    my $count = 0;
+    while ( <SOCK> ) {
+      next if ($count++ == 0);
+      print;
+    }
+    close( SOCK );
+    exit 0;
+  }
+}
+
+unless ($ACT) {
+  if ($FNAM eq 'txtidx') {
+    $LOGFILE = $ORG->{'idxroot'} . 'textindex.log';
+  } else {
+    $LOGFILE = $ROOT . $DIR . $IBEX::DIR . $logfile_name . $EXT;
+  }
+  if ($CONTENT ne 'html') {
+    print
+      'Content-type: text/', $CONTENT, "\n",
+      'Cache-Control: no-cache', "\n", 'Pragma: no-cache', "\n",
+      'Expires: Thu, 25 May 2000 16:00:00 GMT', "\n\n";
+    open my $FN, '<', $LOGFILE;
+    while (<$FN>) {
+      print;
+    }
+    close $FN;
+    exit 0;
+  }
+  ($date) = ($LOG =~ /(\d{8})/);
+  $title = $TTL;
+  $title .= ' - ' . IBEX::Time::date2str($date) if $date;
+  $MP->screen_name($title);
+  print $MP->get_display();
+  open my $FN, '<', $LOGFILE;
+  $cnt = 0;
+  while (<$FN>) {
+    $cnt++;
+  }
+  seek $FN, 0, 0;
+  $count = 0;
+  $start = $start || 0;
+  $end   = $start + $log_limit;
+  lmt();
+  print '<BR><pre>', "\n";
+
+  my %counts;
+  while (<$FN>) {
+    $count++;
+    if ( /<!--(.*)-->/ ) {
+      $counts{ $1 }++;
+    }
+    if ( ($count > $start) && ($count <= $end) ) {
+      my $line = $_;
+      $line = IBEX::Escape::html_escape($_) if ($FNAM eq 'rul');
+      print $line;
+    }
+  }
+  close $FN;
+  print '</pre>';
+
+  if ($end >= $cnt && %counts) {
+    #display counts
+    print "<BR>\n<SPAN CLASS='title_info'>Counts</SPAN><BR>\n";
+    foreach my $count ( keys %counts ) {
+      print "$count: $counts{$count}<BR>\n";
+    }
+    print "<BR>\n";
+  }
+  print '<A HREF=ibex68.ibx?l=',
+    ($pienum ? 'pie' . $pienum : $FNAM . $FNUM), '>', $TTL,
+    ' Logs</A>', "\n";
+  lmt();
+  print $MP->bottom();
+  exit( 0 );
+}
+
+IBEX::Utils::wlr('G') unless $interfacePermIsW;
+
+if ($FNAM eq 'adt') {
+  if ($FNUM eq '') {
+    $file_link = $ROOT . 'link' . $IBEX::DIR . 'adt.dat';
+    if ( -e $file_link ) {
+      open my $ADT, '<', $file_link;
+      while (<$ADT>) {
+        chomp;
+        my ($key, $val) = split( /\|/, $_ );
+        $IFNAME{$key} = $val;
+      }
+      close $ADT;
+    }
+    $SNM = 'Ibex ADT Interface';
+    $ALT = $IFNAME{'Ibex ADT Alternate'} || 'Ibex ADT Alternate';
+  }
+  else {
+    $SNM = 'Ibex ADT' . $FNUM . ' Interface';
+    $ALT = 'Ibex ADT' . $FNUM . ' Alternate';
+  }
+  two();
+}
+elsif ($FNAM eq 'ord') {
+  $SNM = 'Ibex ORDER' . $FNUM . ' Interface';
+  $ALT = 'Ibex ORDER' . $FNUM . ' Alternate';
+  two();
+}
+elsif ($FNAM eq 'rad') {
+  $SNM = 'Ibex RAD' . $FNUM . ' Interface';
+  $ALT = 'Ibex RAD' . $FNUM . ' Alternate';
+  two();
+}
+elsif ($FNAM eq 'rcr') {
+  $SNM = 'Ibex RCR' . $FNUM . ' Interface';
+  $ALT = 'Ibex RCR' . $FNUM . ' Alternate';
+  two();
+}
+elsif ($FNAM eq 'chg') {
+  $SNM =
+    ($FNUM eq '2')
+    ? 'Ibex Order Entry Interface'
+    : 'Ibex CHG' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'snd') {
+  $SNM = 'Ibex SND' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'txt') {
+  $SNM = 'Ibex TEXT' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'itr' or $FNAM eq 'tri') {
+  $SNM = 'Ibex TRI' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'pix') {
+  $SNM = 'Ibex PIX' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'pdq') {
+  $SNM = 'Ibex PDQ' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'cln') {
+  $SNM = 'Ibex CLN' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'med') {
+  $SNM = 'Ibex Medication' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'pas') {
+  $SNM = 'Ibex PAS' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'mon') {
+  $SNM = 'Ibex MON' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'bil') {
+  $SNM = 'Ibex BIL' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'ecd') {
+  $SNM = 'Ibex Ecode' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'erx') {
+  $SNM = 'e-Rx Status Monitor';
+  one();
+}
+elsif ($FNAM eq 'mfu') {
+  $SNM = 'Ibex MFU' . $FNUM . ' Interface';
+  $ALT = 'Ibex MFU' . $FNUM . ' Alternate';
+  two();
+}
+elsif ($FNAM eq 'trn') {
+  $SNM = 'Ibex Transcription' . $FNUM . ' Interface';
+  $ALT = 'Ibex Transcription' . $FNUM . ' Alternate';
+  two();
+}
+elsif ($FNAM eq 'adm') {
+  $SNM = 'Picis ADM' . $FNUM . ' Interface';
+  one();
+}
+elsif ($FNAM eq 'dia') {
+  $SNM     = 'Ibex DIAG Interface';
+  $SKIPLOG = 'Y';
+  one();
+}
+elsif ($FNAM eq 'que') {
+  $SNM = 'Ibex PRT';
+  one();
+}
+elsif ($FNAM eq 'digsig') {
+  $SNM = 'Picis Digital Signature';
+  one();
+}
+elsif ($FNAM eq 'rul') {
+  $SNM = 'InSight ED Rules Engine';
+  one();
+}
+elsif ($FNAM eq 'uat') {
+  $SNM = 'Picis UAT';
+  one();
+}
+elsif ( substr($FNAM, 0, 3) eq 'pie') {
+  $SNM = 'Ibex PIE ' . substr($FNAM, 3);
+  one();
+}
+elsif ( substr($FNAM, 0, 2) eq 'pp') {
+  $SNM = substr($FNAM, 2);
+  three();
+}
+
+IBEX::Utils::loc('ibex68.ibx');
+
+sub one {
+  unless ( Win32::Service::GetStatus('', $SNM, \%NTSVC) ) {
+    err("$SNM status failed");
+  }
+  $SVCIX = $NTSVC{'CurrentState'};
+	
+  if ($ACT eq 'stop' && $SVCIX == 4) {
+	  if ($FNAM eq 'rul') {
+			my $socket = IO::Socket::INET->new( PeerAddr => $ORG->{'rules_ip'}, PeerPort => $ORG->{'rules_port'}, Proto => 'tcp' );
+			$socket->timeout ( 3 );
+			if ( $socket->send ( 'SHUTDOWN' ) ) {
+				my $msg;
+				$socket->recv( $msg, 10000000 );
+				$socket->close();
+				if ( $msg =~ /fail:\s*(.*)/i ) {
+					err( "$SNM - Error: $1\n" );
+				}
+				sleep 2; # give some time to let the rules engine shut down
+			} else {
+				err( "$SNM - Error: socket communication failed" );
+			}
+		}
+		else {
+			unless ( Win32::Service::StopService('', $SNM) ) {
+				err("$SNM stop failed");
+			}
+		}
+    if ($SKIPLOG ne 'Y') {
+      log_message($pienum);
+    }
+  }
+	
+  if ($ACT eq 'start' && $SVCIX == 1) {
+    unless ( Win32::Service::StartService('', $SNM) ) {
+      err("$SNM start failed");
+    }
+    elsif ($SKIPLOG ne 'Y') {
+      log_message($pienum);
+    }
+
+    if ($SNM =~ /ibex pie/ig) {
+      my $ctr = 0;
+      my ( undef, undef, $instance ) = split /\s+/, $SNM, 3;
+      my $file =
+        "${ROOT}link${IBEX::DIR}pie${IBEX::DIR}config${IBEX::DIR}$instance.xml";
+      my $xml = XMLin(
+        $file,
+        'ForceArray'    => 1,
+        'SuppressEmpty' => '',
+        'KeepRoot'      => 1,
+        'KeyAttr'       => [''],
+      );
+
+      if ( exists $xml->{'instance'}->[0]->{'paths'}->[0] ) {
+        for my $path (
+                    keys %{ $xml->{'instance'}->[0]->{'paths'}->[0] } )
+        {
+          if (
+             exists $xml->{'instance'}->[0]->{'paths'}->[0]
+             ->{$path}->[0]->{'module'}->[0]->{'active'}
+             && $xml->{'instance'}->[0]->{'paths'}->[0]->{$path}
+             ->[0]->{'module'}->[0]->{'active'}->[0]->{'val'}->[0] eq
+             'YES')
+          {
+            $ctr++;
+          }
+        }
+      }
+
+      if ( exists $xml->{'instance'}->[0]->{'outbound'}) {
+        for my $path(
+           keys %{
+             $xml->{'instance'}->[0]->{'outbound'}->[0]->{'paths'}->[0]
+           }
+          )
+        {
+          if (
+             exists $xml->{'instance'}->[0]->{'outbound'}->[0]
+             ->{'paths'}->[0]->{$path}->[0]->{'module'}->[0]
+             ->{'active'}
+             && $xml->{'instance'}->[0]->{'outbound'}->[0]->{'paths'}->[0]->{$path}
+             ->[0]->{'module'}->[0]->{'active'}->[0]->{'val'}->[0] eq
+             'YES')
+          {
+            $ctr++;
+          }
+        }
+      }
+
+      sleep($ctr);
+    }
+  }
+
+  if ($FNAM eq 'rul') {
+    # make a list of all the users to receive pulsemail notification when the
+    # Rules Engine is started or stopped.
+    my @users;
+    my $sql = 'SELECT num,site FROM drs WHERE rules_notify=? AND type=? AND status=?';
+    while ( my $info = $IDB->select_rows($sql, 'Y', 'A', 'A')) {
+      push @users, $info;
+    }
+    if ( @users ) {
+      require IBEX::Mail::Internal;
+      my $imail = IBEX::Mail::Internal->new({
+        'db'       => $IDB,
+        'site'     => $SITE,
+        'mailroot' => $ORG->{'mailroot'},
+      });
+      if ($imail) {
+        my $state = ($ACT eq 'start') ? 'started' : 'stopped';
+        my %mail_settings = (
+          'from'  => 0,
+          'subject' => "InSight ED - $state",
+          'message' => "The 'InSight ED' was $state by $DRS->{'first'} $DRS->{'last'}",
+        );
+        foreach ( @users ) {
+          $mail_settings{'to'} = $_->{'num'};
+          $mail_settings{'othersite'} = $_->{'site'};
+          $imail->send_message(\%mail_settings);
+        }
+      }
+    }
+  }
+
+  return;
+}
+
+sub two {
+  unless ( Win32::Service::GetStatus('', $SNM, \%NTSVC) ) {
+    err("$SNM status failed");
+  }
+  $SVCIX = $NTSVC{'CurrentState'};
+  $ALTIX = 9;
+  if ( Win32::Service::GetStatus('', $ALT, \%NTSVC) ) {
+    $ALTIX = $NTSVC{'CurrentState'};
+  }
+  if ($ACT eq 'stop') {
+    if ($SVCIX == 4) {
+      unless ( Win32::Service::StopService('', $SNM) ) {
+        err("$SNM stop failed");
+      }
+      else {
+        log_message($pienum);
+      }
+    }
+    elsif ($ALTIX == 4) {
+      unless ( Win32::Service::StopService('', $ALT) ) {
+        err("$SNM ALT stop failed");
+      }
+      else {
+        log_message($pienum);
+      }
+    }
+  }
+  if ($ACT eq 'start' && $SVCIX == 1 && (($ALTIX == 1) || ($ALTIX == 9))) {
+    unless ( Win32::Service::StartService('', $SNM) ) {
+      err("$SNM start failed");
+    }
+    else {
+      log_message($pienum);
+    }
+  }
+
+  return;
+}
+
+sub three {
+  my $session;
+
+  unless ($session = $session_info->send_request("$pienum|info|$SNM")) {
+    err("$SNM status failed");
+  }
+
+  if ($ACT eq 'stop' && $session->{$SNM}{'state'} == 1) {
+    unless ($session_info->send_request("$pienum|stop|$SNM")) {
+      err("$SNM stop failed");
+    }
+    elsif ($SKIPLOG ne 'Y') {
+      log_message($pienum);
+    }
+  }
+
+  if ($ACT eq 'start' && $session->{$SNM}{'state'} == 0) {
+    unless ($session_info->send_request("$pienum|start|$SNM")) {
+      err("$SNM start failed");
+    }
+    elsif ($SKIPLOG ne 'Y') {
+      log_message($pienum);
+    }
+  }
+
+  if ($ACT eq 'enable') {
+    unless ($session_info->send_request("$pienum|enable|$SNM|relay")) {
+      err("$SNM start failed");
+    }
+    log_message($pienum) if ($SKIPLOG ne 'Y');
+  }
+
+  if ($ACT eq 'disable') {
+    unless ($session_info->send_request("$pienum|disable|$SNM|relay")) {
+      err("$SNM start failed");
+    }
+    log_message($pienum) if ($SKIPLOG ne 'Y');
+  }
+
+  if ($RELAY && $pienum) {
+    my $relayval = ($ACT eq 'disable' ? 'N' : 'Y');
+    my $file = join($IBEX::DIR, $ROOT . 'link', 'pie', 'config', $pienum . '.xml');
+    my $xml_parser = new XML::Simple(
+      'KeyAttr'    => [],
+      'KeepRoot'   => 1,
+      'ForceArray' => 1,
+    );
+
+    my $xml = $xml_parser->XMLin($file);
+    $xml->{'instance'}->[0]->{'paths'}->[0]->{$SNM}->[0]
+      ->{'relay'}->[0]->{'val'}->[0] = $relayval;
+    $xml = XMLout(
+      $xml,
+      'OutputFile' => $file,
+      'KeepRoot'   => 1,
+      'RootName'   => '',
+    );
+  }
+
+  return;
+}
+
+sub err {
+  my $message = shift;
+
+  $MP->editchecks($message);
+  print $MP->get_display();
+
+  exit;
+}
+
+## Method: log_entry
+##
+## Purpose: Log to interface log file 
+##
+## Parameters 1: interface code e.g. sbq ( sevice broker queue )
+##            2: log message
+##            3: pie number
+## Returns: 0 
+##
+sub log_entry {
+
+  my ( $interface_code, $message, $pie_num ) = @_;
+
+  my $time_stamp = IBEX::Time::timestamp();
+  my $YMD = substr($time_stamp, 0, 8);
+  my ($HH, $MN, $SS) = unpack('A2A2A2', substr($time_stamp, 8, 14));
+
+  my $file;
+
+  if ( $pie_num ) {
+    $file = join($IBEX::DIR, $ROOT . 'link', 'pie', 'logs', $YMD . '_' . $pie_num . '_main' . '.txt');
+  }
+  elsif ( $interface_code ) {  
+    $file = $ROOT . 'link' . $IBEX::DIR . $YMD . $interface_code . '.txt';
+  }
+  else{
+    return;
+  }
+
+  my $log_message = $message . ' by ' . $DRS->{'first'} . ' ' . $DRS->{'last'} . ' at ' . $HH . ':' . $MN . ':' . $SS;
+
+  open my $log_file, '>>', $file;
+    print $log_file "$log_message\n";
+  close $log_file;
+
+  return
+}
+
+sub log_message {
+  my $pienum = shift;
+
+  my $ts = IBEX::Time::timestamp();
+  my $YMD = substr($ts, 0, 8);
+  my ($HH, $MN, $SS) = unpack('A2A2A2', substr($ts, 8, 14));
+
+  my $file;
+  if ($pienum) {
+    $file = join($IBEX::DIR, $ROOT . 'link', 'pie', 'logs', $YMD . '_' . $pienum . '_main' . '.txt');
+  } else {
+    $file = $ROOT . 'link' . $IBEX::DIR . $YMD . $FNAM . $FNUM . '.txt';
+  }
+
+  open my $logf, '>>', $file;
+  print $logf $TTL, ' ', $ACT, ' by ', $DRS->{'first'}, ' ', $DRS->{'last'}, ' at ', $HH . ':' . $MN . ':' . $SS, "\n";
+  close $logf;
+
+  return;
+}
+
+
+sub lmt {
+  if ($start > 0) {
+    print '<A HREF=ibex69.ibx?l=', $LOG, '&b=', $start - $log_limit, '>Previous</A>';
+  }
+  if ($end < $cnt) {
+    print '<A HREF=ibex69.ibx?l=', $LOG, '&b=', $end, '>Next</A>';
+  }
+
+  return;
+}
+
+## Method: update_hsf_interface_table
+##
+## Purpose: Turn individual interfaces ON / OFF by updating the enabled DB status column
+##
+## Parameters: 1 - hashref of interface data ( 'name', 'instance', 'state', 'action', 'main_interface_service' )
+##
+## Returns: 0
+#
+sub update_hsf_interface_table {
+
+    my $interface_data = shift;
+
+    # ON/OFF state
+    my $state = INTERFACE_STATE()->{ ACTION()->{ $interface_data->{'state'} } };
+
+    my $update_sql = 'UPDATE [dbo].[vw_hsf_interface] SET interface_enabled = ? WHERE interface_name = ?';
+
+    # Turn ON / OFF an individual Interface ( i.e. when pq parameter has no value )
+    if ( ! defined $interface_data->{'main_interface_service'} ){
+
+        my $interface_name = $interface_data{'name'};
+
+        # Convert EMR_Text tag to it's name 'EMR Text'
+        $interface_name =~s/_/ /; 
+
+        if ( defined $interface_data->{'state'}  && $interface_data->{'action'} eq YES() ){
+
+            $IDB->execute( $update_sql, $state, $interface_name );
+ 
+            if( $IDB->error() ){
+                my $log_message = $IDB->error . " $interface_name failed to $interface_data->{'state'}";
+                log_entry( undef, $log_message, $interface_data{'instance'} );
+            }
+        }
+    }
+    else{
+
+        # Turn ON / OFF all interfaces of a certain type e.g. EMR_TEXT ( 'EMR Text', 'EMR Text2', etc. )
+        if ( defined $interface_data->{'state'}  && $interface_data->{'action'} eq YES() ){
+
+            my @interfaces;
+            my $interface_type = MAIN_HSF_SERVICES()->{ $interface_data{'name'} };
+            my $sql = 'SELECT interface_name from [dbo].[vw_hsf_interface] WHERE interface_type = ?';
+
+            while ( my $data = $IDB->select_rows( $sql, $interface_type ) ) {
+                push @interfaces, $data->{'interface_name'};
+            }
+
+            if( $IDB->error() ){
+                my $log_message = $IDB->error() . " $interface_type failed to $interface_data->{'state'}";
+                log_entry( undef, $log_message, $interface_data{'instance'} );
+            }
+
+            foreach my $interface ( @interfaces ){
+
+                $IDB->execute( $update_sql,  $state, $interface );
+
+                if( $IDB->error() ){
+                    my $log_message = $IDB->error() . " $interface failed to $interface_data->{'state'}";
+                    log_entry( undef, $log_message, $interface_data{'instance'} );
+                }
+            }
+        }
+    }
+
+    return;
+}
+
+## Method: set_service_broker_queue_status
+##
+## Purpose: Turn Service Broker Queue ON / OFF
+##
+## Parameters: 1 - Status start / stop 
+##
+## Returns: 0
+##
+sub set_service_broker_queue_status { 
+
+    my $state = shift;
+
+    $stored_procedure = 'pci_SetEDPCEventTargetQueueStatus';
+
+    my %params = ( 
+                   'SetQueueStatusTo' => ACTION()->{ $state },
+                 );
+
+    $IDB->execute_sp( $stored_procedure,  \%params );
+
+    my $error_status = SUCCESS();
+
+    if( $IDB->error()->num() ne DB_SUCCESS() ){
+
+      $error_status = FAIL();
+    }
+
+    return $error_status;
+}
+
+
+close LOG;
+

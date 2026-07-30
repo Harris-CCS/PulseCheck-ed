@@ -1,0 +1,607 @@
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CareCoordinator;
+use IBEX::Codes;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Drug::Display;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::Disposition;
+use IBEX::FinalDiagnosis;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::SuperSearch;
+use IBEX::Utils;
+
+use JSON;
+
+use constant {
+  ACTIVE     => 'A',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit( 'ibex7l' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my $IBEX;
+my $VIEW;
+my $CHART;
+
+foreach my $param ( IBEX::Utils::get_params() ) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ( $name eq 'p' ) {
+    $IBEX = $value;
+  }
+  elsif ($name eq 'view') {
+    $VIEW = $value;
+  }
+}
+
+my $DRS = $MP->drs();
+my $SITE = $MP->site();
+
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('G') if $PERM->is_exclude(IBEX::Permission::CARE_COORD_REQUEST());
+
+IBEX::Utils::wlr('K') if !$IBEX;
+my $PAT = $MP->pat($IBEX);
+
+IBEX::Utils::wlr('G') if $PAT->archived() && !$PERM->is_at_least_read(IBEX::Permission::CHART_ARCHIVE());
+
+if (!$VIEW) {
+  my $status = $PAT->get_field('care_coordinator_status');
+  $VIEW = (!$status || $status eq IBEX::CareCoordinator::CANCELED()) ? IBEX::CareCoordinator::ENTRY() : IBEX::CareCoordinator::UPDATE();
+}
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+my $OPTS = $ORG->org_options();
+
+my $PRINT;
+if ((my $auto_print = $OPTS->get_option(IBEX::OrgOptions::CARE_COORD_AUTO_PRINT())) &&
+    (my $print_view = $OPTS->get_option(IBEX::OrgOptions::CARE_COORD_PRINT_VIEW()))) {
+  $PRINT = $auto_print =~ /\d/ && $auto_print && $print_view =~ /\d/;
+}
+
+my $DISPO_PERM = $PERM->get_perm(IBEX::Permission::DISPOSITION());
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::CARE_COORDINATOR_REQUEST()});
+my $DATA_ITEMS = $di_obj->get_hash();
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+
+my $PART_ROOT = $ROOT.'htdocs'.$IBEX::DIR.$ORG->get_field('mdtplsite').$IBEX::DIR.'parts'.$IBEX::DIR;
+
+my $CODES = IBEX::Codes->new($IDB, $PAT->get_all_fields(), $ORG->get_all_fields(), $DATA_ITEMS, $DRS->get_all_fields());
+my $DISPLAY_TEXT = {
+  'exitcode'  => 'Disposition',
+  'diagnosis' => 'Final Diagnosis',
+  'concode'   => 'Condition',
+};
+foreach my $pcp ('admdoc','attdoc','refdoc') {
+  $DISPLAY_TEXT->{$pcp} = $ORG->get_field($pcp);
+}
+
+my $ci_obj  = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+foreach my $type (keys %{$ci_vals}) {
+  $DISPLAY_TEXT->{'ci_'.$type} = $ci_vals->{$type}->{'description'};
+}
+my $PATINFO_OBJ = 0;
+
+if ($VIEW eq IBEX::CareCoordinator::CANCEL()) {
+  $MP->no_fixed_header(1);
+}
+
+$MP->screen_name('Care Coordinator Request');
+$MP->execute_js(get_js());
+
+print $MP->get_display().'<center>';
+
+print get_header() if $VIEW ne IBEX::CareCoordinator::CANCEL();
+print get_form();
+
+print "</center>".$MP->get_bottom();
+
+
+sub create_form_row {
+  my $data = shift;
+
+  my $title = $data->{'title'};
+  my $row;
+
+  if ($data->{'header'}) {
+    $row = '<tr class="template_header"><th colspan=2>'.$title.'</th></tr>';
+  }
+  else {
+    my $hiddens = $data->{'hiddens'} || [];
+    my $items = $data->{'items'};
+    my $required = $data->{'required'} || [];
+    $row = '<tr class="template_row"><td class="rowlabel">'.$title;
+    foreach my $field (@{$required}) {
+      if (!ref $field) {
+        $field = {'field'=>$field,'ids'=>[$field]};
+      } elsif ($field->{'name'} =~ /\S/) {
+        $field = {'field'=>$field->{'name'},'ids'=>[$field->{'name'}]};
+      }
+      $field->{'text'} = $DISPLAY_TEXT->{$field->{'field'}};
+      push @{$hiddens}, {'class' => 'required-field', 'data-field' => to_json($field)};
+    }
+    foreach my $hidden (@{$hiddens}) {
+      $row .= '<input type="hidden"';
+      foreach my $key (keys %{$hidden}) {
+        $row .= ' '.$key.'=\''.$hidden->{$key}.'\'';
+      }
+      $row .= '>';
+    }
+    if (my $javascript = $data->{'javascript'}) {
+      $row .= '<script>loadJS("javascript/'.$javascript.'.js");</script>';
+    }
+    $row .= '</td><td class="template">'.join('<br>', @{$items}).'</td></tr>';
+  }
+  return $row;
+}
+
+sub create_template_row {
+  my $template = shift;
+
+  my @rows;
+  push @rows, create_form_row({
+    'header' => 1,
+    'title'  => $template->{'tname'},
+  });
+  foreach my $part (@{$template->{'parts'}}) {
+    push @rows, create_form_row({
+      'title'  => $part->{'hname'},
+      'hiddens' => [
+        {'name' => '^HNAME', 'value' => $part->{'hname'}},
+        {'name' => '^TNAME', 'value' => $template->{'tname'}},
+        {'name' => '^NUM',   'value' => $template->{'num'}},
+      ],
+      'items'  => [$part->{'file'}],
+    });
+  }
+  return join '', @rows;
+}
+
+sub get_custom_codes_row {
+  my ($codes, $required) = $CODES->get_custom_codes(1,1);
+  if ($codes) {
+    return create_form_row({
+      'title'    => 'Indicators',
+      'items'    => [$codes],
+      'required' => $required,
+    });
+  }
+  return;
+}
+
+sub get_diagnosis_row {
+  my $data_item = $DATA_ITEMS->{IBEX::DataItems::DIAGNOSIS()};
+  if ($data_item ne IBEX::CareCoordinator::ABSENT()) {
+    require IBEX::HTML::TEMPLATE;
+    my $fd = IBEX::FinalDiagnosis->new(
+      'pat' => $PAT,
+      'org' => $ORG,
+      'drs' => $DRS,
+    );
+
+    my $fd_tmpl = IBEX::HTML::TEMPLATE::create( 'Ibex_FinalDiagnosis.tmpl' );
+    $fd_tmpl->param($fd->setup_fd_template());
+
+    my @required;
+    my $title = $DISPLAY_TEXT->{'diagnosis'};
+    if ($data_item eq IBEX::CareCoordinator::REQUIRED()) {
+      $title = '<span class="strong_info">'.$title.'</span>';
+      push @required, {'field'=>'diagnosis', 'ids'=>$fd->get_primary_ids()};
+    }
+    return create_form_row({
+      'title'    => $title,
+      'items'    => [$fd_tmpl->output()],
+      'required' => \@required,
+    });
+  }
+  return;
+}
+
+sub get_disposition_row {
+  my @dispo_items;
+  my @required;
+
+  my $dispo_di = $DATA_ITEMS->{IBEX::DataItems::EXITCODE()};
+  if ($dispo_di ne IBEX::CareCoordinator::ABSENT()) {
+    my $dispo = IBEX::Disposition->new(
+      $ORG->get_all_fields(),
+      $DRS->get_all_fields(),
+      {
+        'pat'     => $PAT->get_all_fields(),
+        'display' => $dispo_di,
+      }
+    );
+    push @dispo_items, $dispo->get_html();
+    push @required, 'exitcode' if $dispo_di eq IBEX::CareCoordinator::REQUIRED();
+  }
+
+  my $concode_di = $DATA_ITEMS->{IBEX::DataItems::CONDITION()};
+  if ($concode_di ne IBEX::CareCoordinator::ABSENT()) {
+    my $html = '<span class="'.($concode_di eq IBEX::CareCoordinator::REQUIRED() ? 'required_field ' : '').'title_info label">'.$DISPLAY_TEXT->{'concode'}.': </span>';
+    my $value = $PAT->get_field('concode');
+    my $concodes = $CODES->get_idx_codes($value, 'D', $ORG->get_field('concs'));
+    if ($DISPO_PERM eq IBEX::Permission::WRITE_PERM()) {
+      $html .= '<select name="concode" class="fixed_select"><option value=""></option>';
+      foreach my $code (@{$concodes}) {
+        $html .= '<option value="'.$code->{'id'}.'"';
+        $html .= ' selected' if $code->{'selected'};
+        $html .= '>'.$code->{'name'}.'</option>';
+      }
+      $html .= '</select>';
+    }
+    else {
+      if ($value =~ /\S/) {
+        foreach my $code (@{$concodes}) {
+          if ($code->{'selected'}) {
+            $value = $code->{'name'};
+            last;
+          }
+        }
+      }
+      else {
+        $value = IBEX::Codes::NONE_TEXT();
+      }
+      $html .= '<span class="info value">'.$value.'</span>';
+    }
+    push @dispo_items, $html;
+    push @required, 'concode' if $concode_di eq IBEX::CareCoordinator::REQUIRED();
+  }
+
+  if (@dispo_items) {
+    return create_form_row({
+      'title'    => $DISPLAY_TEXT->{'exitcode'},
+      'items'    => \@dispo_items,
+      'required' => \@required,
+    });
+  }
+
+  return;
+}
+
+sub get_emr_line {
+  my $hname = shift;
+
+  if (!$CHART) {
+    $CHART = {};
+    foreach my $line (reverse @{$EMR->get_active_emr_lines(IBEX::CareCoordinator::CC_NCT_NUM())}) {
+      my $emr_line = IBEX::EMR::Line->new($line);
+      next if $emr_line->user() ne $USER;
+
+      my @split;
+      my $single;
+      my $data = $emr_line->data();
+      foreach my $d (@{$data}) {
+        if ($d->chart_writer() eq 'H') {
+          $single = {'part'=>$d->value(),'data'=>[]};
+          push @split, $single;
+          next;
+        }
+        if ($single) {
+          push @{$single->{'data'}}, $d;
+        }
+      }
+      foreach my $part (@split) {
+        $CHART->{$part->{'part'}} = IBEX::EMR::Line->new({
+          'sys_time' => $emr_line->sys_time(),
+          'user'     => $USER,
+          'nct'      => IBEX::CareCoordinator::CC_NCT_NUM(),
+          'section'  => $emr_line->section(),
+          'part'     => $part->{'part'},
+          'data'     => $part->{'data'},
+        });
+      }
+      last;
+    }
+  }
+  return $CHART->{$hname};
+}
+
+sub get_form {
+  my @table = (
+  '<form target="_top" action="ibex7m.ibx" method="post" onsubmit="return checkRequired(this)">',
+  '<input type="hidden" name="p" value="'.$IBEX.'">',
+  '<table class="template">',
+  );
+  if ($VIEW ne IBEX::CareCoordinator::CANCEL()) {
+    push @table, get_disposition_row();
+    push @table, get_diagnosis_row();
+    push @table, get_pcp_row();
+    push @table, get_custom_codes_row();
+  }
+
+  push @table, get_template_rows($VIEW);
+
+  if ($PERM->is_write(IBEX::Permission::CARE_COORD_REQUEST()) && (!$PAT->archived() || $PERM->is_write(IBEX::Permission::CHART_ARCHIVE()))) {
+    push @table, get_printer_row() if $PRINT;
+    push @table, '<tr class="template_footer"><td class="template_footer" colspan="2">';
+    push @table, 'Print <input type="radio" name="print" value="Y" checked>Yes &nbsp;&nbsp;<input type="radio" name="print" value="N">No<br><br>' if $PRINT;
+    push @table, get_buttons();
+    push @table, '</td></tr>';
+  }
+  push @table, '</table>','</form>';
+  return join "\n", @table;
+}
+
+sub get_header {
+  my @headers;
+
+  my $medrec = $PAT->get_field('medrec');
+  my $acctnum = $PAT->get_field('acctnum');
+
+  if ($medrec !~ /\S/) {
+    push @headers, '<span class="required_field">NO MEDICAL RECORD NUMBER</span>';
+  }
+  if ($acctnum !~ /\S/) {
+    push @headers, '<span class="required_field">NO ACCOUNT NUMBER</span>';
+  }
+
+  my $drug_display = IBEX::Drug::Display->new(
+    'style'       => 'table',
+    'ibex'        => $IBEX,
+    'org'         => $ORG->get_all_fields(),
+    'drs'         => $DRS->get_all_fields(),
+    'pat'         => $PAT->get_all_fields(),
+    'site'        => $SITE,
+    'medrec'      => $medrec,
+    'show_given'  => 1,
+    'table_width' => 4,
+    'target'      => 'R',
+  );
+  my $drug_tables = '<table><tr>';
+  foreach my $table ('alg_hist','curr_drug') {
+    $drug_tables .= $drug_display->$table();
+  }
+  $drug_tables .= '</tr></table>';
+  push @headers, $drug_tables;
+
+  return join '<br>', @headers;
+}
+
+sub get_part_file {
+  my $num = shift;
+  my $hname = shift;
+  my $fname = shift;
+  my $populate = shift;
+
+  my $file_name = $PART_ROOT.$fname.'.txt';
+
+  return if !-e $file_name;
+
+  my @part;
+  if (open my $file, $file_name) {
+    my @risks;
+    while (my $line = <$file>) {
+      if ($line =~ /(=|=")\^H/) {
+        $line = '<input type="hidden" name="^H" value="'.IBEX::Escape::html_escape($hname).'">';
+      }
+      $line =~ s/<\/?t[rd][^>]*>//gi;
+      push @part, $line;
+      if ($line =~ /^RiskLights\[.*\] = (\d+);/) {
+        push @risks, $1;
+      }
+    }
+    unshift @part, '<input type="hidden" name="risks" value="'.join(',', @risks).'">' if @risks;
+    close $file;
+  }
+  my $part;
+  if ($populate && (my $emr_line = get_emr_line($hname))) {
+    require 'lib48.ibx';
+    $part = lib48_template_fill(IBEX::CareCoordinator::CC_NCT_NUM(), $fname, $hname, \@part, [$emr_line], 'Y');
+  }
+  else {
+    $part = join '', @part;
+  }
+  return $part;
+}
+
+sub get_pcp_row {
+  my $write = $PERM->is_write(IBEX::Permission::CHANGE_PATIENT());
+
+  my $pcp_fields;
+  my @required;
+  foreach my $pcp ('adm', 'att', 'ref') {
+    my $key = $pcp.'doc';
+    my $data_item = $DATA_ITEMS->{$key};
+    next if $data_item eq IBEX::CareCoordinator::ABSENT();
+
+    my $label = $DISPLAY_TEXT->{$key};
+    my $class;
+    if ($data_item eq IBEX::CareCoordinator::REQUIRED()) {
+      $class = 'required_field';
+      push @required, $key;
+    }
+    $pcp_fields .= '<span class="'.$class.' title_info label">'.$label.':</span>';
+
+    my $value = IBEX::Escape::html_escape($PAT->get_field($key));
+    if ($write) {
+      my $searcher = IBEX::SuperSearch->new({
+        'name'               => $key,
+        'value'              => $value,
+        'size'               => 20,
+        'maxlength'          => 30,
+        'search_url'         => 'ibex1o.mpex?mode=fax',
+        'results_class'      => 'pcp_search',
+        'display_additional' => { 'address' => {} },
+        'hidden'             => {
+          $pcp.'_follow' => 'num',
+          $pcp.'_id'     => 'hospid',
+        },
+      });
+      $pcp_fields .= $searcher->get_display();
+      foreach my $field ('id','follow') {
+        $pcp_fields .= '<input type="hidden" name="'.$pcp.$field.'" id="'.$pcp.'_'.$field.'" value="'.$PAT->get_field($pcp.$field).'">'
+      }
+    }
+    else {
+      $pcp_fields .= $value || IBEX::Codes::NONE_TEXT();
+      $pcp_fields .= '<input type="hidden" name="'.$key.'" value="'.$value.'">';
+    }
+  }
+  if ($pcp_fields) {
+    return create_form_row({
+      'title'      => 'Primary Care',
+      'items'      => [$pcp_fields],
+      'required'   => \@required,
+      'javascript' => 'super_search',
+    });
+  }
+  return;
+}
+
+sub get_template_rows {
+  my $view = shift;
+
+  my @views;
+  my $hex_type = hex($view);
+  foreach my $i (0 .. 0xF) {
+    if ($hex_type & $i) {
+      push @views, sprintf("%X", $i);
+    }
+  }
+
+  my $sql = 'SELECT * FROM nct WHERE site=? AND status=? AND doctype=? AND rwx=? AND triageview IN ('.join(',', ('?') x @views).') ORDER BY tname,hname,hseq';
+
+  my @templates;
+  my $template;
+  my $nctcs = $ORG->get_field('nctcs');
+  while (my $nct = $IDB->select_rows($sql, $nctcs, ACTIVE(), IBEX::CareCoordinator::CHART_TYPE(), IBEX::Permission::CARE_COORD_REQUEST(), @views)) {
+    my $fname = $nct->{'fname'};
+    next if $fname !~ /\S/;
+    my $hname = $nct->{'hname'};
+    my $tname = $nct->{'tname'};
+    my $num   = $nct->{'num'};
+    if ($template->{'num'} ne $num) {
+      $template = {
+        'tname' => $tname,
+        'num'   => $num,
+        'parts' => [],
+      };
+      push @templates, $template;
+    }
+    if (my $file = get_part_file($num, $hname, $fname, $view ne IBEX::CareCoordinator::ENTRY())) {
+      push @{$template->{'parts'}}, {
+        'hname' => $hname,
+        'file'  => $file,
+      };
+    }
+  }
+  my @rows;
+  foreach my $template (@templates) {
+    if (@{$template->{'parts'}}) {
+      push @rows, create_template_row($template);
+    }
+  }
+  return join '', @rows;
+}
+
+sub get_js {
+  my $cancel = IBEX::CareCoordinator::CANCEL();
+  if ($DATA_ITEMS->{IBEX::DataItems::EXITCODE()} ne IBEX::CareCoordinator::ABSENT()) {
+    # Get data for simultaneous change check in javascript
+    my %patinfo;
+    foreach my $key (qw(exittype exitcode)) {
+      $patinfo{$key} = $PAT->get_field($key);
+    }
+    $PATINFO_OBJ = JSON::to_json(\%patinfo);
+  }
+  my $js = <<JS;
+var patData = $PATINFO_OBJ;
+function checkRequired() {
+  if (checkPatientData(currentPatient['IBEX'], patData)) {
+    return false;
+  }
+  var missing = [];
+  jQuery("input.required-field").each(function(i, field) {
+    var data = jQuery(field).data("field");
+    var entered = false;
+    jQuery.each(data.ids, function(x, id) {
+      var \$field = jQuery('[name="'+id+'"]');
+      if (\$field.length && \$field.val().match(/\\S/)) {
+        entered = true;
+        return false;
+      }
+    });
+    if (!entered) {
+      missing.push(data.text);
+    }
+  });
+  if (missing.length) {
+    var plural = missing.length == 1 ? " is" : "s are";
+    alert("The following field"+plural+" required:\\n" + missing.join("\\n"));
+    return false;
+  }
+  return true;
+}
+
+function popupCancel() {
+  var cancelPopup = popup({
+    url: location.href+"&view=$cancel",
+    size: POPUP_MINIMUM
+  });
+  return;
+}
+JS
+  return $js;
+}
+
+sub get_buttons {
+  my @buttons;
+
+  my $name = 'submit-'.$VIEW.'-';
+  my $value = IBEX::CareCoordinator::BUTTONS()->{$VIEW};
+
+  push @buttons, '<input type="submit" name="'.$name.'C" value="'.$value.'">';
+
+  if ($VIEW ne IBEX::CareCoordinator::CANCEL()) {
+    push @buttons, '<input type="submit" name="'.$name.'B" value="'.$value.'/Coordination Board">';
+    push @buttons, '<input type="submit" name="'.$name.'D" value="'.$value.'/Dispo">' if $DISPO_PERM ne IBEX::Permission::EXCLUDE_PERM();
+
+    if ($VIEW eq IBEX::CareCoordinator::UPDATE()) {
+      push @buttons, '<script>loadJS("javascript/popup_iframe.js");</script>';
+      push @buttons, '<input type="button" name="cancel" onclick="popupCancel()" value="'.IBEX::CareCoordinator::BUTTONS()->{IBEX::CareCoordinator::CANCEL()}.'">';
+    }
+  }
+  return join '', @buttons;
+}
+
+sub get_printer_row {
+  my @printers;
+
+  my $selected = $DRS->get_field('prn');
+  my $found;
+  my $sql = 'SELECT descrip AS name, num AS value FROM dvc WHERE type IN (?,?,?,?) AND status=? AND pfunction=? AND site=?';
+  while (my $printer = $IDB->select_rows($sql, 'P','I','W','D', 'Y', 'X', $SITE)) {
+    if ($printer->{'value'} == $selected) {
+      $printer->{'checked'} = 1;
+      $found = 1;
+    }
+    push @printers, $printer;
+  }
+  if (!$found && @printers) {
+    $printers[0]->{'checked'} = 1;
+  }
+  return if !@printers;
+  my @inputs;
+  foreach my $printer (@printers) {
+    my $input .= '<input name="printer" type="radio" value="'.$printer->{'value'}.'"';
+    $input .= ' checked' if $printer->{'checked'};
+    $input .= '>'.$printer->{'name'};
+    push @inputs, $input;
+  }
+  return create_form_row({
+    'title' => 'Printers',
+    'items' => [join('&nbsp;&nbsp;',@inputs)],
+  });
+}

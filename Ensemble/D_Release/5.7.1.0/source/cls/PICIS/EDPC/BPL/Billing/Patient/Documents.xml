@@ -1,0 +1,348 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2013.1.4 (Build 801U)" ts="2015-06-05 16:32:53">
+<Class name="PICIS.EDPC.BPL.Billing.Patient.Documents">
+<ClassType>persistent</ClassType>
+<Super>Ens.BusinessProcess,PICIS.EDPC.BPL.Billing.Utilities</Super>
+<TimeChanged>63708,59573.477335</TimeChanged>
+<TimeCreated>63292,29065.049066</TimeCreated>
+
+<Property name="ToEDPCOperation">
+<Description>
+ Operation to retrieve information from ED PulseCheck's REST API</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"ToEdpcOpr"</InitialExpression>
+</Property>
+
+<Property name="EmrTextMessageRouter">
+<Description>
+Operation for EMR_TEXT trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutEMRTextMsgRtr"</InitialExpression>
+</Property>
+
+<Property name="FacilityBillingMessageRouter">
+<Description>
+Operation for FACILITY_BILLING trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutFacBilMsgRtr"</InitialExpression>
+</Property>
+
+<Property name="PhysicianBillingMessageRouter">
+<Description>
+Operation for PHYSICIAN_BILLING trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutPhyBilMsgRtr"</InitialExpression>
+</Property>
+
+<Parameter name="SETTINGS">
+<Type>%String</Type>
+<Default>ToEDPCOperation,EmrTextMessageRouter</Default>
+</Parameter>
+
+<UDLText name="T">
+<Content><![CDATA[
+/*  NOTES
+ When applying this to Physician billing and facility billing you will need to add the following to settings
+   -- add < FacilityBillingMessageRouter and/or PhysicianBillingMessageRouter > to SETTINGS property --
+*/
+]]></Content>
+</UDLText>
+
+<Method name="OnRequest">
+<Description>
+Main request method 
+pRequest.PatientChartXMLIDList - list of GetPatientInfoResponse objects
+pRequest.InterfaceId    - Integer value of interface
+pRequest.TriggerType    - String i.e. "EMR_TEXT, FACILITY_BILLING, PHYSICIAN_BILLING"
+</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,*pResponse:Ens.Response</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+	
+	try {
+		// Validate parameters and properties
+		if ( ' $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.Request" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request parameter",999,,)
+		}
+		if ( pRequest.TriggerType = "" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request TriggerType property not defined",999,,)
+		}
+		if ( pRequest.InterfaceId = "" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request InterfaceId property not defined",999,,)
+		}
+		
+		// If no list to process exit
+		if ( ' pRequest.PatientChartXMLIDList.Count() ) {
+			Return $$$OK
+		}
+	
+		// Verify patient documents are being sent via FTP or Map drive
+		set tSC = ..ValidateOptionSettings(pRequest)
+		If $$$ISERR(tSC) Throw tSC
+		
+		// What type of patient documents are we processing?
+		if ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.PatientDischargeInstructions" ) {	
+			set tSC = ..ProcessDischargeInstructions(pRequest)
+			If $$$ISERR(tSC) Throw tSC
+		}
+		
+		// Patient document processing such as PDF forms
+		if ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.PatientDocuments" ) {
+			set tSC = ..ProcessPatientDocuments(pRequest)
+			If $$$ISERR(tSC) Throw tSC
+		} 
+	}
+	catch errStatus {
+		Set tSC = errStatus.AsStatus()
+	}
+
+	Return tSC
+]]></Implementation>
+</Method>
+
+<Method name="ProcessDischargeInstructions">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.PatientDischargeInstructions</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+	
+	#dim tPatientInfo As PICIS.EDPC.Messages.GetPatientInfoResponse;
+	
+	For key = 1:1:pRequest.PatientChartXMLIDList.Count() {
+		// Open object to process chart for
+		set tPatientInfo = pRequest.PatientChartXMLIDList.GetAt(key)	
+		set tPatientInfo.InterfaceId = pRequest.InterfaceId
+		
+		// Get patients site id
+		set tSiteId = tPatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/@site")
+		
+		// Get patients ibex
+		set tIbex = tPatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/@ibex")
+		
+		// Does option exist for this interface and site ?
+		set tInstructionsFormat = ""
+		set tSC = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValueIfExists("SendDischargeInstructions",tSiteId, pRequest.InterfaceId, .tInstructionsFormat)
+		
+		if ( ( $$$ISOK(tSC) ) && ( $DATA(tInstructionsFormat) ) ) {
+			// Do rest call to get postscript format of patient DCI
+			set tSC = ..SendDischargeInstructionsRESTCall(tIbex,.tPostscriptStream)
+			If $$$ISERR(tSC) return tSC
+			
+			// Is there content in stream to process?
+			if ( ..ValidateStreamContent(tPostscriptStream) ) {
+				set tTransform = ##class(PICIS.EDPC.Util.PostScriptTransform).%New()
+					
+				if ( tInstructionsFormat = "PDF" ) {
+					set tSC = tTransform.ConvertPostscriptToPDF(tPostscriptStream,.tOutputStream)	
+				}
+					
+				if ( tInstructionsFormat = "TIFF" ) {
+					set tSC = tTransform.ConvertPostscriptToTIFFImage(tPostscriptStream,.tOutputStream)
+				}
+					
+				if ( tInstructionsFormat = "PS" ) {
+					set tOutputStream = tPostscriptStream	
+				}
+					
+				If $$$ISERR(tSC) return tSC
+									
+				// combine two options to build filename
+				set tSC = ..CreateFilename("PatientChartFilename", pRequest.InterfaceId, tPatientInfo, .tFilename)
+				If $$$ISERR(tSC) Return tSC
+				
+				// Create output to file instance populate and dispatch
+				set tOutputToFile = ##class(PICIS.EDPC.Messages.OutputToFile).%New()
+				set tOutputToFile.InterfaceID = pRequest.InterfaceId
+				set tOutputToFile.SiteID = tSiteId
+									
+				// Assign extension to OutputToFile Filename property
+				set tOutputToFile.Filename = tFilename_"_DSCHINSTR."_$ZCONVERT(tInstructionsFormat,"L")
+				set tOutputToFile.Stream = tOutputStream
+					
+				// Dispatch document to operation
+				set tSC = ..DispatchToMessageRouter(pRequest,tOutputToFile)	
+				If $$$ISERR(tSC) Return tSC
+			}	
+		}
+	}
+	
+	return tSC
+]]></Implementation>
+</Method>
+
+<Method name="ValidateStreamContent">
+<Description>
+Makes sure there is file content to process</Description>
+<FormalSpec>pRequest:%Stream.GlobalBinary</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	set tSC = 1
+	// Validate CDA content stream
+	if ( pRequest.Read(32000) = "" ) {
+		set tSC = 0
+  	}
+	
+	return tSC
+]]></Implementation>
+</Method>
+
+<Method name="SendDischargeInstructionsRESTCall">
+<Description>
+Sends REST call to get patients discharge instructions in Postscript format</Description>
+<FormalSpec>pIbex:%String,*pResponse:%Stream.GlobalBinary</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tInstRequest = ##class(PICIS.EDPC.Messages.GetPatientDischargeInstructions).%New()
+	set tInstRequest.IBEX = pIbex
+	
+	// Send REST request
+	set tSC = ..SendRequestSync( ..ToEDPCOperation, tInstRequest, .pResponse )
+	If $$$ISERR(tSC) Return tSC
+	
+	return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="ProcessPatientDocuments">
+<Description>
+Iterate through list of patient objects and create document and dispatch to router</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	#dim patientInfo As PICIS.EDPC.Messages.GetPatientInfoResponse;
+	
+	For key = 1:1:pRequest.PatientChartXMLIDList.Count() {
+		// Open object to process chart for
+		set tPatientInfo = pRequest.PatientChartXMLIDList.GetAt(key)
+		set tPatientInfo.InterfaceId = pRequest.InterfaceId
+		
+		// Get patients site id
+		set tSiteId = tPatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/@site")
+			
+		// list count of documents
+		set tDocumentCount = tPatientInfo.GetValueAt("ibex_medical_chart.patient_documents.document(*)")
+
+		For i=1:1:tDocumentCount {
+			// document file name extension
+			set tDocumentSuffix = ..ConvertMIMETypeToExtension(tPatientInfo.GetValueAt("ibex_medical_chart.patient_documents.document("_i_").mime_type"))
+			set tDocformat = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("SendPatientDocs",tSiteId,pRequest.InterfaceId)
+			
+			// If document format type matches mimeType extension then process
+			if ( tDocumentSuffix = $ZCONVERT(tDocformat,"L") ) {
+				// set description and substitute spaces for underscores for filename formatting
+				set tDescription = tPatientInfo.GetValueAt("ibex_medical_chart.patient_documents.document("_i_").desc")
+				Set tDescription = $REPLACE(tDescription," ","_")
+						
+				// Losecs needed for filename formatting
+				set tLosecs = tPatientInfo.GetValueAt("ibex_medical_chart.patient_documents.document("_i_").id")
+					
+				// combine two options to build filename
+				set tSC = ..CreateFilename("PatientChartFilename", pRequest.InterfaceId, tPatientInfo, .tFilename)
+				If $$$ISERR(tSC) Return tSC
+				set tSC = ..CreateFilename("PatientDocumentFilenameExtension", pRequest.InterfaceId, tPatientInfo, .tFilenameExtension,"."_tDocumentSuffix,tLosecs,tDescription)	
+				If $$$ISERR(tSC) Return tSC
+										
+				// Create output to file instance populate and dispatch
+				set tOutputToFile = ##class(PICIS.EDPC.Messages.OutputToFile).%New()
+				set tOutputToFile.InterfaceID = pRequest.InterfaceId
+				set tOutputToFile.SiteID = tSiteId
+								
+				// Assign extension to OutputToFile Filename property
+				set tOutputToFile.Filename = tFilename_tFilenameExtension
+						
+				set tContent = tPatientInfo.GetValueAt("ibex_medical_chart.patient_documents.document("_i_").data")
+				set tSC      = tOutputToFile.Stream.WriteLine($SYSTEM.Encryption.Base64Decode(tContent))
+				if ($$$ISOK(tSC)) {
+					// Dispatch document to operation
+					set tSC = ..DispatchToMessageRouter(pRequest,tOutputToFile)	
+					If ($$$ISERR(tSC)) {
+						set tIbex      = tPatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/@ibex")
+						set tTriggerId = tPatientInfo.Trigger.GetValueAt("/Trigger/@ID")
+						set tLogErrorMessage = " Failed to send patient documents for IBEX: "_tIbex
+						set tStatus = ..SendTpedUpdate(tTriggerId,1,..ToEDPCOperation,tLogErrorMessage)	
+					}
+				}
+			}
+		}
+	}
+	
+	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="DispatchToMessageRouter">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,pOutputFile:PICIS.EDPC.Messages.OutputToFile</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return ..SendRequestSync( ..GetMessageRouterForTriggerType(pRequest.TriggerType), pOutputFile, .pResponse )
+]]></Implementation>
+</Method>
+
+<Method name="GetMessageRouterForTriggerType">
+<Description>
+Determines which Message router to use for sending chart </Description>
+<FormalSpec>pTriggerType:%String</FormalSpec>
+<ReturnType>%String</ReturnType>
+<Implementation><![CDATA[
+	if (pTriggerType = "EMR_TEXT") {
+		return ..EmrTextMessageRouter
+	}
+	If (pTriggerType = "FACILITY_BILLING") {
+		return ..FacilityBillingMessageRouter
+	}
+	If (pTriggerType = "PHYSICIAN_BILLING") {
+		return ..PhysicianBillingMessageRouter
+	}
+	
+	Return ""
+]]></Implementation>
+</Method>
+
+<Method name="ValidateOptionSettings">
+<Description>
+Validates option settings for the production Operation  
+Documents are only sent over FTP or MAP drive</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Operation for delivery of patient Chart
+	set tTargetOperation = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("TargetProcess",0,pRequest.InterfaceId)
+		
+	If ( $LOCATE( tTargetOperation, "TCP" ) ) {
+			Set tSC = $$$EnsError("Invalid global option setting for target process must be FTP or MAP operation for trigger type - "_pRequest.TriggerType)
+			return tSC
+	}
+	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="OnResponse">
+<Description>
+Handle a 'Response'</Description>
+<FormalSpec><![CDATA[request:%Library.Persistent,&response:%Library.Persistent,callrequest:%Library.Persistent,callresponse:%Library.Persistent,pCompletionKey:%String]]></FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>DocumentsDefaultData</DefaultData>
+<Data name="DocumentsDefaultData">
+<Subscript>"Documents"</Subscript>
+<Value name="1">
+<Value>ToEDPCOperation</Value>
+</Value>
+<Value name="2">
+<Value>EmrTextMessageRouter</Value>
+</Value>
+<Value name="3">
+<Value>FacilityBillingMessageRouter</Value>
+</Value>
+<Value name="4">
+<Value>PhysicianBillingMessageRouter</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

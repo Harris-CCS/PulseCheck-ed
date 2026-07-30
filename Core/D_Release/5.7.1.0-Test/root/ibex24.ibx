@@ -1,0 +1,552 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use lib52;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Utils;
+use IBEX::Time;
+use IBEX::Permission;
+use IBEX::UserPreferences;
+use IBEX::Toolbar::Constants qw(:all);
+
+use constant {
+  THIRTY_DAYS => 2592000,
+  SET_COOKIE  => "Set-Cookie: %s\n",
+};
+
+our (undef, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex24', undef, 1);
+use strict;
+
+my $PREVPRN = 0;
+my $PRIN    = 0;
+my $USER    = 0;    #just to be safe
+
+my (
+     $PASSED_USER, $USERPASS, $BIO,    $BIOFMD,  $BIOUSER, $BIOTOKEN, $CCNULL,
+     $ACTAUTH,     $UTYPE,    $AXUSER, $AXMEDREC, $AXACCTNUM,
+     $AXPID,       $AXIBEX,   $DOMAIN, $DOMAIN_PW,
+     $DB_TAB,      $DB_RANGE,  $DB_THRU,
+   );
+our (
+      $XMLAUTH,  $ORG,      $SITE,  $GLHAWK,
+      $USERNAME, $TRSTAUTH, $CCOWHEX,     $PRIN,
+      $AREA,     $PASS,     $DOMAIN_USER, %logto, $login_id,
+      %site_info,
+    ) = ();
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'n' && $VAL !~ /\D/ ) {
+    $SITE = $VAL;
+  } elsif ( $NAM eq 'i' ) {
+    $login_id = substr( $VAL, 0, 20 );
+    $login_id =~ tr/a-z/A-Z/;
+  } elsif ( $NAM eq 'password' || $NAM eq 'gilmore' ) {
+    $USERPASS = $VAL;
+  } elsif ( $NAM eq 'user' ) {
+    if ( $VAL && $VAL !~ /\D/ ) { $PASSED_USER = $VAL; }
+  } elsif ( $NAM eq 'printer' || $NAM eq 'prn' ) {
+    if ( $VAL !~ /\D/ ) { $PRIN = $VAL }
+  } elsif ( $NAM eq 'area' )     { $AREA    = $VAL;
+  } elsif ( $NAM eq 'biofmd' )   { $BIO      = 1; $BIOFMD = $VAL;
+  } elsif ( $NAM eq 'biouser' )  { $BIOUSER  = $VAL;
+  } elsif ( $NAM eq 'biotoken' ) { $BIOTOKEN = $VAL;
+  } elsif ( $NAM eq 'ccowhex' )  { $CCOWHEX = $VAL;
+  } elsif ( $NAM eq 'ccnull' ) { $CCNULL = 1;
+  } elsif ( $NAM eq 'ibex' || $NAM eq 'pid' ) { $logto{ $NAM } = $VAL;
+  } elsif ( $NAM eq 'losecs' || $NAM eq 'medrec' || $NAM eq 'acctnum' ) {
+    $logto{ $NAM } = $VAL;
+  } elsif ( $NAM eq 'actauth' )        { $ACTAUTH     = 1; }
+  elsif ( $NAM eq 'xmlauth' )        { $XMLAUTH     = 1; }
+  elsif ( $NAM eq 'utype' )          { $UTYPE       = $VAL; }
+  elsif ( $NAM eq 'axuser' )         { $AXUSER      = $VAL; }
+  elsif ( $NAM eq 'axmedrec' )       { $AXMEDREC    = $VAL; }
+  elsif ( $NAM eq 'axacctnum' )      { $AXACCTNUM   = $VAL; }
+  elsif ( $NAM eq 'axmpi' )          { $AXPID       = $VAL; }
+  elsif ( $NAM eq 'axibex' )         { $AXIBEX      = $VAL; }
+  elsif ( $NAM eq 'trstauth' )       { $TRSTAUTH    = 1; $XMLAUTH = 1; }
+  elsif ( $NAM eq 'domain' )         { $DOMAIN      = shell_edt( $VAL ); }
+  elsif ( $NAM eq 'domain_user' )    { $DOMAIN_USER = shell_edt( $VAL ); }
+  elsif ( $NAM eq 'domain_simpson' ) { $DOMAIN_PW   = $VAL; }
+  elsif ( $NAM eq 'pass' )           { $PASS        = $VAL; }
+  elsif ( $NAM eq 'db_tab' )         { $DB_TAB      = $VAL; }
+  elsif ( $NAM eq 'db_range' )       { $DB_RANGE     = $VAL; }
+  elsif ( $NAM eq 'db_thru' )        { $DB_THRU     = $VAL; }
+}
+if ( !$IBEX::DIR || length( $IBEX::DBKEYCOLLIDE ) == 0 ) {
+  top( $USER, 'Key ED PulseCheck settings are not defined' );
+}
+
+if ( $PASSED_USER && !$SITE ) {
+  $SITE = $IDB->select_row('SELECT site,grid FROM drs WHERE num=?', $PASSED_USER )->{ 'site' };
+}
+
+if ( $SITE ) { $ORG = org( $IDB, $SITE ); }
+
+#we have recieved an attempted CCOW login
+if ( $CCOWHEX ) {    #CCOW login
+  my $error;
+  if ( $CCNULL ) {
+    $error = 'CCOW: No ED PulseCheck user identifier found.';
+  }
+  else {
+    eval {
+      my $ccow_login = IBEX::LOGIN::CCOW->new( $SITE, $CCOWHEX, $IDB );
+      if ( $ccow_login ) { $USER = $ccow_login->login(); }
+    };
+    if ( $@ ) {
+      $error = $@;
+    }
+  }
+  if ( $error ) {
+    if ( $XMLAUTH ) {
+      pre_loc( $USER, undef, $error );
+    }
+    top( $USER, $error );
+  }
+}
+elsif ( $TRSTAUTH or $ACTAUTH ) {    #trusted login (SDK)
+  eval {
+    my $trusted_login =
+      IBEX::LOGIN::TRUSTED->new( $AXUSER, $UTYPE, $SITE, $IDB );
+    if ( $trusted_login ) { $USER = $trusted_login->login( $params ); }
+  };
+  if ( $@ ) {
+    my $LOGERR = $@;
+    if ( $ACTAUTH ) { top( $USER, $LOGERR ); }
+    pre_loc( $USER, undef, $LOGERR );
+  }
+}
+elsif ($BIO && $ORG->{'gotbio'} eq 'A') {    #biometric login
+  eval {
+    my $biometrics_login = IBEX::LOGIN::BIOMETRICS->new($BIOFMD, $IDB, $SITE, $BIOUSER, $BIOTOKEN);
+    if ($biometrics_login) {
+      $USER = $biometrics_login->login();
+    }
+  };
+  if ( $@ ) {
+    if ( $XMLAUTH ) {
+      pre_loc( $USER, undef, $@ );
+    }
+    top( $USER, $@ );
+  }
+}
+else {    #password based login
+  eval {
+    my $password_login = IBEX::LOGIN->new( $SITE, $IDB, $ORG );
+    if ( $password_login ) {
+      if ( $DOMAIN ) {
+        $USER =
+          $password_login->login_domain( $DOMAIN, $DOMAIN_USER,
+                                         $DOMAIN_PW );
+      }
+      elsif ( $PASSED_USER ) {
+        $USER = $password_login->login_num( $PASSED_USER, $USERPASS );
+      }
+      else {
+        $USER = $password_login->login_loginid( $login_id, $USERPASS );
+      }
+    }
+  };
+  if ( $@ ) {
+    if ( $XMLAUTH ) {
+      pre_loc( $USER, undef, $@ );
+    }
+    top( $USER, $@ );
+  }
+}
+
+my $drs = $IDB->select_row(
+  'SELECT password,prn,site,ctr,forcepw,datestamp,ldapdn,dept,last,first,init,
+          license,licnotify,type,grid,ordonly
+   FROM drs WHERE num=? and status=?', $USER, 'A'
+);
+if ( !$drs->{ 'site' } ) { IBEX::Utils::wlr( 'U' ); }
+
+$SITE      = $drs->{ 'site' };
+my $USERDEPT = $drs->{ 'dept' };
+my $PREVPRN  = $drs->{ 'prn' };
+$USERNAME = $drs->{ 'last' } . ', ' . $drs->{ 'first' };
+my $USERTYPE  = $drs->{ 'type' };
+my $GRID      = IBEX::Permission->new( $drs->{ 'grid' } );
+my $LICENSE   = $drs->{ 'license' };
+my $USERTYPE  = $drs->{ 'type' };
+my $LICNOTIFY = $drs->{ 'licnotify' };
+$ORG = org( $IDB, $SITE );
+
+if ( $PREVPRN == 0 && $PRIN == 0 ) {
+  if   ( $BIO ) { &defprin; }
+  else          { top( $USER, 'Printer is required' ); }
+}
+my $PPRIN = ( $PRIN > 0 ) ? $PRIN : $PREVPRN;
+my $status = $IDB->select_row(
+          "SELECT status FROM dvc WHERE num = $PPRIN AND site=$SITE" )
+  ->{ 'status' };
+if ( $status ne 'Y' && $PRIN > 0 ) {
+  if ( $BIO ) { &defprin; }
+}
+if ( $PRIN == -1 ) { $PPRIN = 0 }
+if ( $PPRIN || $AREA ) {
+  require IBEX::Printers;
+  if ( $AREA ) {
+    IBEX::Printers::sel_area_printers( $IDB, $USER, $SITE, $AREA );
+  }
+  else {
+    IBEX::Printers::sel_printers( $IDB, $USER, $SITE, { prn => $PPRIN } );
+  }
+}
+
+my $SESSRAND = IBEX::Utils::crand( 16 );
+my $fld      = 'home';
+my $val      = 'index.mpex';
+if ( $ENV{ 'HTTP_REFERER' } =~ /\/hand\w\w\.ibx/i ) {
+  $fld = 'handhome';
+  $val = 'hand.ibx';
+}
+$IDB->execute("UPDATE drs SET $fld=?,ctr=?,sess=?,ip=? WHERE num=?", $val, 0, $SESSRAND, $ENV{'REMOTE_ADDR'}, $USER);
+
+require 'lib23.ibx';
+
+IBEX::PREBUILD::delete_user_tb_files($ORG->{ 'root' }, $SITE, $USER);
+IBEX::PREBUILD::links( $IDB, $USER );
+
+## If doing a PulseCheck password-based login, see if the user is being forced to reset their password
+##   or they've logged in before and haven't
+my $pwd_change_date = $drs->{'datestamp'};
+if ($USERPASS && ($drs->{'forcepw'} eq 'Y' || (length $pwd_change_date == 8 && $ORG->{'expdays'} > 0 && (time() - stamptime($pwd_change_date) > $ORG->{'expdays'})))) {
+  chgpass($USER, 'Password Expired. You must change your password.');
+}
+else {
+  my $cookie;
+  ($cookie, $GLHAWK) = IBEX::AUTH::setcookie('u', $USER, $ORG->{'generic'});
+  printf( SET_COOKIE, $cookie );
+}
+
+my $MAILCOUNT = 0;
+if ( $ORG->{ 'gotmail' } ne 'N') {
+  $MAILCOUNT = $IDB->select_row(
+    "SELECT count(mid) as cnt FROM mal WHERE rec=? AND status=? AND site=?",
+    $USER, 'N', $SITE
+  )->{ 'cnt' };
+}
+
+{    # credentials and credential expiring block
+
+  my $LICTYPE = ( $USERTYPE eq 'D' ) ? 'M' : 'N';
+  my $TODAY = substr( IBEX::Time::timestamp(), 0, 8 );
+  my $DUE30 =
+    substr( IBEX::Time::timestamp( time() + THIRTY_DAYS ), 0, 8 );
+  my $DUE60 = substr(
+                      IBEX::Time::timestamp(
+                                            time() + ( THIRTY_DAYS * 2 )
+                                           ),
+                      0, 8
+                    );
+  my $NX        = 0;
+  my $NEWNOTIFY = '';
+  $LICENSE = '' if ( $LICENSE !~ /\S/ );
+  for ( my $IX = 0; $IX < length( $LICENSE ); $IX += 12 ) {
+    my $LISUB = substr( $LICENSE, $IX, 12 );
+    my $NAM = substr( $LISUB, 0, 4 );    # The ID for the license name
+    my $DTE = substr( $LISUB, 4, 8 );    # the date the license expires
+    my $NEXT = substr( $LICNOTIFY, $NX, 1 ); # identifies if an alert notification was sent; (3)0 day or (6)0 day or (E)xpired
+
+    my $CHECK = 'X';
+    if ( $TODAY > $DTE ) {
+      # Already expired
+      $CHECK = 'E';
+    }
+    elsif ( $DUE30 > $DTE ) {
+      # Will expire within 30 days
+      $CHECK = '3';
+    }
+    elsif ( $DUE60 > $DTE ) {
+      # Will expire within 60 days
+      $CHECK = '6';
+    }
+    else {
+      # The users license was new or updated
+      $NEXT = 'X';
+    }
+
+    if ( $NEXT ne $CHECK ) { # don't send an alert message if one was already sent for the expiration timeframe
+      my $cred = $IDB->select_row("SELECT name FROM idx WHERE id='$NAM' AND type='$LICTYPE' AND site=$SITE AND status='A'")->{'name'};
+      next unless $cred;
+
+      require IBEX::Mail::Internal;
+      my $mail =
+        IBEX::Mail::Internal->new({
+                                   db       => $IDB,
+                                   site     => $SITE,
+                                   mailroot => $ORG->{ 'mailroot' }
+                                  }
+                                 );
+      my $message =
+          'License expires: '
+        . $cred . ' '
+        . IBEX::Time::date2str( $DTE );
+      my %mail_params = (
+                          message => $message,
+                          subject => 'License expires:',
+                          from  => $USER
+                        );
+
+      $mail->send_message({'to' => $USER, %mail_params});
+      if ( $ORG->{ 'licalert' } > 0 ) {
+        $mail_params{ 'message' } .= ' ' . $USERNAME;
+        $mail_params{ 'subject' } .= ' ' . $USERNAME;
+        $mail->send_message({'to' => $ORG->{'licalert'}, %mail_params});
+      }
+      $NEXT = $CHECK;
+    }
+    $NEWNOTIFY .= $NEXT;
+    $NX++;
+  }
+  while ( length( $NEWNOTIFY ) < 20 ) { $NEWNOTIFY .= 'X'; }
+  if ( $NEWNOTIFY ne $LICNOTIFY ) {
+    $IDB->execute("UPDATE drs SET licnotify='$NEWNOTIFY' WHERE num=$USER");
+  }
+}    #end credentials block
+
+if ( $ORG->{ 'gotuat' } eq 'Y' && $USERDEPT ne 'ED' &&
+    !$GRID->is_exclude( IBEX::Permission::UAT() ) ) {
+  my $LOC = 'bb03.ibx';
+  if ( $USERDEPT ) { $LOC .= '?d=' . $USERDEPT; }
+  pre_loc( $USER, $LOC );
+}
+
+if ( $ACTAUTH && ( $AXIBEX || $AXMEDREC || $AXACCTNUM || $AXPID ) ) {
+  my $LOC =
+      'ibex1h.ibx?axfind=1&sibex='
+    . $AXIBEX
+    . '&medrec='
+    . $AXMEDREC
+    . '&acctnum='
+    . $AXACCTNUM . '&pid='
+    . $AXPID;
+  pre_loc( $USER, $LOC );
+}
+
+{
+  my @list = ();
+  my $LOC;
+
+
+  if ( $DB_TAB ) {
+    pre_loc( $USER, 'ibex34.ibx?share_tab='.$DB_TAB.'&share_range='.$DB_RANGE.'&share_thru='.$DB_THRU );
+  }
+
+  if ( $logto{ 'medrec' } || $logto{ 'acctnum' } || $logto{ 'pid' } ) {
+    if (    ( $logto{ 'medrec' } !~ /\S/ && $logto{ 'acctnum' } !~ /\S/ && $logto{ 'pid' } !~ /\S/ )
+         || ( $logto{ 'ibex' } || $logto{ 'losecs' } )
+    ) {
+      top( $USER, 'Parameter fault' );
+    }
+    if ( $GRID->is_exclude( IBEX::Permission::MY_PATIENTS() ) ) {
+      top( $USER, 'Not authorized' );
+    }
+    @list = ( 'medrec', 'acctnum', 'pid' );
+    $LOC = 'ibex1h.ibx?axfind=Visits';
+  }
+
+  if ( $logto{ 'ibex' } || $logto{ 'losecs' } ) {
+    if ( !( $logto{ 'ibex' } && $logto{ 'losecs' } ) ) {
+      top( $USER, 'Parameter fault' );
+    }
+    if ( $GRID->is_exclude( IBEX::Permission::IMAGING() ) ) {
+      top( $USER, 'Not authorized' );
+    }
+    if ( $ORG->{ 'scanroot' } !~ /\S/ || !( -d $ORG->{ 'scanroot' } ) ) {
+      top( $USER, 'ED PulseCheck Imaging is not setup for use.' );
+    }
+    $logto{ 'p' } = $logto{ 'ibex' };
+    $logto{ 'l' } = $logto{ 'losecs' };
+    @list = ( 'p', 'l' );
+    $LOC = 'ibex1x.ibx?f=y&i=y&pu=y&pg=1&m=i';
+  }
+
+  unless ( $LOC ) {
+    my $USER_PREFS = IBEX::UserPreferences->new($IDB, $USER);
+    my $startpage = $USER_PREFS->get(IBEX::UserPreferences::LOGIN_STARTPAGE());
+    if ( $startpage eq 'D' && $GRID->is_at_least_read( IBEX::Permission::DASHBOARDS() ) ) {
+      pre_loc( $USER, 'ibex34.ibx?tab=D' );
+    } else {
+      $LOC = 'index.mpex';
+    }
+    if ( $MAILCOUNT > 0 && $GRID->is_at_least_read( IBEX::Permission::MAIL() ) ) {
+      pre_loc( $USER, 'ibex57.ibx' );
+    }
+  }
+
+  foreach ( @list ) {
+    if ( $logto{ $_ } ) {
+      $LOC .= '&' . $_ . '=' . $logto{ $_ };
+    }
+  }
+
+  pre_loc( $USER, $LOC );
+}
+
+sub org {
+  my ( $db, $site ) = @_;
+  unless(exists $site_info{$site}) {
+    my $res = $db->select_row('SELECT * FROM org WHERE site=?', $site );
+    if ( !$res->{ 'name' } ) { IBEX::Utils::wlr( 'U' ); }
+    $res->{ 'expdays' } = $res->{ 'expdays' } * 86400;
+    $res->{ 'gotuat' } = substr( $res->{ 'opts' }, 132, 1 );
+    $site_info{$site} = $res;
+  }
+  return $site_info{$site};
+}
+
+sub sign_cookie {
+  my $user = shift;
+  my $priv_key = Crypt::OpenSSL::DSA->read_priv_key(
+              $ORG->{ 'root' } . 'sign' . $IBEX::DIR . 'report.prv' );
+  if ( !$priv_key ) {
+    pre_loc( $user, undef, 'Private key error' );
+  }
+  my ( $sig, $hash ) = sign_chunk( $_[0], $priv_key );
+  if ( !$sig ) {
+    pre_loc( $user, undef, 'Can not create digital signature.' );
+  }
+  $sig = &bin2hex( $sig );
+  $sig;
+}
+
+sub sign_chunk {
+  my ( $message, $priv ) = @_;
+  use Digest::SHA1( 'sha1' );
+  my $hash = sha1( $message );
+  my $sig  = $priv->sign( $hash );
+  return ( $sig, $hash );
+}
+
+sub bin2hex {
+  my $i;
+  my $ret = '';
+  for ( $i = 0; $i < length( $_[0] ); $i++ ) {
+    my $hex = join '', unpack 'H*', substr( $_[0], $i, 1 );
+    $ret = $ret . $hex;
+  }
+  $ret;
+}
+
+sub stamptime {
+  my $time_to_convert = shift;
+
+  require Time::Local;
+  my $datetime;
+  eval {
+    $datetime = Time::Local::timelocal(
+      1,
+      1,
+      1,
+      substr($time_to_convert, 6, 2),
+      substr($time_to_convert, 4, 2) - 1,
+      substr($time_to_convert, 0, 4) - 1900
+    );
+  };
+  if ( $@ ) { $datetime = time(); }
+  return $datetime;
+}
+
+sub chgpass {
+  my ( $user, $msg ) = @_;
+  my $GLHAWK;
+  if ( !$XMLAUTH ) {
+    my ( $Cookie, $GLHAWK ) =
+      IBEX::AUTH::setcookie( 'c', $user, $ORG->{ 'generic' } );
+    printf( SET_COOKIE, $Cookie );
+  }
+  pre_loc( $user, 'ibex3v.ibx', $msg );
+}
+
+sub hid {
+  my ( $name, $value ) = @_;
+  return '<INPUT TYPE="HIDDEN" NAME="'.$name.'" VALUE="'.IBEX::Escape::html_escape($value).'">'."\n";
+}
+
+sub shell_edt {
+  my $VAL = shift;
+  $VAL =~ tr/ &;//d;
+  $VAL;
+}
+
+sub defprin {
+  $IDB->select_row(
+    "SELECT num FROM dvc WHERE type IN ('P','I','W','D') AND site=$SITE AND status='Y' AND pfunction='P'"
+    )->{ 'num' }
+    || -1;
+}
+
+sub pre_loc {
+  my ( $user, $loc_val, $err ) = @_;
+
+  if ( $XMLAUTH ) {
+    print 'Content-type: text/xml', "\n\n";
+    print '<xmlauth cookie="'
+      . $GLHAWK
+      . '" username="'
+      . $USERNAME
+      . '" userid="'
+      . $user . '"';
+    print ' singlelogin="1" ' if $ORG->{ 'generic' } eq 'N';
+    print ' logerr="  ' . $err . '" ' if $err;
+    print ' sig="' . sign_cookie( $USER, $GLHAWK ) . '"' if $TRSTAUTH;
+    print ' />';
+    exit( 0 );
+  }
+  else {
+    IBEX::Utils::loc( $loc_val );
+  }
+}
+
+sub top {
+  my $user      = shift;
+  my $error     = shift;
+  my $extrahead = sprintf( SET_COOKIE,
+                           "ibex=0; expires=Friday, 01-May-98 23:12:40 GMT"
+                         );
+  if ( $CCOWHEX ) {
+    $MP->editchecks($error);
+    $MP->site($SITE);
+    print $MP->get_display(), $MP->bottom();
+  }
+  else {
+    $MP->no_cache(1);
+    print $MP->get_http_header();
+    my $action = 'ibex23.mpex';
+    print qq[<FORM METHOD="POST" ACTION="$action" NAME="forma">\n];
+    if ( $user > 0 ) { print &hid( "u",    $user ); }
+    if ( $error )    { print &hid( "e",    $error ); }
+    if ( $SITE )     { print &hid( "n",    $SITE ); }
+    if ( $PRIN )     { print &hid( "prn",  $PRIN ); }
+    if ( $AREA )     { print &hid( "area", $AREA ); }
+    if ( $DB_TAB )   { print &hid( "db_tab", $DB_TAB ); }
+    if ( $DB_RANGE ) { print &hid( "db_range", $DB_RANGE ); }
+    if ( $DB_THRU )  { print &hid( "db_thru", $DB_THRU ); }
+    if ( $PASS =~ /\S/ ) { print &hid( "pass", $PASS ); }
+    if ( $DOMAIN_USER ) { print &hid( "domain_user", $DOMAIN_USER ); }
+    if ( $logto{ 'losecs' } =~ /\S/ ) {
+      print &hid( "losecs", $logto{ 'losecs' } );
+    }
+    if ( $logto{ 'acctnum' } =~ /\S/ ) {
+      print &hid( "acctnum", $logto{ 'acctnum' } );
+    }
+    if ( $logto{ 'medrec' } =~ /\S/ ) {
+      print &hid( "medrec", $logto{ 'medrec' } );
+    }
+    if ( $logto{ 'ibex' } =~ /\S/ ) {
+      print &hid( "ibex", $logto{ 'ibex' } );
+    }
+    if ( $login_id ) { print &hid( "i", $login_id ); }
+    print "</FORM><SCRIPT>document.forma.submit();</SCRIPT></HTML>\n";
+  }
+  exit 0;
+}

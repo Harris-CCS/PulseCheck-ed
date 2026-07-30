@@ -1,0 +1,353 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use feature 'state';
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants;
+use IBEX::Permission;
+use IBEX::OrgOptions;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex81');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5); # enable html5/utf8
+binmode(STDOUT, ":utf8"); # actually write out utf8 from print statements
+
+use constant MAX_BUFFER_SIZE    => 200000;
+use constant INSTRUCTIONS_ADMIN => IBEX::Permission::INSTRUCTIONS_ADMIN;
+use constant INSTRUCTIONS       => IBEX::Permission::INSTRUCTIONS;
+
+# The content for these DCI vendors are in PostScript
+use constant FILE_VENDORS => {
+  C => 1,    # Patient Care
+  D => 1,    # MedQuest/ExitCare
+  J => 1,    # ExitWriter
+  K => 1,    # Callibra
+  M => 1,    # ExitWriter Web service
+};
+
+my ( $SQL, $INST, %LANG, $LSEL, $LFRM, $DORP, $IBEX, $WINDOW,
+     $ACT, $LABEL, $NUMGET, $ALLOWVENDOREDIT );
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if    ( $NAM eq 'inst' )   { ( $SQL, $INST )  = split /\|/, $VAL; }
+  elsif ( $NAM eq 'lang' )   { $LANG{ $VAL }    = 1; }
+  elsif ( $NAM eq 'lsel' )   { $LSEL            = $VAL; }
+  elsif ( $NAM eq 'lfrm' )   { $LFRM            = $VAL; }
+  elsif ( $NAM eq 't' )      { $DORP            = $VAL; }
+  elsif ( $NAM eq 'p' )      { $IBEX            = $VAL; }
+  elsif ( $NAM eq 'window' ) { $WINDOW          = 'Y'; }
+  elsif ( $NAM eq 'add' )    { $ACT             = 'a'; $LABEL = 'Add'; }
+  elsif ( $NAM eq 'chg' )    { $ACT             = 'c'; $LABEL = 'Change'; }
+  elsif ( $NAM eq 'c' )      { $NUMGET          = 1; $SQL = $VAL; }
+  elsif ( $NAM eq 'x' )      { $ALLOWVENDOREDIT = $VAL; }
+}
+
+my $TITLE;
+if ( $DORP eq 'p' ) {
+  $TITLE = 'Pharmacy';
+}
+else {
+  $TITLE = 'Discharge';
+  $DORP  = 'i';
+}
+$TITLE .= ' Instructions';
+$MP->screen_name($TITLE);
+
+my $TYPE = uc $DORP;
+
+IBEX::Utils::wlr( 'K' ) unless ( $LABEL =~ /\S/ );
+
+# Since DCIs can be quite long, bump up the buffer size of the DB object
+$IDB->{ 'db' }->{ 'LongReadLen' } = MAX_BUFFER_SIZE;
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+IBEX::Utils::wlr( 'U' ) if $DRS->is_invalid_user();
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude( INSTRUCTIONS_ADMIN() ) && $GRID->is_exclude( INSTRUCTIONS() );
+my $ADMIN_WRITE = $GRID->is_write(INSTRUCTIONS_ADMIN());
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my ( $DIS, $VENDOR, $STATUS, $ENGLISH);
+if ( $ACT eq 'c' or $NUMGET ) {
+  if ( !$SQL ) {
+    editcheck('Select an instruction to change');
+  }
+  $DIS = $IDB->select_row( 'SELECT * FROM dis WHERE type = ? AND num = ?', $TYPE, $SQL );
+  if ( !$DIS->{'status'} ) {
+    editcheck("This instruction is not in the database: $INST");
+  }
+  $INST = $DIS->{ 'title' } if $INST eq '';
+  $VENDOR = $DIS->{ 'vendor' };
+  $STATUS = $DIS->{ 'status' };
+  $ENGLISH = $DIS->{ 'english' };
+}
+
+# Process PostScript DCI vendor
+if (exists FILE_VENDORS()->{$VENDOR}) {
+  my (@languages, %language_desc);
+
+  my $selected;
+  # Get the languages for the vendor
+  while ( my $res = $IDB->select_rows('SELECT * FROM dis_languages WHERE vendor = ? ORDER BY description', $VENDOR) ) {
+    my $type = $res->{'type'};
+
+    ## English should appear first in the list
+    state $english_desc = 'english';
+    if (lc $res->{'description'} eq $english_desc) {
+      unshift @languages, $type;
+    }
+    else {
+      push @languages, $type;
+    }
+    $selected = $type if (lc $res->{'description'} eq $english_desc || !$selected) && $DIS->{$type} =~ /\S/;
+    $language_desc{$type} = $res->{'description'};
+  }
+
+
+  unless ($selected) {
+    editcheck("This instruction is not in the database: $INST");
+  }
+
+  # outer frame
+  unless ( $LFRM ) {
+    $MP->no_cache(1);
+    print $MP->get_http_header(),
+          "<HTML><HEAD><TITLE>$TITLE</TITLE></HEAD>\n",
+          '<FRAMESET ROWS="68,*">'."\n",
+          "<FRAME SRC=ibex81.ibx?lfrm=t&$params NAME=top FRAMEBORDER=NO SCROLLING=NO>\n",
+          "<FRAME SRC=ibex81.ibx?lfrm=b&lsel=$selected&$params NAME=bottom>\n",
+          '</FRAMESET><NOFRAMES><BODY class="level4">Preview requires frames</BODY></NOFRAMES></HTML>'."\n";
+    exit;
+  }
+
+  # top frame
+  if ( $LFRM eq 't' ) {
+    $MP->no_fixed_header(1);
+    print $MP->get_display();
+    $LSEL = $selected unless $LSEL;
+
+    print '<CENTER>', "\n",
+          '<FORM METHOD=GET ACTION="ibex81.ibx" TARGET=bottom>',
+          '<TABLE CLASS="template">',
+          '<TR class="template_row"><TD style="text-align:center;border:0;" class="template">';
+
+    if ( $ACT eq 'c' ) {
+      print '<SPAN CLASS="strong_info">Cannot edit Vendor Instructions</SPAN></TD></TR>', "\n";
+    }
+
+    print '<TR class="template_row"><TD  style="text-align:center;border:0;" class="template">',
+          "<INPUT TYPE=HIDDEN NAME='window' VALUE='Y'>\n",
+          "<INPUT TYPE=HIDDEN NAME='lfrm' VALUE='b'>\n",
+          "<INPUT TYPE=HIDDEN NAME='p' VALUE=$IBEX>\n",
+          "<INPUT TYPE=HIDDEN NAME='chg' VALUE='chg'>\n",
+          "<INPUT TYPE=HIDDEN NAME='inst' VALUE=$SQL>\n",
+          "<INPUT TYPE=HIDDEN NAME=t VALUE=$DORP>\n";
+
+    foreach my $language (@languages) {
+      my $description = $language_desc{$language};
+
+      if ( exists $LANG{ $language } ) {
+        print '<INPUT TYPE=HIDDEN NAME=lang VALUE="'.$language.'">', "\n";
+        $description = '<SPAN CLASS="title_info">'.$description.'</SPAN>';
+      }
+
+      if ($DIS->{$language}) {
+        print '<INPUT TYPE=RADIO NAME=lsel VALUE='.$language.($language eq $LSEL ? ' CHECKED>' : '>'). $description. '&nbsp;&nbsp;'. "\n";
+      }
+    }
+
+    print '</TD></TR><TR class="template_row"><TD style="text-align:center;border:0;white-space:nowrap;" class="template">',
+          '<INPUT TYPE=SUBMIT VALUE="Display">';
+    if ( $WINDOW ne 'Y' && $ACT eq 'c' && $ADMIN_WRITE ) {
+      my $text = $STATUS eq 'A' ? 'Inactivate' : 'Activate';
+      my $link = 'ibex82.ibx?t='.$DORP;
+      $link .= '&act='.$ACT if !$IBEX;
+      $link .= '&x=x' if $ALLOWVENDOREDIT eq 'x';
+      $link .= '&num='.$SQL.'&'.lc($text).'='.$text;
+      print '<INPUT TYPE="button" onclick="top.location.href=\''.$link.'\'" VALUE="'.$text.'">', "\n";
+    }
+
+    print '</TD></TR></TABLE></FORM>';
+    exit;
+  }
+
+
+
+  # bottom frame
+  # ExitWriter DCI using Webservice
+  if ($VENDOR eq IBEX::OrgOptions::EXITWRITER_WEB()) {
+    # Library to transform the response from the Exitwriter vendor from xml to ps
+    require IBEX::WS::DCI::ExitWriter;
+    my $content_info = IBEX::WS::DCI::ExitWriter::update_content({
+      'org' => $ORG,
+      'db' => $IDB,
+      'id' => $DIS->{'alienkey'},
+      'languages' => [$LSEL],
+      'current_info' => $DIS,
+    });
+    if ($content_info) {
+      $DIS->{$LSEL} = $content_info->{$LSEL};
+    }
+    else {
+      editcheck("The DCI web service is currently down; this $TITLE is not available.  Please use normal downtime procedures.  If this problem persists, contact support.");
+    }
+  }
+  my $PRTFILE = $ROOT . 'exit' . $IBEX::DIR . $VENDOR . $IBEX::DIR . $LSEL . $IBEX::DIR . $DIS->{ $LSEL };
+  require IBEX::Print;
+  my $prog = ( index( $IBEX::OS, 'unix' ) > -1 ) ? 'gs' : 'gswin32c';
+
+  if ( ! -e $PRTFILE) {
+    editcheck("$TITLE not found: $PRTFILE ");
+  }
+  my $userfile = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.pdf';
+  unlink $userfile;
+  my $cmd = $ROOT . 'utils' . $IBEX::DIR . 'gs' . $IBEX::DIR . 'bin' . $IBEX::DIR . $prog . IBEX::Print::LIB03_GS() . $userfile . ' ' . $PRTFILE;
+
+  my $temp = $ROOT . 'temp' . $IBEX::DIR . 'ibex81preview' . $IBEX . time . $USER . '.tmp';
+  my $retval = system( "$cmd > $temp" );
+  $retval >>= 8;
+  if ( $retval != 0 ) {
+    editcheck("Error converting to PDF $PRTFILE: $cmd");
+  }
+  unlink $temp;
+  IBEX::Utils::loc('ibex05.mpex?pdf=1');
+}
+
+# Text edit
+$VENDOR = '1' if $ALLOWVENDOREDIT eq 'x';
+my $ENGLISH = $DIS->{ 'english' };
+my $SPANISH = $DIS->{ 'spanish' };
+$ENGLISH =~ tr#\015##d;    # Strip all carriage returns (octal 015) from DCI
+$SPANISH =~ tr#\015##d;    # Strip all carriage returns (octal 015) from DCI
+
+if ( $WINDOW eq 'Y' ) {
+  $MP->no_fixed_header(1);
+}
+elsif ( $ACT eq 'a' ) {
+  $MP->focus('inst');
+}
+print $MP->get_display();
+
+print <<JS;
+<SCRIPT>
+function ao(i,v,t) {
+  var cl="inst_collect_list";
+  var cs="inst_collect_string";
+  var sl="inst_search_list";
+  if (i=="p"){
+    cl="drug_collect_list";
+    cs="drug_collect_string";
+    sl="drug_search_list";
+  }
+  var odf=opener.document.forms[0].elements;
+  var sln=odf[cl].options.length++;
+  odf[cl].options[sln].value=v;
+  odf[cl].options[sln].text=t+"*";
+  odf[cs].value=odf[cs].value+"|"+v;
+  jQuery('#' + sl + ' option:selected:first', opener.document).remove();
+}
+</SCRIPT>
+JS
+$INST =~ tr/"//d;
+
+print '<CENTER><TABLE CLASS="template">', "\n";
+
+print "<FORM METHOD=POST ACTION=ibex82.ibx>\n";
+print '<INPUT TYPE=HIDDEN NAME=t VALUE=',   $DORP, '>', "\n";
+print '<INPUT TYPE=HIDDEN NAME=act VALUE=', $ACT,  '>', "\n" unless $IBEX;
+print '<INPUT TYPE=HIDDEN NAME=x VALUE=x>', "\n" if $ALLOWVENDOREDIT eq 'x';
+
+if ( $ACT eq 'c' ) {
+  print '<INPUT TYPE=HIDDEN NAME=num VALUE="', $SQL, '">', "\n";
+  print '<TR class="template_header"><TD class="template_header" COLSPAN=2>', $INST, '</TD></TR>', "\n";
+  if ( $WINDOW ne 'Y' ) {
+    print '<TR class="template_row"><TD class="rowlabel">Title</TD><TD class="template">', "\n";
+    if ( $VENDOR eq '1' ) {
+      print '<INPUT TYPE=TEXT NAME=inst SIZE=40 MAXLENGTH=40 VALUE="', $INST, '">', "\n";
+    }
+    else {
+      print '<INPUT TYPE=HIDDEN NAME=inst VALUE="', $INST, '"> This is a vendor supplied Discharge Instruction and can not be edited.', "\n";
+    }
+    print '</TD></TR>', "\n";
+  }
+}
+else {
+  print '<TR class="template_row"><TD class="rowlabel">Title</TD>', "\n";
+  print '<TD class="template"><INPUT SIZE=40 MAXLENGTH=40 NAME=inst></TD></TR>', "\n";
+}
+
+if ( $WINDOW eq 'Y' ) {
+  my $langfile = $ROOT . 'temp' . $IBEX::DIR . 'ibex82.' . $IBEX . '.' . $SQL . '.english.txt';
+  if ( -e $langfile ) {
+    local $/;    # Enable slurp mode
+    open my $in, '<', $langfile;
+    $ENGLISH = <$in>;
+    close $in;
+  }
+
+  $langfile = $ROOT . 'temp' . $IBEX::DIR . 'ibex82.' . $IBEX . '.' . $SQL . '.spanish.txt';
+  if ( -e $langfile ) {
+    local $/;    # Enable slurp mode
+    open my $in, '<', $langfile;
+    $SPANISH = <$in>;
+    close $in;
+  }
+}
+print '<TR class="template_row"><TD class="rowlabel" VALIGN=TOP>English<BR>Instruction</TD>', "\n";
+print '<TD class="template"><TEXTAREA ROWS=14 COLS=60 NOWRAP NAME=english>', $ENGLISH, '</TEXTAREA></TD></TR>', "\n";
+print '<TR class="template_row"><TD class="rowlabel" VALIGN=TOP>Spanish<BR>Instruction</TD>', "\n";
+print '<TD class="template"><TEXTAREA ROWS=12 COLS=60 WRAP=VIRTUAL NAME=spanish>', $SPANISH, '</TEXTAREA></TD></TR>', "\n";
+
+if ( $WINDOW eq 'Y' ) {
+  print '</TABLE><INPUT TYPE=BUTTON VALUE=Close OnClick=window.close()>';
+
+  ##can edit the patient dis instr if there is an ibex and you have permission
+  if ( $IBEX && $GRID->is_write(INSTRUCTIONS()) ) {
+    print '<INPUT TYPE=SUBMIT NAME=edit VALUE="Save edit for this Patient" OnClick="ao(', "'$DORP','", $INST, '^', $SQL, "','", $INST, "'", ');">';
+    print '<INPUT TYPE=HIDDEN NAME=p VALUE=', $IBEX, '>';
+  }
+  print '</FORM>';
+  print $MP->get_bottom();
+  exit 0;
+}
+if ( $ADMIN_WRITE ) {
+  print '<TR class="template_footer"><TD COLSPAN=2 class="template_footer">', "\n";
+  if ( ( $ACT eq 'c' and $VENDOR eq '1' ) or $ACT eq 'a' ) {
+    print '<INPUT TYPE=SUBMIT VALUE="', $LABEL, '">', "\n";
+  }
+  print '<INPUT TYPE=RESET VALUE=Reset>', "\n";
+  if ( $ACT eq 'c' ) {
+    my $text = ( $STATUS eq 'A' ) ? 'Inactivate' : 'Activate';
+    print '<INPUT TYPE=SUBMIT NAME=', lc( $text ), ' VALUE="', $text, '">', "\n";
+  }
+  if ( $ACT eq 'a' ) {
+    print '<INPUT TYPE="CHECKBOX" NAME="allSites" VALUE="1">&nbsp;Apply to all sites', "\n";
+  }
+  print '</TD></FORM></TR>', "\n";
+}
+print '</TABLE>', "\n";
+
+if ( $ACT eq 'c' && $ADMIN_WRITE ) {
+  print '<TABLE BORDER=0><TR><TD><FORM METHOD=GET ACTION=ibex81.ibx><INPUT TYPE=HIDDEN NAME=add VALUE=Add>';
+  print '<INPUT TYPE=HIDDEN NAME=t VALUE=', $DORP, '><INPUT TYPE=HIDDEN NAME=c VALUE=', $SQL, '>';
+  print '<INPUT TYPE=SUBMIT VALUE=Copy></TD></FORM></TR></TABLE>';
+}
+print $MP->get_bottom();
+
+sub editcheck {
+  my $message = shift;
+  $MP->editchecks($message);
+  if ( $WINDOW eq 'Y' ) {
+    $MP->no_fixed_header(1);
+  }
+  print $MP->get_display();
+  exit 0;
+}

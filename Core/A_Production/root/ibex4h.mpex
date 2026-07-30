@@ -1,0 +1,874 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+BEGIN {
+  if ( $ARGV[1] ) {
+    push( @INC, $ARGV[1] );
+  }
+}
+
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Print;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Print;
+use IBEX::Print_settings;
+use IBEX::Utils;
+use Config;
+
+use constant {
+  REP08 => 'rep08',
+
+  NO_AUTO_FAX  => 'X',
+  SITE_DEFAULT => 'H',
+
+  OTHERUSER => '-99',
+
+  NO  => IBEX::Print_settings::NO(),
+  YES => IBEX::Print_settings::YES(),
+
+  BOLD            => IBEX::EMR::Print::BOLD(),
+  CHRONOLOGICAL   => IBEX::EMR::Print::CHRONOLOGICAL(),
+  EXCLUDE_HDR_FTR => IBEX::EMR::Print::EXCLUDE_HDR_FTR(),
+  GROUP_BY_USER   => IBEX::EMR::Print::GROUP_BY_USER(),
+  MED_RECON       => IBEX::EMR::Print::MED_RECON(),
+  PRINT_IMAGES    => IBEX::EMR::Print::PRINT_IMAGES(),
+  SHOW_DELETED    => IBEX::EMR::Print::SHOW_DELETED(),
+  TIME_PERSON     => IBEX::EMR::Print::TIME_PERSON(),
+
+  FAX_MED_RECON   => 'R',
+  FAX_SUMMARY     => 'S',
+  FAX_SUMMARY_REC => 'M',
+  FAX_SOC         => 'C',
+};
+
+use constant FAX_SETTINGS => {
+  'D' => {
+    'sequence' => IBEX::EMR::FAX_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::FAX() }
+  },
+  '1' => {
+    'sequence' => IBEX::EMR::PRINT_1_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT1() }
+  },
+  '2' => {
+    'sequence' => IBEX::EMR::PRINT_2_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT2() }
+  },
+  '3' => {
+    'sequence' => IBEX::EMR::PRINT_3_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT3() }
+  },
+  '4' => {
+    'sequence' => IBEX::EMR::PRINT_4_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT4() }
+  },
+  '5' => {
+    'sequence' => IBEX::EMR::PRINT_5_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT5() }
+  },
+  '6' => {
+    'sequence' => IBEX::EMR::PRINT_6_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT6() }
+  },
+  '7' => {
+    'sequence' => IBEX::EMR::PRINT_7_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT7() }
+  },
+  '8' => {
+    'sequence' => IBEX::EMR::PRINT_8_SEQ(),
+    'print_setting' => IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT8() }
+  },
+};
+
+our $FIND_PRE = qr/\<(\/)?pre\>/;
+
+our (
+      $COPYRIGHT,       $OVX,             $IBEX,          %MAGIC_SECTION,
+      %TYPENUM,         %REALSUBSECTIONS, $PRINTPREVIEW,  $SITE,
+      $COMMAND_LINE_IF, $currentsite,     $USERNAME,      $NEXT,
+      $PPSITE,          $PRN,             $COPIES,        @FAXTO,
+      $IS_PRINTING,     $no_flowsheet,    $W2,            $print_preview,
+      $LEFTMARGIN,      $LINE_LENGTH,
+) = ();
+
+
+my (
+     @IBX,        $STEP1,            $FROMDIS,    $EXITPRINT,
+     $REDIR,      $IF_PS,            $QPRINTONLY, $NOPDF,
+     $SDKPDF,     $INTERFACE,        $PATFLAG,    $PROG,
+     $faxrep,     $SELECTED_PRINTER, $TITLE,      $faxtype,
+     $adfrom_val, $adthru_val,       $params,     $reporttype,
+);
+
+# default value for standard printouts (parms modify this for FAX and XML output)
+my $WHAT = 'B';
+
+# Command line input:
+#   $ARGV[0] - parameter string
+#   $ARGV[1] - $ROOT location
+#   $ARGV[2] - site number
+#   $ARGV[3] - print file
+my $clfh;
+if (-d $ARGV[1] && $ARGV[2] && $ARGV[2] !~ /\D/ && index($ARGV[0], '&') > -1 && $ARGV[3]) {
+  $COMMAND_LINE_IF = 1;
+  $params          = $ARGV[0];
+  $SITE            = $ARGV[2];
+
+# Multi-chart print queued by print queue: Read parameters from file
+} elsif ($ARGV[1] && open( $clfh, $ARGV[0] ) ) {
+  $ENV{ 'HTTP_COOKIE' } = <$clfh>;
+  chomp $ENV{ 'HTTP_COOKIE' };
+  $params = <$clfh>;
+  close( $clfh );
+  unlink $ARGV[0];
+
+# If $params has values from above, they are used; otherwise, the GET/POST
+# values are used.
+} else {
+  $params = IBEX::Utils::get_params();
+}
+
+$params = IBEX::Utils::grid_params( $params );
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex4h', undef, 1, 1);
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) { push( @IBX, $VAL ); }
+  elsif ( $NAM eq 'w' ) {
+    $WHAT = $VAL;
+    if ( $WHAT eq 'pp' ) {
+      $WHAT         = 'B';
+      $PRINTPREVIEW = 1;
+    }
+  }
+  elsif ( $NAM eq 'ppsite' ) { $PPSITE = $VAL; }
+  elsif ( $NAM eq 'n' )      { $NEXT   = $VAL; }
+  elsif ( $NAM eq 'q' )      { $STEP1  = $VAL; }
+  elsif ( $NAM eq 'i' ) {
+    push( @IBX, $VAL );
+    $REDIR = 'rep11' unless $REDIR;
+  }
+  elsif ( $NAM eq 'fromrep08' )   { $REDIR              = REP08; }
+  elsif ( $NAM eq 'fromdis' )     { $FROMDIS            = 1; }
+  elsif ( $NAM eq 'exitprint' )   { $EXITPRINT          = $VAL; }
+  elsif ( $NAM eq 'qprintonly' )  { $QPRINTONLY         = 1; }
+  elsif ( $NAM eq 'nopdf' )       { $NOPDF              = 1; }
+  elsif ( $NAM eq 'sdk' )         { $IBEX::SDK::ret_xml = 1; }
+  elsif ( $NAM eq 'sdkpdf' )      { $SDKPDF             = 1; }
+  elsif ( $NAM eq 'if_ps' )       { $IF_PS              = 1; }
+  elsif ( $NAM eq 'interface' )   { $INTERFACE          = $VAL; }
+  elsif ( $NAM eq 'line_length' ) { $LINE_LENGTH        = int( $VAL ); }
+  elsif ( $NAM eq 'patflag' ) {
+    $VAL =~ tr/'//d;
+    if ( $VAL =~ /\S/ ) {
+      $PATFLAG = substr( $VAL, 0, 2 );
+    }
+  }
+  elsif ( $NAM eq 'faxto' ) {
+    if ( @FAXTO < 6 && $VAL =~ /^\d+$/ ) {
+      push( @FAXTO, $VAL );
+    }
+  }
+  elsif ( $NAM eq 'fax_collect_string' ) {
+    my @COLS = split( /\|/, $VAL );
+    foreach ( @COLS ) {
+      my $NUM = ( split( /\^/, $_ ) )[1];
+      if ( $NUM =~ /\d+/ ) {
+        push( @FAXTO, $NUM );
+      }
+    }
+  }
+  elsif ( $NAM eq 'cookie' && !$ENV{ 'HTTP_COOKIE' } ) {
+    $ENV{ 'HTTP_COOKIE' } = $VAL;
+  }
+  elsif ( $NAM eq 'w2' )            { $W2               = $VAL; }
+  elsif ( $NAM eq 'dogrid' )        { $PROG             = $VAL; }
+  elsif ( $NAM eq 'faxrep' )        { $faxrep           = $VAL; }
+  elsif ( $NAM eq 'print_to' )      { $SELECTED_PRINTER = $VAL; }
+  elsif ( $NAM eq 'faxtype' )       { $faxtype          = $VAL; }
+  elsif ( $NAM eq 'adfrom_val' )    { $adfrom_val       = $VAL; }
+  elsif ( $NAM eq 'adthru_val' )    { $adthru_val       = $VAL; }
+  elsif ( $NAM eq 'reporttype' )    { $reporttype       = $VAL; }
+  elsif ( $NAM eq 'print_preview' ) { $print_preview    = 1; }
+  elsif ( $NAM eq 'no_flowsheet' )  { $no_flowsheet     = $VAL; }
+}
+if ( $PROG && !@IBX ) {
+  IBEX::Utils::loc( $PROG . '.ibx?' . $params );
+}
+
+my $DRS;
+if ( $COMMAND_LINE_IF ) {
+  $INTERFACE ||= 'i';
+  $USER = 0;
+  $DRS = { 'num' => 0 };
+}
+else {
+  $DRS = $MP->drs()->get_all_fields();
+  IBEX::Utils::wlr( 'G' ) if substr( $DRS->{ 'grid' }, 0, 2 ) eq 'XX';
+  $USERNAME     = $DRS->{ 'last' } . ', ' . $DRS->{ 'first' };
+  $SITE         = $DRS->{ 'site' };
+  $PRN          = $SELECTED_PRINTER || $DRS->{ 'prn' };
+  $PRINTPREVIEW = -1
+    if (    $PRINTPREVIEW
+         && !$NOPDF
+         && substr( $DRS->{ 'shw' }, 21, 1 ) eq 'F' )
+    || $SDKPDF;
+}
+my $ORG = org( $IDB, $SITE );
+my $OPTS = IBEX::OrgOptions->new($ORG->{'opts'});
+
+if ( $NEXT eq IBEX::EMR::Print::POST_TRIAGE() ) {
+  $COPIES = $STEP1 ? $ORG->{ 't1copy' } : $ORG->{ 'trcopy' };
+  $TITLE = 'Triage Record';
+}
+else {
+  $TITLE = 'Emergency Record';
+  $COPIES = $FROMDIS                    ? $EXITPRINT :
+            # The number of copies is always 1 for Multi-chart print (rep11)
+            $REDIR eq 'rep11'           ? 1 :
+            substr($NEXT, 0, 2) eq 'CC' ? $OPTS->get_option(IBEX::OrgOptions::CARE_COORD_AUTO_PRINT()) :
+                                          $ORG->{ 'mdmancopy' };
+}
+
+top( 'Please select a fax destination.' )
+  if $WHAT eq 'X' && @FAXTO < 1;
+
+# $PPSITE is the site of the patient to preview/print
+# $SITE is the site of the user generating the preview/print
+
+if (    $PPSITE
+     && $PRINTPREVIEW != 0
+     && $ORG->{ 'siteshare' } eq 'Y'
+     && $PPSITE ne $SITE )
+{
+  my $ores = $IDB->select_row(
+      "SELECT siteshare FROM org WHERE site='$PPSITE' AND status='A'" );
+  if ( $ores->{ 'siteshare' } eq 'Y' ) {
+    $currentsite = $ORG->{'name'}; ##before we reassign %ORG, we need to get the name of the current site so we can properly write it to the chart
+    $ORG = org( $IDB, $PPSITE ); # get the 'org' info to generate the chart print the same as on the patients site
+  }
+  else {
+    $PPSITE = $SITE;
+  }
+}
+else {
+  $PPSITE = $SITE;
+}
+
+my $print_obj = IBEX::EMR::Print->new($IDB, $SITE, $DRS, {'patient_site' => $PPSITE});
+top( IBEX::EMR::Print::get_last_error() ) unless $print_obj;
+
+$print_obj->set_orig_prep( $DRS->{ 'init' } );
+
+if ( $QPRINTONLY ) { #only dump parameters to print queue for exec
+  my $file = $ORG->{ 'root' } . 'link' . $IBEX::DIR . 'prt' . $IBEX::DIR . 'multiprint.dat.' . time();
+  my $fh;
+  open $fh, '>' . $file;
+  print $fh $ENV{ HTTP_COOKIE }, "\n";
+  my $OQUERY = $params;
+  $OQUERY =~ s/qprintonly\=1//g;
+  print $fh $OQUERY;
+  close( $fh );
+  IBEX::Utils::loc( $REDIR . '.ibx' );
+}
+
+# Use the $PPSITE selection to generate a preview matching the patients site
+
+if ( open my $fh, '<', $ORG->{ 'root' } . 'inc' . $IBEX::DIR . $PPSITE . $IBEX::DIR . 'pfooter.txt') {
+  $COPYRIGHT = <$fh>;
+  close $fh;
+}
+$print_obj->set_page_footer( $ORG->{ 'root' }, $PPSITE );
+
+my $print_settings = $print_obj->get_print_settings();
+
+my $PRTSET = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT1() };
+
+my ( $OUT_FH, $PIF, $margins, $PRN_TYPE, $PRTFILE );
+if ( $WHAT eq 'B' ) {
+  if ( $COMMAND_LINE_IF ) {
+    $PRN_TYPE = $IF_PS ? 'P' : 'C';
+    $FROMDIS = 0;
+    $PRTFILE = $ARGV[3];
+    my $interface_settings =
+        $INTERFACE eq 'i'  ? IBEX::Print_settings::INF1()
+      : $INTERFACE eq 'i2' ? IBEX::Print_settings::INF2()
+      : $INTERFACE eq 'i3' ? IBEX::Print_settings::INF3()
+      : $INTERFACE eq 'i4' ? IBEX::Print_settings::INF4()
+      :                      undef;
+    if ($interface_settings) {
+      $PIF = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ $interface_settings };
+    }
+    $margins = $ORG->{ 'ifmargins' };
+  }
+  else {
+    $PRTFILE = create_print_file( $ORG, $USER );
+
+    # use the $SITE value to print at the site of the user
+    my $dvcres = $IDB->select_row(
+      "SELECT ptype,charthem,type FROM dvc WHERE num=$PRN AND site=$SITE"
+    );
+
+    $PRN_TYPE = $PRINTPREVIEW == 0 ? $dvcres->{ 'ptype' } :
+                $PRINTPREVIEW == 1 ? 'C' : 'P';
+    $margins = $dvcres->{ 'charthem' };
+
+    # Use the $PPSITE here to get the information for the site associated with the patient
+    # Triage Order sheet needs to be on PCL
+    if (    $NEXT eq IBEX::EMR::Print::POST_TRIAGE()
+         && $OPTS->is_YES(IBEX::OrgOptions::PRINT_TRIAGE_ORD())
+         && !-e $ORG->{ 'root' } .  'htdocs' .  $IBEX::DIR .  $ORG->{ 'mdtplsite' } .  $IBEX::DIR .  'copys' .  $IBEX::DIR .  'triage'
+         && -s $ORG->{ 'root' } .  'inc' .  $IBEX::DIR .  $PPSITE .  $IBEX::DIR .  'triageorder.txt') {
+      $PRN_TYPE = 'C';
+    }
+  }
+}
+else {
+  $margins  = $ORG->{ 'ifmargins' };
+  $PRN_TYPE = 'P';
+  $PRTFILE  = create_print_file( $ORG, $USER );
+}
+
+$print_obj->set_print_file( $PRTFILE );
+
+my ( $P1, $P2, $P3, $P4, $P5, $P6, $P7, $P8 );
+unless ( $COMMAND_LINE_IF ) {
+  my (
+       $print1_setting, $print2_setting, $print3_setting,
+       $print4_setting, $print5_setting, $print6_setting,
+       $print7_setting, $print8_setting,
+     );
+  if ( $WHAT eq 'B' && $NEXT ne IBEX::EMR::Print::POST_TRIAGE() ) {
+    if ( $FROMDIS ) {    # Enable during discharge printing parameters
+      $print1_setting = IBEX::Print_settings::PRINT1_EN_DCI();
+      $print2_setting = IBEX::Print_settings::PRINT2_EN_DCI();
+      $print3_setting = IBEX::Print_settings::PRINT3_EN_DCI();
+      $print4_setting = IBEX::Print_settings::PRINT4_EN_DCI();
+      $print5_setting = IBEX::Print_settings::PRINT5_EN_DCI();
+      $print6_setting = IBEX::Print_settings::PRINT6_EN_DCI();
+      $print7_setting = IBEX::Print_settings::PRINT7_EN_DCI();
+      $print8_setting = IBEX::Print_settings::PRINT8_EN_DCI();
+    }
+    elsif ( $REDIR eq 'rep11' || $REDIR eq REP08 )
+    {                    # Enable during multi-chart print parameters
+      $print1_setting = IBEX::Print_settings::PRINT1_EN_MULTI();
+      $print2_setting = IBEX::Print_settings::PRINT2_EN_MULTI();
+      $print3_setting = IBEX::Print_settings::PRINT3_EN_MULTI();
+      $print4_setting = IBEX::Print_settings::PRINT4_EN_MULTI();
+      $print5_setting = IBEX::Print_settings::PRINT5_EN_MULTI();
+      $print6_setting = IBEX::Print_settings::PRINT6_EN_MULTI();
+      $print7_setting = IBEX::Print_settings::PRINT7_EN_MULTI();
+      $print8_setting = IBEX::Print_settings::PRINT8_EN_MULTI();
+    }
+    elsif ($WHAT eq 'B' && $W2)
+    {                    # Include in individual printing parameters
+      $print1_setting = IBEX::Print_settings::PRINT1_INDIVIDUAL();
+      $print2_setting = IBEX::Print_settings::PRINT2_INDIVIDUAL();
+      $print3_setting = IBEX::Print_settings::PRINT3_INDIVIDUAL();
+      $print4_setting = IBEX::Print_settings::PRINT4_INDIVIDUAL();
+      $print5_setting = IBEX::Print_settings::PRINT5_INDIVIDUAL();
+      $print6_setting = IBEX::Print_settings::PRINT6_INDIVIDUAL();
+      $print7_setting = IBEX::Print_settings::PRINT7_INDIVIDUAL();
+      $print8_setting = IBEX::Print_settings::PRINT8_INDIVIDUAL();
+    }
+    else {               # Include in standard printing parameters
+      $print1_setting = IBEX::Print_settings::PRINT1_INC_IN_STD();
+      $print2_setting = IBEX::Print_settings::PRINT2_INC_IN_STD();
+      $print3_setting = IBEX::Print_settings::PRINT3_INC_IN_STD();
+      $print4_setting = IBEX::Print_settings::PRINT4_INC_IN_STD();
+      $print5_setting = IBEX::Print_settings::PRINT5_INC_IN_STD();
+      $print6_setting = IBEX::Print_settings::PRINT6_INC_IN_STD();
+      $print7_setting = IBEX::Print_settings::PRINT7_INC_IN_STD();
+      $print8_setting = IBEX::Print_settings::PRINT8_INC_IN_STD();
+    }
+
+    if ( $print_settings->get_print_setting( $print1_setting ) eq NO ) {
+      $PRTSET = {};
+    }
+
+    if ( $print_settings->get_print_setting( $print2_setting ) eq YES ) {
+      $P2 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT2() };
+    }
+
+    if ( $print_settings->get_print_setting( $print3_setting ) eq YES ) {
+      $P3 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT3() };
+    }
+
+    if ( $print_settings->get_print_setting( $print4_setting ) eq YES ) {
+      $P4 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT4() };
+    }
+
+    if ( $print_settings->get_print_setting( $print5_setting ) eq YES ) {
+      $P5 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT5() };
+    }
+
+    if ( $print_settings->get_print_setting( $print6_setting ) eq YES ) {
+      $P6 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT6() };
+    }
+
+    if ( $print_settings->get_print_setting( $print7_setting ) eq YES ) {
+      $P7 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT7() };
+    }
+
+    if ( $print_settings->get_print_setting( $print8_setting ) eq YES ) {
+      $P8 = IBEX::EMR::Print::PRINT_VIEW_SETTINGS()->{ IBEX::Print_settings::PRINT8() };
+    }
+  }
+}
+open( $OUT_FH, '>', $PRTFILE );
+if ( $PRN_TYPE eq 'X' ) {
+  if ( $COPIES > 0 ) {
+    my $prog = $ORG->{ 'root' } . 'root' . $IBEX::DIR . 'ibex5l.ibx "cookie=' . $ENV{ 'HTTP_COOKIE' } . '&p=' . join( '&p=', @IBX ) . '" ' . $USER;
+    my $fh;
+    open( $fh, $Config{ 'perlpath' } . ' -I' . $ORG->{ 'root' } . 'root ' . $prog . '" |');
+    while ( <$fh> ) {
+      print $OUT_FH $_;
+    }
+    close( $fh );
+    $WHAT        = 'XML';
+    $IS_PRINTING = 1;
+  }
+  $IBEX = pop @IBX;
+}
+else {    # nesting for ! $XML output
+  my $pseq;
+  if ( $COMMAND_LINE_IF ) {
+    $P1 = $PIF;
+    $pseq =
+        $INTERFACE eq 'i'  ? IBEX::EMR::INTERFACE_1_SEQ
+      : $INTERFACE eq 'i2' ? IBEX::EMR::INTERFACE_2_SEQ
+      : $INTERFACE eq 'i3' ? IBEX::EMR::INTERFACE_3_SEQ
+      : $INTERFACE eq 'i4' ? IBEX::EMR::INTERFACE_4_SEQ
+      :                      '';
+  }
+  else {
+    $P1   = $PRTSET;
+    $pseq = IBEX::EMR::PRINT_1_SEQ;
+  }
+  my @AUXP = split /\|/, $ORG->{ 'auxprint' };
+  my %pinfo = (
+                'B' => {
+                         'w2'   => 'P',
+                         'opts' => $P1,
+                         'seq'  => $pseq,
+                         'ttl'  => $AUXP[0]
+                       },
+                'P2' => {
+                          'w2'   => 'P2',
+                          'opts' => $P2,
+                          'seq'  => IBEX::EMR::PRINT_2_SEQ,
+                          'ttl'  => $AUXP[1]
+                        },
+                'P3' => {
+                          'w2'   => 'P3',
+                          'opts' => $P3,
+                          'seq'  => IBEX::EMR::PRINT_3_SEQ,
+                          'ttl'  => $AUXP[2]
+                        },
+                'P4' => {
+                          'w2'   => 'P4',
+                          'opts' => $P4,
+                          'seq'  => IBEX::EMR::PRINT_4_SEQ,
+                          'ttl'  => $AUXP[3]
+                        },
+                'P5' => {
+                          'w2'   => 'P5',
+                          'opts' => $P5,
+                          'seq'  => IBEX::EMR::PRINT_5_SEQ,
+                          'ttl'  => $AUXP[4]
+                        },
+                'P6' => {
+                          'w2'   => 'P6',
+                          'opts' => $P6,
+                          'seq'  => IBEX::EMR::PRINT_6_SEQ,
+                          'ttl'  => $AUXP[5]
+                        },
+                'P7' => {
+                          'w2'   => 'P7',
+                          'opts' => $P7,
+                          'seq'  => IBEX::EMR::PRINT_7_SEQ,
+                          'ttl'  => $AUXP[6]
+                        },
+                'P8' => {
+                          'w2'   => 'P8',
+                          'opts' => $P8,
+                          'seq'  => IBEX::EMR::PRINT_8_SEQ,
+                          'ttl'  => $AUXP[7]
+                        },
+              );
+
+  my @PSEL;
+  if ($COMMAND_LINE_IF) {
+    @PSEL = ( 'B' );
+  }
+  else {
+    @PSEL = sort keys %pinfo;
+  }
+
+  for ( my $YX = 0; $YX < @IBX; $YX++ ) {    #each ibex number
+    $IBEX = $IBX[$YX];
+
+    unless ( $print_obj->load_pat( $IBX[$YX] ) ) {
+      top( $print_obj->get_last_error() );
+    }
+
+    # print the local hardcopy output
+    if ( $WHAT eq 'B' && $COPIES > 0 ) {
+      $IS_PRINTING = 1;
+      foreach my $id ( @PSEL ) {
+        if ( scalar keys %{ $pinfo{ $id }{ 'opts' } } > 0
+             && ( !$W2 || $W2 eq $pinfo{ $id }{ 'w2' } ) )
+        {
+          my $good_send = $print_obj->send_chart(
+            {
+              'sequence'    => $pinfo{ $id }{ 'seq' },
+              'settings'    => $pinfo{ $id }{ 'opts' },
+              'output_type' => $WHAT,
+              'format_type' => $PRN_TYPE,
+              'file_handle' => $OUT_FH,
+              'title'       => $NEXT eq IBEX::EMR::Print::POST_TRIAGE()
+              ? $TITLE
+              : $pinfo{ $id }{ 'ttl' },
+              'margins'    => $margins,
+              'postscript' => $IF_PS,  ##for interfaces doing postscript
+              'printer'    => $PRN,
+              'next'       => $NEXT,
+              'print_preview' => $PRINTPREVIEW,
+              'line_length'   => $LINE_LENGTH,
+              'interface'     => $COMMAND_LINE_IF,
+              'no_flowsheet'  => $no_flowsheet,
+            }
+          );
+          top($print_obj->get_last_error()) unless $good_send;
+        }
+      }
+
+      # write  the print action in 'admin' to the patients chart and the 'vue' table
+      $print_obj->log_chart_print(
+                                  {
+                                    'current_site_name' => $currentsite,
+                                    'print_preview' => $PRINTPREVIEW,
+                                    'user_name'     => $USERNAME,
+                                    'interface'     => $COMMAND_LINE_IF,
+                                  },
+                                 );
+      if ( !$COMMAND_LINE_IF && $FROMDIS && scalar @FAXTO > 0 ) {
+        close $OUT_FH;
+        IBEX::Print::make_print( $PRN, $PRTFILE, $COPIES ); # format and send to printer if having to do fax and chart at dispo
+      }
+    }
+
+    ###   Loop through Fax To array   ###
+    my $site_default = $OPTS->get_option(IBEX::OrgOptions::FAX_CHART_ON_DISPO());
+    foreach my $fax_entry ( @FAXTO ) {
+      my $faxopt;
+      my $faxsite = $SITE;
+
+      if ( $faxtype ) {
+        $faxopt = $faxtype;
+      }
+      else {
+        my $fax_res = $IDB->select_row(
+          "SELECT pref_fax FROM fax WHERE num=$fax_entry"
+        );
+        if (    $fax_res->{ 'pref_fax' } eq SITE_DEFAULT
+             || $fax_res->{ 'pref_fax' } eq 'X' )
+        {
+          next if $site_default eq NO_AUTO_FAX;
+          $faxopt = $site_default;
+        }
+        else {
+          # If the pref_fax setting is not the SITE_DEFAULT ('H'), use the faxsite settings instead of the users site settings
+          $faxopt = $fax_res->{ 'pref_fax' };
+          $faxsite = $ORG->{'faxsite'};
+        }
+      }
+
+      # for multiple faxing, use the appropriate settings for the appropriate site
+      $print_obj->set_print_settings_site($faxsite);
+
+      # for dispo 'Remove from ED,' there will always be info for only 1 patient to print/send,
+      # the following will perform any fax operations that might also be needed after the printer print.
+      if ( !$COMMAND_LINE_IF && ( $FROMDIS || $faxtype ) && $YX == 0 ) {
+        $IS_PRINTING = 0;
+
+        if (    $faxopt eq FAX_MED_RECON
+             || $faxopt eq FAX_SUMMARY
+             || $faxopt eq FAX_SUMMARY_REC )
+        {
+          # fax patient summary or reconciliation
+
+          close( $OUT_FH );
+          require IBEX::PatientSummary;
+          IBEX::PatientSummary::patient_summary(
+                                        $print_obj->get_patient(),
+                                        $ORG, $USERNAME, $PRTFILE, 'P' )
+            unless $faxopt eq FAX_MED_RECON;
+          open $OUT_FH, '>>', $PRTFILE; ## re-open it so we can write more to the fax (such as Medication Reconciliation)
+          my $has_med_rec = $print_obj->check_med_rec();
+
+          ## faxing reconciliation needs the chart, and if it's the only thing getting done, make sure we have one so an empty fax is not sent
+          unless ( $faxopt eq FAX_MED_RECON && !$has_med_rec ) {
+            my $good_send =
+              $print_obj->send_chart(
+                                     {
+                                       'file_handle'     => $OUT_FH,
+                                       'include_med_rec' => $has_med_rec
+                                         && $faxopt ne FAX_SUMMARY,
+                                       'fax_num'     => $fax_entry,
+                                       'output_type' => 'B',
+                                       'margins'     => $margins,
+                                       'fax_summary' => 1,
+                                     }
+                                    );
+            top($print_obj->get_last_error() ) unless $good_send;
+          }
+          next;
+        }
+        elsif ( $faxopt eq FAX_SOC ) { # fax Summary of care
+          my $good_send = $print_obj->send_chart(
+                                                 {
+                                                   'file_handle' => $OUT_FH,
+                                                   'include_soc' => 1,
+                                                   'fax_num'     => $fax_entry,
+                                                   'output_type' => 'B',
+                                                   'margins'     => $margins
+                                                 }
+                                                );
+          top( $print_obj->get_last_error() ) unless $good_send;
+          next;
+        }
+        else {
+          # fax the 'chart view'
+          $WHAT = 'X';
+          open( $OUT_FH, '>', $PRTFILE );
+        }
+      }
+
+      #  send the faxes by user request
+      if ($WHAT eq 'X' && (index('D12345678', $faxopt) > -1)) {
+        $IS_PRINTING = 0;
+
+        my $good_send =
+          $print_obj->send_chart(
+                                  {
+                                    'sequence'    => FAX_SETTINGS()->{$faxopt}->{'sequence'},
+                                    'settings'    => FAX_SETTINGS()->{$faxopt}->{'print_setting'},
+                                    'output_type' => $WHAT,
+                                    'format_type' => $PRN_TYPE,
+                                    'file_handle' => $OUT_FH,
+                                    'title'       => $TITLE,
+                                    'fax_num'     => $fax_entry,
+                                    'margins'     => $margins,
+                                  }
+                                );
+        top($print_obj->get_last_error()) unless $good_send;
+        next; ##make sure to do a next, so it won't fax anything else
+      }
+
+    }
+
+    # Remove the print file, unless we're sending a fax.
+    unlink( $PRTFILE ) unless $WHAT eq 'X';
+  }
+}
+close $OUT_FH;
+
+my $LOC;
+if ( $PRINTPREVIEW > 0 ) {
+  print_preview( $ORG, $DRS, $print_obj->get_print_file() );
+}
+elsif ( $PRINTPREVIEW == -1 ) {
+  my $prog = 'gswin32c';
+
+# The print file is stored based on the users site, not the patients site
+  my $userfile = $ORG->{ 'root' } . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.pdf';
+  unlink( $userfile );
+  $prog = $ORG->{ 'root' } . 'utils' . $IBEX::DIR . 'gs' . $IBEX::DIR . 'bin' . $IBEX::DIR . '' . $prog . IBEX::Print::LIB03_GS() . $userfile . ' ' . $PRTFILE . ' 2>&1 1>nul |';    ##capture STDERR, but throw away STDOUT
+
+  my $pfh;
+  open $pfh, $prog;
+  my $PREVOUT;
+  my $INBUFF;
+  while ( read( $pfh, $INBUFF, 1024 ) ) {
+    $PREVOUT .= $INBUFF;
+  }
+  chomp $PREVOUT;
+
+  if ( $PREVOUT ) {
+    top('Error converting to PDF: ' . $PREVOUT );
+  }
+  close $pfh;
+  if ( $SDKPDF ) {
+    print "Content-type: text/html\n\n", '<ibexml status="1" />';
+  }
+  else {
+    require IBEX::PDF;
+    top('Error displaying PDF chart preview.' )
+      unless IBEX::PDF::display_pdf( $userfile );
+  }
+}
+elsif ( !$COMMAND_LINE_IF ) {
+  if ( $IS_PRINTING ) {
+    close $OUT_FH;
+    IBEX::Print::make_print( $PRN, $PRTFILE, $COPIES );
+  }
+
+  if ( $print_preview ) {
+    print "Content-type:text/html\n\n<script>top.close();</script>\n";
+    exit;
+  }
+  elsif ( $REDIR ) {
+    $LOC = $REDIR . '.ibx';
+  }
+  elsif ( $NEXT eq '1' ) {
+    $LOC = 'ibex5b.mpex?w=S&p=' . $IBEX;
+  }
+  elsif ( $NEXT eq 'S' ) {
+    $LOC = 'ibex5b.mpex?w=S&load_left=1&p=' . $IBEX;
+  }
+  elsif ( $NEXT eq '3' ) {
+    $LOC = 'rep18.ibx?' . $faxrep;
+  }
+  elsif ( $NEXT eq 'CCD' ) {
+    $LOC = 'ibex11.ibx?p='.$IBEX;
+  }
+  elsif ( $NEXT eq 'CCB' ) {
+    $LOC = 'ibex7n.ibx';
+  }
+  elsif ( $NEXT eq 'CCC' ) {
+    $LOC = 'ibex70.mpex?f=d&p='.$IBEX;
+  }
+  elsif ( $FROMDIS ) {
+    #if from dispo, don't redirect back there
+    $LOC = $DRS->{ 'home' } =~ /ibex11/ ? 'index.mpex' : $DRS->{ 'home' };
+  }
+  else {
+    $LOC = $DRS->{ 'home' };
+  }
+}
+
+# the output files must stay around for the 'interface' programs and faxing
+if ( $WHAT ne 'X' && !$COMMAND_LINE_IF ) {
+  unlink( $PRTFILE );
+}
+if ( $REDIR ne REP08 && ( $adfrom_val =~ /\S/ || $adthru_val =~ /\S/ ) ) {
+  $LOC .= '?' unless $LOC =~ /\?$/;
+  $LOC .= '&' if $LOC =~ /\&/;
+  $LOC .= 'adfrom_val=' . $adfrom_val;
+  $LOC .= '&adthru_val=' . $adthru_val;
+  $LOC .= '&reporttype=' . $reporttype;
+}
+
+IBEX::Utils::loc( $LOC ) if $LOC;
+
+sub create_print_file {
+  my ( $org, $user ) = @_;
+
+  return
+      $org->{ 'root' } . 'temp'
+    . $IBEX::DIR
+    . $user
+    . IBEX::Utils::crand( 4 )
+    . time()
+    . 'prt.txt';
+}
+
+sub org {
+  my ( $db, $site ) = @_;
+
+  my $orgres = $MP->org($site)->get_all_fields();
+  ##If the nctcs is different than the current site, we want the print view
+  ## settings for the nctcs site
+  if ($orgres->{'nctcs'} != $site) {
+    my $res = $db->select_row('SELECT prtset, auxprint FROM org WHERE site=?', $orgres->{'nctcs'});
+    $orgres->{'prtset'} = $res->{'prtset'};
+    $orgres->{'auxprint'} = $res->{'auxprint'};
+  }
+
+  return $orgres;
+}
+
+sub print_buttons {
+  print '<CENTER>', "\n";
+  unless ( $currentsite ) {
+    print qq[<INPUT TYPE="SUBMIT" VALUE="Print" NAME="prt">\n];
+  }
+  print
+    qq[<INPUT TYPE="BUTTON" VALUE="Close" ONCLICK="top.close()"></CENTER>\n];
+}
+
+#HTML print preview
+sub print_preview {
+  my ( $org, $drs, $prtfile ) = @_;
+
+  require IBEX::Escape;
+  require IBEX::EMR::Print::Font_constants;
+
+  $MP->set_all_params('screen_name' => 'Charting', 'no_fixed_header' => 1);
+  print $MP->get_display(),
+        '<FORM ACTION="ibex4h.mpex" METHOD="POST">', "\n",
+        "<INPUT TYPE=HIDDEN NAME=w VALUE=\"B\">\n",
+        "<INPUT TYPE=HIDDEN NAME=w2 VALUE=\"$W2\">\n",
+        "<INPUT TYPE=HIDDEN NAME=n VALUE=>\n",
+        "<INPUT TYPE=HIDDEN NAME=p VALUE=\"$IBEX\">\n",
+        "<INPUT TYPE=HIDDEN NAME=print_preview VALUE=\"1\">\n";
+  print_buttons();
+  print "<P>\n<!-- START PRINT PREVIEW -->\n"; #DO NOT REMOVE es 11/20/2003
+  open my $ppfh, '<', $prtfile;
+  my $many_br = 0;
+  my $QBOLD   = quotemeta( IBEX::EMR::Print::Font_constants::BOLD() );
+  my $QNORM   = quotemeta( IBEX::EMR::Print::Font_constants::NORM() );
+  my $SB      = "<B>";
+  my $EB      = "</B>";
+
+  while ( my $line = <$ppfh> ) {
+    chomp;
+    $line = IBEX::Escape::html_escape($line);
+    $line =~ s/$QBOLD/$SB/g;
+    $line =~ s/$QNORM/$EB/g;
+    $line =~ s/ /&nbsp;/g;
+
+    if ( $line =~ s/^\e&amp;a-1R.*\*c(\d*)B.*\e&amp;a\+1R// ) {
+      # calculate the number of lines based on the grey height
+      my $line_count = ($1-2) / 50;
+      # Get all the leading '&nbsp;'s to add after the text to properly size the width of the table
+      $line =~ /<B>(.*)Name/;
+      print '<P><TABLE BORDERCOLOR="C0C0C0" BORDER=2"><TR><TD>';
+      print '<FONT FACE=COURIER SIZE=2>', $line, $1, "</FONT>\n<BR>\n";
+      for ( 2 .. $line_count ) {
+        my $tmp = <$ppfh>;
+        $tmp =~ s/$QBOLD/$SB/g;
+        $tmp =~ s/$QNORM/$EB/g;
+        $tmp =~ s/ /&nbsp;/g;
+        print '<FONT FACE=COURIER SIZE=2>', $tmp, "</FONT>\n<BR>\n";
+      }
+      print
+        '</TD></TR><TR><TD ALIGN="CENTER"><FONT COLOR=C0C0C0 SIZE="+2">Page Break</FONT></TD></TR></TABLE><P>';
+    }
+    else {
+      print "<FONT FACE=COURIER SIZE=2>$line</FONT>";
+    }
+    print "<BR>\n";
+  }
+  close $ppfh;
+  print "\n<!-- END PRINT PREVIEW -->\n<P>";  #DO NOT REMOVE es 11/20/2003
+  print_buttons();
+  print '</FORM>';
+}
+
+sub top {
+  my $message = shift;
+  $MP->no_fixed_header(1);
+  $MP->editchecks($message);
+  print $MP->get_display();
+  exit;
+}

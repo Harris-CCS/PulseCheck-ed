@@ -1,0 +1,3058 @@
+use strict;
+
+use DBI;
+use Archive::Zip qw( :ERROR_CODES );
+use Win32::File qw( SetAttributes );
+use Data::Dumper;
+use Fcntl qw/:DEFAULT :flock/;
+use Time::Local;
+
+require './build_setup.pl';
+
+#
+# Notes:
+#
+# Brand Names:
+#   We get proper short names from 'Rminmid1_med_name', which is names associated with 'DNID' selectors.
+#   These name have proper Tall Man Lettering descriptive names.
+#
+#   We find the Tall Man 'label brand' name in 'Rmiid1_med' using the 'Rmindc1_ndc_medid' table.
+#
+# Drug Categories:
+#   Attempt to use recommended groups as Categories and the ultimate parent group as the Classes.
+#   There are instances where drugs with the same 'drug_name'/HICL are assigned differing drug
+#   category values (bulk vs. non-bulk, etc.). In those cases, we will use only 1 of the assigned
+#   categories. The drug category is used in the ordering Prescription/Med Services ordering
+#   pages to group the drugs under a category in the drop-down selection lists. It overrides the
+#   recommended category, but will still leave the drug available in a common selection list.
+#   It might be possible to use an algorithim to look for higher level branching to determine the
+#   unique class where all drugs under the same name share the same cat value, but this may not
+#   provide a unique branching lower that the ultimate parent and it is possible that the drugs
+#   might not even be under the same ultimate parent depending on how FDB defines the groupings.
+#   Output of this information is logged for analysis only at this point.
+#
+# Allergy Groups/XSense (Cat/Class)
+#   Transform the FDB data to a 3 layer tree of Xsense/Group/HicSeqno for allergy checks
+#   For use: select all Classes from a selected Cat or HIC, select all HICS for the returned classes
+#     and compare the drugs to be presented for ordering for HIC(s) contained in the returned list
+#     of HICs
+#
+# Drug/Drug Interactions:
+#   Transform the method of grouping 2 sets of drug lists based on pairing the dd1 values
+#   into a relationship of paired drugs that interact at the HIC level. (Not 'all' FDB ddi values
+#   have a coresponding ddi entry for interactions - is this correct?)
+#
+
+my $do_access = 0;
+my $dds_multum;
+my $rxn_location = 'ROSS-DEVMAIN';
+my $multum_build = 'multum';
+for ( @ARGV ) {
+  if ( $_ eq 'do_access' ) {
+    # build the MS Access database file using the FDB data
+    $do_access = 1;
+  } elsif ( $_ eq 'dds_multum' ) {
+    # generate a combined FDB/Multum DDS support package
+    $dds_multum = 1;
+  } elsif ( $_ =~ /odbc=(.+)/i ) {
+    # use an alternate ODBC connection for generating the updater package
+    $multum_build = $1;
+  } elsif ( $_ =~ /rxnorm=(.+)/i ) {
+    # use a generic RXNorm database intalled on a specific Sql server.
+    $rxn_location = $1;
+  } else {
+    print "Command: $0 [do_access] [dds_multum] [odbc=<odbc name>] [rxnorm=<server ip>]\n";
+    exit;
+  }
+}
+
+# Verify that it is OK to run and then create a lockfile and a file generating the database being generated
+open my $lock_fp, '>', '- Create in Progress' or my_die ( 'ERROR: Cannot create lockfile' );
+unless ( flock $lock_fp, LOCK_EX | LOCK_NB ) {
+  my_die ( 'Cannot get lock on lock file' );
+}
+open my $fp, '>', '- Database - FDB';
+close $fp;
+
+use Cwd;
+my $cwd = cwd();
+$cwd =~ s/\//\\/g;
+
+use constant STRIP_QUOTES        => 1; # for pre 5.1 brand/allergy names
+
+use constant FDB_ZIP_FILE        => 'NDDF PLUS DB.ZIP';
+use constant FDB_PRODUCT_INFO    => 'NDDF_PRODUCT_INFO.TXT';
+use constant FDB_INPUT_DIRECTORY => 'NDDF PLUS DB\\';
+use constant FILES_PREFIX        => 'FDB_Files\\';
+
+## Dosing Decision Support info
+use constant DDS_FILES_DIR   => 'dds_files\\';
+use constant DDS_UPDATE_DIR  => DDS_FILES_DIR() . 'dds_update_files\\';
+use constant DDS_CHANGE_FILE => DDS_UPDATE_DIR() . 'RecordCounts.txt';
+use constant DDS_SCHEMA      => 'MDS';
+use constant DDS_DB          => 'dosing_decision_support';
+use constant SECONDS_IN_DAY  => 60 * 60 * 24; # secs/min * mins/hr * hrs/day
+
+## SQL to make sure we aren't on SQL Server 2000, which won't work with the schema for the DDS tables
+use constant DDS_EXISTS_CHECK => "if (NOT EXISTS (SELECT * from sysobjects WHERE name = '%s' and OBJECTPROPERTY(id, 'IsUserTable') = 1)) BEGIN %s END";
+
+use constant DME_PARENT_NAME => 'Medical Supplies and Durable Medical Equipment (DME)';
+
+my $sql_fdb = [];
+my $sql_dds = [];
+
+my $DB = DBI->connect('dbi:ODBC:'.$multum_build) || my_die (
+  "Failed to connnect to database: $DBI::errstr",
+  'Or, you may need to specify the ODBC connection name (i.e. odbc=multum_build)'
+);
+# Prepare the 'multum' database if it does not exist
+do_sql( $sql_fdb, "IF NOT EXISTS (SELECT dbid FROM master..sysdatabases WHERE name='multum')
+  BEGIN
+    CREATE DATABASE multum;
+  END" );
+  
+$DB->do( 'USE multum' );
+
+# create the testdatabase_info table to check for the ability to do BCP
+do_sql_safe_drop( 0, 'test_database_info' );
+do_sql ( 0, 'CREATE TABLE dbo.test_database_info( data_version CHAR(4) NOT NULL, change_date VARCHAR(20) NOT NULL, domain_name VARCHAR(30) NOT NULL, date_loaded DATETIME, disclaimer VARCHAR(2000) )' );
+do_sql ( 0, 'INSERT INTO test_database_info(data_version,change_date,domain_name,disclaimer) VALUES(?,?,?,?)', 'FDB', 'date', 'United States', '' );
+# Verify that the BCP operation will be able to create the data files
+unlink 'test_database_info.dat';
+system ( "bcp multum.dbo.test_database_info out test_database_info.dat -T -n -E > NUL" );
+do_sql_safe_drop( 0, 'test_database_info' );
+my_die ( 'Unable to create BCP data' ) unless -e 'test_database_info.dat';
+unlink 'test_database_info.dat';
+
+my $multum_mdb_path;
+my $multum_mdb_name = 'VantageRx.mdb';
+my $multum_version;
+my $multum_change_date;
+my $multum_domain;
+if ( $dds_multum ) {
+  # locate the path to the Multum - VantageRx.mdb file for DDS generation
+  if ( -e $multum_mdb_name ) {
+    $multum_mdb_path = $cwd . '\\';
+  }
+  elsif ( -e FILES_PREFIX . $multum_mdb_name ) {
+    $multum_mdb_path = $cwd . '\\' . FILES_PREFIX;
+  }
+  else {
+    foreach my $adrive ('C'..'Z') {
+      my $path = $adrive . ':\\';
+      if ( -e $path . $multum_mdb_name ) {
+        $multum_mdb_path = $path;
+        last;
+      }
+    }
+  }
+  my_die( "Cannot find Multum $multum_mdb_name file " . FDB_ZIP_FILE ) unless $multum_mdb_path;
+
+  use Win32::ODBC;
+  use Win32::OLE;
+
+  # Include the constants for the Microsoft Access "Data Access Object".
+  use Win32::OLE::Const 'Microsoft DAO';
+  my $DSN      = 'MyVantageRx';
+  my @Drivers  = ( 'Microsoft Access Driver (*.mdb, *.accdb)', 'Microsoft Access Driver (*.mdb)' );
+  my $Fullname = "$multum_mdb_path\\$multum_mdb_name";
+  
+  Win32::ODBC::ConfigDSN(ODBC_REMOVE_DSN, '', "DSN=$DSN") if Win32::ODBC::DataSources($DSN);
+  my $Access = Win32::OLE->new('Access.Application', 'Quit');
+  my $Workspace = $Access->DBEngine->CreateWorkspace('', 'Admin', '');
+  my $Database = $Workspace->CreateDatabase($Fullname, dbLangGeneral);
+  my $Driver;
+  foreach my $check_driver ( @Drivers ) {
+    foreach ( Win32::ODBC->Drivers() ) {
+      if ( $_ =~ /\Q$check_driver\E$/ ) {
+        $Driver = $check_driver;
+        last;
+      }
+    }
+    last if $Driver;
+  }
+  my_die ( 'Failed to find an ODBC driver for the Access database' ) unless $Driver;
+  print "Using Driver '$Driver'\n";
+  Win32::ODBC::ConfigDSN ( ODBC_ADD_DSN, $Driver, "DSN=$DSN", "Description=Multum", "DBQ=$Fullname", "DEFAULTDIR=$cwd", "UID=", "PWD=" ) 
+    or my_die ( 'Failed to create ODBC connection for the Access database' );
+
+  my $db = DBI->connect('dbi:ODBC:MyVantageRx') or my_die ("Failed to connnect to database: $DBI::errstr");
+  my $vsn_sth = $db->prepare('SELECT * FROM database_info');
+  $vsn_sth->execute;
+  my $multum_info = $vsn_sth->fetchrow_hashref();
+  $multum_version = int $multum_info->{'data_version'};
+  $multum_change_date = $multum_info->{'change_date'};
+  $multum_domain = $multum_info->{'domain_name'};
+  my_die ( "Unable to load Multum 'data_version'" ) unless $multum_version;
+  my_die ( "Multum domain '$multum_domain' is not valid" ) unless $multum_domain eq 'United States';
+}
+
+
+#
+# Create the log file
+#
+#get formatted time in the pattern YYYYMMDDHHmm
+my ( $MN, $HH, $DD, $MM, $YY ) = (localtime( $_[0] || time ))[1..5];
+my $run_date_time =  sprintf ( '%d%02d%02d%02d%02d', $YY + 1900, $MM + 1, $DD, $HH, $MN );
+my $log = 'FDB ' . $run_date_time . '.log';
+open my $LOG, '>'. $log or my_die( "Cannot open log file '$log'" );
+
+# locate the FDB data files
+my $fdb_input_path;
+my $zip_path;
+
+if (-e FDB_INPUT_DIRECTORY . FDB_ZIP_FILE) {
+  $fdb_input_path = $cwd . '\\';
+  $zip_path = FDB_INPUT_DIRECTORY . FDB_ZIP_FILE;
+}
+elsif (-e FILES_PREFIX . FDB_INPUT_DIRECTORY. FDB_ZIP_FILE) {
+  $fdb_input_path = $cwd . '\\' . FILES_PREFIX;
+  $zip_path = FILES_PREFIX . FDB_INPUT_DIRECTORY. FDB_ZIP_FILE;
+}
+else { 
+  foreach my $adrive ( 'C' .. 'Z' ) {
+    my $path = $adrive . ':\\' . FDB_INPUT_DIRECTORY . FDB_ZIP_FILE;
+    if ( -e $path ) {
+      $fdb_input_path = $adrive . ':\\';
+      $zip_path = $path;
+      last;
+    }
+  }
+}
+my_die( "Cannot find First Databank zip file " . FDB_ZIP_FILE ) unless $zip_path;
+
+my $FP = open_fdb_info_file ( $fdb_input_path . FDB_PRODUCT_INFO );
+my $product_version = <$FP>;
+chomp $product_version;
+close $FP;
+
+
+my %table_size;
+
+# Prepare the Dosing Decision Support build configuration
+my $error_message = dds_build_setup ( $DB, $sql_dds );
+if ( $error_message ) {
+  logit ( $error_message );
+  my_die ( 'dds_build_setup.pm failed' );
+}
+# Process the Dosing Decision Support database 
+while ( 1 ) {
+  unlink './dds_files/dds_update_files/RecordCounts.txt';
+  run_dds_builder();
+  last if -e 'dds_files/dds_update_files/RecordCounts.txt';
+}
+$error_message = update_dds_tables( $DB, $LOG, $sql_dds, \%table_size );
+my_die ( $error_message ) if $error_message;
+
+
+
+#
+# Extract the needed files from the FDB disk into a 'Files' folder in the current working directory
+#
+use constant FDB_FILES_NEEDED    => {
+  'Rdosed2'  => 'Rdosed2_dose_desc',
+  'Runitsd0' => 'Runitsd0_units_desc',
+  'Rrouted3' => 'Rrouted3_route_desc',
+  'Rhicd5'   => 'Rhicd5_hic_desc',              # Ingredient names
+  'Rhicl1'   => 'Rhicl1_hic_hiclseqno_link',
+  'Radimsl1' => 'Radimsl1_sever_level',
+  'Rgcnseq4' => 'Rgcnseq4_gcnseqno_mstr',
+  'Rgcninh0' => 'Rgcninh0_gcnseqno_inactv_link',
+  'Rmidfd1'  => 'Rmidfd1_dose_form',
+  'Rmiid1'   => 'Rmiid1_med',
+  'Rmindc1'  => 'Rmindc1_ndc_medid',
+  'Rndc14'   => 'Rndc14_ndc_mstr',              # much info - including 3 forms of brand names.
+
+  'Retctbl0' => 'Retctbl0_etc_id',
+  'Retcndc0' => 'Retcndc0_etc_ndc',
+
+  'Rdamapm0' => 'Rdamapm0_alrgn_picklist_mstr',
+  'Rdamcsd1' => 'Rdamcsd1_xsensit_allergy_desc',
+  'Rdamagd1' => 'Rdamagd1_alrgn_grp_desc',
+  'Rdamghc0' => 'Rdamghc0_hic_alrgn_grp_link',
+  'Rdamgx0'  => 'Rdamgx0_alrgn_grp_xsense_link',
+  'Rdamxhc0' => 'Rdamxhc0_hic_alrgn_xsense_link',
+  'Rndcinh0' => 'Rndcinh0_ndc_inactv_link',       # for allergies to inactive ingredients
+  
+  'Rmmadma1' => 'Rmmadma1_adult_dose_mstr',
+  'Rmmarma0' => 'Rmmarma0_adult_range_mstr',
+  'Rmmgdma0' => 'Rmmgdma0_geri_dose_mstr',
+  'Rmmgrma0' => 'Rmmgrma0_geri_range_mstr',
+  'Rdrcdtd0' => 'Rdrcdtd0_dose_type_desc',
+  'Rdrcrtd0' => 'Rdrcrtd0_route_desc',
+  'Rdrcund0' => 'Rdrcund0_units_desc',
+  'Rdrcnma0' => 'Rdrcnma0_mstr',
+  'Rdrcma1'  => 'Rdrcma1_mstr',
+  
+  'Rrtgngc0' => 'Rrtgngc0_rtd_gen_gcnseqno_lnk',
+  'Rrtgn0'   => 'Rrtgn0_routed_gen_mstr',
+
+  'Rminmid1' => 'Rminmid1_med_name',             # Short non-TM name
+  'Rmirmid1' => 'Rmirmid1_routed_med',           # Routed non-TM name # name not currently used, rnid->dnid xref generated with this
+  'Rmidfid1' => 'Rmidfid1_routed_dose_form_med', # Doseform non-TM name
+                                                 # Strength Doseform name is in the 'rmiid1' table.
+  'Rtmnmid0' => 'Rtmnmid0_tm_med_name',          # Short TM name
+  'Rtmrmid0' => 'Rtmrmid0_tm_routed_med',        # Routed TM name  # not currently used
+  'Rtmdfid0' => 'Rtmdfid0_tm_routed_df_med',     # DoseForm TM name
+  'Rtmmid0'  => 'Rtmmid0_tm_med',                # Strength Doseform TM name
+
+
+  # Clinical Documentation interaction descriptions
+  'Radimma5' => 'Radimma5_mstr',
+  'Radimmo5' => 'Radimmo5_mono',
+  'Radimgc4' => 'Radimgc4_gcnseqno_link',
+
+  # Patient Counceling Messages
+  'Rcmmgc0'  => 'Rcmmgc0_gcnseqno_link',
+  'Rcmmd0'   => 'Rcmmd0_desc',
+
+  # Patient Documentation ( Leaflets )
+  'Rpemma5'  => 'Rpemma5_mstr',
+  # English
+  'Rpemgc0'  => 'Rpemgc0_gcnseqno_link',
+  'Rpemmoe2' => 'Rpemmoe2_mono',
+  # Spanish
+#    'Spemogc0' => 'Spemogc0_spnsh_gcnseqno_link',
+#    'Spemmoe1' => 'Spemmoe1_spnsh_mono',
+};
+
+my $zip = Archive::Zip->new( $zip_path );
+die( "Cannot open FDB zip archive " , $zip_path ) unless $zip;
+mkdir FILES_PREFIX if ! -e FILES_PREFIX;
+logit ( "Extracting from '$zip_path'" );
+foreach ( keys %{FDB_FILES_NEEDED()} ) {
+  my $zipfile  = ${FDB_FILES_NEEDED()}{$_};
+  next if -e "FDB_Files/$zipfile";
+  logit ( "Extracting '$zipfile'" );
+  my @real_name = grep /$zipfile$/i, $zip->memberNames(); # files in the zip file are stored with full path info... find the right file
+  my_die( "Cannot find file '$zipfile'" ) if @real_name < 1;
+  logit( "Found multiple instances of '$zipfile'\n - ", join ( "\n - ", map { "'$_'" } @real_name ) ) if @real_name > 1;
+  my_die( "Failed to extract '$zipfile'" ) if ( $zip->extractMemberWithoutPaths ( $real_name[0], FILES_PREFIX.'\\'.$zipfile ) ne AZ_OK );
+}
+
+
+# Read the data from the files before attempting any updates to the database
+#
+# load all data from FDB files first.
+# if any file can't open, the program will terminate
+#
+
+
+logit ( 'Gather FDB Product Version' );
+logit ( 'Product Version   date=' . $product_version );
+
+
+logit ( 'Gather Dosage description information' );
+my %doses;
+$FP = open_fdb_file ( 'Rdosed2' );
+while ( <$FP> ) {
+  chomp;
+  my ( $code, $short, $long ) = split /\|/, $_;
+  $doses{$code} = $long;
+}
+close $FP;
+
+logit ( 'Gather Unit description information' );
+my %units;
+$FP = open_fdb_file ( 'Runitsd0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $code, $short, $long ) = split /\|/, $_;
+  $units{$code} = $short;
+}
+close $FP;
+
+logit ( 'Gather Route description information' );
+my %routes;
+$FP = open_fdb_file ( 'Rrouted3' );
+while ( <$FP> ) {
+  chomp;
+  my ( $code, $short, $abbrev, $long, $system ) = split /\|/, $_;
+  $routes{$code} = $long;
+}
+close $FP;
+
+
+
+logit ( 'Gather generic name information' );
+my %hic_name;
+my %hic_code;
+my %hic_root;
+$FP = open_fdb_file ( 'Rhicd5' );
+while ( <$FP> ) {
+  chomp;
+  my ( $hic_seqno, $hic_code, $hic_desc, $hic_root_seqno, $inactive, $ing_status_cd ) = split /\|/, $_;
+  $hic_name{$hic_seqno} = $hic_desc;
+  $hic_code{$hic_seqno} = $hic_code;
+  $hic_root{$hic_seqno} = $hic_root_seqno;
+}
+close $FP;
+
+logit ( 'Gather hicl / hic cross-reference information' );
+# build the active ingredient list for a hicl in the proper order to match the formulation specifications
+my %hicl_hic_entries;
+my %hic_hicls;
+$FP = open_fdb_file ( 'Rhicl1' );
+while( <$FP> ) {
+  chomp;
+  my ( $hicl, $hic_seqno, $hic_rel_no, $hic ) = split /\|/, $_;
+  $hicl_hic_entries{$hicl} = [] unless exists $hicl_hic_entries{$hicl};
+  my @arr = @{$hicl_hic_entries{$hicl}};
+  $arr[$hic_rel_no-1] = $hic_seqno; # group the multi-component drugs in formulation order
+  @{$hicl_hic_entries{$hicl}} = @arr;
+  $hic_hicls{$hic_seqno}{$hicl} = 1;  # use hash levels to avoid duplicates
+}
+close $FP;
+my %hicl_generic_name_xref;
+my %hicl_generic_hic_xref;
+my $hicl_generic_name_max;
+foreach my $hicl ( keys %hicl_hic_entries ) {
+  $hicl_generic_name_xref{$hicl} = join '/', map { $hic_name{$_} } @{$hicl_hic_entries{$hicl}};
+  $hicl_generic_hic_xref{$hicl}  = join '/', @{$hicl_hic_entries{$hicl}};
+  $hicl_generic_name_max = length $hicl_generic_name_xref{$hicl} if length $hicl_generic_name_xref{$hicl} > $hicl_generic_name_max;
+}
+logit ( "Max generic name length = $hicl_generic_name_max" );
+
+
+logit ( 'Gather Interaction/Severity information' );
+$FP = open_fdb_file ( 'Radimsl1' );
+my %severity_desc;
+while ( <$FP> ) {
+  chomp;
+  my ( $sev, $seq, $txt ) = split /\|/, $_;
+  if    ( $sev == 9 ) { $sev = 5; }
+  elsif ( $sev == 3 ) { $sev = 6; }
+  elsif ( $sev == 2 ) { $sev = 7; }
+  elsif ( $sev == 1 ) { $sev = 8; }
+  else { logit ( "Unknown severity = $sev\n" ); }
+  $severity_desc{int $sev} .= ' ' if $severity_desc{$sev};
+  $severity_desc{int $sev} .= $txt;
+}
+close $FP;
+
+my %interaction;
+my %severity;
+$FP = open_fdb_file ( 'Radimma5' );
+while ( <$FP> ) {
+  chomp;
+  my ( $dcc, $catname, $sev, $inter ) = split /\|/, $_;
+  $interaction{int $dcc}   = $inter;
+  if    ( $sev == 9 ) { $sev = 5; }
+  elsif ( $sev == 3 ) { $sev = 6; }
+  elsif ( $sev == 2 ) { $sev = 7; }
+  elsif ( $sev == 1 ) { $sev = 8; }
+  else  { logit ( "error: unknown severity = '$sev' for drug category $dcc - $catname" ); }
+  $severity{int $dcc} = $sev;
+}
+close $FP;
+
+
+
+#
+# Gather the information that identifies sepecific/equivelants based on gcnseq number
+#
+logit ( "Gather GCNSeq information" );
+my %rgcnseq4;
+$FP = open_fdb_file ( 'Rgcnseq4' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  ( my $gcn_seqno, $i{'hicl'}, my $gcdf, my $gcrt, $i{'str60'} ) = (split(/\|/,$_))[0,2,3,4,12];
+  $i{'active_ingredients'} = $hicl_generic_name_xref{$i{'hicl'}};
+  $i{'active_hics'} = $hicl_generic_hic_xref{$i{'hicl'}};
+  $i{'dose'}  = $doses{$gcdf};
+  $i{'route'} = $routes{$gcrt};
+  $rgcnseq4{$gcn_seqno} = \%i;
+}
+close $FP;
+
+logit ( 'Gather gcn -> inactive ingredient HIC information' );
+my %gcn_inactive_hic;
+$FP = open_fdb_file ( 'Rgcninh0' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  my ( $gcn_seqno, $hic ) = (split(/\|/,$_))[0,1];
+  $gcn_inactive_hic{$gcn_seqno}{$hic} = 1;
+}
+
+
+logit ( 'Gather gcn -> routed hicl (rtgenid) information' );
+my %gcn_rtgenid;
+my %hicl_rtgenid;
+$FP = open_fdb_file ( 'Rrtgngc0' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  my ( $gcn_seqno, $rtgenid ) = split /\|/, $_;
+  if ( exists $rgcnseq4{$gcn_seqno} ) {
+    my $hicl = $rgcnseq4{$gcn_seqno}->{'hicl'};
+    $hicl_rtgenid{$hicl}{$rtgenid} = 1;
+  } else {
+    logit ( "No GCNSeq information found for id=$gcn_seqno" );
+  }
+  $gcn_rtgenid{$gcn_seqno} = $rtgenid;
+  $rgcnseq4{$gcn_seqno}->{'rtgenid'} = $rtgenid ;
+}
+close $FP;
+
+logit ( 'Gather inactive/unassociated Routed Hicl (rtgenid) information' );
+# Each rtgenid is associated with a single hicl
+# Each hicl can have many rtgenids associated with it.
+# 
+# The int_drug_interactions table will be populated with the inactive/unassigned based on
+# the hicl matching that of the assigned rtgenid being entered
+#
+# The dname, mdrug and multum_alrlookup tables will be populated with these entries
+# whenever a hicl matching that of an inactive/unassigned entry is encountered.
+#
+# in the cvshortupdate program, the 'frm' and 'rxl' tables will have the unassociated/inactive
+# rtgenid values replaced with the proper rtgenid for the NDC, and the change will be logged.
+# Active is a status of 0, inactive is a status of 3 and unassociated is a status of 9.
+#
+# There are many entries in the table marked as inactive or unassigned that are actually used
+# as defined in the 'Rrtgngc0' table which shows rtgenid values assigned to gcnseqno entries.
+my %rtgenid_hicl_xref;
+my %hicl_rtgenid_xref;
+$FP = open_fdb_file ( 'Rrtgn0' );
+my ( @inactive_rtgenid, @unassigned_rtgenid, @used_inactive_rtgenid, @used_unassigned_rtgenid );
+while ( <$FP> ) {
+  chomp;
+  my ( $rtgenid, $hicl, $status ) = (split /\|/, $_)[0,3,4];
+  $rtgenid_hicl_xref{$rtgenid} = $hicl;
+  next unless $status;
+  if ( $status == 3 ) {
+    if ( exists $hicl_rtgenid{$hicl}{$rtgenid} ) {
+      push @used_inactive_rtgenid, $rtgenid;
+      next;
+    }
+    push @inactive_rtgenid, $rtgenid;
+  } elsif ( $status == 9 ) {
+    if ( exists $hicl_rtgenid{$hicl}{$rtgenid} ) {
+      push @used_unassigned_rtgenid, $rtgenid;
+      next;
+    }
+    push @unassigned_rtgenid, $rtgenid;
+  }
+  $hicl_rtgenid_xref{$hicl}{$rtgenid} = 1;
+}
+
+close $FP;
+if ( scalar @unassigned_rtgenid ) {
+  logit ( 'Unassigned Routed Generic IDs:' );
+  foreach my $rtgenid ( @unassigned_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next unless keys %{$hicl_rtgenid{$hicl}};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' with " . join ( ', ', map { "'R$_'" } keys %{$hicl_rtgenid{$hicl}} ) );
+  }
+  foreach my $rtgenid ( @unassigned_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next if keys %{$hicl_rtgenid{$hicl}};
+    next unless exists $hicl_hic_entries{$hicl};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' only" );
+  }
+  foreach my $rtgenid ( @unassigned_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next if keys %{$hicl_rtgenid{$hicl}};
+    next if exists $hicl_hic_entries{$hicl};
+    logit ( "   'R$rtgenid' - associated by undefined hicl 'L$hicl'" );
+  }
+}
+if ( scalar @used_unassigned_rtgenid ) {
+  logit ( 'Mismarked as unassigned Routed Generic IDs:' );
+  foreach my $rtgenid ( @used_unassigned_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' with " . join ( ', ', map { "'R$_'" } keys %{$hicl_rtgenid{$hicl}} ) );
+  }
+}
+if ( scalar @inactive_rtgenid ) {
+  logit ( 'Inactive Routed Generic IDs:' );
+  foreach my $rtgenid ( @inactive_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next unless keys %{$hicl_rtgenid{$hicl}};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' with " . join ( ', ', map { "'R$_'" } keys %{$hicl_rtgenid{$hicl}} ) );
+  }
+  foreach my $rtgenid ( @inactive_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next if keys %{$hicl_rtgenid{$hicl}};
+    next unless exists $hicl_hic_entries{$hicl};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' only" );
+  }
+  foreach my $rtgenid ( @inactive_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    next if keys %{$hicl_rtgenid{$hicl}};
+    next if exists $hicl_hic_entries{$hicl};
+    logit ( "   'R$rtgenid' - associated by hicl undefined 'L$hicl' only" );
+  }
+}
+if ( scalar @used_inactive_rtgenid ) {
+  logit ( 'Mismarked as inactive Routed Generic IDs:' );
+  foreach my $rtgenid ( @used_inactive_rtgenid ) {
+    my $hicl = $rtgenid_hicl_xref{$rtgenid};
+    logit ( "   'R$rtgenid' - associated by hicl 'L$hicl' with " . join ( ', ', map { "'R$_'" } keys %{$hicl_rtgenid{$hicl}} ) );
+  }
+}
+
+logit ( 'Gather drug cross-reference information' );
+$FP = open_fdb_file ( 'Rmindc1' );
+my %ndc_medid;
+while ( <$FP> ) {
+  chomp;
+  my ( $ndc, $medid ) = split /\|/, $_;
+  $ndc_medid{$ndc} = $medid;
+}
+
+
+
+#
+# The following 8 files are necessary for generating table info for
+# use in handling DNID codes as passed in via the interfaces and still being
+# able to process allergy/interaction checking.
+#
+#
+
+my %med_info;
+$FP = open_fdb_file ( 'Rmiid1' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  ( my $med_num, $i{'rdfmid'}, $i{'strength'}, $i{'unit'}, $i{'brand'}, $i{'gcn'}, my $status, $i{'generic_medid'} ) = (split /\|/, $_)[0..5,18,19];
+  next if $status eq '1' || $status eq '2';
+  $med_info{$med_num} = \%i;
+}
+close $FP;
+logit ( 'Gather Strength Doseform TM name information' );
+$FP = open_fdb_file ( 'Rtmmid0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $med_num, $tmname ) = (split /\|/, $_)[0,4];
+  $med_info{$med_num}->{'brand'} = $tmname;
+}
+logit ( 'Gather standard Doseform name information' );
+$FP = open_fdb_file ( 'Rmidfd1' );
+my %mdfid_name;
+while ( <$FP> ) {
+  chomp;
+  my ( $mdfid, $name ) = (split /\|/, $_)[0,2];
+  $mdfid_name{$mdfid} = $name;
+}
+
+logit ( 'Gather Doseform drug name information' );
+$FP = open_fdb_file ( 'Rmidfid1' );
+my %rdfmid_rmid_xref;
+my %rdfmid_name;
+my %rdfmid_mdfid_xref;
+while ( <$FP> ) {
+  chomp;
+  my ( $rdfmid, $rmid, $mdfid, $name ) = (split /\|/, $_)[0,1,2,3];
+  $rdfmid_rmid_xref {$rdfmid} = $rmid;
+  $rdfmid_mdfid_xref{$rdfmid} = $mdfid;
+  $rdfmid_name      {$rdfmid} = $name;
+}
+logit ( 'Gather Doseform TM drug name information' );
+$FP = open_fdb_file ( 'Rtmdfid0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $rdfmid, $tmname ) = (split /\|/, $_)[0,4];
+  $rdfmid_name{$rdfmid} = $tmname;
+}
+
+logit ( 'Gather Routed drug name information' );
+my %rnid_dnid_xref; # used for gathering preferred med name
+my %rnmid_name;
+$FP = open_fdb_file ( 'Rmirmid1' );
+while ( <$FP> ) {
+  chomp;
+  my ( $rnid, $dnid, $name ) = (split /\|/, $_)[0,1,3];
+  $rnid_dnid_xref{$rnid} = $dnid;
+  $rnmid_name    {$rnid} = $name;
+}
+logit ( 'Gather Routed TM drug name information' );
+$FP = open_fdb_file ( 'Rtmrmid0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $rfmid, $tmname ) = (split /\|/, $_)[0,4];
+  $rnmid_name{$rfmid} = $tmname;
+}
+
+logit ( 'Gather short drug name information' );
+my %dnid_name;
+my %dnid_name_status;
+my %dnid_name_active;
+$FP = open_fdb_file ( 'Rminmid1' );
+while ( <$FP> ) {
+  chomp;
+  my ( $dnid, $name, $type, $status ) = (split /\|/, $_);
+  next if $status eq '2'; # name is retired from use by FDB
+  $dnid_name{$dnid} = $name;
+  # status of 0, 3 or 9 mean that a name is associated with a gcn_seqno, 1 identifies a name that has been replaced
+  $dnid_name_status {$dnid} = ($status eq '0' || $status eq '3' || $status eq '9') ? 'A' : 'I';
+}
+logit ( 'Gather short TM drug name information' );
+$FP = open_fdb_file ( 'Rtmnmid0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $dnid, $tmname ) = (split /\|/, $_)[0,4];
+  $dnid_name{$dnid} = $tmname;
+}
+
+
+
+#
+# Gather the class/category information;
+#
+logit ( 'Gather Drug Class/Category information' );
+my %etc_table;
+my $dme_class;
+my %dme_cats;
+$FP = open_fdb_file ( 'Retctbl0' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  ( my $etc_id, $i{'etc_name'}, $i{'parent'}, $i{'ultimate_parent'}, $i{'retired'} ) = (split /\|/, $_)[0,1,4,7,10];
+  logit ( "Duplicate 'etc_id' - $etc_id" ) if exists $etc_table{$etc_id};
+  $etc_table{$etc_id} = \%i;
+  $dme_class = $etc_id if lc $i{'etc_name'} eq lc DME_PARENT_NAME;
+}
+close $FP;
+
+# find all Durable Medical Equipment (DME) categories
+if ( $dme_class ) {
+  logit ( "DME class $dme_class - '$etc_table{$dme_class}->{'etc_name'}'" );
+} else {
+  logit ( "Unable to match class of '", DME_PARENT_NAME, "'" );
+  exit;
+}
+foreach my $etc_id ( keys %etc_table ) {
+  if ( $etc_table{$etc_id}->{'ultimate_parent'} eq $dme_class ) {
+    $dme_cats{$etc_id} = 1;
+    logit ( "DME cat '$etc_table{$etc_id}->{'etc_name'}'" );
+  }
+}
+
+logit ( 'Gather NDC/Drug Category table information' );
+my %ndc_cat;
+my %ndc_altcat;
+my %drug_cat;
+$FP = open_fdb_file ( 'Retcndc0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $ndc, $etc_id, $recommended_class ) = split /\|/, $_;
+  if ( ! $recommended_class ) {
+    $ndc_altcat{$ndc} = $etc_id unless $ndc_cat{$ndc};
+    next;
+  }
+  my $class_id = uc $etc_table{$etc_id}->{'ultimate_parent'};
+  $class_id = $etc_id if ! int $class_id ;
+  # store the drug category to be used in the 'multum_denorm' table
+  $ndc_cat{$ndc} = $etc_id;
+  # store the info to create the 'class' level
+  $drug_cat{$class_id}{$class_id} = uc $etc_table{$class_id}->{'etc_name'};
+  # store the category selection levels for the class
+  $drug_cat{$class_id}{$etc_id} = $etc_table{$etc_id}->{'etc_name'};
+}
+close $FP;
+
+
+#
+# Gather the base level of the denorm table information
+#
+# The only item of information we use from the ndc_master table is the obsolete date
+#
+logit ( 'Gather obsolete drug information' );
+$FP = open_fdb_file ( 'Rndc14' );
+my %obsolete_date;
+my %error_no_med_id;
+my %ndc_rx_otc;
+my %ndc_generic_brand;
+my %ndc_mstr_brand_name;
+my %gcn_dea_schedule;
+my %ndc_package_info;
+my $package_size;
+my $package_df;
+my $package_description;
+my %package_list = ( 'BAG' => 1, 'SYRINGE' => 1 );
+while ( <$FP> ) {
+  my ( $ndc, $gcn, $package_size, $package_df, $brand, $dea_schedule, $obsolete_date, $hcfa_type, $package_description, $gni ) = 
+     ( split /\|/, $_ )[ 0, 2, 3, 4, 6, 17, 26, 44, 48, 62 ];
+  $ndc_mstr_brand_name{$ndc} = $brand;
+  $obsolete_date{$ndc} = $obsolete_date;
+  
+  $ndc_rx_otc{$ndc} = $hcfa_type == 1 ? 'R' : ( $hcfa_type == 2 ? 'O' : '' );
+  $ndc_generic_brand{$ndc} = $gni == 1 ? 'G' :  $gni == 2 ? 'N' : '';
+  
+  $package_size =~ s/^0*//; # strip leading 0's
+  $package_size =~ s/^\./0\./; # Pre-pend a zero if there is no integer value
+  if ( $package_size =~ /\./ ) {
+    $package_size =~ s/0*$//; # strip trailing 0's 
+    $package_size =~ s/\.$//; # strip the decimal point if there are no trailing digits
+  }
+  $ndc_package_info{$ndc} = ' : ['.$package_size.' mL(s)]' if exists $package_list{$package_description} && $package_df == 2;
+  if ( exists $gcn_dea_schedule{$gcn} && $gcn_dea_schedule{$gcn} != $dea_schedule ) {
+    logit ( "Mismatch of DEA Schedule for GCN=$gcn / $gcn_dea_schedule{$gcn} != $dea_schedule" );
+    $gcn_dea_schedule{$gcn} = $dea_schedule if $gcn_dea_schedule{$gcn} < $dea_schedule;
+  } else {
+    $gcn_dea_schedule{$gcn} = $dea_schedule;
+  }
+  unless ( $ndc_medid{$ndc} ) {
+    push @{$error_no_med_id{$brand}}, $ndc;
+    next;
+  }
+}
+
+
+#
+# Create the base level of the denorm table information from the ndc_medid table
+#
+
+my %days_obsolete;
+my %denorm_info;
+my %ndc_skips;
+my %medid_ndc;
+my %short_brand_rtgenid_xref;
+my $drug_count;
+my $skips_count;
+my $no_strength = 0;
+my $str60_defined = 0;
+my $str60_matches = 0;
+my $str60_mismatches = 0;
+my $doseform_str_extracts = 0;
+my $check_brand_str_extracts = 0;
+my $str_extract_failures = 0;
+my $base_strength_extracts = 0;
+my %drug_name_hicl_xref;
+my $drug_name_rtgenid_xref;
+my %drug_name_rtgenid_xref;
+
+my $version_time = timelocal ( 0, 0, 0, substr ( $product_version, 6, 2 ), substr ( $product_version, 4, 2 ) - 1, substr ( $product_version, 0, 4 ) );
+
+foreach my $ndc ( keys %ndc_medid ) {
+  #Gather the dnid/hicl/rtgenid and create the cross reference
+  my $medid  = $ndc_medid{$ndc};
+  my $mi     = $med_info{$medid};
+
+  my $gcn    = $mi->{'gcn'};
+  my $gi     = $rgcnseq4{$gcn};
+  
+  my $rdfmid = $mi->{'rdfmid'};
+  my $rmid   = $rdfmid_rmid_xref{$rdfmid};
+  my $dnid   = $rnid_dnid_xref{$rmid};
+  my $hicl   = $gi->{'hicl'};
+
+  my $doseform_name = $rdfmid_name{$rdfmid};
+  my $routed_name   = $rnmid_name{$rmid};
+  my $short_name    = $dnid_name{$dnid};
+  my $drug_name   = $short_name;
+  my $alg_name   = $short_name;
+   
+  unless ( $drug_name ) {
+    logit ( "Short Brand Name not found for ndc=$ndc" );
+    next;
+  }
+
+  my $package_info  = $ndc_package_info{$ndc} || '';
+
+  my %di = (
+    'gcn'           => $gcn,
+    'rtgenid'       => $gcn_rtgenid{$gcn},
+    'hicl'          => $hicl,
+    'drug_name'     => $drug_name,
+    'alg_name'      => $drug_name,
+    'dnid'          => $dnid,
+    'rmid'          => $rmid,
+    'rdfmid'        => $rdfmid,
+    'medid'         => $medid,
+    'generic_medid' => $mi->{'generic_medid'},
+    'package_info'  => $package_info,
+  );
+
+
+  # Gather the real ndc values where a different real ndc has already been stored for this medid
+  # These are exact matches for matched name/formulation based on medid
+  if ( int $obsolete_date{$ndc} ) { # '00000000' causes the entry to be considered obsolete.
+    my $obsolete_time = timelocal ( 0, 0, 0, substr ( $obsolete_date{$ndc}, 6, 2 ), substr ( $obsolete_date{$ndc}, 4, 2 ) - 1, substr ( $obsolete_date{$ndc}, 0, 4 ) );
+    if ( $obsolete_time < $version_time ) {
+      $days_obsolete{$ndc} = int ( ( $version_time - $obsolete_time ) / SECONDS_IN_DAY );
+      # logit ( "days_obsolete{$ndc} = $days_obsolete{$ndc}" );
+    }
+  }
+  if ( exists $medid_ndc{$medid}{$package_info} ) {
+    # The matching drug is already in the multum_denorm table
+    $skips_count++;
+    my $denorm_ndc = $medid_ndc{$medid}{$package_info};
+    if ( $days_obsolete{$denorm_ndc} > $days_obsolete{$ndc} ) {
+      # make the non-obsolete NDC the denorm NDC
+      $medid_ndc{$medid}{$package_info} = $ndc;
+      $denorm_info{$ndc} = $denorm_info{$denorm_ndc};
+      # make the obsolete NDC in the denorm a skip ndc
+      push @{ $ndc_skips{$medid_ndc{$medid}{$package_info}}{$package_info} }, $denorm_ndc;
+      delete $denorm_info{$denorm_ndc};
+    } else {
+      push @{ $ndc_skips{$medid_ndc{$medid}{$package_info}}{$package_info} }, $ndc; # add any ndc that will use another ndc for this medid
+    }
+    next;
+  }
+  
+  $ndc_skips{$ndc}{$package_info} = [];
+  $medid_ndc{$medid}{$package_info} = $ndc; # used to determine which ndc's will be skipped using this ndc
+
+  
+  # store the denorm information
+
+  # to use this short_brand name, there can only be one routed rhicl element associated with it
+  $drug_name_hicl_xref{$drug_name}{$di{'hicl'}} = 1;
+  $drug_name_rtgenid_xref{$drug_name}{$di{'rtgenid'}} = 1;
+
+
+  # FDB does not supply 'nice' strength/unit definitions for use excepr burried in the
+  # brand name that is in the 'med' table.
+  #
+  # Attempt to match the strength/units definition useing regexp definitions based on the
+  # garbage definitions in the 'strength' and 'unit' descriptions in the 'med' table.
+  #
+  my $check_brand = $mi->{'brand'};
+  if ( $gi->{'str60'} ) {
+    # If the strength is defined, use it but notify of mismatches
+    $str60_defined++;
+    $di{'strength'} = $gi->{'str60'};
+    if ( $check_brand =~ /\Q $di{'strength'} \E/i ) {
+      $str60_matches++;
+    } else {
+      # FDB accepts mismatches as standard practice (eg. the brand many say 2% while the str60 shows 2ml/L which is 2%)
+      $str60_mismatches++;
+    }
+  } elsif ( $mi->{'strength'} || $mi->{'unit'} ) {
+    my $base_strength =  $mi->{'strength'};
+    $base_strength .= ' ' . $mi->{'unit'} if $mi->{'unit'};
+    # When strength is not defined, check for a strength in the strength/doseforme name
+    if ( $check_brand =~ /\Q$base_strength\E/ ) {
+      $base_strength_extracts++;
+      $di{'strength'} = $base_strength;
+    } elsif ( $doseform_name =~ /\Q$short_name \E(.+)$/ ) {
+      my $doseform = $1;
+      if ( $check_brand =~ /\Q$short_name\E (.+) \Q$doseform\E$/ ) {
+        $doseform_str_extracts++;
+        $di{'strength'} = $1;
+      } else {
+        # the strength is sometimes burried in the doseform in the strength/doseform name
+        my @doseform_name_parts = split ' ', $doseform_name;
+        my @strength_name_parts = split ' ', $check_brand;
+        my @strength_parts;
+        my $part = 0;
+        # remove the shared name parts;
+        while ( $doseform_name_parts[0] eq $strength_name_parts[0] ) {
+          shift @doseform_name_parts;
+          shift @strength_name_parts;
+        }
+        #extract the parts of the strength definition
+        while ( $doseform_name_parts[0] ne $strength_name_parts[0] ) {
+          push @strength_parts, shift @strength_name_parts;
+        }
+        if ( @strength_parts ) {
+          $di{'strength'} = join ' ', @strength_parts;
+          logit ( "Strength Test - $ndc: Strength burried in Doseform\n - use '$di{'strength'}'\n - for '$check_brand' with short name '$short_name'" );
+        } else {
+          $str_extract_failures++;
+          logit ( "Strength Test - $ndc: Strength not found - str=[$base_strength] doseform = '$doseform\n - '$short_name'\n - '$routed_name\n - '$doseform_name\n - '$check_brand'" );
+        }
+      }
+    } elsif ( $check_brand =~ /\Q$short_name \E(.+)$/ ) {
+        $check_brand_str_extracts++;
+        $di{'strength'} = $1;
+    } else {
+      $str_extract_failures++;
+      logit ( "Strength Test - $ndc: no Strength found [$base_strength]\n - '$short_name'\n - '$doseform_name'\n - '$check_brand'" );
+    }
+  } elsif ( $check_brand ne $doseform_name ) {
+    logit ( "No Strength Test - $ndc: Doseform / Long name mismatch\n - '$short_name'\n - '$doseform_name'\n - '$check_brand'" );
+  }
+  $drug_count++;
+  $denorm_info{$ndc} = \%di;
+}
+logit ( "str60: defined = $str60_defined, matches = $str60_matches, mismatches = $str60_mismatches" );
+logit ( "base strength: matches = $base_strength_extracts" );
+logit ( "str extracts: with/doseform = $doseform_str_extracts, wo/doseform = $check_brand_str_extracts, failures = $str_extract_failures" );
+
+
+logit ( "denorm = $drug_count" );
+logit ( "ndc_skips = $skips_count" );
+logit ( "Total 'denorm' entries = " . scalar keys %denorm_info );
+
+# for the short_name, use the 'short' brand name if there is only 1 RHICL associated
+# for the alg_name, use the 'short' brand_name if there is only 1 HICL associated
+# Also, assign dme_grouping flags where appropriate
+my %dme_groupings;
+my $dme_drug_count = 0;
+my %no_code_for_drug;
+for ( [ 'alg_name',  'hicl',    \%drug_name_hicl_xref ], 
+      [ 'drug_name', 'rtgenid', \%drug_name_rtgenid_xref ] )
+{
+  my ( $name_type, $drug_code, $drug_name_xref ) = @{$_};
+  my $short_name_used = 0;
+  my %routed_brand_rtgenid_xref;
+  my %denorm_info_1;
+  foreach my $ndc ( keys %denorm_info ) {
+    my $di = $denorm_info{$ndc};
+    next if $di->{'dme_group'};
+    my $drug_name = $di->{$name_type};
+    my $mi = $med_info{$di->{'medid'}};
+    if ( lc substr($mi->{'brand'},0,3) ne lc substr($drug_name.' ',0,3) ) {
+      logit ( "$name_type - lvl 1 - $ndc, '$drug_name' mismatch with '$mi->{'brand'}'" );
+    }
+    unless ( exists $drug_name_xref->{$drug_name} ) {
+      $no_code_for_drug{$drug_name}++;
+      next;
+    }
+    if ( scalar keys %{$drug_name_xref->{$drug_name}} == 1 ) {
+      $short_name_used++;
+      next;
+    }
+    if ( $dme_cats{$ndc_cat{$ndc}} )  {
+      $dme_groupings{$drug_name}++;
+      $dme_drug_count++;
+      $di->{'dme_group'} = 1;
+      next; # dont try for a longer name.
+    }
+    # Prepre to try the Routed versions of the name.
+    $denorm_info_1{$ndc} = 1;
+    my $check_brand = $rnmid_name{$di->{'rmid'}};
+    $di->{$name_type} = $check_brand;
+    $routed_brand_rtgenid_xref{$check_brand}{$di->{$drug_code}} = 1;
+  }
+  logit ( "Total 'DME' entries = $dme_drug_count" );
+  logit ( "'short' name matches = $short_name_used/" . ( ( scalar keys %denorm_info ) - $dme_drug_count ) );
+  
+  # Use the 'routed' brand name if there is only 1 code associated
+  my $routed_name_used = 0;
+  my %doseform_brand_rtgenid_xref;
+  my %denorm_info_2;
+  foreach my $ndc ( keys %denorm_info_1 ) {
+    my $di = $denorm_info{$ndc};
+    my $drug_name = $di->{$name_type};
+    my $mi = $med_info{$di->{'medid'}};
+    if ( lc substr($mi->{'brand'},0,3) ne lc substr($drug_name.' ',0,3) ) {
+      logit ( "$name_type - lvl 2 - $ndc, '$drug_name' mismatch with '$mi->{'brand'}'" );
+    }
+    if ( scalar keys %{$routed_brand_rtgenid_xref{$drug_name}} == 1 ) {
+      $routed_name_used++;
+      next;
+    }
+    # Prepare to try the Doseform versions of the name
+    $denorm_info_2{$ndc} = 1;
+    my $check_brand = $rdfmid_name{$di->{'rdfmid'}};
+    $di->{$name_type} = $check_brand;
+    $doseform_brand_rtgenid_xref{$check_brand}{$di->{$drug_code}} = 1;
+  }
+  logit ( "$name_type - 'routed' name matches = $routed_name_used/" . scalar keys %denorm_info_1 );
+  
+  # Use the 'doseform' brand name if there is only 1 drug code associated
+  my $doseform_name_used = 0;
+  my %strength_doseform_brand_rtgenid_xref;
+  my %denorm_info_3;
+  foreach my $ndc ( keys %denorm_info_2 ) {
+    my $di = $denorm_info{$ndc};
+    my $drug_name = $di->{$name_type};
+    my $mi = $med_info{$di->{'medid'}};
+    if ( lc substr($mi->{'brand'},0,3) ne lc substr($drug_name.' ',0,3) ) {
+      logit ( "$name_type - lvl 3 - $ndc, '$drug_name' mismatch with '$mi->{'brand'}'" );
+    }
+    next unless exists $doseform_brand_rtgenid_xref{$drug_name};
+    if ( scalar keys %{$doseform_brand_rtgenid_xref{$drug_name}} == 1 ) {
+      $doseform_name_used++;
+      next;
+    }
+    # prepare to try the Strength - Doseform versions of the name
+    $denorm_info_3{$ndc} = 1;
+    my $check_brand = $med_info{$di->{'medid'}}->{'brand'};
+    $di->{$name_type} = $check_brand;
+    $strength_doseform_brand_rtgenid_xref{$check_brand}{$di->{$drug_code}} = 1;
+  }
+  logit ( "$name_type - 'doseform' name matches = $doseform_name_used/" . scalar keys %denorm_info_2 );
+  
+  # Use the 'strength doseform' brand if there is only 1 drug code associated
+  my $strength_doseform_name_used = 0;
+  my %ndc_mstr_brand_rtgenid_xref;
+  my %denorm_info_4;
+  foreach my $ndc ( keys %denorm_info_3 ) {
+    my $di = $denorm_info{$ndc};
+    my $drug_name = $di->{$name_type};
+    my $mi = $med_info{$di->{'medid'}};
+    if ( lc substr($mi->{'brand'},0,3) ne lc substr($drug_name.' ',0,3) ) {
+      logit ( "$name_type - lvl 4 - $ndc, '$drug_name' mismatch with '$mi->{'brand'}'" );
+    }
+    next unless exists $strength_doseform_brand_rtgenid_xref{$drug_name};
+    if ( scalar keys %{$strength_doseform_brand_rtgenid_xref{$drug_name}} == 1 ) {
+      $strength_doseform_name_used++;
+      next;
+    }
+    # Attempt to use the 'brand' name from the ndc_mstr table (hopefully it will never come to this).
+    $denorm_info_4{$ndc} = 1;
+    my $check_brand = $ndc_mstr_brand_name{$ndc} || $di->{$name_type}; # in case the ndc is not in the ndc_mstr table;
+    $di->{$name_type} = $check_brand;
+    $ndc_mstr_brand_rtgenid_xref{$check_brand}{$di->{$drug_code}} = 1;
+  }
+  logit ( "$name_type - 'strength doseform' name matches = $strength_doseform_name_used/" . scalar keys %denorm_info_3 );
+  
+  # If the drug using the brand name from the ndc_mstr file has multiple RHICL values, it could cause problems with Drug/Drug Interactions
+  my $master_name_used = 0;
+  my %potential_problem;
+  foreach my $ndc ( keys %denorm_info_4 ) {
+    my $di = $denorm_info{$ndc};
+    my $drug_name = $di->{$name_type};
+    my $mi = $med_info{$di->{'medid'}};
+    if ( lc substr($mi->{'brand'},0,3) ne lc substr($drug_name.' ',0,3) ) {
+      logit ( "$name_type - lvl 5 - $ndc, '$drug_name' mismatch with '$mi->{'brand'}'" );
+    }
+    next unless exists $ndc_mstr_brand_rtgenid_xref{$drug_name};
+    if ( scalar keys %{$ndc_mstr_brand_rtgenid_xref{$drug_name}} == 1 ) {
+      $master_name_used++;
+      next;
+    }
+    push @{$potential_problem{$di->{$name_type}}}, $ndc;
+  }
+  logit ( "$name_type - 'ndc_mstr' name matches = $master_name_used/" . scalar keys %denorm_info_4 );
+  
+  my %brand_with_non_standard_chars;
+  foreach my $ndc ( keys %denorm_info ) {
+    my $di = $denorm_info{$ndc};
+    $brand_with_non_standard_chars{$di->{$name_type}} = 1 if $di->{'short_bdand'} =~ /[^0-9a-zA-Z \-]/;
+  }
+
+  # output the log info
+  if ( keys %brand_with_non_standard_chars ) {
+    logit ( "$name_type - Brands with non standard chars:\n - ". join ( "\n - ", sort ( keys %brand_with_non_standard_chars ) ) );
+  }
+  foreach ( sort keys %error_no_med_id ) {
+    logit ( "$name_type - No 'med_id' for '$_'\n - ndc(s): ". join ( ', ', @{$error_no_med_id{$_}} ) );
+  }
+  foreach ( sort keys %potential_problem ) {
+    logit ( "$name_type - Potenitial problem for '$_'\n - ndc(s): ". join ( ', ', @{$potential_problem{$_}} ) );
+  }
+}
+logit ( "\nGroupings for - '".DME_PARENT_NAME."'" ) if keys %dme_groupings;
+foreach ( sort keys %dme_groupings ) {
+  logit ( sprintf ( "%3d - %s", $dme_groupings{$_}, $_ ) );
+}
+
+my %hic_dnid_xref;
+my %dnid_hicl_xref;
+my %dnid_hic_name_list;
+# Gather all hicl values associated with every dnid
+foreach my $medid ( keys %med_info ) {
+  my $mi = $med_info{$medid};
+  my $rmid = $rdfmid_rmid_xref{$mi->{'rdfmid'}};
+  my $dnid = $rnid_dnid_xref{$rmid};
+  my $hicl = $rgcnseq4{$mi->{'gcn'}}->{'hicl'};
+  push @{$dnid_hicl_xref{$dnid}}, $hicl; # A dnid/mnid can identify more than 1 hicl
+}
+# now we can create a hash to xref any hic to all the dnids containing the hic
+foreach my $dnid ( keys %dnid_hicl_xref ) {
+  my %hic_name_list;
+  foreach my $hicl ( @{$dnid_hicl_xref{$dnid}} ) {
+    logit ( "no hicl for dnid ($dnid) - $dnid_name{$dnid}" ) unless $hicl;    
+    foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+      $hic_dnid_xref{$hic}{$dnid} = 1;
+      $hic_name_list{$hic_name{$hic_root{$hic}}} = 1;
+    }
+  }
+  # Build the full named component list based on all hic values associated with a dnid
+  logit ( "no name for dnid '$dnid'" ) unless keys %hic_name_list;
+  $dnid_hic_name_list{$dnid} = join ' / ', sort keys %hic_name_list;
+}
+
+# FDB can assign drugs of the same short brand name to multiple categories. We only want them in 1.
+# To allow the same name in multiple categories would require a change to the PulseCheck Supersearch ordering methods.
+# We will try to use a prefered category when mismatches occur and log any new mismatches.
+# In order to do the swap, the cat id on the left and one of the cat ids must match.
+# This limits the swaps to the values on the right
+#  i.e.
+#    a drug name with cats of 734 and 6143 will use 6143
+#    a drug name with cats of 3477 and 734 will use 734, but not 6143 unless the name also has a cat of 6143
+#  If a name ever has 3 or more possible cats, there will have to be multiple entries ( # of cate - 1 )
+#  where each cat to be swapped identifies the prefered cat in the list.
+my %swap_cat = (
+  '00000108' => [ '00002573', '00005896' ],
+  '00000109' => [ '00000184' ],
+  '00000613' => [ '00000219' ],
+  '00000734' => [ '00006143' ],
+  '00000759' => [ '00006065' ],
+  '00001002' => [ '00003391' ],
+  '00001059' => [ '00005606' ],
+  '00001130' => [ '00000324', '00000811', '00001119', '00001123', '00003339' ],
+  '00001132' => [ '00001133' ],
+  '00001134' => [ '00001151', '00001133', '00001207' ],
+  '00001139' => [ '00001140' ],
+  '00001152' => [ '00001149' ],
+  '00001157' => [ '00001133', '00001158' ],
+  '00001162' => [ '00001002', '00001165' ],
+  '00001165' => [ '00001164' ],
+  '00001166' => [ '00001162', '00001168', '00001169' ],
+  '00001169' => [ '00001162', '00001164' ],
+  '00001207' => [ '00001158', '00001164' ],
+  '00001231' => [ '00003154' ],
+  '00001234' => [ '00001133', '00003379' ],
+  '00003264' => [ '00000616' ],
+  '00003352' => [ '00003376' ],
+  '00003376' => [ '00001014' ],
+  '00003393' => [ '00003276' ],
+  '00003477' => [ '00000734' ],
+  '00004537' => [ '00000772' ],
+  '00004604' => [ '00002741' ],
+  '00005843' => [ '00000575' ],
+  '00005967' => [ '00000503' ],
+  '00005970' => [ '00000367' ],
+);
+my %drug_name_drugcat_xref;
+my %drugcat_report;
+my ( %cat_used, %cat_changed ); # used when creating multum_cat to avoid storing unused class/categories.
+foreach my $ndc ( sort keys %denorm_info ) {
+  my $di = $denorm_info{$ndc};
+  my $name = $di->{'drug_name'};
+  my $drugcat1 = $drug_name_drugcat_xref{$name};
+  my $ultimate_parent1 = $etc_table{$drugcat1}->{'ultimate_parent'};
+  my $drugcat2 = $ndc_cat{$ndc};
+  my $ultimate_parent2 = $etc_table{$drugcat2}->{'ultimate_parent'};
+  if ( ! $drugcat1 ) {
+    $drug_name_drugcat_xref{$name} = $drugcat2;
+    $drugcat_report{$name}{"$ultimate_parent2-$drugcat2"} = "$name\t$ultimate_parent2\t$etc_table{$ultimate_parent2}->{'etc_name'}\t$drugcat2\t$etc_table{$drugcat2}->{'etc_name'}";
+  } elsif ( $drugcat1 ne $drugcat2 ) {
+    if ( exists $swap_cat{$drugcat1} && grep ( $drugcat2, $swap_cat{$drugcat1} ) ) {
+      $drug_name_drugcat_xref{$name} = $drugcat2;
+      logit ( "\n swap: $ndc - $name\n from $drugcat1: $etc_table{$drugcat1}->{'etc_name'}\n   to $drugcat2 - $etc_table{$drugcat2}->{'etc_name'}" );
+    } else {
+      unless ( exists $drugcat_report{$name}{"$ultimate_parent2-$drugcat2"} ) {
+        $drugcat_report{$name}{"$ultimate_parent2-$drugcat2"} = "Brand: $name\tswap: $ultimate_parent2\t$etc_table{$ultimate_parent2}->{'etc_name'}\t -> $drugcat2\t$etc_table{$drugcat2}->{'etc_name'}";
+      }
+    }
+    $cat_changed{$drugcat2} = $drugcat1;
+  }
+}
+logit_nt ( "\n" );
+foreach my $sel ( sort keys %drugcat_report ) {
+  next if keys %{$drugcat_report{$sel}} == 1;
+  logit_nt ( "" );
+  foreach ( keys %{$drugcat_report{$sel}} ) {
+    logit_nt ( sort $drugcat_report{$sel}{$_} );
+  }
+}
+logit_nt ( "\n" );
+
+foreach my $ndc ( sort keys %denorm_info ) {
+  $cat_used{$ndc_cat{$ndc}} = 1;
+}
+
+# delete unused categories and classes
+{
+  my %class_used;
+  foreach my $class ( sort keys %drug_cat ) {
+    foreach my $cat ( sort keys %{$drug_cat{$class}} ) {
+      if ( $cat_used{$cat} ) {
+        # if a cat is used in any class, store all the associated classes
+        $class_used{$class} = 1;
+      } elsif ( $class ne $cat ) { # only remove unused category entries ($class eq $cat is a class entry)
+        delete $drug_cat{$class}{$cat};
+        # unused can occur if the denorm entry using the cat is obsolete.
+        my $reason = ( exists $cat_changed{$cat} ) ? "reassigned ($cat_changed{$cat})" : 'unused';
+        logit (
+          "cat $reason - drop class/cat ($class/$cat)\n" .
+          " - class:    $etc_table{$class}->{'etc_name'}\n" .
+          " - orig cat: $etc_table{$cat}->{'etc_name'}" .
+          ( exists $cat_changed{$cat} ? "\n - new cat:   $etc_table{$cat_changed{$cat}}->{'etc_name'}" : '' )
+        );
+      }
+    }
+  }
+  foreach my $class ( sort keys %drug_cat ) {
+     if ( ! $class_used{$class} ) {
+      delete $drug_cat{$class};
+      logit ( "class unused - drop class ($class)" );
+    }
+  }
+}
+
+logit ( 'Gather Allergy Picklist info' );
+$FP = open_fdb_file ( 'Rdamapm0' );
+my %alg_picklist;
+my %alg_grp_picklist;
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  my ( $id, $type, $desc  ) = split /\|/, $_;
+  # specific allergen group is type = 1, there is no code for RHICL/Routed Generic ID or for GCNseqno
+  if ( $type == 1 ) {
+    $alg_grp_picklist{$id} = $desc;
+  } elsif ( $type == 2 ) {
+    $alg_picklist{ sprintf ( 'G%08d', int $id ) } = $desc; # DNID/MNID
+  } elsif ( $type == 6 ) {
+    $alg_picklist{ sprintf ( '%06d', int $id ) } = $desc;  # HIC 
+  }
+}
+close $FP;
+
+logit ( 'Gather Allergy cross-sensitivity descriptions (class)' );
+my %dam_alrgn_xsense_desc;
+$FP = open_fdb_file ( 'Rdamcsd1' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  ( my $id, $i{'desc'}, $i{'inctv_ind'}, $i{'status_code'}  ) = split /\|/, $_;
+  $dam_alrgn_xsense_desc{$id}= \%i;
+}
+close $FP;
+
+logit ( 'Gather Allergy/Group descriptions (category)' );
+my %alrgn_grp_desc;
+$FP = open_fdb_file ( 'Rdamagd1' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  ( my $grp_id, $i{'desc'}, $i{'inctv_ind'}, my $status ) = split /\|/, $_;
+  $alrgn_grp_desc{$grp_id} = \%i;
+}
+
+logit ( 'Gather Drug/Allergy group cross-reference' );
+my %hic_alrgn_grp;
+$FP = open_fdb_file ( 'Rdamghc0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $hic_seqno, $alrgn_grp ) = split /\|/, $_;
+  # insert the identified 'hic' into the allergy group.
+  $hic_alrgn_grp{$alrgn_grp}{$hic_seqno} = 1;
+}
+close $FP;
+
+logit ( 'Gather Allergy cross-sensitivity cross-reference (class/cat)' );
+my %xsense_alrgn_link;
+$FP = open_fdb_file ( 'Rdamgx0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $alrgn_grp, $xsense_id ) = split /\|/, $_;
+  push @{$xsense_alrgn_link{$xsense_id}}, $alrgn_grp;
+}
+close $FP;
+
+logit ( 'Gather Allergy cross-sensitivity cross-reference (class/cat)' );
+my %xsense_hic_alrgn_link;
+$FP = open_fdb_file ( 'Rdamxhc0' );
+while ( <$FP> ) {
+  chomp;
+  my ( $alrgn_hic, $xsense_id ) = split /\|/, $_;
+  push @{$xsense_hic_alrgn_link{$xsense_id}}, $alrgn_hic;
+}
+close $FP;
+
+
+logit ( 'Gather Clinical Text' );
+$FP = open_fdb_file ( 'Radimmo5' );
+my %monologue;
+while ( <$FP> ) {
+  chomp;
+    my ( $monox, $seq, $type, $txt ) = split /\|/, $_;
+  if ( $type eq 'T' ) {
+    $monologue{$monox}{'title'} =  substr ( $txt, 18 );
+  } elsif ( $type eq 'D' ) {
+    push @{$monologue{$monox}{'text'}}, $txt;
+  } elsif (  $type eq 'E' ) {
+    push @{$monologue{$monox}{'effects'}}, $txt;
+  }
+}
+close $FP;
+
+logit ( 'Gather drug/drug interaction xref' );
+# PulseCheck checks interactions at the component level (hic_seqno)
+#
+# Each gcnseqno associates to a single rtgenid. We want to work with rtgenid values
+$FP = open_fdb_file ( 'Radimgc4' );
+my $ddi_count;
+my %ddi_drugid;
+while ( <$FP> ) {
+  chomp;
+  my ( $gcn, $ddi ) = split /\|/, $_;
+  my $rtgenid = $gcn_rtgenid{$gcn};
+  $ddi_count++;
+  $ddi_drugid{int $ddi}{$rtgenid} = 1;
+  
+  # add any unassociated/inactive historic 'rtgenid' associated to this hicl
+  my $hicl = $rtgenid_hicl_xref{$rtgenid};
+  foreach my $rtgenid1 ( keys %{$hicl_rtgenid_xref{$hicl}} ) {
+    next if exists $ddi_drugid{int $ddi}{$rtgenid1};
+    $ddi_count++;
+    $ddi_drugid{int $ddi}{$rtgenid1} = 1;
+  }
+}
+close $FP;
+logit ( "$ddi_count routed generic id entries in ". scalar ( keys %ddi_drugid ) . ' ddi groups' );
+my %interactions;
+my $interaction_pairs;
+foreach my $ddi ( sort keys %ddi_drugid ) {
+  if ( ! exists $ddi_drugid{32000-$ddi} ) {
+    logit ( "No coresponding entry for ddi=$ddi" );
+    next;
+  }
+  foreach my $rtgenid1 ( keys %{$ddi_drugid{$ddi}} ) {
+    foreach my $rtgenid2 ( keys %{$ddi_drugid{32000-$ddi}} ) {
+      next if $rtgenid1 eq $rtgenid2;
+      # bi-directional interaction checks come from looping through all ddi values
+      # this could also be accomplished by stopping at 16000 and also storing with rtgenid1/rtgenid2 reversed
+      $interaction_pairs++;
+      $interactions{"R$rtgenid1"}{"R$rtgenid2"}{$severity{$ddi}} = $interaction{$ddi};
+    }
+  }
+}
+logit ( $interaction_pairs . ' total interaction entries' );
+
+
+logit ( 'Gather the adult/geri dose and range info' );
+my %dose_range_info;
+dose_range ( 'Rmmadma1', 'adult single',     '>= 18 year(s) and < 65 year(s)' );
+dose_range ( 'Rmmarma0', 'adult daily',      '>= 18 year(s) and < 65 year(s)' );
+dose_range ( 'Rmmgdma0', 'geriatric single', '>= 65 year(s)' );
+dose_range ( 'Rmmgrma0', 'geriatric daily',  '>= 65 year(s)' );
+sub dose_range {
+  my ( $file_id, $agelabel, $agerange ) = @_;
+  my $FP = open_fdb_file ( $file_id );
+  while ( <$FP> ) {
+    chomp;
+    my (
+      $gnc,
+      $min_strength_qty, $min_strength_units, $min_units_qty, $min_units_form,
+      $max_strength_qty, $max_strength_units, $max_units_qty, $max_units_form
+    ) = split /\|/, $_;
+    $min_strength_qty   = float_val ( $min_strength_qty );
+    $min_units_qty      = float_val ( $min_units_qty );
+    $max_strength_qty   = float_val ( $max_strength_qty );
+    $max_units_qty      = float_val ( $max_units_qty );
+    $min_strength_units = lc $min_strength_units;
+    $min_units_form     = lc $min_units_form;
+    $max_strength_units = lc $max_strength_units;
+    $max_units_form     = lc $max_units_form;
+
+    if ( $min_strength_units ) {
+      if ( $min_strength_units eq $max_strength_units && $min_units_form eq $max_units_form ) {
+        $min_strength_qty   .= '/' . $min_units_qty;
+        $max_strength_qty   .= '/' . $max_units_qty;
+        $max_strength_units .= '/' . $max_units_form;
+      } else {
+        $min_strength_qty   .= ' ' . $min_strength_units . '/' . $min_units_qty . ' ' . $min_units_form;
+        $max_strength_qty   .= ' ' . $max_strength_units . '/' . $max_units_qty . ' ' . $max_units_form;
+        $max_strength_units  = '';
+      }
+    } else {
+      if ( $min_units_form eq $max_units_form ) {
+        $min_strength_qty   = $min_units_qty;
+        $max_strength_qty   = $max_units_qty;
+        $max_strength_units = $max_units_form;
+      } else {
+        $min_strength_qty   = $min_units_qty . '/' . $min_units_form;
+        $max_strength_qty   = $max_units_qty . '/' . $max_units_form;
+        $max_strength_units = '';
+      }
+    }
+    push @{$dose_range_info{"$agelabel dose range"}}, {
+      'gcn'                => $gnc,
+      'age_range'          => $agerange,
+      'min_strength_qty'   => $min_strength_qty,
+      'max_strength_qty'   => $max_strength_qty,
+      'max_strength_units' => $max_strength_units,
+    };
+  }
+  close $FP;
+}
+# strip leading and trailing '0' chars off of the floating point representations
+sub float_val {
+  my $val = shift;
+  $val =~ s/^0*//;     # trim leading 0's
+  $val =~ s/^\./0\./;  # replace a 0 if there is no number before the '.'
+  if ( $val =~ /\./ ) {
+    $val =~ s/0*$//;   # trim trailing 0's
+    $val =~ s/\.$//;   # trim '.' if integer value
+  }
+  $val;
+}
+
+$FP = open_fdb_file ( 'Rdrcdtd0' );
+my %dr2_dostpi;
+while ( <$FP> ) {
+  chomp;
+  my ( $id, $desc ) = split /\|/, $_;
+  $dr2_dostpi{$id} = $desc;
+}
+
+$FP = open_fdb_file ( 'Rdrcrtd0' );
+my %dr2_route;
+while ( <$FP> ) {
+  chomp;
+  my ( $id, $desc ) = split /\|/, $_;
+  $dr2_route{$id} = $desc;
+}
+
+$FP = open_fdb_file ( 'Rdrcund0' );
+my %dr2_units;
+while ( <$FP> ) {
+  chomp;
+  my ( $id, $desc ) = split /\|/, $_;
+  $dr2_units{$id} = lc $desc;
+}
+
+
+logit ( "Process 'Rdrcnma0'" );
+$FP = open_fdb_file ( 'Rdrcnma0' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  (
+    $i{'gcn'}, $i{'route'},                 # 0, 1
+    $i{'lo_age'}, $i{'hi_age'},             # 2, 3
+    $i{'dostpi'},                           # 5
+    $i{'lo_gest'}, $i{'hi_gest'},           # 6, 7
+    $i{'lo_weight'}, $i{'hi_weight'},       # 8, 9
+    $i{'gest_req'}, $i{'weight_req'},       # 10, 11
+    $i{'lo_dose_day'}, $i{'lo_unit_day'},   # 12, 13 - standard daily dose
+    $i{'hi_dose_day'}, $i{'hi_unit_day'},   # 14, 15 - stansard daily dose
+    $i{'max_dose_day'}, $i{'max_unit_day'}, # 16, 17 - max daily dose
+    $i{'max_frequency'},                    # 19
+    $i{'renal_id'},                         # 20
+    $i{'max_1_dose'}, $i{'max_1_unit'},     # 30, 31 - max single dose
+  ) = (split /\|/, $_)[0..3,5..17,19,20,30,31];
+  process_drc_data ( \%i );
+}
+
+logit ( "Process 'Rdrcma1'" );
+$FP = open_fdb_file ( 'Rdrcma1' );
+while ( <$FP> ) {
+  chomp;
+  my %i;
+  (
+    $i{'gcn'}, $i{'route'},                 # 0, 1
+    $i{'lo_age'}, $i{'hi_age'},             # 2, 3
+    $i{'dostpi'},                           # 5
+    $i{'lo_dose_day'}, $i{'lo_unit_day'},   # 6, 7   - standard daily dose
+    $i{'hi_dose_day'}, $i{'hi_unit_day'},   # 8, 9   - standard daily dose
+    $i{'max_dose_day'}, $i{'max_unit_day'}, # 10, 11 - max daily dose
+    $i{'max_frequency'},                    # 13
+    $i{'renal_id'},                         # 14
+    $i{'max_1_dose'}, $i{'max_1_unit'},     # 24, 25 - max single dose
+  ) = (split /\|/, $_)[0..3,5..11,13,14,24,25];
+  process_drc_data ( \%i );
+}
+
+
+my %drc_dup_check;
+sub process_drc_data {
+  my $i = shift;
+
+  my $gcn    = $i->{'gcn'};
+
+  logit ( "gcn='$gcn' - '$i->{'dostpi'}' code is not in 'Rdrcdtd0' file" ) unless exists $dr2_dostpi{$i->{'dostpi'}};
+  logit ( "gcn='$gcn' - '$i->{'lo_unit_day'}' code is not in 'Rdrcund0' file" ) unless exists $dr2_units{$i->{'lo_unit_day'}};
+  logit ( "gcn='$gcn' - '$i->{'hi_unit_day'}' code is not in 'Rdrcund0' file" ) unless exists $dr2_units{$i->{'hi_unit_day'}};
+  logit ( "gcn='$gcn' - '$i->{'max_unit_day'}' code is not in 'Rdrcund0' file" ) unless exists $dr2_units{$i->{'max_unit_day'}};
+  logit ( "gcn='$gcn' - '$i->{'max_1_unit'}' code is not in 'Rdrcund0' file" ) unless exists $dr2_units{$i->{'max_1_unit'}};
+
+  my $lo_dose_day  = float_val ( $i->{'lo_dose_day'} );
+  my $hi_dose_day  = float_val ( $i->{'hi_dose_day'} );
+  my $max_dose_day = float_val ( $i->{'max_dose_day'} );
+  my $max_1_dose   = float_val ( $i->{'max_1_dose'} );
+  my $lo_unit_day  = $dr2_units{$i->{'lo_unit_day'}};
+  my $hi_unit_day  = $dr2_units{$i->{'hi_unit_day'}};
+  my $max_unit_day = $dr2_units{$i->{'max_unit_day'}};
+  my $max_1_unit   = $dr2_units{$i->{'max_1_unit'}};
+  my $max_freq     = float_val ( $i->{'max_frequency'} );
+  my $lo_age       = int $i->{'lo_age'};
+  my $hi_age       = int $i->{'hi_age'};
+  my $lo_gest      = int $i->{'lo_gest'};
+  my $hi_gest      = int $i->{'hi_gest'};
+
+  my ( $age_range, $lo_age_unit, $hi_age_unit );
+  if ( $lo_age >= 365 ) {
+    $lo_age = int ( $lo_age / 364 );
+    $lo_age_unit = 'year(s)';
+  } elsif ( $lo_age >= 30 ) {
+    $lo_age = int ( $lo_age / 29 );
+    $lo_age_unit = 'month';
+  } else {
+    $lo_age_unit = 'days';
+  }
+  if ( $hi_age >= 365 ) {
+    $hi_age = int ( $hi_age / 364 );
+    $hi_age_unit = 'year(s)';
+  } elsif ( $hi_age >= 30 ) {
+    $hi_age = int ( $hi_age / 29 );
+    $hi_age_unit = 'month';
+  } else {
+    $hi_age_unit = 'days';
+  }
+  if ( $lo_age && $hi_age ) {
+    $age_range = ">= $lo_age $lo_age_unit and < $hi_age $hi_age_unit";
+    if ( $lo_age != $i->{'lo_age'} || $hi_age != $i->{'hi_age'} ) {
+      logit ( sprintf "gcn = %-8d  - days = %-4d/%-4d : %s", $gcn, int $i->{'lo_age'}, int $i->{'hi_age'}, $age_range );
+    }
+  } elsif ( $lo_age ) {
+    $age_range = ">= $lo_age $lo_age_unit";
+    if ( $lo_age != $i->{'lo_age'} ) {
+      logit ( sprintf "gcn = %-8d  - days = %-4d : %s\n", $gcn, int $i->{'lo_age'}, $age_range );
+    }
+  } elsif ( $hi_age ) {
+    $age_range = "< $hi_age $hi_age_unit";
+    if ( $hi_age != $i->{'hi_age'} ) {
+      logit ( sprintf "gcn = %-8d  - days = %-4d : %s\n", $gcn, int $i->{'hi_age'}, $age_range );
+    }
+  }
+  
+  my $gest_age;
+  if ( $i->{'gest_req' } ) {
+    if ( $lo_gest && $hi_gest ) {
+      $gest_age = " (${lo_gest}-$hi_gest wks. gest.)";
+    } elsif ( $lo_gest ) {
+      $gest_age = " (>= $lo_gest wks. gest.)";
+    } elsif ( $hi_gest ) {
+      $gest_age = " (<= $hi_gest wks. gest.)";
+    }
+  }
+
+  my $weight_range;
+  if ( $i->{'weight_req' } ) {
+    my $lo_weight = float_val ( $i->{'lo_weight'} / 1000 );
+    my $hi_weight = float_val ( $i->{'hi_weight'} / 1000 );
+    if ( $lo_weight && $hi_weight ) {
+      $weight_range = ">= $lo_weight kg and < $hi_weight kg";
+    } elsif ( $lo_weight ) {
+      $weight_range = ">= $lo_weight kg";
+    } elsif ( $hi_weight ) {
+      $weight_range = "< $hi_weight kg";
+    } else {
+      $weight_range = '';
+    }
+  }
+
+  unless ( exists $drc_dup_check{$gcn}{$age_range}{$weight_range}{$lo_dose_day}{$lo_unit_day}{$hi_dose_day}{$hi_unit_day}{$i->{'route'}}{$i->{'dostpi'}} ) {
+     push @{$dose_range_info{'daily range'}}, {
+      'gcn'                => $gcn,
+      'age_range'          => $age_range,
+      'weight_range'       => $weight_range,
+      'min_strength_qty'   => $lo_unit_day eq $hi_unit_day ? $lo_dose_day : "$lo_dose_day $lo_unit_day",
+      'max_strength_qty'   => $lo_unit_day eq $hi_unit_day ? $hi_dose_day : "$hi_dose_day $hi_unit_day",
+      'max_strength_units' => $lo_unit_day eq $hi_unit_day ? $lo_unit_day : '',
+      'route'              => $dr2_route{$i->{'route'}},
+      'cond1_desc'         => ucfirst lc $dr2_dostpi{$i->{'dostpi'}}
+    };
+    $drc_dup_check{$gcn}{$age_range}{$weight_range}{$lo_dose_day}{$lo_unit_day}{$hi_dose_day}{$hi_unit_day}{$i->{'route'}}{$i->{'dostpi'}} = 1;
+  }
+
+   if ( $max_dose_day ) {
+     unless ( exists $drc_dup_check{$gcn}{$age_range}{$weight_range}{$max_dose_day}{$max_unit_day}{$i->{'route'}}{$i->{'dostpi'}} ) {
+      push @{$dose_range_info{'daily max'}}, {
+        'gcn'                => $gcn,
+        'age_range'          => $age_range,
+        'weight_range'       => $weight_range,
+        'max_strength_qty'   => $max_dose_day,
+        'max_strength_units' => $max_unit_day,
+        'route'              => $dr2_route{$i->{'route'}},
+        'cond1_desc'         => ucfirst lc $dr2_dostpi{$i->{'dostpi'}}
+      };
+      $drc_dup_check{$gcn}{$age_range}{$weight_range}{$max_dose_day}{$max_unit_day}{$i->{'route'}}{$i->{'dostpi'}} = 1;
+    }
+  }
+
+   if ( $max_1_dose ) {
+     unless ( exists $drc_dup_check{$gcn}{$age_range}{$gest_age}{$weight_range}{$max_1_dose}{max_1_unit}{$max_freq}{$i->{'route'}}{$i->{'dostpi'}} ) {
+       push @{$dose_range_info{'dose range'}}, {
+        'gcn'                => $gcn,
+        'age_range'          => $age_range . $gest_age,
+        'weight_range'       => $weight_range,
+        'max_strength_qty'   => $max_1_dose,
+        'max_strength_units' => $max_1_unit,
+        'max_frequency'      => ( $max_freq ? "$max_freq times a day" : '' ),
+        'route'              => $dr2_route{$i->{'route'}},
+        'cond1_desc'         => ucfirst lc $dr2_dostpi{$i->{'dostpi'}}
+      };
+      $drc_dup_check{$gcn}{$age_range}{$weight_range}{$max_1_dose}{max_1_unit}{$max_freq}{$i->{'route'}}{$i->{'dostpi'}} = 1;
+    }
+  }
+}
+%drc_dup_check = ();
+
+
+#
+# Leaflets are named as routed hicl prepended to 'a1.txt'
+#
+sub create_leaflets {
+  return unless exists ${FDB_FILES_NEEDED()}{'Rpemgc0'};
+  
+  logit ( 'Gather Patient Education Module info' );
+  $FP = open_fdb_file ( 'Rpemgc0' );
+  use constant PCL_ESCAPE => chr(27);
+  use constant PCL_BOLD   => PCL_ESCAPE . '(s1B';
+  use constant PCL_NORM   => PCL_ESCAPE . '(s0B';
+  my %pem_info;
+  while ( <$FP> ) {
+    chomp;
+    my ( $gcn, $pec ) = split /\|/, $_;
+    $pem_info{$gcn} = $pec;
+  }
+  $FP = open_fdb_file ( 'Rpemma5' );
+  my %pec_info;
+  while ( <$FP> ) {
+    chomp;
+    my %i;
+    ( my $pec, $i{'drug_name'}, $i{'lblmsg1'}, $i{'lblmsg2'}, $i{'pemono_english'}, $i{'ashpcd_english'}, $i{'pemono_spanish'}, $i{'pemono_french'} ) = (split /\|/, $_)[0..4,9..11];
+    $pec_info{$pec} = \%i;
+  }
+  my %mono_lang_id = ( 'a1' => 'Rpemmoe2' ); # , 'a3' => 'Spemmoe1' );
+  foreach my $lang_id ( keys %mono_lang_id ) {
+    my %mono_info;
+    $FP = open_fdb_file ( $mono_lang_id{$lang_id} );
+    while ( <$FP> ) {
+      chomp;
+      my %i;
+      ( my $pemono, my $seq_no, $i{'text_id'}, $i{'text'} ) = (split /\|/, $_)[0..3];
+      $mono_info{$pemono}{$seq_no} = \%i;
+    }
+    # for each 'gcn', we need to create info for each 'routed hicl' (rtgenid) since that is the id used
+    # for selecting the appropriate leafelet at discharge.
+    mkdir 'leaflets' unless -e 'leaflets';
+    # Delete old leaflets
+    opendir my $lp, 'leaflets';
+    foreach  ( readdir $lp ) {
+      next if $_ =~ /^\./;
+      unlink( 'leaflets\\' . $_);
+    }
+    closedir $lp;
+    # Create the new leaflets
+    foreach my $gcn ( keys %pem_info ) {
+      my $pec = $pec_info{$pem_info{$gcn}};
+      my $pemono = $pec->{'pemono_english'};
+      my @text;
+      push @text,
+        PCL_BOLD.$pec->{'drug_name'}.PCL_NORM."\n\n",
+        PCL_BOLD.$pec->{'lblmsg1'}.' '.$pec->{'lblmsg2'}.PCL_NORM."\n\n";
+      my $last_text_id;
+      foreach my $seq_no ( sort keys %{$mono_info{$pemono}} ) {
+        my $i = $mono_info{$pemono}{$seq_no};
+        my $text = $i->{'text'};
+        if ( $i->{'text_id'} eq 'A' || $i->{'text_id'} eq 'T' ) {
+          $text = PCL_BOLD.$text.PCL_NORM;
+        } elsif ( $i->{'text_id'} ne $last_text_id ) {
+          my @part = split /:/, $text, 2;
+          $text = PCL_BOLD.$part[0].PCL_NORM.':'.$part[1] if @part == 2;
+        }
+        $last_text_id = $i->{'text_id'};
+        push @text, $text."\n";
+      }
+      my $rtgenid = $gcn_rtgenid{$gcn};
+      if ( open my $mono, ">leaflets\\R${rtgenid}$lang_id.txt" ) {
+        print $mono @text;
+        close $mono;
+      } else {
+        logit ( "Failed to create leaflet file '${rtgenid}$lang_id.txt'" );
+      }
+    }
+  }
+}
+
+#
+# Prepare for the Database Creation
+#
+foreach my $dir ( 
+      ( 'tables', 
+        'tables\multum', 'tables\multum\dbo',
+        'tables\dosing_decision_support', 'tables\dosing_decision_support\mds', 'tables\dosing_decision_support\dbo')) {
+  mkdir $dir unless -e $dir;
+}
+
+
+
+#
+# Update the size of the 'dnum/drug columns to match the size needed for FDB HIC/HICL/DNID storage
+#
+logit ( 'Saving updates for PulseCheck database column sizes' );
+
+save_sql ( 'USE ibex' );
+
+save_sql ( "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('alg') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'drug' and id = object_id('alg')) < 9
+        BEGIN
+          alter table ibex..alg alter column dnum varchar(9)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'name' and id = object_id('alg')) < 255
+        BEGIN
+          alter table ibex..alg alter column name varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'cmt' and id = object_id('alg')) < 255
+        BEGIN
+          alter table ibex..alg alter column cmt varchar(255)
+        END
+
+    END" );
+
+save_sql ( 'DROP INDEX frm.dnumidx' );
+save_sql ( "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('frm') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'dnum' and id = object_id('frm')) < 9
+        BEGIN
+          alter table ibex..frm alter column dnum varchar(9)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'brand' and id = object_id('frm')) < 255
+        BEGIN
+          alter table ibex..frm alter column brand varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'active' and id = object_id('frm')) < 255
+        BEGIN
+          alter table ibex..frm alter column active varchar(255)
+        END
+
+    END" );
+save_sql ( 'CREATE  INDEX [dnumidx] ON [dbo].[frm]([dnum]) ON [PRIMARY]' );
+
+save_sql ( "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('med_details') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'brand_name' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column brand_name varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'active_name' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column active_name varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_route' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_route varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_form' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_form varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_strength' and id = object_id('med_details')) < 255
+        BEGIN
+          alter table ibex..med_details alter column drug_strength varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'drug_id' and id = object_id('med_details')) < 9
+        BEGIN
+          alter table ibex..med_details alter column drug_id varchar(9)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'active_id' and id = object_id('med_details')) < 9
+        BEGIN
+          alter table ibex..med_details alter column active_id varchar(9)
+        END
+    END" );
+    
+save_sql ( "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('rxl') and OBJECTPROPERTY(id, 'IsUserTable') = 1)
+    BEGIN
+      IF (SELECT length FROM syscolumns WHERE name = 'brand' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column brand varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'route' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column route varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'doseform' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column doseform varchar(255)
+        END
+      IF (SELECT length FROM syscolumns WHERE name = 'strength' and id = object_id('rxl')) < 255
+        BEGIN
+          alter table ibex..rxl alter column strength varchar(255)
+        END
+    END" );
+
+
+do_sql ( $sql_fdb, 'USE multum' );
+
+#
+# Drop obsolete tables for FDB->Multum conversion that are no longer used
+#
+for ( 'fdb_ndcdnum', 'multum_fdb_mismatch_dnum', 'multum_fdb_mismatch_gcn', 'multum_fdb_mismatch_hicl', 'multum_fdb_mismatch_multum' ) {
+  do_sql_safe_drop ( $sql_fdb, $_ );
+}
+
+
+# Create the 'multum' database tables
+create_leaflets();
+
+create_rxnorm_tables();
+create_med_info_table();
+
+create_name_info_table();
+create_database_info_table();
+
+create_drug_data_tables(); # multum_ndcdnum, multum_ndc_codes, multum_denorm
+create_drug_routes_table();
+create_multum_syst_id_table();
+create_multum_dname_table();
+create_multum_mdrug_table();
+create_multum_cat_table();
+create_alg_picklist_table();
+create_multum_alrcat_table();
+create_multum_severity_table();
+create_clinical_monograph_tables();
+create_xp_clinical_text_xref_table();
+create_int_drug_interactions_table();
+create_drc_denorm_table();
+create_dds_database_info_table();
+
+#
+# RXNorm tables are created based on the generic RXNorm tables.
+#
+# The default location will be located on the 192.168.224.7 machine
+#
+# The RXNorm info for FDB has no usable name_id values since all entries are generic component names.
+#
+sub create_rxnorm_tables {
+  #
+  # Connect to the Sql Server that provides the generic RXNorm information
+  #
+  use DBI;
+  my $rxn_conn = 'driver={SQL Server};Server=' . $rxn_location . ';Database=rxnorm;';
+  my $rxn_db = DBI->connect( "dbi:ODBC:$rxn_conn" ) or die DBI->error;   
+  
+  #
+  # Except where specified, the 'tty' is identifier from the generic RXNorm database
+  #
+  # The 'GN' tty will represent the HICL selector which is equivalent to the 'dnum' in Multum and
+  # could change if the generic RXNorm starts including codes for HICL values using a different tty
+  #
+  logit ( 'Create the rxn_xref table' );
+  do_sql_safe_drop ( $sql_fdb, 'rxn_xref' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.rxn_xref (
+    tty VARCHAR(16),
+    code_type VARCHAR(20),
+    preference INT)'
+  );
+  my $xref_sth = sql_prep ( 'INSERT rxn_xref VALUES(?,?,?)' );
+  sql_exec ( $xref_sth, 'CDA',         'form_id',     1 ); # GCNseqno
+  sql_exec ( $xref_sth, 'CDC',         'form_id',     2 ); # GCNseqno
+  sql_exec ( $xref_sth, 'CDD',         'form_id',     3 ); # GCNseqno
+  sql_exec ( $xref_sth, 'MTH_RXN_CDC', 'form_id',     4 ); # GCNseqno
+  sql_exec ( $xref_sth, 'IN',          'alg_drug_id', 5 ); # HIC
+  $table_size{'multum.dbo.rxn_xref'} = 5;
+
+  logit ( 'Create the rxn_map table' );
+  do_sql_safe_drop ( $sql_fdb, 'rxn_map' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.rxn_map (
+    rxcui INT,
+    tty VARCHAR(16),
+    rxn_description VARCHAR(2048),
+    drug_id VARCHAR(20),
+    name_id INT)'
+  );
+  my $fdb_sth = sql_prep ( 'INSERT rxn_map VALUES(?,?,?,?,?)' );
+  my $rxn_sth = $rxn_db->prepare( 'SELECT * FROM RXNCONSO WHERE sab=?' );
+  $rxn_sth->execute( 'NDDF' );
+  my %gcnseqno_rxcui;
+  while ( my $rxn_info = $rxn_sth->fetchrow_hashref() ) {
+    next if $rxn_info->{'TTY'} eq 'DF';
+    if ( $rxn_info->{'TTY'} =~ /CD[ACD]/ ) {
+      $gcnseqno_rxcui{int $rxn_info->{'CODE'}} = $rxn_info->{'RXCUI'};
+    }
+    
+    # Ingredients and drug codes need proper formatting,
+    # GCNSeqno values need to be treated as integers.
+    # Currently, there are no HICL values in the generic RXNorm database, and
+    # if they become available, we will have to evaluate the actual implementation.
+    if ( $rxn_info->{'TTY'} eq 'GN' ) {
+      logit ( "RXNorm (unexpected HICL id): tty='GN', name='$rxn_info->{'STR'}', code='$rxn_info->{'CODE'}'" );
+      next;
+    }
+    # The name_id field is for informational purposes only.
+    my $code = $rxn_info->{'TTY'} eq 'IN' ? sprintf ( '%06d', $rxn_info->{'CODE'} ) : int $rxn_info->{'CODE'};
+    sql_exec ( $fdb_sth, $rxn_info->{'RXCUI'}, $rxn_info->{'TTY'}, $rxn_info->{'STR'}, $code, 0 );
+    $table_size{'multum.dbo.rxn_map'}++;
+  }
+  
+  logit ( 'Create the rxn_ndc_rxcui table' );
+  # Map NDC codes to the RXCUI of an entry of the generic drug with the matching formulation 
+  do_sql_safe_drop ( $sql_fdb, 'rxn_ndc_rxcui' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.rxn_ndc_rxcui (
+    ndc VARCHAR(20),
+    rxcui INT)'
+  );
+  $fdb_sth = sql_prep ( 'INSERT rxn_ndc_rxcui VALUES(?,?)' );
+  for my $ndc ( keys %denorm_info ) {
+    next unless $ndc_skips{$ndc};
+    my $gcnseqno = int $denorm_info{$ndc}->{'gcn'};
+    if ( exists $gcnseqno_rxcui{$gcnseqno} ) {
+      sql_exec ( $fdb_sth, $ndc, $gcnseqno_rxcui{$gcnseqno} );
+      $table_size{'multum.dbo.rxn_ndc_rxcui'}++;
+    }
+  }
+}
+
+
+#
+# The med_info and name_info tables are not part of core code operations.
+# Their purpose if for identifying the full cross referencing of all codes identified by an ndc
+# as well as being able to locate the various brand name formats associated with the drug.
+#
+sub create_med_info_table {
+  logit ( 'Create the med_info table' );
+  do_sql_safe_drop ( $sql_fdb, 'med_info' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.med_info (
+    ndc char(11) NOT NULL,
+    status char(1) NOT NULL,
+    generic_medid int NOT NULL,
+    medid int NOT NULL,
+    dfnid int NOT NULL,
+    rtnid int NOT NULL,
+    mnid int NOT NULL,
+    gcn_seqno int NOT NULL,
+    rt_gen_id int NOT NULL,
+    hicl int NOT NULL,
+    hic int NOT NULL,
+    hic_status CHAR(1) NOT NULL,
+    root_hic int NOT NULL )'
+  );
+  
+  my %medid_done;
+  my $sth = sql_prep ( 
+      'INSERT INTO med_info(' .
+      ' ndc, status, generic_medid, medid, dfnid, rtnid, mnid,' .
+      ' gcn_seqno, rt_gen_id, hicl, hic, hic_status, root_hic ) ' .
+      'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  # store medid content that is associated with an active or obsolete NDC
+  foreach my $ndc ( keys %denorm_info ) {
+    my $di = $denorm_info{$ndc};
+    my $hicl = $di->{'hicl'};
+    $medid_done{$di->{'medid'}} = 1;
+    foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+      sql_exec ( $sth,
+          $ndc, 'A', $di->{'generic_medid'} || $di->{'medid'}, $di->{'medid'}, $di->{'rdfmid'},
+          $di->{'rmid'}, $di->{'dnid'}, $di->{'gcn'}, $di->{'rtgenid'}, $hicl,
+          $hic, ( $gcn_inactive_hic{$di->{'gcn'}}{$hic} ? 'I' : 'A' ), $hic_root{$hic} 
+      );
+      $table_size{'multum.dbo.med_info'}++;
+    }
+  }
+
+  # store medid content not associated with an NDC
+  foreach my $medid ( keys %med_info ) {
+    next if exists $medid_done{$medid};
+    my $mi = $med_info{$medid};
+    my $rmid = $rdfmid_rmid_xref{$mi->{'rdfmid'}};
+    my $dnid = $rnid_dnid_xref{$rmid};
+    my $hicl = $rgcnseq4{$mi->{'gcn'}}->{'hicl'};
+    my $rtgenid = $gcn_rtgenid{$mi->{'gcn'}};
+    foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+        sql_exec ( $sth,
+          '<NO NDC>', 'X', $mi->{'generic_medid'} || $medid, $medid, $mi->{'rdfmid'},
+          $rmid, $dnid, $mi->{'gcn'}, $rtgenid, $hicl,
+          $hic, ( $gcn_inactive_hic{$mi->{'gcn'}}{$hic} ? 'I' : 'A' ), $hic_root{$hic}
+      );
+      $table_size{'multum.dbo.med_info'}++;
+    }
+  }
+  $sth->finish();
+}
+
+sub create_name_info_table {
+  #
+  # 'id' values'
+  #   's' : strength/doseform
+  #   'd' : doseform
+  #   'r' : routed
+  #   'm' : mnid
+  #   'x' : dnid ths mnid that is the lowest form of the higher level ids
+  #   'h' : hic (component id)
+  my %name_info;
+  foreach my $id ( keys %med_info ) {
+    my $mi = $med_info{$id};
+    $name_info{$mi->{'brand'}}{'s'}{$id} = 1;
+    $name_info{$mi->{'brand'}}{'x'}{$rnid_dnid_xref{$rdfmid_rmid_xref{$mi->{'rdfmid'}}}} = 1;
+  }
+  foreach my $id ( keys %rdfmid_name ) {
+    $name_info{$rdfmid_name{$id}}{'d'}{$id} = 1;
+    $name_info{$rdfmid_name{$id}}{'x'}{$rnid_dnid_xref{$rdfmid_rmid_xref{$id}}} = 1;
+  }
+  foreach my $id ( keys %rnmid_name ) {
+    $name_info{$rnmid_name{$id}}{'r'}{$id} = 1;
+    $name_info{$rnmid_name{$id}}{'x'}{$rnid_dnid_xref{$id}} = 1;
+  }
+  foreach my $id ( keys %dnid_name ) {
+    $name_info{$dnid_name{$id}}{'m'}{$id} = 1;
+    $name_info{$dnid_name{$id}}{'x'}{$id} = 1;
+  }
+  foreach my $id ( keys %hic_name ) {
+    $name_info{$hic_name{$id}}{'h'} = $id;
+  }
+  logit ( 'Create the name_info table' );
+  do_sql_safe_drop ( $sql_fdb, 'name_info' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.name_info (
+    name  varchar (255) NOT NULL,
+    medid int NOT NULL,
+    dfnid int NOT NULL,
+    rtnid int NOT NULL,
+    mnid  int NOT NULL,
+    dnid  int NOT NULL,
+    hic   int NOT NULL )'
+  );
+  my $sth = sql_prep ( 'INSERT INTO name_info ( name, medid, dfnid, rtnid, mnid, dnid, hic  ) VALUES (?,?,?,?,?,?,?)' );
+  foreach my $name ( keys %name_info ) {
+    my @name_s = ( keys %{$name_info{$name}{'s'}} );
+    my @name_d = ( keys %{$name_info{$name}{'d'}} );
+    my @name_r = ( keys %{$name_info{$name}{'r'}} );
+    my @name_m = ( keys %{$name_info{$name}{'m'}} );
+    my @name_x = ( keys %{$name_info{$name}{'x'}} );
+    my @name_h = ( $name_info{$name}{'h'} );
+    while ( @name_s || @name_d || @name_r || @name_m || @name_x || @name_h ) {
+      my $name_s = shift @name_s;
+      my $name_d = shift @name_d;
+      my $name_r = shift @name_r;
+      my $name_m = shift @name_m;
+      my $name_x = shift @name_x;
+      my $name_h = shift @name_h;
+      sql_exec ( $sth, $name, $name_s || 0, $name_d || 0, $name_r || 0, $name_m || 0, $name_x || 0, $name_h || 0 );
+      $table_size{'multum.dbo.name_info'}++;
+    }
+  }
+  $sth->finish();
+}
+
+
+# Drop the old 'multum_drc' which was replaced by drc_denorm
+do_sql_safe_drop ( $sql_fdb, 'multum_drc' );
+
+#
+# create new tables and store the data
+#
+sub create_database_info_table {
+  logit ( 'Create system information (database_info)' );
+  do_sql_safe_drop ( $sql_fdb, 'database_info' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.database_info( data_version CHAR(4) NOT NULL, change_date VARCHAR(20) NOT NULL, domain_name VARCHAR(30) NOT NULL, date_loaded DATETIME, disclaimer VARCHAR(2000) )' );
+  do_sql ( $sql_fdb, 'INSERT INTO database_info(data_version,change_date,domain_name) VALUES(?,?,?)', 'FDB', $product_version, 'United States' );
+  $table_size{'multum.dbo.database_info'}++;
+}
+
+
+sub create_drug_routes_table {
+  logit ( 'Create system information (drug_routes)' );
+  do_sql_safe_drop ( $sql_fdb, 'drug_routes' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.drug_routes( route_id VARCHAR(10) NOT NULL PRIMARY KEY, route_desc VARCHAR(255) NOT NULL)' );
+  {
+    my $sth = sql_prep ( 'INSERT INTO drug_routes (route_id, route_desc) VALUES (?,?)' );
+    foreach (keys %dr2_route) {
+      sql_exec ( $sth, $_, $dr2_route{$_} );
+      $table_size{'multum.dbo.drug_routes'}++;
+    }
+    $sth->finish();
+  }
+}
+
+sub create_multum_syst_id_table {
+  logit ( 'Create system information (multum_syst_id)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_syst_id' );
+  do_sql ( $sql_fdb,  'CREATE TABLE dbo.multum_syst_id( syst_id int NOT NULL, syst_name varchar(30) NOT NULL )' );
+  do_sql ( 0, 'INSERT INTO multum_syst_id(syst_id,syst_name) VALUES(?,?)', 36, 'general' );
+  $table_size{'multum.dbo.multum_syst_id'}++;
+}
+
+sub create_multum_dname_table {
+  logit ( 'Create generic drug names (multum_dname)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_dname' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_dname(
+    drug  varchar(9) NOT NULL,
+    brand varchar(255) NOT NULL,
+    brand_full varchar(255) NOT NULL,
+    status char(1) NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE CLUSTERED INDEX PK__multum_dname__06A2E7C5 ON multum_dname (drug,brand)' );
+
+  my %dname_stored;
+  my $sth = sql_prep ( 'INSERT INTO multum_dname(drug,brand,brand_full,status) VALUES(?,?,?,?)' );
+  foreach my $ndc ( keys %denorm_info ) {
+    my $medid      = $ndc_medid{$ndc};
+    my $mi         = $med_info{$medid};
+    my $di         = $denorm_info{$ndc};
+    my $brand      = escape_sql ( $di->{'drug_name'}, STRIP_QUOTES ); # used for historical operation of PulseCheck.
+    my $brand_full = escape_sql ( $di->{'drug_name'} );
+    my $long_brand = $mi->{'brand'};
+    my $rdfmid     = $mi->{'rdfmid'};
+    my $rdf_name   = $rdfmid_name{$rdfmid};
+    my $rmid       = $rdfmid_rmid_xref{$rdfmid};
+    my $rtd_name   = $rnmid_name{$rmid};
+    my $mnid       = $rnid_dnid_xref{$rmid};
+    my $med_name   = $dnid_name{$di->{'dnid'}};
+    my $status     = $dnid_name_status{$di->{'dnid'}};
+    
+    unless ( exists $dname_stored{"G$di->{'dnid'}"}{lc $brand} ) {
+      sql_exec ( $sth, 'G'.$di->{'dnid'}, $brand, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"G$di->{'dnid'}"}{lc $brand} = 1;
+    }
+    unless ( exists $dname_stored{"L$di->{'hicl'}"}{lc $brand} ) {
+      sql_exec ( $sth, 'L'.$di->{'hicl'}, $brand, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"L$di->{'hicl'}"}{lc $brand} = 1;
+    }
+    unless ( exists $dname_stored{"R$di->{'rtgenid'}"}{lc $long_brand} ) {
+      sql_exec ( $sth, 'R'.$di->{'rtgenid'}, $long_brand, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"R$di->{'rtgenid'}"}{lc $long_brand} = 1;
+    }
+    unless ( exists $dname_stored{"R$di->{'rtgenid'}"}{lc $rdf_name} ) {
+      sql_exec ( $sth, 'R'.$di->{'rtgenid'}, $rdf_name, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"R$di->{'rtgenid'}"}{lc $rdf_name} = 1;
+    }
+    unless ( exists $dname_stored{"R$di->{'rtgenid'}"}{lc $rtd_name} ) {
+      sql_exec ( $sth, 'R'.$di->{'rtgenid'}, $rtd_name, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"R$di->{'rtgenid'}"}{lc $rtd_name} = 1;
+    }
+    unless ( exists $dname_stored{"R$di->{'rtgenid'}"}{lc $med_name} ) {
+      sql_exec ( $sth, 'R'.$di->{'rtgenid'}, $med_name, $brand_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"R$di->{'rtgenid'}"}{lc $med_name} = 1;
+    }
+  }
+  foreach my $hicl ( sort keys %hicl_generic_name_xref ) {
+    my $name      = escape_sql ( $hicl_generic_name_xref{$hicl}, STRIP_QUOTES );
+    my $name_full = escape_sql ( $hicl_generic_name_xref{$hicl} );
+    unless ( exists $dname_stored{"L$hicl"}{lc $name} ) {
+      sql_exec ( $sth, 'L'.$hicl, $name, $name_full, 'A' );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"L$hicl"}{lc $name} = 1;
+    }
+    # Enter active and then unassociated/inactive historic 'rtgenid' associated to this hicl
+    foreach my $rtgenid ( keys  %{$hicl_rtgenid{$hicl}}, keys %{$hicl_rtgenid_xref{$hicl}} ) {
+      unless ( exists $dname_stored{"R$rtgenid"}{lc $name} ) {
+        sql_exec ( $sth, 'R'.$rtgenid, $name, $name_full, 'A' );
+        $table_size{'multum.dbo.multum_dname'}++;
+        $dname_stored{"R$rtgenid"}{lc $name} = 1;
+      }
+    }
+  }
+  foreach my $hic ( sort keys %hic_name ) {
+    my $name      = escape_sql ( $hic_name{$hic}, STRIP_QUOTES );
+    my $name_full = escape_sql ( $hic_name{$hic} );
+    unless ( exists $dname_stored{$hic}{lc $name} ) {
+      # HIC names are active for the HIC even if the HIC is inactive
+      sql_exec ( $sth, $hic, $name, $name_full, 'A' );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{$hic}{lc $name} = 1;
+    }
+  }
+  foreach my $dnid ( sort keys %dnid_name ) {
+    my $name      = escape_sql ( $dnid_name{$dnid}, STRIP_QUOTES );
+    my $name_full = escape_sql ( $dnid_name{$dnid} );
+    my $status    = $dnid_name_status{$dnid};
+    unless ( exists $dname_stored{"G$dnid"}{lc $name} ) {
+      sql_exec ( $sth, 'G'.$dnid, $name, $name_full, $status );
+      $table_size{'multum.dbo.multum_dname'}++;
+      $dname_stored{"G$dnid"}{lc $name} = 1;
+    }
+    if ( exists $dnid_hicl_xref{$dnid} ) {
+      foreach my $hicl ( @{$dnid_hicl_xref{$dnid}} ) {
+        unless ( exists $dname_stored{"L$hicl"}{lc $name} ) {
+          sql_exec ( $sth, 'L'.$hicl, $name, $name_full, $status );
+          $table_size{'multum.dbo.multum_dname'}++;
+          $dname_stored{"L$hicl"}{lc $name} = 1;
+        }
+      }
+    }
+  }
+  $sth->finish();
+}
+
+sub create_multum_mdrug_table {
+  logit ( 'Create hicl/dnid -> component xref (multum_mdrug)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_mdrug' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_mdrug(
+    drug  varchar(9) NOT NULL,
+    cdrug varchar(9) NOT NULL,
+    swap  char(1) NOT NULL,
+    name  varchar(255) NOT NULL,
+    code  varchar(20) NOT NULL,
+    croot char(1) NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE CLUSTERED INDEX drugix ON multum_mdrug (drug)');
+  
+  # Log all preservative free drug names
+  my %drug_name_done;
+  open my $PF, '>', "FDB_US_${product_version}_Preservative_Free_$run_date_time.log"; 
+  for my $ndc ( keys %denorm_info ) {
+    my $di = $denorm_info{$ndc};
+    foreach my $hicl ( $denorm_info{$ndc} ->{'hicl'} ) {
+      foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+        my $hic_root = $hic_root{$hic};
+        if ( $hic eq '009870' || $hic_root eq '009870' ) { # possible fix for filtering Preservative Free ingredient code
+          next if $drug_name_done{$di->{'drug_name'}};
+          $drug_name_done{$di->{'drug_name'}} = 1;
+          my $mi  = $med_info{$ndc_medid{$ndc}};
+          my $gi  = $rgcnseq4{$di->{'gcn'}};
+          if ( $di->{'hicl'} eq $hicl ) {
+            print $PF "$hicl - $di->{'drug_name'} - $gi->{'active_ingredients'}\n";
+          }
+        }
+      }
+    }
+  }
+  
+  # proccess the ingredients
+  my %code_done;
+  my $sth = sql_prep ( 'INSERT INTO multum_mdrug(drug,cdrug,swap,name,code,croot) VALUES(?,?,?,?,?,?)' );
+  foreach my $hicl ( sort keys %hicl_hic_entries ) {
+    next unless $hicl;
+    next if $code_done{'L'.$hicl};
+    $code_done{'L'.$hicl} = 1;
+    my $active_name = escape_sql ( $hicl_generic_name_xref{$hicl}, STRIP_QUOTES );
+    sql_exec ( $sth, '', 'L'.$hicl, 'Y', $active_name, '', '' );
+    $table_size{'multum.dbo.multum_mdrug'}++;
+    foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+      my $hic_root      = $hic_root{$hic};
+      next if $hic eq '009870' || $hic_root eq '009870'; # possible fix for filtering Preservative Free ingredient code
+      my $hic_name      = escape_sql ( $hic_name{$hic} );
+      my $hic_root_name = escape_sql ( $hic_name{$hic_root} );
+      my $hic_code      = $hic_code{$hic};
+      my $hic_root_code = $hic_code{$hic_root};
+      unless ( $code_done{$hic} ) {
+        # Each HIC code identifies its root HIC once
+        sql_exec ( $sth, $hic, $hic_root, 'N', $hic_name, $hic_root_code, 'Y' );
+        $table_size{'multum.dbo.multum_mdrug'}++;
+         $code_done{$hic} = 1;
+      }
+      sql_exec ( $sth, 'L'.$hicl, $hic, 'N', $hic_name, $hic_code, 'N' );
+      $table_size{'multum.dbo.multum_mdrug'}++;
+      sql_exec ( $sth, 'L'.$hicl, $hic_root, 'N', $hic_root_name, $hic_root_code, 'Y' );
+      $table_size{'multum.dbo.multum_mdrug'}++;
+      # Enter active and then unassociated/inactive historic 'rtgenid' associated to this hicl
+      foreach my $rtgenid ( keys %{$hicl_rtgenid{$hicl}}, keys %{$hicl_rtgenid_xref{$hicl}} ) {
+        next if $code_done{'R'.$rtgenid};
+        $code_done{'R'.$rtgenid} = 1;
+        sql_exec ( $sth, '', 'R'.$rtgenid, 'Y', $active_name, '', '' );
+        $table_size{'multum.dbo.multum_mdrug'}++;
+        sql_exec ( $sth, 'R'.$rtgenid, $hic, 'N', $hic_name, $hic_code, 'N' );
+        $table_size{'multum.dbo.multum_mdrug'}++;
+        sql_exec ( $sth, 'R'.$rtgenid, $hic_root, 'N', $hic_root_name, $hic_root_code, 'Y' );
+        $table_size{'multum.dbo.multum_mdrug'}++;
+      }
+    }
+  }
+  
+  foreach my $dnid ( keys %dnid_hicl_xref ) {
+    my $active_name = $dnid_hic_name_list{$dnid};
+    if ( length $active_name > 255 ) {
+      $active_name = substr $active_name, 0, 248;
+      $active_name =~ s/\/[^\/]$//;
+      $active_name .= '/ ...';
+    }
+    sql_exec ( $sth, '', 'G'.$dnid, 'Y', $active_name, '', '' );
+    $table_size{'multum.dbo.multum_mdrug'}++;
+    my %entry_done;
+    foreach my $hicl ( @{$dnid_hicl_xref{$dnid}} ) {
+      foreach my $hic ( @{$hicl_hic_entries{$hicl}} ) {
+        unless ( $entry_done{$hic} ) {
+          my $hic_root      = $hic_root{$hic};
+          next if $hic eq '009870' || $hic_root eq '009870'; # possible fix for filtering Preservative Free ingredient code
+          my $hic_name      = escape_sql ( $hic_name{$hic} );
+          my $hic_root_name = escape_sql ( $hic_name{$hic_root} );
+          my $hic_code      = $hic_code{$hic};
+          my $hic_root_code = $hic_code{$hic_root};
+          $entry_done{$hic} = 1;
+          sql_exec ( $sth, 'G'.$dnid, $hic, 'N', $hic_name, $hic_code, 'N' );
+          $table_size{'multum.dbo.multum_mdrug'}++;
+          sql_exec ( $sth, 'G'.$dnid, $hic_root, 'N', $hic_root_name, $hic_root_code, 'Y' );
+          $table_size{'multum.dbo.multum_mdrug'}++;
+        }
+      }
+    }
+  }
+  $sth->finish();
+}
+
+sub create_drug_data_tables {
+  logit ( 'Create ndc / drug id xref  (multum_ndcdnum,multum_ndc_codes,multum_denorm)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_ndcdnum' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_ndcdnum(
+    ndc char(11) NOT NULL,
+    dnum varchar(9) NOT NULL,
+    multum int NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX ndckey ON multum_ndcdnum (ndc)');
+  do_sql ( $sql_fdb, 'CREATE INDEX ndcdnum_all ON multum_ndcdnum (ndc,dnum,multum)');
+  do_sql ( $sql_fdb, 'CREATE INDEX ndcdnum_multum ON multum_ndcdnum (multum)');
+  do_sql ( $sql_fdb, 'CREATE CLUSTERED INDEX _dta_index_multum_ndcdnum_c_8 ON multum_ndcdnum (dnum)');
+
+  do_sql_safe_drop ( $sql_fdb, 'multum_ndc_codes' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_ndc_codes(
+    ndc_skip char(11) NOT NULL,
+    ndc_code char(11) NOT NULL,
+    obsolete char(1)  NOT NULL,
+    days_obsolete int)'
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX ndc_codes ON multum_ndc_codes (ndc_skip)');
+
+  do_sql_safe_drop ( $sql_fdb, 'multum_denorm' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_denorm(
+    ndc            char(11)     NOT NULL,
+    long_brand     varchar(255) NOT NULL,
+    brand_full     varchar(255) NOT NULL,
+    brand          varchar(255) NOT NULL,
+    multum         int          NOT NULL,
+    dose           varchar(120) NOT NULL,
+    strength       varchar(120) NOT NULL,
+    route          varchar(60)  NOT NULL,
+    drug           varchar(9)   NOT NULL,
+    med_name       varchar(255) NOT NULL,
+    med_drug_id    varchar(9)   NOT NULL,
+    alg_name       varchar(255) NOT NULL,
+    alg_drug_id    varchar(9)   NOT NULL,
+    active         varchar(255) NOT NULL,
+    component_list varchar(255) NOT NULL,
+    drugcat        int          NOT NULL,
+    dea_schedule   int          NOT NULL,
+    obsolete       char(1)      NOT NULL,
+    days_obsolete  int          NOT NULL,
+    rx_otc         char         NOT NULL,
+    generic        char         NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE CLUSTERED INDEX ndcbrandix ON multum_denorm (ndc,brand)');
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX ndcix ON multum_denorm (ndc)');
+  do_sql ( $sql_fdb, 'CREATE INDEX drugcatix ON multum_denorm (drugcat)');
+  do_sql ( $sql_fdb, 'CREATE INDEX brandix ON multum_denorm (brand)');
+  do_sql ( $sql_fdb, 'CREATE INDEX mednameix ON multum_denorm (med_name)');
+  do_sql ( $sql_fdb, 'CREATE INDEX algnameix ON multum_denorm (alg_name)');
+  do_sql ( $sql_fdb, 'CREATE INDEX activeix ON multum_denorm (active)');
+  do_sql ( $sql_fdb, 'CREATE INDEX drugbrandix ON multum_denorm (drug,brand)');
+  do_sql ( $sql_fdb, 'CREATE INDEX _dta_index_multum_denorm_8 ON multum_denorm (ndc) INCLUDE (brand,multum,route,dose,strength,drug,active,drugcat)');
+
+  my $sth_ndcdnum   = sql_prep ( 'INSERT INTO multum_ndcdnum(ndc,multum,dnum) VALUES(?,?,?)' );
+  my $sth_ndc_codes = sql_prep ( 'INSERT INTO multum_ndc_codes(ndc_code,ndc_skip,obsolete,days_obsolete) VALUES(?,?,?,?)' );
+  my $sth_denorm    = sql_prep ( 
+    'INSERT INTO multum_denorm(ndc,long_brand,brand_full,brand,multum,dose,strength,route,drug,med_name,med_drug_id,alg_name,alg_drug_id,active,component_list,drugcat,dea_schedule,obsolete,days_obsolete,rx_otc,generic)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+  );
+
+  my %warning;
+  foreach my $ndc ( sort keys %denorm_info ) {
+    my $di  = $denorm_info{$ndc};
+    my $mi  = $med_info{$ndc_medid{$ndc}};
+    my $gi  = $rgcnseq4{$di->{'gcn'}};
+    my $pkg = $di->{'package_info'};
+    my $rx_otc = $ndc_rx_otc{$ndc};
+    my $generic = $ndc_generic_brand{$ndc};
+    
+    foreach my $skip_ndc ( @{$ndc_skips{$ndc}{$pkg}} ) {
+      # insert every drug into the ndc_dnum table
+      sql_exec ( $sth_ndcdnum, $skip_ndc, $di->{'gcn'}, 'R'.$di->{'rtgenid'} );
+      $table_size{'multum.dbo.multum_ndcdnum'}++;
+      
+      # store skipped NDCs in the multum_ndc_codes table
+      sql_exec ( $sth_ndc_codes, $ndc, $skip_ndc, ( $days_obsolete{$skip_ndc} ? 'Y' : 'N' ), int $days_obsolete{$skip_ndc} );
+      $table_size{'multum.dbo.multum_ndc_codes'}++;
+      
+      # Apply rx/otc status to the denorm entry when it is not in the ndc_mstr information
+      $rx_otc = $ndc_rx_otc{$skip_ndc} unless $rx_otc;
+      $ndc_rx_otc{$skip_ndc} = $rx_otc unless $ndc_rx_otc{$skip_ndc};
+      if ( $rx_otc ne $ndc_rx_otc{$skip_ndc} ) {
+        # otc/rx only will display both if there is a mismatch 
+        $rx_otc = $ndc_rx_otc{$skip_ndc} = 'B';
+        $warning{'rx_otc'}{$di->{'drug_name'}.$pkg}{$di->{'gcn'}}++;
+      }
+      
+      # Apply generic status to the denorm entry when it is not in the ndc_mstr information
+      $generic = $ndc_generic_brand{$skip_ndc} unless $generic;
+      $ndc_generic_brand{$skip_ndc} = $generic unless $ndc_generic_brand{$skip_ndc};
+      if ( $generic ne $ndc_generic_brand{$skip_ndc} ) {
+        # generic has priority over brand
+        $generic = $ndc_generic_brand{$skip_ndc} = 'G';
+        $warning{'gen'}{$di->{'drug_name'}.$pkg}{$di->{'gcn'}}++;
+      }
+    }
+      
+    sql_exec ( $sth_ndcdnum, $ndc, $di->{'gcn'}, 'R'.$di->{'rtgenid'} );
+    $table_size{'multum.dbo.multum_ndcdnum'}++;
+    
+    my $drugcat = $drug_name_drugcat_xref{$di->{'drug_name'}} || 0;
+    logit ( "ERROR: multum_denorm - $ndc $di->{'drug_name'} - No 'drugcat' assigned" ) unless $drugcat;
+    sql_exec ( $sth_denorm,
+      $ndc,
+      escape_sql ( $mi->{'brand'} ),                    # these are for hie/ccd purposes.
+      escape_sql ( $di->{'drug_name'} ),                # can be swapped to 'brand' when PulseCheck can handle quoting.
+      escape_sql ( $di->{'drug_name'}, STRIP_QUOTES ),  # special chars stripped for historical operation of PulseCheck.
+      $di->{'gcn'},
+      $gi->{'dose'},
+      # $mdfid_name{$rdfmid_mdfid_xref{$mi->{'rdfmid'}}}, # 'dose form' - We may want to convert from $gi->{'dose'} to this
+      ( $di->{'strength'} || '' ).$pkg,
+      $gi->{'route'},
+      'R'.$di->{'rtgenid'},
+      escape_sql ( $dnid_name{$di->{'dnid'}} ),         # to be used by Current Medications search
+      sprintf  ( 'G%08d', int $di->{'dnid'} ),
+      escape_sql ( $di->{'alg_name'} ),                 # to be used by Known Allergies search
+      'L'.$gi->{'hicl'},
+      escape_sql ( $gi->{'active_ingredients'}, STRIP_QUOTES ),
+      $gi->{'active_hics'},
+      $drugcat,
+      $gcn_dea_schedule{$di->{'gcn'}} || 0,
+      ( $days_obsolete{$ndc} ? 'Y' : 'N' ),
+      int $days_obsolete{$ndc},
+      ( $rx_otc || '' ),
+      ( $generic || '' )
+    );
+    $table_size{'multum.dbo.multum_denorm'}++;
+  }
+  
+  # log any warnings
+  for my $type ( 'gen', 'rx_otc' ) {
+    my @warning_info;
+    if ( $warning{$type} ) {
+      my $count = 1;
+      push @warning_info, 'WARNING: Multiple ' . ( $type eq 'gen' ? 'generic/brand' : 'rx only/otc' ) . ' definitions';
+      for my $name ( sort %{$warning{$type}} ) {
+        for my $gcn ( sort { $a <=> $b } keys %{$warning{$type}{$name}} ) {
+          push @warning_info, sprintf ( '%-3d - %s (%s)[%s]', $count++, $name, $gcn, $warning{$type}{$name}{$gcn} ); 
+        }
+      }
+      logit ( join "\n - ", @warning_info );
+    }
+  }
+
+  $sth_ndcdnum->finish();
+  $sth_ndc_codes->finish();
+  $sth_denorm->finish();
+}
+
+sub create_multum_cat_table {
+  logit ( 'Create Drug Class/Category info (multum_cat)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_cat' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.multum_cat( cat int NOT NULL, subcat int NOT NULL, catname varchar(255) NOT NULL)' );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX catix ON multum_cat (cat,subcat)');
+  {
+    my $sth = sql_prep ( 'INSERT INTO multum_cat(cat,subcat,catname) VALUES(?,?,?)' );
+    foreach my $class ( sort keys %drug_cat ) {
+      foreach my $cat ( sort keys %{$drug_cat{$class}} ) {
+        my $catname = escape_sql ( $drug_cat{$class}{$cat} );
+        sql_exec ( $sth, $class, $cat, $catname );
+        $table_size{'multum.dbo.multum_cat'}++;
+      }
+    }
+    $sth->finish();
+  }
+}
+
+sub create_alg_picklist_table {
+  logit ( 'Create Drug/Allergy group cross-references (alg_picklist)' );
+  do_sql_safe_drop ( $sql_fdb, 'alg_picklist' );
+  do_sql ( $sql_fdb,
+    'CREATE TABLE dbo.alg_picklist(
+    cat     int NOT NULL,
+    drug    VARCHAR(9) NOT NULL,
+    alrname VARCHAR(255) NOT NULL,
+    active  VARCHAR(1024) NOT NULL)',
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX algcatdrugix ON alg_picklist (cat,drug)');
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX algnameix ON alg_picklist (alrname)');
+  
+  # build the active ingredient name list for all the mnid codes used
+  # a dnid can be associated with multiple hicl codes
+  # the group of hicl codes can contain common hic codes 
+  # we only recognize each hic once
+  my %hic_id_list;
+  foreach my $ndc ( sort keys %denorm_info ) {
+    my $di = $denorm_info{$ndc};
+    my $id = sprintf ( 'G%08d', int $di->{'dnid'} );
+    next unless $alg_picklist{$id};
+    for my $hic ( @{$hicl_hic_entries{$di->{'hicl'}}} ) {
+      $hic_id_list{$id}{$hic} = 1; 
+    }
+  }
+  
+  # load the alg picklist
+  my $sth = sql_prep ( 'INSERT into alg_picklist (cat,drug,alrname,active) VALUES (?,?,?,?)' );
+  foreach my $id ( keys %alg_picklist ) {
+    my $active_list = '';
+    if ( exists $hic_id_list{$id} ) {
+      $active_list = join ( '/', map { $hic_name{$_} } keys %{$hic_id_list{$id}} );
+    }
+    sql_exec ( $sth, 0, $id, $alg_picklist{$id}, $active_list );
+    $table_size{'multum.dbo.alg_picklist'}++;
+  }
+  foreach my $id ( keys %alg_grp_picklist ) {
+    sql_exec ( $sth, $id, '', $alg_grp_picklist{$id}, '' );
+    $table_size{'multum.dbo.alg_picklist'}++;
+  }
+  $sth->finish();
+}
+
+sub create_multum_alrcat_table {
+  logit ( 'Create Drug/Allergy group cross-references (alrcat)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_alrcat' );
+  do_sql ( $sql_fdb,
+    'CREATE TABLE dbo.multum_alrcat(
+    class   int NOT NULL,
+    cat     int NOT NULL,
+    alrname varchar(50) NOT NULL,
+    status  char(1) NOT NULL )'
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX classix ON multum_alrcat (class,cat)');
+  logit ( 'Create Drug/Allergy group cross-references (alrlookup)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_alrlookup' );
+  do_sql ( $sql_fdb,
+    "CREATE TABLE dbo.multum_alrlookup(
+    class     int NOT NULL,
+    cat       int NOT NULL,
+    drug      varchar(9) NOT NULL,
+    name      varchar(255) NOT NULL,
+    name_full varchar(255) NOT NULL,
+    type      char(1) NOT NULL,
+    status    char(1) NOT NULL )"
+  );
+  do_sql ( $sql_fdb, 'CREATE INDEX drugix ON multum_alrlookup (drug,cat,class)');
+  do_sql ( $sql_fdb, 'CREATE INDEX drug_only ON multum_alrlookup (drug)');
+  do_sql ( $sql_fdb, 'CREATE INDEX drugnameix ON multum_alrlookup (name)');
+  do_sql ( $sql_fdb, 'CREATE CLUSTERED INDEX idx_multum_alrlookup ON multum_alrlookup (class,type,status)');
+
+  my %item_entered;
+  my $sth_alrcat    = sql_prep ( 'INSERT INTO multum_alrcat (class,cat,alrname,status) VALUES (?,?,?,?)' );
+  my $sth_alrlookup = sql_prep ( 'INSERT INTO multum_alrlookup(class,cat,drug,name,name_full,type,status) VALUES(?,?,?,?,?,?,?)' );
+  foreach my $class_id ( sort keys %dam_alrgn_xsense_desc ) {
+    my $name = escape_sql ( $dam_alrgn_xsense_desc{$class_id}->{'desc'} );
+    sql_exec ( $sth_alrcat, $class_id, 0, $name, 'A' );
+    $table_size{'multum.dbo.multum_alrcat'}++;
+    sql_exec ( $sth_alrlookup, $class_id, 0, '', $name, $name, 'L', 'I' );
+    $table_size{'multum.dbo.multum_alrlookup'}++;
+    next unless exists $xsense_alrgn_link{$class_id};
+    foreach my $grp_id ( @{$xsense_alrgn_link{$class_id}} ) {
+      my $grp_name = escape_sql ( $alrgn_grp_desc{$grp_id}->{'desc'} );
+      $item_entered{0}{$grp_id}{''} = $grp_name; # keep track of $grp_id entered regardless of class via x-sense
+      sql_exec ( $sth_alrcat, $class_id, $grp_id, $grp_name, 'A' );
+      $table_size{'multum.dbo.multum_alrcat'}++;
+      sql_exec ( $sth_alrlookup, $class_id, $grp_id, '', $grp_name, $grp_name, 'C', 'I' );
+      $table_size{'multum.dbo.multum_alrlookup'}++;
+      # The status of 'B' indicates an alternate brand name not used in allergy checking, 'I' indicates brand names to use.
+      # The type is 'D' for component level and 'M' for a multi-component medication
+      # Only component entries will be stored for allergy checking
+      foreach my $hic_id ( keys %{$hic_alrgn_grp{$grp_id}} ) {
+        if ( exists $item_entered{$class_id}{$grp_id}{$hic_id} ) {
+          # logit ( "alrlookup duplicate {$class_id}{$grp_id}{$hic_id} - '$item_entered{$class_id}{$grp_id}{$hic_id}'\n" );
+          next;
+        }
+        my $hic_name = escape_sql ( $hic_name{$hic_id} );
+        $item_entered{$class_id}{$grp_id}{$hic_id} = $hic_name;
+        $item_entered{$class_id}{0}{$hic_id} = 1;
+        sql_exec ( $sth_alrlookup, $class_id, $grp_id, $hic_id, $hic_name, $hic_name, 'D', 'I' );
+        $table_size{'multum.dbo.multum_alrlookup'}++;
+        foreach my $hicl ( keys %{$hic_hicls{$hic_id}} ) {
+          my $hicl_id = "L$hicl";
+          if ( exists $item_entered{$class_id}{$grp_id}{$hicl_id} ) {
+            # logit ( "alrlookup duplicate {$class_id}{$grp_id}{$hicl_id} - '$item_entered{$class_id}{$grp_id}{$hicl_id}'\n" );
+            next;
+          }
+          my $hicl_name = escape_sql ( $hicl_generic_name_xref{$hicl} );
+          $item_entered{$class_id}{$grp_id}{$hicl_id} = $hicl_name;
+          $item_entered{$class_id}{0}{$hicl_id} = 1;
+          sql_exec ( $sth_alrlookup, $class_id, $grp_id, $hicl_id, $hicl_name, $hicl_name, 'D', 'I' );
+          $table_size{'multum.dbo.multum_alrlookup'}++;
+          # Enter active and then unassociated/inactive historic 'rtgenid' associated to this hicl
+          foreach my $rtgenid ( keys %{$hicl_rtgenid{$hicl}}, keys %{$hicl_rtgenid_xref{$hicl}} ) {
+            my $rhicl_id = "R$rtgenid";
+            if ( $item_entered{$class_id}{$grp_id}{$rhicl_id} ) {
+              # logit ( "alrlookup duplicate {$class_id}{$grp_id}{$rhicl_id} - '$item_entered{$class_id}{$grp_id}{$rhicl_id}'\n" );
+              next;
+            }
+            $item_entered{$class_id}{$grp_id}{$rhicl_id} = $hicl_name;
+            $item_entered{$class_id}{0}{$rhicl_id} = 1;
+            sql_exec ( $sth_alrlookup, $class_id, $grp_id, $rhicl_id, $hicl_name, $hicl_name, 'D', 'I' );
+            $table_size{'multum.dbo.multum_alrlookup'}++;
+          }
+        }
+        foreach my $dnid ( keys %{$hic_dnid_xref{$hic_id}} ) {
+          my $dnid_id = "G$dnid";
+          if ( $item_entered{$class_id}{$grp_id}{$dnid_id} ) {
+            # logit ( "alrlookup duplicate {$class_id}{$grp_id}{$dnid_id} - '$item_entered{$class_id}{$grp_id}{$dnid_id}'\n" );
+            next;
+          }
+          $item_entered{$class_id}{$grp_id}{$dnid_id} = $name;
+          $item_entered{$class_id}{0}{$dnid_id} = 1;
+          my $name = escape_sql ( $dnid_name{$dnid} );
+          next unless $name;
+          sql_exec ( $sth_alrlookup, $class_id, $grp_id, $dnid_id, $name, $name, 'D', 'I' );
+          $table_size{'multum.dbo.multum_alrlookup'}++;
+        }
+      }
+    }
+    foreach my $hic_id ( @{$xsense_hic_alrgn_link{$class_id}} ) {
+      if ( $item_entered{$class_id}{0}{$hic_id} ) {
+        # logit ( "alrlookup duplicate {$class_id}{0}{$hic_id} - '$item_entered{$class_id}{0}{$hic_id}'\n" );
+        next;
+      }
+      my $hic_name = escape_sql ( $hic_name{$hic_id} );
+      $item_entered{$class_id}{0}{$hic_id} = $hic_name;
+      sql_exec ( $sth_alrlookup, $class_id, 0, $hic_id, $hic_name, $hic_name, 'D', 'I' );
+      $table_size{'multum.dbo.multum_alrlookup'}++;
+      foreach my $hicl ( keys %{$hic_hicls{$hic_id}} ) {
+        my $hicl_id = 'L'.$hicl;
+        if ( $item_entered{$class_id}{0}{$hicl_id} ) {
+          # logit ( "alrlookup duplicate {$class_id}{0}{$hicl_id} - '$item_entered{$class_id}{0}{$hicl_id}'\n" );
+          next;
+        }
+        my $hicl_name = escape_sql ( $hicl_generic_name_xref{$hicl} );
+        $item_entered{$class_id}{0}{$hicl_id} = $hicl_name;
+        sql_exec ( $sth_alrlookup, $class_id, 0 , $hicl_id, $hicl_name, $hicl_name, 'D', 'I' );
+        $table_size{'multum.dbo.multum_alrlookup'}++;
+        # Enter active and then unassociated/inactive historic 'rtgenid' associated to this hicl
+        foreach my $rtgenid ( keys %{$hicl_rtgenid{$hicl}}, keys %{$hicl_rtgenid_xref{$hicl}} ) {
+          my $rhicl_id = 'R'.$rtgenid;
+          if ( $item_entered{$class_id}{0}{$rhicl_id} ) {
+            # logit ( "alrlookup duplicate {$class_id}{0}{$rhicl_id} - '$item_entered{$class_id}{0}{$rhicl_id}'\n" );
+            next;
+          }
+          $item_entered{$class_id}{0}{$rhicl_id} = $hicl_name;
+          sql_exec ( $sth_alrlookup, $class_id, 0, $rhicl_id, $hicl_name, $hicl_name, 'D', 'I' );
+          $table_size{'multum.dbo.multum_alrlookup'}++;
+        }
+      }
+      foreach my $dnid ( keys %{$hic_dnid_xref{$hic_id}} ) {
+        my $dnid_id = "G$dnid";
+        if ( $item_entered{$class_id}{0}{$dnid_id} ) {
+          # logit ( "alrlookup duplicate {$class_id}{0}{$dnid_id} - '$item_entered{$class_id}{0}{$dnid_id}'\n" );
+          next;
+        }
+        $item_entered{$class_id}{0}{$dnid_id} = 1;
+        my $name = escape_sql ( $dnid_name{$dnid} );
+        next unless $name;
+        $item_entered{$class_id}{0}{$dnid_id} = $name;
+        sql_exec ( $sth_alrlookup, $class_id, 0, $dnid_id, $name, $name, 'D', 'I' );
+        $table_size{'multum.dbo.multum_alrlookup'}++;
+      }
+    }
+  }
+  # add all groups not associated with a drug (i.e. 'No Known Allergies')
+  foreach my $grp_id ( keys %alrgn_grp_desc ) {
+    next if exists $item_entered{0}{$grp_id}{''};
+    my $name = $alrgn_grp_desc{$grp_id}->{'desc'};
+    logit ( "Allergy Group ID is not in x-sense = $grp_id -- '$name'" );
+    sql_exec ( $sth_alrcat, 0, $grp_id, $name, 'A' );
+    $table_size{'multum.dbo.multum_alrcat'}++;
+    sql_exec ( $sth_alrlookup, 0, $grp_id, '', $name, $name, 'C', 'A' );
+    $table_size{'multum.dbo.multum_alrlookup'}++;
+  }
+  $sth_alrcat->finish();
+  $sth_alrlookup->finish();
+}
+
+sub create_multum_severity_table {
+  logit ( 'Create Interaction Severity Descriptions (multum_severity)' );
+  do_sql_safe_drop ( $sql_fdb, 'multum_severity' );
+  do_sql ( $sql_fdb,  "CREATE TABLE dbo.multum_severity ( severity_id int NOT NULL, severity_desc varchar(255) NOT NULL )" );
+  {
+    my $sth = sql_prep ( 'INSERT INTO multum_severity(severity_id,severity_desc) VALUES(?,?)' );
+    foreach ( keys %severity_desc ) {
+      sql_exec ( $sth, $_, $severity_desc{$_} );
+      $table_size{'multum.dbo.multum_severity'}++;
+    }
+    $sth->finish();
+  }
+}
+
+sub create_clinical_monograph_tables {
+  logit ( 'Create Clinical Text/Description (int_interaction_description)' );
+  do_sql_safe_drop ( $sql_fdb, 'int_interaction_description' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.int_interaction_description(
+    int_id int NOT NULL,
+    int_description text NOT NULL)'
+  );
+  do_sql ( $sql_fdb,  'CREATE UNIQUE INDEX intix ON int_interaction_description (int_id)');
+  do_sql_safe_drop ( $sql_fdb, 'xp_clinical_text' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.xp_clinical_text(
+    text_id int NOT NULL,
+    clinical_text text NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX textix ON xp_clinical_text (text_id)');
+
+  my $sth_text = sql_prep ( 'INSERT INTO xp_clinical_text(text_id,clinical_text) VALUES(?,?)' );
+  my $sth_desc = sql_prep ( 'INSERT INTO int_interaction_description(int_id,int_description) VALUES(?,?)' );
+  foreach my $monox ( sort keys %monologue ) {
+    my $title = escape_sql ( $monologue{$monox}{'title'} );
+    my $text  = escape_sql ( substr ( join ( '', @{$monologue{$monox}{'text'}} ), 13 ) );
+    sql_exec ( $sth_text, $monox, $title.': '.$text );
+    $table_size{'multum.dbo.xp_clinical_text'}++;
+    my $desc = escape_sql ( substr ( join ( '', @{$monologue{$monox}{'effects'}} ), 19 ) );
+    sql_exec ( $sth_desc, $monox, $title.': '.$desc );
+    $table_size{'multum.dbo.int_interaction_description'}++;
+  }
+  $sth_text->finish();
+  $sth_desc->finish();
+}
+
+sub create_xp_clinical_text_xref_table {
+  logit ( 'Create Clinical Text/Description (xp_clinical_text_xref)' );
+  do_sql_safe_drop ( $sql_fdb, 'xp_clinical_text_xref' );
+  do_sql ( $sql_fdb, 'CREATE TABLE dbo.xp_clinical_text_xref(
+    drug_id varchar(9) NOT NULL,
+    function_id int NOT NULL,
+    level_id int NOT NULL,
+    syst_id int NOT NULL,
+    severity_id int NOT NULL,
+    text_id int NOT NULL,
+    display_order int NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE INDEX drugix ON xp_clinical_text_xref (drug_id)');
+  do_sql ( $sql_fdb, 'CREATE UNIQUE INDEX dtix ON xp_clinical_text_xref (drug_id,text_id) WITH IGNORE_DUP_KEY');
+
+  my %item_entered;
+  my $sth = sql_prep ( 'INSERT INTO xp_clinical_text_xref(drug_id,function_id,level_id,syst_id,severity_id,text_id,display_order) VALUES (?,?,?,?,?,?,?)' );
+  foreach my $ddi ( sort keys %ddi_drugid ) {
+    foreach my $rtgenid ( keys %{$ddi_drugid{$ddi}} ) {
+      next if $item_entered{$rtgenid};
+      $item_entered{$rtgenid} = 1;
+      sql_exec ( $sth, 'R'.$rtgenid, 0, 0, 36, $severity{$ddi}, $interaction{$ddi}, $severity{$ddi} );
+      $table_size{'multum.dbo.xp_clinical_text_xref'}++;
+    }
+  }
+  $sth->finish();
+}
+
+sub create_int_drug_interactions_table {
+  logit ( 'Create Drug interaction xref (int_drug_interactions)' );
+  do_sql_safe_drop ( $sql_fdb, 'int_drug_interactions' );
+  do_sql ( $sql_fdb, 
+    'CREATE TABLE dbo.int_drug_interactions(
+    drug_id_1 varchar(9) NOT NULL,
+    drug_id_2 varchar(9) NOT NULL,
+    severity_id int NOT NULL,
+    int_id int NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE CLUSTERED INDEX id_1 ON int_drug_interactions (drug_id_1)' );
+  do_sql ( $sql_fdb, 'CREATE INDEX drug_interact_idx ON int_drug_interactions (drug_id_2,severity_id)' );
+  do_sql ( $sql_fdb, 'CREATE INDEX _dta_index_int_drug_interactions_8 ON int_drug_interactions (drug_id_1,severity_id,drug_id_2,int_id)' );
+
+  my $sth = sql_prep ( 'INSERT INTO int_drug_interactions(drug_id_1,drug_id_2,int_id,severity_id) VALUES(?,?,?,?)' );
+  # the ids are either hicl or dnid values
+  foreach my $id1 ( sort keys %interactions ) {
+    foreach my $id2 ( sort keys %{$interactions{$id1}} ) {
+      foreach my $sev ( sort keys %{$interactions{$id1}{$id2}} ) {
+        sql_exec ( $sth, $id1, $id2, $interactions{$id1}{$id2}{$sev}, $sev );
+        $table_size{'multum.dbo.int_drug_interactions'}++;
+      }
+    }
+  }
+  $sth->finish();
+}
+
+sub create_drc_denorm_table {
+  logit ( 'Create the adult/geri dose and range info (drc_denorm)' );
+  do_sql_safe_drop ( $sql_fdb, 'drc_denorm' );
+  do_sql ( $sql_fdb,
+    'CREATE TABLE dbo.drc_denorm(
+    main_multum_drug_code int NOT NULL,
+    age_description varchar(255) NOT NULL,
+    weight_description varchar(255) NOT NULL,
+    amount_low varchar(255) NOT NULL,
+    amount_high varchar(255) NOT NULL,
+    unit_dose_abbreviation varchar(255) NOT NULL,
+    route_description varchar(255) NOT NULL,
+    max_frequency varchar(255) NOT NULL,
+    condition1_description varchar(255) NOT NULL,
+    type_description varchar(255) NOT NULL,
+    renal_description varchar(255) NOT NULL)'
+  );
+  do_sql ( $sql_fdb, 'CREATE INDEX multumix ON drc_denorm (main_multum_drug_code)');
+
+  my $sth = sql_prep (
+    'INSERT INTO drc_denorm(main_multum_drug_code,type_description,age_description,' .
+      'weight_description,condition1_description,renal_description,route_description,' .
+      'amount_low,amount_high,unit_dose_abbreviation,max_frequency) ' .
+    'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  foreach my $label ( keys %dose_range_info ) {
+    foreach my $i ( @{$dose_range_info{$label}} ) {
+      sql_exec ( $sth,
+        $i->{'gcn'}, $label, $i->{'age_range'},
+        $i->{'weight_range'} || '', $i->{'cond1_desc'} || '', '', $i->{'route'} || '',
+        $i->{'min_strength_qty'} || '', $i->{'max_strength_qty'} || '', $i->{'max_strength_units'}, $i->{'max_frequency'} || ''
+      );
+      $table_size{'multum.dbo.drc_denorm'}++;
+    }
+  }
+  $sth->finish();
+}
+
+sub create_dds_database_info_table {
+  logit ( 'Create DDS Drug Database version information (database_info)' );
+  do_sql ( 0, 'use '.DDS_DB  );
+  do_sql_safe_drop ( $sql_dds, 'database_info' );
+  do_sql ( $sql_dds, "CREATE TABLE dbo.database_info( data_version CHAR(4) NOT NULL, change_date VARCHAR(20) NOT NULL, domain_name VARCHAR(30) NOT NULL, date_loaded DATETIME, disclaimer VARCHAR(2000) )"  );
+  do_sql ( 0, 'INSERT INTO database_info(data_version,change_date,domain_name) VALUES(?,?,?)', 'FDB', $product_version, 'United States'  );
+  $table_size{'dosing_decision_support.dbo.database_info'}++;
+  if ( $dds_multum ) {
+    do_sql ( 0, 'INSERT INTO database_info(data_version,change_date,domain_name) VALUES(?,?,?)'. $multum_version, $multum_change_date, $multum_domain  );
+    $table_size{'dosing_decision_support.dbo.database_info'}++;
+  }
+}
+
+logit ( "\nTable Sizes\n---------------" );
+open  my $install_ini, ">tables\\install.ini" or my_die( "Cannot create install.ini file" ); # output ini file for the Multum TK loader
+foreach my $table ( sort keys %table_size ) {
+  print $install_ini "$table=$table_size{$table}\n";
+  logit ( "Create the bcp data for table '$table' - $table_size{$table} rows" );
+  my $bcp_file = $table;
+  $bcp_file =~ s/\./\//g;
+  system ( "bcp $table out tables/${bcp_file}.dat -T -n -E > NUL" );
+}
+
+close $install_ini;
+
+push @{$sql_fdb}, [ 'TRUNCATE TABLE multum.dbo.database_info' ]; # allow the bcp to load the current data
+open my $install_sql, '>', 'tables\install.sql' or my_die( "Cannot create 'install.sql' file" );
+print $install_sql Dumper ( $sql_fdb );
+close $install_sql;
+
+open my $install_dds_sql, '>', 'tables\install_dds.sql' or my_die( "Cannot create 'install_dds.sql' file" );
+print $install_dds_sql Dumper ( $sql_dds );
+close $install_dds_sql;
+
+logit("Database Generation Complete\n");
+
+logit (  "Create 'FDB_US_${product_version}_updater_$run_date_time.zip' package\n" );
+system ( "perl zip_database.pl FDB_US_${product_version}_updater_$run_date_time.zip" );
+logit ( "Preparing 'FDB_US_${product_version}_TCG_5.0_$run_date_time.txt'" );
+system ( "perl multum_denorm_extractor.pl odbc=$multum_build > FDB_US_${product_version}_TCG_5.0_$run_date_time.txt" );
+logit ( "Failure: $@" ) if $@;
+logit ( "Preparing 'FDB_US_${product_version}_TCG_5.1_$run_date_time.txt'" );
+system ( "perl multum_denorm_extractor.pl brand_full odbc=$multum_build > FDB_US_${product_version}_TCG_5.1_$run_date_time.txt" );
+logit ( "Failure: $@" ) if $@;
+
+unlink '- Create in Progress';
+unlink '- Database - FDB';
+
+logit (  "Create Access database\n" ) if $do_access;
+
+close $LOG;
+rename $log, "FDB_US_${product_version}_" . formatted_times(1) . '.log';
+
+system ( 'perl "FDB to Access.pl"' ) if $do_access;
+ 
+sub open_fdb_file {
+  open_fdb_info_file ( FILES_PREFIX . '\\' . ${FDB_FILES_NEEDED()}{$_[0]} );
+}
+sub open_fdb_info_file {
+  my $fil = shift;
+  my $fp;
+  unless ( open $fp, $fil ) {
+    logit ( "Failure loading FDB file '$fil'" );
+    unlink '- Create in Progress';
+    unlink '- Database - FDB';
+    exit;
+  }
+  $fp;
+}
+
+sub save_sql {
+  my $sql = shift;
+  push @{$sql_fdb}, [ $sql, @_ ];
+}
+
+my %prep_cmd;
+sub sql_prep {
+  my $sth = $DB->prepare( $_[0] ) or my_die( "Failed to prepare the Sql command:\n- '$_[0]'\n- $DBI::errstr" );
+  $prep_cmd{scalar $sth} = $_[0];
+  $sth;
+}
+sub sql_exec {
+  my $sth = shift;
+  $sth->execute( @_ );
+  if ( $sth->err ) {
+    my $parm_list = join ', ', map { "'$_'" } @_;
+    my $sql = $prep_cmd{scalar $sth};
+    my_die( "Failed to execute the Sql command:\n- $sql\n- $parm_list\n* " . $sth->errstr);
+  }
+}
+
+sub do_sql {
+  my ( $sql_dest, $sql, @parms ) = @_;
+  
+  push @{$sql_dest}, [ $sql, @parms ] if $sql_dest;
+  
+  my $sth;
+  unless ( $sth = $DB->prepare( $sql ) ) {
+    my_die( "Failed to prepare the Sql command:\n- '$sql'\n- $DBI::errstr" );
+  }
+  $sth->execute( @parms );
+  if ( $sth->err ) {
+    my $parm_list = join ', ', map { "'$_'" } @parms;
+    my_die( "Failed to execute the Sql command:\n- $sql\n- $parm_list\n* " . $sth->errstr);
+    return $sth->err;
+  }
+}
+sub do_sql_safe_drop {
+  my ( $sql_dest, $table ) = @_;
+  do_sql ( $sql_dest, "IF EXISTS (SELECT * from sysobjects WHERE id = object_id('$table') and OBJECTPROPERTY(id, 'IsUserTable') = 1) DROP TABLE $table" );
+}
+
+#log information to the file log and screen
+sub logit {
+  die( "Failed writing to log" ) unless print $LOG scalar(localtime()), ' - ', @_, "\n";
+  print scalar(localtime()),' ', @_, "\n";
+}
+sub logit_nt {
+  die( "Failed writing to log" ) unless print $LOG @_, "\n";
+  print @_, "\n";
+}
+
+sub escape_sql {
+  my $name = shift;
+  my $strip_quotes = shift;
+  if ( $strip_quotes ) {
+    $name =~ s/\'//g;
+    $name =~ s/\s*\+\s*/ plus /g;
+  }
+  $name =~ s/\s+/ /g;
+  $name =~ s/^\s+$//;
+  $name =~ s/\s+$//;
+  return $name;
+}
+
+#get formatted time in the pattern YYYYMMDDHHmmSS
+sub formatted_times {
+  my ($SS, $MN, $HH, $DD, $MM, $YY) = (localtime( time ))[0..5];
+  my $format = $_[0] ? "%04d%02d%02d" : "%04d%02d%02d%02d%02d";
+  return sprintf ( $format, $YY + 1900, $MM + 1, $DD, $HH, $MN );
+}
+sub my_die {
+  unlink '- Create in Progress';
+  unlink '- Database - FDB';
+  die join ( "\n- ", @_ );
+}
+
+##########################################################################
+## DDS routines
+
+sub run_dds_builder {
+  SetAttributes( 'dds_files\\dds_build\\BulkLoad\\CDS_UNIT.txt', 0 );
+  SetAttributes( 'dds_files\\dds_build\\BulkLoad\\CDS_UNIT_MAPPING.txt', 0 );
+  SetAttributes( 'dds_files\\TerminologyDataBuilder.exe.config', 0 );
+  open my $FP, '<', DDS_FILES_DIR() . 'TerminologyDataBuilder.exe.config';
+  my @xml_info;
+  while ( <$FP> ) {
+    chomp;
+    $_ =~ s/value=".*\\dds_files\\/value="$cwd\\dds_files\\/;
+    $_ =~ s/output_path=".*\\dds_files\\/output_path="$cwd\\dds_files\\/;
+    $_ =~ s/Multum SourceDirectory="[^"]*"/Multum SourceDirectory=\"$multum_mdb_path\"/; #"
+    $_ =~ s/AccessDBFileName="[^"]*"/AccessDBFileName="$multum_mdb_name"/; #"
+    $_ =~ s/FirstDataBank SourceDirectory="[^"]*"/FirstDataBank SourceDirectory="$fdb_input_path"/; #"
+    $_ =~ s/FirstDataBankDosing SourceDirectory="[^"]*"/FirstDataBankDosing SourceDirectory="$fdb_input_path"/; #"
+    # enable FirstDataBank processing
+    $_ =~ s/<!-- FirstDataBankBuildStart\s*$/<!-- FirstDataBankBuildStart -->/;
+    $_ =~ s/^\s*FirstDataBankBuildEnd -->/<!-- FirstDataBankBuildEnd -->/;
+    if ( $dds_multum ) {
+      # enable Multum processing
+      $_ =~ s/<!-- MultumBuildStart\s*$/<!-- MultumBuildStart -->/;
+      $_ =~ s/^\s*MultumBuildEnd -->/<!-- MultumBuildEnd -->/;
+    } else {
+      # disable Multum processing
+      $_ =~ s/<!-- MultumBuildStart -->/<!-- MultumBuildStart/;
+      $_ =~ s/<!-- MultumBuildEnd -->/MultumBuildEnd -->/;
+    }
+    push @xml_info, $_."\n";
+  }
+  close $FP;
+  open $FP, '>', DDS_FILES_DIR() . 'TerminologyDataBuilder.exe.config';
+  print $FP @xml_info;
+  close $FP;
+  logit('Running DDS builder');
+  my $data_builder = DDS_FILES_DIR() . 'TerminologyDataBuilder.exe';
+  my $run_exec = `$data_builder`;
+  print $run_exec;
+}

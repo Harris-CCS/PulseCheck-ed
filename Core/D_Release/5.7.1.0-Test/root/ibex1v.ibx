@@ -1,0 +1,452 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DisplayOptions;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Permission;
+use IBEX::SuperSearch;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Scanner;
+use IBEX::Org;
+use IBEX::EMR;
+
+use constant {
+  CAMERA_TYPE       => 'C',
+  NETWORK_SCAN_TYPE => 'O',
+  SCAN_TYPE         => 'S',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex1v');
+
+my ($IBEX, $DEVICESELECT, $CAMPREVIEW, $MAKE_ID, $REMOVE_ID, $LOS, $VISIT_TYPE, $HIDE_SHOW, $MULTIPAGE_SCANNER_DEBUG);
+$MULTIPAGE_SCANNER_DEBUG = '';
+our %drs_lookup = ();
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 's') {
+    $DEVICESELECT = $VAL;
+  } elsif ($NAM eq 'c') {
+    $CAMPREVIEW = $VAL;
+  } elsif ($NAM eq 'make_id') {
+    $MAKE_ID = $VAL;
+  } elsif ($NAM eq 'remove_id') {
+    $REMOVE_ID = $VAL;
+  } elsif ($NAM eq 'los') {
+    $LOS = $VAL;
+  } elsif ($NAM eq 'visit_type') {
+    $VISIT_TYPE = $VAL;
+  } elsif ($NAM eq 'hs') {
+    $HIDE_SHOW = $VAL;
+  } elsif ($NAM eq 'x') {
+    $MULTIPAGE_SCANNER_DEBUG = 1; # Flag to run scanning applet in debugging mode
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('G') if $DRS->permissions->is_exclude(IBEX::Permission::IMAGING());
+my $can_write = $DRS->permissions->is_write(IBEX::Permission::IMAGING());
+
+my $SITE = $DRS->get_field('site');
+$IBEX ||= $DRS->get_field('ibex');
+my $SCAN = $DEVICESELECT || $DRS->get_field('scan');
+
+my $ORG = $MP->org()->get_all_fields();
+
+my $SCANROOT = $ORG->{'scanroot'};
+$SCANROOT .= $IBEX::DIR unless $SCANROOT =~ /$IBEX::DIR$/;
+
+my (@scandrive, @document_types);
+my $sql = 'SELECT id, name FROM idx WHERE type=? AND site=? AND status=? ORDER BY name';
+while(my $res = $IDB->select_rows($sql, 'AL', $SITE, 'A')) {
+  my $dir = $res->{'name'};
+  $dir .= $IBEX::DIR unless $dir =~ /$IBEX::DIR$/;  
+  push @scandrive, $dir;
+}
+while(my $res = $IDB->select_rows($sql, 'AJ', $ORG->{'imgtlcs'}, 'A')) {
+  push(@document_types, {'name' => $res->{'name'}, 'value' => $res->{'name'}});
+}
+
+my $pat = $MP->pat($IBEX);
+my $table = $pat->get_table();
+my $patient = $pat->get_all_fields();
+my $MEDREC = $patient->{'medrec'};
+
+my $ID_FILE = IBEX::Utils::get_root()
+    . $IBEX::DIR . 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR . 'nct'
+    . $IBEX::DIR
+    . substr( $IBEX, 0, 4 )
+    . $IBEX::DIR
+    . substr( $IBEX, 4, 2 )
+    . $IBEX::DIR . $IBEX . '.jpg';
+
+if ($REMOVE_ID) {
+  $patient->{'id_image'} = 'N';
+  unlink($ID_FILE);
+  $IDB->execute(
+    "UPDATE $table SET id_image=? WHERE site=? AND ibex=?", 'N', $SITE, $patient->{'ibex'}
+  );
+}
+
+my @prev_visits = $pat->get_all_visits({'only_current_site' => 1});
+
+my $PRINTOK = $IDB->select_row('SELECT ptype FROM dvc WHERE num=?', $DRS->get_field('prn'))->{'ptype'} eq 'P';
+
+# For the current visit, get the images from the pat table for the patient on the MTB or
+# to display them under all visits for an archived patient 
+my @TABL = ('pat') if ($table eq 'pat' || ($VISIT_TYPE eq 'all_visits' && $table eq 'hst'));
+
+# For the patient on MTB, get the images from the archived patient to display under all visits or 
+# to display them under current visit for an archived patient
+push @TABL, 'hst' if ($VISIT_TYPE eq 'all_visits' || $table eq 'hst');
+
+# %PSCAN     holds images from history visits and current vist.
+# %CUR_PSCAN holds images from current visit only.
+my (%PSCAN, %CUR_PSCAN);
+
+if ($HIDE_SHOW) {
+  $DRS->set_display_option(IBEX::DisplayOptions::INACTIVE_IMAGE_DISPLAY(), $HIDE_SHOW);
+  $DRS->save_display_options;
+} else {
+  $HIDE_SHOW = $DRS->get_display_option(IBEX::DisplayOptions::INACTIVE_IMAGE_DISPLAY());
+}
+
+my $FLDS  = 'trx.name,trx.trxdate,trx.usr,trx.usrchg,trx.losecs,trx.status,trx.ibex,trx.datechg,trx.alienkey';
+my $WHERE = 'AND trx.site=? AND trx.type=? ORDER BY sysdate';
+
+foreach my $ASOURCE (@TABL) {
+  my $SQL;
+  my @params = ($SITE, 'K');
+  if ($MEDREC =~ /\S/) {
+    $SQL = "SELECT $FLDS FROM trx,$ASOURCE WHERE trx.ibex=$ASOURCE.ibex AND $ASOURCE.site=? AND $ASOURCE.medrec=?";
+    unshift(@params, $SITE, $MEDREC);
+  } else {
+    $SQL = "SELECT $FLDS FROM trx WHERE trx.ibex=?";
+    unshift(@params, $IBEX);
+  }
+  $SQL .= " $WHERE";
+  while (my $h = $IDB->select_rows($SQL, @params)) {
+    my $scan_key = $h->{'trxdate'} . $h->{'losecs'};
+    $PSCAN{$scan_key}     = $h;
+    $CUR_PSCAN{$scan_key} = $h if ($h->{'ibex'} eq $IBEX);
+  }
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex1v.tmpl');
+unless ($MEDREC =~ /\S/) {
+  $tmpl->param('no_medrec_note' =>
+    'NOTE: Without a Medical Record Number you are viewing only documents for this visit.'
+  );
+}
+
+my (@rows, $can_add, $inactive_exists);
+if (%PSCAN) {
+  $tmpl->param(
+    'date'     => 'Date',
+    'document' => 'Document',
+    'pages'    => 'Pages',
+    'staff'    => 'Staff',
+    'action'   => 'Action',
+  );
+  require 'lib31.ibx';
+  foreach (sort keys %PSCAN) {
+    next unless ($VISIT_TYPE eq 'all_visits' || (exists $CUR_PSCAN{$_} && $VISIT_TYPE ne 'all_visits')); 
+    my $h          = $PSCAN{$_};
+    my $imagestate = $h->{'status'};
+    my $los        = substr($_, 12);
+    my $DIR =
+        IBEX::IMAGES::get_date_path($h->{'ibex'} )
+      . $h->{'ibex'}
+      . $los
+      . '.001.jpg';
+    my $file   = $SCANROOT . $DIR;
+    my $echeck = (-e $file);
+    unless ($echeck) {
+      foreach my $OTHERSCANROOT (@scandrive) {
+        $file   = $OTHERSCANROOT . $DIR;
+        $echeck = (-e $file);
+        last if $echeck;
+      }
+    }
+    my $do_make_id = 1;
+    if ($echeck ) {
+      # Make identity image      
+      if ($MAKE_ID && $LOS && $los == $LOS && $h->{'ibex'} eq $MAKE_ID) {
+        my $size    = '120x90!';
+        my $outfile = $ID_FILE;
+        my $prog =
+            $ORG->{'root'} . 'utils'
+          . $IBEX::DIR
+          . 'imagemagick'
+          . $IBEX::DIR
+          . 'convert -quality 50 -scale '
+          . $size . ' '
+          . $file . ' '
+          . $outfile
+          . ' 2>&1 > NUL';
+        system($prog);
+        if (-e $outfile) {
+          $patient->{'id_image'} = 'Y';
+          $do_make_id = 0;
+          $IDB->execute("UPDATE $table SET id_image=? WHERE site=? AND ibex=?", 'Y', $SITE, $IBEX);
+        }
+      }
+    } else {
+      $imagestate = 'I';
+    }
+    
+    if ($imagestate eq 'I') {
+      $inactive_exists = 1;  
+      next if ($HIDE_SHOW eq 'H');
+    }
+    
+    my $sdate =
+      ($imagestate eq 'A')
+      ? IBEX::Time::date2str($h->{'trxdate'})
+      : IBEX::Time::date2str($h->{'datechg'} || $h->{'trxdate'});
+    my $sstaff = drs($imagestate eq 'A' ? $h->{'usr'} : ($h->{'usrchg'} || $h->{'usr'}));
+    my $class = 'data_row0';
+    $class = 'grid_highlight'    if $h->{'ibex'} eq $IBEX;
+    $class = 'data_row_inactive' if $imagestate  eq 'I';
+
+    my %hash = (
+      'printok'     => $PRINTOK,
+      'activeimage' => $imagestate eq 'A',
+      'rowclass'    => $class,
+      'imgibex'     => $h->{'ibex'},
+      'losecs'      => $los,
+      'curibex'     => $IBEX,
+      'sdate'       => $sdate ? $sdate : '&nbsp;',
+      'hdesc'       => IBEX::Escape::html_escape($h->{'name'}),
+      'hdesc_url'   => IBEX::Escape::url_escape($h->{'name'}),
+      'sstaff'      => $sstaff ? $sstaff : '&nbsp;',
+      'write_perm'  => $can_write,
+      'actdesc'     => ($imagestate eq 'A') ? 'Inactivate' : 'Activate',
+      'pages'       => (int($h->{'alienkey'}) || 1),
+    );
+
+    if ($imagestate eq 'A') {
+      if ($do_make_id && $table ne 'hst') {
+        $hash{'make_id_title'} = 'Make this image an identity image for this patient';
+        $hash{'make_id_desc'}  = 'Make ID';
+        $hash{'do_make_id'} = 1;
+      }
+      if (exists $CUR_PSCAN{$_} && $h->{'usr'} == $USER) {
+        $hash{'add_page_desc'} = 'Add Page';
+        $hash{'add_page_title'} = 'Click to add a page to this document';
+        $can_add = 1;
+      }
+    }
+    
+    $hash{'visit_type'} = $VISIT_TYPE if($MEDREC =~ /\S/);
+    push @rows, \%hash;
+  }
+  $tmpl->param('imagelist' => \@rows);
+}
+
+my ($hide_show, $hidden_alert);
+if ($inactive_exists) {
+  if ($HIDE_SHOW ne 'S') {
+    $hidden_alert = "Click 'Show Inactive' to view all entries above.";
+  }
+  $hide_show = ($HIDE_SHOW eq 'H' ? 'Show Inactive' : 'Hide Inactive');
+}
+
+if ($can_write && $patient->{'id_image'} eq 'Y') {
+  $tmpl->param('remove_id' => 'Remove identity image');
+}
+
+$tmpl->param(
+  'all_name'      => 'All Visits',
+  'all_status'    => (scalar @prev_visits > 1),
+  'all_val'       => 'all_visits',
+  'current_check' => ($VISIT_TYPE ne 'all_visits'),
+  'current_name'  => 'This Visit',
+  'current_val'   => 'current_visit',
+  'hide_show_sel' => ($HIDE_SHOW eq 'H' ? 'S' : 'H'),
+  'hide_show'     => $hide_show,
+  'hidden_alert'  => $hidden_alert,
+  'ibex'          => $IBEX,  
+  'printok'       => $PRINTOK,
+  'printtext'     => 'Print',
+  'pscan'         => (@rows > 0),
+  'selectall'     => 'Select All',
+  'visit_type'    => $VISIT_TYPE,
+);
+
+$MP->pat($IBEX);
+
+my ($selected_device, $selected_device_description, $selected_device_type, $preview_addr);
+if ($can_write) {
+  my @deviceloop;
+
+  # Add Multipage Scanner as the first item in the list.
+  my $h = {
+    'yescamera'   => 0,
+    'optval'      => IBEX::Scanner::MULTIPAGE_SCANNER->{ID},
+    'optdesc'     => IBEX::Escape::html_escape(IBEX::Scanner::MULTIPAGE_SCANNER->{DESCRIPTION}),
+    'opttype'     => IBEX::Scanner::MULTIPAGE_SCANNER->{TYPE},
+    'address'     => '',
+    'patibex'     => $IBEX,
+    'previewtext' => '',
+  };
+  push @deviceloop, $h;
+  if ($h->{'optval'} == $SCAN) {
+    $selected_device = $SCAN;
+    $selected_device_description = $h->{'optdesc'};
+    $selected_device_type = $h->{'opttype'};
+  }
+
+  my $sql = 'SELECT num,descrip,address,type FROM dvc  WHERE type IN (?,?,?) AND site=? AND status=? ORDER BY descrip';
+  while (my $res = $IDB->select_rows($sql, SCAN_TYPE, NETWORK_SCAN_TYPE, CAMERA_TYPE, $SITE, 'Y')) {
+    my $h = {
+      'yescamera'   => ($res->{'type'} eq CAMERA_TYPE),
+      'optval'      => $res->{'num'},
+      'optdesc'     => IBEX::Escape::html_escape($res->{'descrip'}),
+      'opttype'     => $res->{'type'},
+      'address'     => $res->{'address'},
+      'patibex'     => $IBEX,
+      'previewtext' => 'Preview',
+    };
+    push(@deviceloop, $h);
+    
+    if ($CAMPREVIEW && $h->{'yescamera'} && $h->{'optval'} == $CAMPREVIEW) {
+      $preview_addr = $h->{'address'};
+      $selected_device_description = $h->{'optdesc'}; 
+    } elsif ($h->{'optval'} == $SCAN && !$CAMPREVIEW) {
+      $selected_device = $SCAN;
+      $selected_device_description = $h->{'optdesc'};
+      $selected_device_type = $h->{'opttype'};
+    }
+  }
+
+  $tmpl->param('multipage_scanner_id', IBEX::Scanner::MULTIPAGE_SCANNER->{ID});
+  $tmpl->param('multipage_scanner_driver',     get_site_admin_option(IBEX::OrgOptions::SCANNER_DRIVER,   'value'));
+  $tmpl->param('multipage_scanner_resolution', get_site_admin_option(IBEX::OrgOptions::SCAN_CONVERT_DPI, 'description'));
+  $tmpl->param('multipage_scanner_debug', $MULTIPAGE_SCANNER_DEBUG);
+
+  unless($CAMPREVIEW) {
+    my $placeholder = (@document_types ? 'Type or Choose file description' : 'Type file description');
+    my $searcher = IBEX::SuperSearch->new({
+      'name'          => 'desc',
+      'value'         => '',
+      'placeholder'   => $placeholder,
+      'size'          => 30,
+      'maxlength'     => 80,
+      'cache_results' => 0,
+      'results_only'  => 0,
+      'onkeyup'       => 'enableOrDisableCapture()',
+      'onchange'      => 'enableOrDisableCapture()',
+      'results_class' => 'pcp_search bold',
+      'search_list'   => \@document_types,
+    });  
+    $tmpl->param(
+      'desc_search' => $searcher->get_display(),  
+    );
+  }
+  
+  my @colors = (
+    {'color_val' => 'BW',   'color_desc' => 'B & W'},
+    {'color_val' => 'RGB',  'color_desc' => 'Color', 'checked' => ' checked'},
+    {'color_val' => 'GRAY', 'color_desc' => 'Grayscale'},
+  );
+  
+  $tmpl->param(
+    'selected_device'       => $selected_device,
+    'selected_device_desc'  => $selected_device_description,
+    'selected_device_type'  => $selected_device_type,
+    'campreview'            => $CAMPREVIEW,
+    'action_txt'            => 'You are adding a new document',
+    'havedevices'           => @deviceloop > 0,
+    'deviceloop'            => \@deviceloop,
+    'uploadtext'            => 'Upload',
+    'ortext'                => 'OR',
+    'color_opts'            => \@colors,
+    'color_opts_visibility' => ($selected_device_type eq NETWORK_SCAN_TYPE ? '' : 'hidden'),
+  );
+}
+
+$MP->screen_name('Imaging');
+if ($CAMPREVIEW) {
+  $MP->no_fixed_header(1);
+  $MP->onload([
+    "document.getElementById('previewImg').src = 'http://$preview_addr/axis-cgi/jpg/image.cgi?resolution=320x240&clock=1';",     
+  ]);
+} else {
+  $MP->set_all_params(
+    'javascript' => {
+      'javascript/imaging.js'      => 'load',    
+      'javascript/super_search.js' => 'load',
+      'javascript/forms.js'        => 'load',
+      'javascript/macro.js'        => 'load',
+    },  
+    'stylesheets' => [
+      'stylesheet/jquery-ui/jquery.ui.base.css',
+      'stylesheet/jquery-ui/jquery.ui.button.css',
+      'stylesheet/jquery-ui/jquery.ui.theme.css',
+    ],
+    'onload' => [
+      "setImageAddition(" . ($can_add ? 'true' : 'false') . ')',
+      "disableTabsAndSubmits('selectform')",
+      "disableTabsAndSubmits('upload_btn')",
+      "setCaptureText('" . $selected_device_description . "')",
+      "setDeviceType('" . $selected_device_type . "')",
+      "enableOrDisableCapture()",
+    ],
+  );
+}
+
+print $MP->get_display(), $tmpl->output(), $MP->bottom();
+
+sub drs {
+  my $num = shift;
+  unless (exists $drs_lookup{$num}) {
+    $drs_lookup{$num} = $IDB->select_row("SELECT init FROM drs WHERE num=?", $num)->{'init'};
+  }
+
+  return $drs_lookup{$num};
+}
+
+# get_site_admin_option
+# Retrieves currently selected site option (by value or description);
+# if the selected option stored in db is not valid (e.g. 'X') then it returns the current default (first item in list of valid options)
+# Inputs: 0: index of option to retrieve (preferably a constant from IBEX::OrgOptions rather than the direct numerical index)
+#         1 (optional): one of 'value' or 'description', whichever should be retrieved (default is 'value')
+# Ouptut: value retrieved from site admin
+sub get_site_admin_option {
+  my $option_index = shift;
+  my $retrieve = shift;
+
+  my @retrieval_list = ('value', 'description');
+  my %retrieval_set;
+  @retrieval_set{@retrieval_list} = ();
+
+  $retrieve = $retrieval_list[0] unless exists $retrieval_set{$retrieve};
+
+  my $site_admin_selection = IBEX::Org->new($ORG)->org_options()->get_option($option_index);
+  my $retrieved_item;
+
+  foreach my $option (@{ IBEX::OrgOptions::Admin::VALID_OPTS->{$option_index}}) {
+    $retrieved_item //= $option->{$retrieve};
+    if ( $option->{'value'} eq $site_admin_selection ) {
+      $retrieved_item = $option->{$retrieve};
+      last;
+    }
+  }
+
+  return $retrieved_item;
+}

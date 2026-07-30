@@ -1,0 +1,1180 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Toolbar;
+use IBEX::Utils;
+use IBEX::UserPreferences;
+use IBEX::Ward;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex05' );
+
+use strict;
+
+use constant {
+  QUICK_LIST_LIMIT_STEP => 10, ## amount to increment the quantity limit for each tab of the RX/Med SVC quick list
+  QUICK_LIST_LIMIT_MAX  => 50, ## maximum amount for the quantity limit for each tab of the RX/Med SVC quick list
+};
+
+my ( $PDF, $RAND );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'pdf' ) {
+    $PDF = $VAL;
+  }
+  elsif ( $NAM eq 'c' ) {
+    $RAND = $VAL;
+  }
+}
+
+our %DRS = %{ $MP->drs()->get_all_fields() };
+
+our $SITE = $DRS{ 'site' };
+while ( length( $DRS{ 'frames' } ) < 4 ) { $DRS{ 'frames' } .= '2'; }
+our $GRID = IBEX::Permission->new( $DRS{ 'grid' } );
+my $SHOW = $DRS{ 'shw' };
+our @USERAREA = split /\,/, $DRS{ 'ward' };
+
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $ROOT = $ORG->get_field('root');
+my $GOTPTRACK =
+  ( $ORG->get_field('ptrackip') =~ /\S/ && $ORG->get_field('ptrackport') > 0 ) ? 1 : 0;
+
+if ( $PDF ) {
+  require IBEX::PDF;
+  my $file =
+    ( $RAND )
+    ? $ROOT . 'temp' . $IBEX::DIR . $USER . $RAND . '.pdf'
+    : $ROOT . 'inc'
+    . $IBEX::DIR . ''
+    . $SITE
+    . $IBEX::DIR
+    . $USER . '.pdf';
+  unless ( IBEX::PDF::display_pdf( $file ) ) {
+    $MP->editchecks('The specified PDF document is no longer available.');
+    print $MP->get_display(), $MP->bottom();
+  }
+  exit( 0 );
+}
+
+my %BADGES;
+if ( $GOTPTRACK ) {
+  my $sql = "SELECT name,id FROM idx WHERE type='Q' AND site=$SITE AND status='S' AND (misc='' OR misc=$USER)";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $BADGES{ $res->{ 'name' } } = $res->{ 'id' };
+  }
+  unless ( %BADGES ) {
+    $GOTPTRACK = 0;
+  }
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex05.tmpl' );
+$tmpl->param( 'enter_btn_value' => 'Enter' );
+if ( $OPTS->get_option(IBEX::OrgOptions::PULSECHECK_LITE()) ne IBEX::OrgOptions::YES() ) {
+  $tmpl->param( 'default_toolbar_text' => 'Reset to Default Toolbar' );
+}
+$tmpl->param( 'save_settings_btn_text'  => 'Save Settings',
+              save_settings_name_needed => 'Name required.' );
+
+my $INSTFILE =
+    $ROOT . 'inc'
+  . $IBEX::DIR
+  . $SITE
+  . $IBEX::DIR
+  . $USER . '.inst';
+my $versnum;
+my ($version, $mversion) = ($ORG->get_field('version'), $ORG->get_field('mversion'));
+# If using old style of versioning (e.g., mversion = '0507')
+if (substr($mversion, 0, 1) eq '0') {
+  $versnum = int( substr( $mversion, 0, 2 ) ) . '.' . int( substr( $mversion, 2, 2 ) ) . '.' . $version
+} else {
+  # Using new style of versioning (e.g., mversion = '571')
+  my ($first, $second, $third) = split( //, $mversion );
+  $version =~ /_(\d+)$/;
+  my $patch_version = (ord($1) >= ord('0')) ? $1 : $version; # take care in handling '0'
+  $versnum = $first . '.' . $second . '.' . $third . '.' . $patch_version;
+}
+
+$MP->set_all_params(
+  'screen_name' => "Display $versnum",
+  'namespace'   => 'control',
+  'javascript'  => {'javascript/jquery-ui.1.9.2/jquery-ui.1.9.2.min.js' => 'load'},
+  'stylesheets' => '/stylesheet/jquery-ui/jquery.ui.all.css',
+);
+
+my @tabs = (
+             'Preferences',            'Tracking Board',
+             'Tracking Board Columns', 'Printers'
+           );
+if ( $OPTS->get_option(IBEX::OrgOptions::PULSECHECK_LITE()) ne IBEX::OrgOptions::YES() ) {
+  splice( @tabs, 3, 0, 'Toolbar' );
+}
+my @tab_options;
+my $count = 0;
+foreach my $tab_name ( @tabs ) {
+  $count++;
+  push(
+        @tab_options,
+        {
+          'SELECTED' => ( $count == 1 ) ? 1 : 0,
+          'HREF' => "javascript:showOpts($count);",
+          'LINK_TEXT' => $tab_name
+        }
+      );
+}
+$tmpl->param( 'tabs' => \@tab_options );
+
+if ( -e $ROOT ) {
+  my $saved_displays_file =
+      $ROOT. 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR
+    . "$USER.dpy";
+  my @ks = parse_display_file( $saved_displays_file );
+  if ( @ks ) {
+    my @options = ( { 'VALUE' => "", 'SELECTED' => 1, 'TEXT' => 'Saved Settings' } );
+    foreach my $key ( sort( @ks ) ) {
+      push( @options, { 'VALUE' => $key, 'TEXT' => $key } );
+    }
+    $tmpl->param( 'remove_cbx_text' => 'Remove' );
+    $tmpl->param( 'saved_settings'  => \@options );
+  }
+}
+
+my $deftb = $IDB->select_row(
+        "select misc from idx where site='$SITE' and type='BF' and id='"
+          . ( $DRS{ 'role' } ? $DRS{ 'role' } : $DRS{ 'type' } )
+          . "'" )->{ 'misc' };
+unless ( $deftb ) {
+  $deftb = $IDB->select_row(
+        "select misc from idx where site='$SITE' and type='BF' and id='"
+          . $DRS{ 'type' }
+          . "'" )->{ 'misc' };
+
+# This is in case they somehow don't have a default subrole or role toolbar
+  $deftb = '22,21,31' unless $deftb;
+}
+
+$tmpl->param( 'default_toolbar_value' => $deftb );
+
+my @content_tables;    # Holds tables that make up display tab screens.
+
+# This table contains all of the options under the "Preferences" tab
+my @preferences_rows;    # Holds rows within content_tables
+my @preferences_cells;   # Holds cells within rows within content_tables
+my @preferences_sub_tables_1col;    # Holds tables within cells within rows within content_tables
+my @display_sub_rows; # Holds rows within tables within cells within rows within content_tables
+                      # And luckily each sub_row doesn't contain sub_cells, so we don't need to go on.
+my @display_content;
+
+my $MATCH = int( substr( $SHOW, 11, 1 ) ) || 1;
+
+opendir( my $dfh, $ROOT . 'root' );
+my $esp = qr/^display(\d\d)\.css$/;
+foreach (
+          sort { lc( $a ) <=> lc( $b ) }
+          grep { /$esp/ && $1 > 0 && $1 < 10 } readdir( $dfh )
+        )
+{
+  my $FIL;
+  open( $FIL, '<', $ROOT . 'root' . $IBEX::DIR . $_ );
+  my $comment = <$FIL>;
+  close( $FIL );
+  $comment =~ tr/\/*//d;
+  /$esp/;
+  push( @display_content, fmt( 'css', $MATCH, int( $1 ), $comment ) );
+}
+closedir( $dfh );
+
+if ( @display_content ) {
+  push( @display_sub_rows, { 'content' => \@display_content } );
+  push( @preferences_sub_tables_1col,
+        { 'rows' => \@display_sub_rows, 'heading' => 'Display' } );
+}
+
+my @font_sub_rows;
+my @font_content;
+$MATCH = substr( $SHOW, 10, 1 );
+for ( 1 .. 4 ) {
+  push( @font_content, fmt( 'f', $MATCH, $_, $_ ) );
+}
+
+push( @font_sub_rows, { 'content' => \@font_content } );
+push( @preferences_sub_tables_1col,
+      { 'rows' => \@font_sub_rows, 'heading' => 'Font' } );
+
+my @frame_sub_rows;
+my @frame_content;
+$MATCH =
+  ( substr( $DRS{ 'frames' }, 0, 1 ) =~ /\D/ )
+  ? 0
+  : substr( $DRS{ 'frames' }, 0, 1 );
+push(
+      @frame_content,
+      {
+        'name'         => 'c0',
+        'value'        => $MATCH,
+        'min'          => 0,
+        'max'          => 4,
+        'tickinterval' => 1,
+        'slider'       => 1,
+        'link_text'    => "L "
+          . ( 30 + ( $MATCH * 10 ) ) . "% R "
+          . ( 70 - ( $MATCH * 10 ) ) . "%",
+      }
+    );
+push( @frame_sub_rows, { 'content' => \@frame_content } );
+push(
+      @preferences_sub_tables_1col,
+      {
+        'rows'    => \@frame_sub_rows,
+        'heading' => 'Frame Ratio'
+      }
+    );
+
+my @med_svc_sub_rows;
+my @med_svc_content;
+$MATCH =
+  ( substr( $DRS{ 'frames' }, 1, 1 ) =~ /\D/ )
+  ? 0
+  : substr( $DRS{ 'frames' }, 1, 1 );
+push(
+      @med_svc_content,
+      {
+        'name'         => 'c1',
+        'value'        => $MATCH,
+        'min'          => 0,
+        'max'          => 4,
+        'tickinterval' => 1,
+        'slider'       => 1,
+        'link_text'    => "L "
+          . ( 30 + ( $MATCH * 10 ) ) . "% R "
+          . ( 70 - ( $MATCH * 10 ) ) . "%",
+      }
+    );
+push( @med_svc_sub_rows, { 'content' => \@med_svc_content } );
+push(
+      @preferences_sub_tables_1col,
+      {
+        'rows'    => \@med_svc_sub_rows,
+        'heading' => 'Medication Services Frame Ratio'
+      }
+    );
+push( @preferences_cells,
+      { 'sub_tables' => \@preferences_sub_tables_1col } );
+
+my @preferences_sub_tables_2col;
+my @pat_sub_rows;
+my @pat_content;
+$MATCH = substr( $SHOW, 15, 1 );
+push( @pat_content, fmt( 'v', $MATCH, 0, 'All Patients',  0, 0, 1 ) );
+push( @pat_content, fmt( 'v', $MATCH, 1, 'My Patients',   0, 0, 1 ) );
+push( @pat_content, fmt( 'v', $MATCH, 2, 'Mine and None', 0, 0, 1 ) );
+push( @pat_sub_rows, { 'content' => \@pat_content } );
+push( @preferences_sub_tables_2col,
+      { 'rows' => \@pat_sub_rows, 'heading' => 'Patient View' } );
+
+## Create Med SVC Quick List Tabbed View section
+if ( $GRID->is_write( IBEX::Permission::MEDICATION_SVC() )
+     && $ORG->get_field('gotmeds') eq IBEX::OrgOptions::YES() )
+{
+  my @QL_med_svc_sub_rows;
+  my @QL_med_svc_content;
+
+  ## Set up the type of tab to be used
+  $MATCH = substr( $SHOW, 28, 1 );
+  push( @QL_med_svc_content,
+        fmt( 'ql_ms_view', $MATCH, 'C', 'Categories', 0, 0, 0 ) );
+  push( @QL_med_svc_content,
+        fmt( 'ql_ms_view', $MATCH, 'A', 'Alphabetical', 0, 0, 1 ) );
+
+  ## Set up quantity to be displayed
+  for ( my $ms_sel_limit = QUICK_LIST_LIMIT_STEP;
+        $ms_sel_limit <= QUICK_LIST_LIMIT_MAX;
+        $ms_sel_limit += QUICK_LIST_LIMIT_STEP )
+  {
+    push(
+          @QL_med_svc_content,
+          fmt(
+               'ql_ms_limit', $DRS{ 'ms_ql_user_limit' },
+               $ms_sel_limit, $ms_sel_limit, 0, 0, 0
+             )
+        );
+
+  }
+
+  push( @QL_med_svc_sub_rows, { 'content' => \@QL_med_svc_content } );
+  push(
+        @preferences_sub_tables_2col,
+        {
+          'rows'    => \@QL_med_svc_sub_rows,
+          'heading' => 'Med Svc Quick List Tabbed View'
+        }
+      );
+}
+
+## Create RX Quick List Tabbed View section
+if ( $GRID->is_write( IBEX::Permission::PRESCRIPTIONS() )
+     && $ORG->get_field('gotrx') eq IBEX::OrgOptions::YES() )
+{
+  my @QL_rx_sub_rows;
+  my @QL_rx_content;
+
+  ## Set up the type of tab to be used
+  $MATCH = substr( $SHOW, 29, 1 );
+  push( @QL_rx_content,
+        fmt( 'ql_rx_view', $MATCH, 'C', 'Categories', 0, 0, 0 ) );
+  push( @QL_rx_content,
+        fmt( 'ql_rx_view', $MATCH, 'A', 'Alphabetical', 0, 0, 1 ) );
+
+  ## Set up quantity to be displayed
+  for ( my $rx_sel_limit = QUICK_LIST_LIMIT_STEP;
+        $rx_sel_limit <= QUICK_LIST_LIMIT_MAX;
+        $rx_sel_limit += QUICK_LIST_LIMIT_STEP )
+  {
+    push(
+          @QL_rx_content,
+          fmt(
+               'ql_rx_limit', $DRS{ 'rx_ql_user_limit' },
+               $rx_sel_limit, $rx_sel_limit, 0, 0, 0
+             )
+        );
+
+  }
+
+  push( @QL_rx_sub_rows, { 'content' => \@QL_rx_content } );
+  push(
+        @preferences_sub_tables_2col,
+        {
+          'rows'    => \@QL_rx_sub_rows,
+          'heading' => 'RX Quick List Tabbed View'
+        }
+      );
+}
+
+## Create e-Rx Submit Default section
+if ( $ORG->get_field('gotrx') eq IBEX::OrgOptions::YES()
+     && $GRID->is_write( IBEX::Permission::PRESCRIPTIONS() )
+     && $DRS{'rcopia_username'}
+     && $ORG->get_setting( 'erx_only' ) ne 'Y' )
+{
+  my $user_prefs = IBEX::UserPreferences->new($IDB, $USER);
+	my $erx_submit_default =  $user_prefs->get( IBEX::UserPreferences::ERX_SUBMIT_DEFAULT() ) || 'erx';
+	
+  my @erx_submit_options;
+  my @erx_submit_default_sub_rows;
+
+  ## Set up quantity to be displayed
+  for ( 
+    [ 'erx', 'Pharmacy (electronic)' ],
+		[ 'prt', 'Printer' ],
+	) {
+    push @erx_submit_options, fmt( 'erx_submit_default', $erx_submit_default, $_->[0], $_->[1], 0, 0, 0 );
+  }
+
+  push( @erx_submit_default_sub_rows, { 'content' => \@erx_submit_options } );
+  push( @preferences_sub_tables_2col,
+        {
+          'rows'    => \@erx_submit_default_sub_rows,
+          'heading' => 'e-Rx Submit Default'
+        }
+      );
+}
+
+push( @preferences_cells,
+      { 'sub_tables' => \@preferences_sub_tables_2col } );
+
+my @preferences_sub_tables_3col;
+my @macro_sub_rows;
+my @macro_content;
+$MATCH = substr( $SHOW, 17, 1 );
+$MATCH = 'N' if ( $MATCH ne 'Y' && $MATCH ne 'N' );
+push( @macro_content, fmt( 'maced', $MATCH, 'N', 'No' ) );
+push( @macro_content, fmt( 'maced', $MATCH, 'Y', 'Yes' ) );
+push( @macro_sub_rows, { 'content' => \@macro_content } );
+push(
+      @preferences_sub_tables_3col,
+      {
+        'rows'    => \@macro_sub_rows,
+        'heading' => 'Macro Edit Before Entry'
+      }
+    );
+
+my @user_name_sub_rows;
+my @user_name_content;
+$MATCH = substr( $SHOW, 20, 1 );
+$MATCH = 'N' if ( $MATCH ne 'I' && $MATCH ne 'N' );
+push( @user_name_content, fmt( 'namedis', $MATCH, 'N', 'User Name' ) );
+push( @user_name_content,
+      fmt( 'namedis', $MATCH, 'I', 'User Initials' ) );
+push( @user_name_sub_rows, { 'content' => \@user_name_content } );
+push(
+      @preferences_sub_tables_3col,
+      {
+        'rows'    => \@user_name_sub_rows,
+        'heading' => 'User Name Display in Header'
+      }
+    );
+
+my @preview_sub_rows;
+my @preview_content;
+$MATCH = substr( $SHOW, 21, 1 );
+$MATCH = 'H' if ( $MATCH ne 'F' );
+push( @preview_content, fmt( 'prtprev', $MATCH, 'H', 'HTML' ) )
+  ;    #no need to localize
+push( @preview_content, fmt( 'prtprev', $MATCH, 'F', 'PDF' ) )
+  ;    #no need to localize
+push( @preview_sub_rows, { 'content' => \@preview_content } );
+push( @preferences_sub_tables_3col,
+      { 'rows' => \@preview_sub_rows, 'heading' => 'Preview' } );
+
+my @tab_chrt_sub_rows;
+my @tab_chrt_content;
+$MATCH = substr( $SHOW, 5, 1 );
+$MATCH = '0' if ( $MATCH ne '1' );
+push( @tab_chrt_content, fmt( 'tabchart', $MATCH, '0', 'Off' ) );
+push( @tab_chrt_content,
+      fmt( 'tabchart', $MATCH, '1', 'On', 0, 0, 1 ) );
+push(
+      @tab_chrt_content,
+      {
+        'TYPE'     => 'CHECKBOX',
+        'NAME'     => 'touchscreen',
+        'VALUE'    => 'Y',
+        'CHECKED'  => ( substr( $SHOW, 4, 1 ) eq 'Y' ),
+        'LINK_VAL' => ( ( substr( $SHOW, 4, 1 ) eq 'Y' ) ? 'N' : 'Y' ),
+        'LABEL'    => 'Touch-screen friendly'
+      }
+    );
+push( @tab_chrt_sub_rows, { 'content' => \@tab_chrt_content } );
+push(
+      @preferences_sub_tables_3col,
+      {
+        'rows'    => \@tab_chrt_sub_rows,
+        'heading' => 'Tabbed Chart Entry'
+      }
+    );
+
+if (    $OPTS->get_option(IBEX::OrgOptions::CCOW_AVAIL_DEBUG()) eq IBEX::OrgOptions::YES()
+     || $OPTS->get_option(IBEX::OrgOptions::CCOW_AVAIL_DEBUG()) eq IBEX::OrgOptions::DEBUG )
+{
+  my @ccow_sub_rows;
+  my @ccow_content;
+  $MATCH = ( substr( $SHOW, 19, 1 ) ne 'Y' ) ? 0 : 1;
+  if ( $OPTS->get_option(IBEX::OrgOptions::FORCE_CCOW_ON()) eq IBEX::OrgOptions::YES() ) {
+    $MATCH = '1';
+  }
+  else {
+    push( @ccow_content, fmt( 'ccow', $MATCH, 0, 'Off' ) );
+  }
+  push( @ccow_content, fmt( 'ccow', $MATCH, 1, 'On' ) );
+  push( @ccow_sub_rows, { 'content' => \@ccow_content } );
+  push( @preferences_sub_tables_3col,
+        { 'rows' => \@ccow_sub_rows, 'heading' => 'CCOW' } )
+    ;    #no need to localize
+}
+push( @preferences_cells,
+      { 'sub_tables' => \@preferences_sub_tables_3col } );
+
+my @preferences_sub_tables_4col;
+my @pswd_sub_rows;
+my @pswd_content;
+if ( $ORG->get_field('chgpass') eq IBEX::OrgOptions::YES() ) {
+  push(
+        @pswd_content,
+        {
+          'HREF'    => 'ibex3v.ibx',
+          'LABEL'   => 'Change Password',
+          'NEWLINE' => 1
+        }
+      );
+}
+
+push(
+      @pswd_content,
+      {
+        'HREF'    => 'rep10.ibx?',
+        'NAME'    => 'a',
+        'VALUE'   => 'a',
+        'LABEL'   => 'My Logins',
+        'NEWLINE' => 1
+      }
+    );
+
+if (
+     (
+       $GRID->is_write( IBEX::Permission::PRESCRIPTIONS() )
+       && $ORG->get_field('gotrx') eq IBEX::OrgOptions::YES()
+     )
+     || ( $GRID->is_write( IBEX::Permission::MEDICATION_SVC() )
+          && $ORG->get_field('gotmeds') eq IBEX::OrgOptions::YES() )
+   )
+{
+  push(
+        @pswd_content,
+        {
+          'HREF'    => 'ibex2w.ibx',
+          'LABEL'   => 'Quick List Manager',
+          'NEWLINE' => 1
+        }
+      );
+}
+
+push( @pswd_sub_rows, { 'content' => \@pswd_content } );
+push( @preferences_sub_tables_4col,
+      { 'rows' => \@pswd_sub_rows, 'heading' => 'Password' } );
+
+my @auto_scroll_sub_rows;
+my @auto_scroll_content;
+$MATCH = $DRS{ 'autoscroll' };
+push( @auto_scroll_content, fmt( 'ascroll', $MATCH, 'Y', 'On' ) );
+push( @auto_scroll_content, fmt( 'ascroll', $MATCH, 'N', 'Off' ) );
+push( @auto_scroll_sub_rows, { 'content' => \@auto_scroll_content } );
+push( @preferences_sub_tables_4col,
+      { 'rows' => \@auto_scroll_sub_rows, 'heading' => 'Auto Scroll' }
+    );
+
+push( @preferences_cells,
+      { 'sub_tables' => \@preferences_sub_tables_4col } );
+push( @preferences_rows, { 'cells' => \@preferences_cells } );
+
+if ( $GRID->is_write( IBEX::Permission::INSTRUCTIONS() )
+     && $OPTS->get_option(IBEX::OrgOptions::PULSECHECK_LITE()) ne IBEX::OrgOptions::YES() )
+{
+  my @com_inst_sub_rows;
+  my @com_inst_cells;
+  my @preferences_sub_tables_5col;
+  my $cnt;
+
+  if ( open( my $IN, '<', $INSTFILE ) ) {
+    while ( <$IN> ) {
+      chomp $_;
+      if ( $_ =~ /\S/ ) {
+        $cnt++;
+        my @content;
+        push @content,
+          {
+            'TYPE'      => 'TEXT',
+            'SIZE'      => 80,
+            'MAXLENGTH' => 80,
+            'NAME'      => "usrinst$cnt",
+            'VALUE'     => $_
+          };
+        push @com_inst_sub_rows, { 'content' => \@content };
+      }
+    }
+    close( $IN );
+  }
+
+  my @com_inst_content;
+  push(
+        @com_inst_content,
+        {
+          'TYPE'      => 'TEXT',
+          'SIZE'      => 80,
+          'MAXLENGTH' => 80,
+          'NAME'      => "usrinst$cnt"
+        }
+      );
+  push( @com_inst_sub_rows, { 'content' => \@com_inst_content } );
+
+  push(
+        @preferences_sub_tables_5col,
+        {
+          'rows'    => \@com_inst_sub_rows,
+          'heading' => 'Common Instructions',
+          'width'   => '0'
+        }
+      );
+  push(
+        @com_inst_cells,
+        {
+          'sub_tables' => \@preferences_sub_tables_5col,
+          'colspan'    => 4,
+          'align'      => 'center'
+        }
+      );
+  push( @preferences_rows, { 'cells' => \@com_inst_cells } );
+}
+push( @content_tables, { 'rows' => \@preferences_rows } );
+
+# This table contains all of the options under the "Tracking Board" tab
+my @tb_rows;
+my @tb_cells;
+my @tb_sub_tables_1col;
+
+if ( $GRID->is_write( IBEX::Permission::CHARGE_RN_VIEW() ) )
+{
+  my @chg_nur_sub_rows;
+  $MATCH = substr( $SHOW, 16, 1 );
+  $MATCH = '0' if ( $MATCH ne '1' && $MATCH ne '0' );
+  my @chg_nur_content =
+    ( fmt( 'chn', $MATCH, 0, 'Off' ), fmt( 'chn', $MATCH, 1, 'On' ) );
+  push( @chg_nur_sub_rows, { 'content' => \@chg_nur_content } );
+  push(
+        @tb_sub_tables_1col,
+        {
+          'rows'    => \@chg_nur_sub_rows,
+          'heading' => 'Charge Nurse View'
+        }
+      );
+}
+
+my @beds_sub_rows;
+$MATCH = substr( $SHOW, 22, 1 );
+$MATCH = 'N' if ( $MATCH ne 'Y' && $MATCH ne 'N' );
+my @beds_content = (
+                     fmt( 'empty', $MATCH, 'N', 'No' ),
+                     fmt( 'empty', $MATCH, 'Y', 'Yes' )
+                   );
+push( @beds_sub_rows, { 'content' => \@beds_content } );
+push( @tb_sub_tables_1col,
+      { 'rows' => \@beds_sub_rows, 'heading' => 'Show Empty Beds' } );
+
+my @trk_scroll_sub_rows;
+my @trk_scroll_content;
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 0, 'Off', 0, 0, 1 ) );
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 100, 'Very Fast', 0, 0, 1 ) );
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 250, 'Fast', 0, 0, 1 ) );
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 500, 'Medium', 0, 0, 1 ) );
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 750, 'Slow', 0, 0, 1 ) );
+push( @trk_scroll_content,
+      fmt( 'scroll', $DRS{ 'scroll' }, 1000, 'Very Slow' ) );
+push( @trk_scroll_sub_rows, { 'content' => \@trk_scroll_content } );
+push(
+      @tb_sub_tables_1col,
+      {
+        'rows'    => \@trk_scroll_sub_rows,
+        'heading' => 'Tracking Scroll'
+      }
+    );
+push( @tb_cells, { 'sub_tables' => \@tb_sub_tables_1col } );
+
+my @tb_sub_tables_2col;
+my @area_sub_rows;
+my @area_content;
+push( @area_content,
+      fmt( 'a2', $DRS{ 'ward' }, 'All', 'All Areas', 0, 0, 1 ) );
+push(
+      @area_content,
+      {
+        'TYPE'    => 'RADIO',
+        'NAME'    => 'a2',
+        'VALUE'   => '',
+        'CHECKED' => ( $DRS{ 'ward' } ne 'All' ),
+        'LABEL'   => 'Some Areas',
+        'NOLINK'  => 1,
+        'NEWLINE' => 1
+      }
+    );
+
+my $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'dept' => $DRS{'deptview'}, 'type' => [IBEX::Ward::HOLDING_AREA(), IBEX::Ward::AREA()]});
+my (@holding_areas, @areas);
+foreach(sort { lc $ward_info->{$a}->{'name'} cmp lc $ward_info->{$b}->{'name'} } keys %{$ward_info}) {
+  my $info = $ward_info->{$_};
+  if ($info->{'type'} eq IBEX::Ward::HOLDING_AREA() && $info->{'status'} ne IBEX::Ward::INACTIVE()) {
+    push(@holding_areas, [$info->{'ward'}, $info->{'name'}]);
+  } elsif ($info->{'type'} eq IBEX::Ward::AREA() && $info->{'status'} eq IBEX::Ward::ACTIVE()) {
+    push(@areas, [$info->{'ward'}, $info->{'name'}]);
+  }
+}
+
+foreach(@holding_areas) {
+  push(@area_content, ckb('a', 'a2', @{$_}));
+}
+foreach(@areas) {
+  push(@area_content, ckb('a', 'a2', @{$_}));
+}
+
+# Examine all checked checkboxes for the "Area" table, and make sure that if
+# only one of the checkboxes is checked, the text next to it is not a link.
+my @checked_list;
+foreach ( @area_content ) {
+  push( @checked_list, $_ )
+    if ( $$_{ 'CHECKED' } && ( $$_{ 'TYPE' } eq 'CHECKBOX' ) );
+}
+$checked_list[0]->{ 'NOLINK' } = 1 if ( @checked_list == 1 );
+
+push( @area_sub_rows, { 'content' => \@area_content } );
+push( @tb_sub_tables_2col,
+      { 'rows' => \@area_sub_rows, 'heading' => 'Area' } );
+push( @tb_cells, { 'sub_tables' => \@tb_sub_tables_2col } );
+
+my @tb_sub_tables_3col;
+if ( $GRID->is_write( IBEX::Permission::CHANGE_SITE() ) )
+{
+  my ( @SNAM, @SNUM );
+  my $sql =
+    "SELECT site,name FROM org WHERE status='A' and site<>$SITE ORDER BY name";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    push( @SNAM, $res->{ 'name' } );
+    push( @SNUM, $res->{ 'site' } );
+  }
+  if ( @SNUM ) {
+    my @sub_rows;
+    foreach my $IX ( 0 .. $#SNUM ) {
+      my @content = (
+                      {
+                        'HREF'  => "ibex23.mpex?",
+                        'NAME'  => 'n',
+                        'VALUE' => $SNUM[$IX],
+                        'LABEL' => $SNAM[$IX]
+                      }
+                    );
+      push( @sub_rows, { 'content' => \@content } );
+    }
+    push( @tb_sub_tables_3col,
+          { 'rows' => \@sub_rows, 'heading' => 'Sites' } );
+  }
+}
+
+if ( $GOTPTRACK ) {
+  my %extrahash = ( 'NAME' => 'ptrack', 'SELECT' => 1 );
+  my @sub_rows;
+  my @options = ( { 'VALUE' => " ", 'TEXT' => "" } );
+  foreach ( sort keys %BADGES ) {
+    push(
+          @options,
+          {
+            'VALUE'    => $BADGES{ $_ },
+            'SELECTED' => ( $DRS{ 'ptrack' } eq $BADGES{ $_ } ),
+            'TEXT'     => $_
+          }
+        );
+  }
+  $extrahash{ 'options' } = \@options;
+  my @content = ( \%extrahash );
+  push( @sub_rows, { 'content' => \@content } );
+  push(
+        @tb_sub_tables_3col,
+        {
+          'rows'    => \@sub_rows,
+          'heading' => 'Indoor Positioning System'
+        }
+      );
+}
+push( @tb_cells,       { 'sub_tables' => \@tb_sub_tables_3col } );
+push( @tb_rows,        { 'cells'      => \@tb_cells } );
+push( @content_tables, { 'rows'       => \@tb_rows } );
+
+# This table contains all of the options under the "Tracking Board Columns" tab
+my @tbc_rows;
+my @tbc_cells;
+my @tbc_sub_tables;
+
+my $hashref = make_column_chooser( $IDB, $USER, $DRS{ 'trackcols' } );
+$$hashref{ 'width' } = '50%';
+
+my @pat_name_disp_content =
+  ( { 'LABEL' => 'Patient Name Display' . ": ", 'NOLINK' => 1 } );
+push( @pat_name_disp_content,
+      fmt( 'patname', $DRS{ 'patname' }, 'Y', 'Full Name' ) );
+push( @pat_name_disp_content,
+      fmt( 'patname', $DRS{ 'patname' }, 'I', 'Last Name, Initial' ) );
+push( @pat_name_disp_content,
+      fmt( 'patname', $DRS{ 'patname' }, 'N', 'Anonymous' ) );
+$$hashref{ 'content' } = \@pat_name_disp_content;
+
+push( @tbc_sub_tables, $hashref );
+push( @tbc_cells,
+      { 'sub_tables' => \@tbc_sub_tables, 'align' => 'center' } );
+push( @tbc_rows,       { 'cells' => \@tbc_cells } );
+push( @content_tables, { 'rows'  => \@tbc_rows } );
+
+# This table contains all of the options under the "Toolbar" tab
+if ( $OPTS->get_option(IBEX::OrgOptions::PULSECHECK_LITE()) ne IBEX::OrgOptions::YES() ) {
+  my @rows;
+  my @cells;
+  my @sub_tables;
+
+  my $hashref = make_toolbar_chooser( $IDB );
+  $hashref->{ 'width' } = '50%';
+
+  push( @sub_tables, $hashref );
+  push( @cells, { 'sub_tables' => \@sub_tables, 'align' => 'center' } );
+  push( @rows, { 'cells' => \@cells } );
+  push( @content_tables, { 'rows' => \@rows } );
+}
+
+# This table contains all of the options under the "Printers" tab
+my @printers_rows;
+my @printers_cells;
+my @printers_sub_tables;
+my @printers_sub_rows;
+
+require IBEX::Printers;
+my %PINFO = IBEX::Printers::printer_info( $IDB, $SITE );
+my %PCNT  = %{ $PINFO{ 'pcnt' } };
+my %PAREA = %{ $PINFO{ 'parea' } };
+my %PFUNC = %{ $PINFO{ 'pfunc' } };
+
+my @ORDER = @{ $PINFO{ 'order' } };
+my %ORDER_KEYS = map { $_ => 1 } @ORDER;
+
+# Display the printer table. $pcnt is the number of columns based on printer functions assigned
+my $pcnt;
+if ( $pcnt = scalar keys %PCNT ) {
+
+  my $cnt = 0;
+  $pcnt-- if ( $PCNT{ '' } );
+
+  push( @printers_sub_tables,
+        { 'rows' => \@printers_sub_rows, 'heading' => 'Printer Areas' }
+      );
+  push(
+        @printers_cells,
+        {
+          'sub_tables' => \@printers_sub_tables,
+          'colspan'    => $pcnt,
+          'align'      => 'center'
+        }
+      );
+  push( @printers_rows,
+        { 'use_background' => 1, 'cells' => \@printers_cells } );
+
+  my @parea_cells;
+
+  # display printer areas
+  if ( scalar keys %PAREA ) {
+    foreach ( sort keys %PAREA ) {
+      my @sub_rows;
+      my @sub_tables;
+      my @content =
+        ( fmt( 'area', '', $_, $PAREA{ $_ }, 'selArea();', '' ) );
+      push( @sub_rows,    { 'content'    => \@content } );
+      push( @sub_tables,  { 'no_border'  => 1, 'rows' => \@sub_rows } );
+      push( @parea_cells, { 'sub_tables' => \@sub_tables } );
+      if ( @parea_cells == $pcnt ) {
+        my @final_cells = @parea_cells;
+        push(
+              @printers_rows,
+              {
+                'colspan'        => $pcnt,
+                'use_background' => 1,
+                'cells'          => \@final_cells
+              }
+            );
+        @parea_cells = ();
+      }
+    }
+
+    while ( ( @parea_cells < $pcnt ) && ( @parea_cells > 0 ) ) {
+      my @content;
+      my @sub_rows;
+      my @sub_tables;
+      push( @sub_rows,    { 'content'    => \@content } );
+      push( @sub_tables,  { 'no_border'  => 1, 'rows' => \@sub_rows } );
+      push( @parea_cells, { 'sub_tables' => \@sub_tables } );
+    }
+    push(
+          @printers_rows,
+          {
+            'colspan'        => $pcnt,
+            'use_background' => 1,
+            'cells'          => \@parea_cells
+          }
+        );
+  }
+
+# display printers based on functions
+# generate the table header.  $cnt is the maximum number of printers in any column to be displayed
+  foreach ( @ORDER ) {
+    if ( $PCNT{ $_ } ) {
+      $cnt = $PCNT{ $_ } if ( $cnt < $PCNT{ $_ } );
+    }
+  }
+
+  my @sub_tables;
+  my @sub_rows;
+  my @pfunc_cells;
+
+  push( @sub_tables,
+        { 'rows' => \@sub_rows, 'heading' => 'Printers by Function' } );
+  push(
+        @pfunc_cells,
+        {
+          'sub_tables' => \@sub_tables,
+          'colspan'    => $pcnt,
+          'align'      => 'center'
+        }
+      );
+  push( @printers_rows,
+        { 'use_background' => 1, 'cells' => \@pfunc_cells } );
+
+  my @cells;
+  foreach my $order_key ( keys( %ORDER_KEYS ) ) {
+    my @sub_rows;
+    my @sub_tables;
+    if ( $PCNT{ $order_key } ) {
+      my $cnt_pos = $cnt - 1;
+      foreach my $IX ( 0 .. $cnt_pos ) {
+        foreach ( @ORDER ) {
+          if ( $_ eq $order_key ) {
+            if ( $IX < $PCNT{ $_ } ) {
+              my $FLD   = $PINFO{ 'dbcol' }{ $_ };
+              my $MATCH = $DRS{ $PINFO{ 'dbcol' }{ $_ } };
+              my @content = (
+                          fmt(
+                               $FLD,
+                               $MATCH,
+                               $PFUNC{ $_ }{ 'num' }[$IX],
+                               $PFUNC{ $_ }{ 'descrip' }[$IX],
+                               'selPrn();',
+                               $PAREA{ $PFUNC{ $_ }{ 'location' }[$IX] }
+                             )
+                            );
+              push( @sub_rows,
+                    { 'no_padding' => 1, 'content' => \@content } );
+            }
+          }
+        }
+      }
+      my @final_rows = @sub_rows;
+      push(
+            @sub_tables,
+            {
+              'no_border'  => 1,
+              'no_padding' => 1,
+              'rows'       => \@final_rows,
+              'heading'    => $PINFO{ 'colname' }{ $order_key }
+            }
+          );
+      @sub_rows = ();
+    }
+    my @final_tables = @sub_tables;
+    @sub_tables = ();
+    push( @cells,
+          { 'no_padding' => 1, 'sub_tables' => \@final_tables } )
+      if ( @final_tables > 0 );
+  }
+
+  push( @printers_rows, { 'use_background' => 1, 'cells' => \@cells } );
+  push( @content_tables, { 'rows' => \@printers_rows } );
+}
+$tmpl->param( 'content_tables' => \@content_tables );
+print $MP->get_display(), $tmpl->output(), $MP->bottom();
+
+sub fmt {
+  my $FLD   = $_[0];
+  my $MATCH = $_[1];
+  my $label = $_[3];
+  $label =~ s/^\s+//;
+  $label =~ s/\s+$//;
+
+  my %hash = (
+               'TYPE'    => 'RADIO',
+               'NAME'    => $FLD,
+               'VALUE'   => $_[2],
+               'CHECKED' => ( $_[2] eq $MATCH ),
+               'LABEL'   => $label
+             );
+
+  $hash{ 'ONCLICK' } = $_[4] if ( $_[4] );
+  $hash{ 'POST' }    = $_[5] if ( $_[5] );
+  $hash{ 'NEWLINE' } = $_[6] if ( $_[6] );
+
+  return \%hash;
+}
+
+sub ckb {
+  my %hash = (
+               'TYPE'    => 'CHECKBOX',
+               'NAME'    => $_[0],
+               'PNAME'   => $_[1],
+               'VALUE'   => $_[2],
+               'LABEL'   => $_[3],
+               'NEWLINE' => 1
+             );
+
+  foreach ( @USERAREA ) {
+    if ( $_ eq $_[2] ) {
+      $hash{ 'CHECKED' } = 1;
+      last;
+    }
+  }
+
+  return \%hash;
+}
+
+sub parse_display_file {
+  my $fpath = $_[0];
+  my @choices;
+  if ( -e $fpath ) {
+    my @lines;
+    if ( open( my $DF, '<', $fpath ) ) {
+      @lines = grep /^<settings/, <$DF>;
+      close( $DF );
+    }
+    foreach my $line ( @lines ) {
+      $line =~ /name="(.*)"/;
+      push( @choices, $1 );
+    }
+  }
+  return @choices;
+}
+
+####
+# make_column_chooser
+# creates the hash of data used for the user's column ordering
+# @_ = 0 - the list of columns shown on the tracking board
+sub make_column_chooser {
+  my $IDB  = shift;
+  my $USER = shift;
+  my %hash = (
+               'option_based_setup' => 1,
+               'available_heading'  => 'Possible Columns',
+               'current_heading'    => 'Current Columns',
+               'available_id'       => 'select_avail_columns',
+               'current_id'         => 'select_column',
+               'list_vals'          => 'user_column_vals',
+               'up_value'           => 'Move Up',
+               'down_value'         => 'Move Down',
+               'add_value'          => 'Add' . " -&gt;",
+               'remove_value'       => "&lt;- " . 'Remove'
+             );
+
+  my $GOTRN   = $OPTS->get_option(IBEX::OrgOptions::ADV_ADM_RN_CHART());
+  my $GOTRISK = $OPTS->get_option(IBEX::OrgOptions::ADV_ADM_RISK_CHART());
+
+  my %TEXT = (
+               'age'        => 'Age',
+               'medrec'     => 'Medical Record',
+               'comp'       => 'Complaint',
+               'md'         => 'Physician',
+               'rn'         => 'RN',
+               'pmdref'     => $ORG->get_field('refdoc') . 'Physician',
+               'pmdadm'     => $ORG->get_field('admdoc') . 'Physician',
+               'pmdatt'     => $ORG->get_field('attdoc') . 'Physician',
+               'callback'   => 'Previous Call Back',
+               'done'       => 'Done',
+               'ind'        => 'Indicators',
+               'los'        => 'LOS',
+               'room'       => 'Room Time',
+               'dispotimer' => 'Disposition Timer',
+               'dispo'      => 'Disposition',
+               'com'        => 'Comments',
+               'ord'        => 'Orders',
+               'scribe'     => 'Scribe',
+               'cc'         => 'Care Coordinator',
+             );
+
+  if ( $OPTS->get_option(IBEX::OrgOptions::BROSELOW()) eq IBEX::OrgOptions::YES() ) {
+    $TEXT{ 'broselow' } = 'Broselow';    #no localization
+  }
+  if ( $GOTRISK eq 'Y' && $GOTRN eq 'Y' && $ORG->get_field('rntimer') != 0 ) {
+    $TEXT{ 'rtime' } = 'RN Time';
+  }
+
+  # Use the defined column order, but make sure that the column has actually
+  # been chosen by the user before displaying it on the right 
+  #("Current Columns") portion of the display.
+  my @cols = split( /,/, $_[0] );
+
+  my @new_list;
+  foreach my $col ( @cols ) {
+    my $sel_col = $col . 'col';
+    if (($DRS{$sel_col} eq 'Y') || ($DRS{$sel_col} eq 'C')) {
+      $sel_col =~ s/col$//;
+      push( @new_list, $sel_col );
+    }
+  }
+  $hash{ 'current_values' } = join( ',', @new_list );
+
+  my (@current_options, @available_options);
+
+  foreach my $col ( sort { lc $TEXT{$a} cmp lc $TEXT{$b} } keys( %TEXT ) ) {
+    if (    ( !$DRS{ $col } || $DRS{ $col } eq 'N' )
+         && ( !grep { $col eq $_ } @new_list ) )
+    {
+      push( @available_options,
+            { 'VALUE' => $col, 'TEXT' => IBEX::Escape::html_escape($TEXT{$col}) } );
+    }
+  }
+  $hash{ 'available_options' } = \@available_options;
+
+  # Do not show columns that do not have the proper settings to show on the MTB
+  foreach my $col ( @new_list ) {
+    if (
+       (
+         $col eq 'broselow'
+         && ( $OPTS->get_option(IBEX::OrgOptions::BROSELOW()) ne IBEX::OrgOptions::YES() )
+       )
+       || ( $col eq 'rtime'
+         && ( $GOTRISK ne 'Y' || $GOTRN ne 'Y' || $ORG->get_field('rntimer') == 0 )
+       )
+      )
+    {
+      next;
+    }
+    push( @current_options,
+          { 'VALUE' => $col, 'TEXT' => IBEX::Escape::html_escape($TEXT{$col}) } );
+  }
+  $hash{ 'current_options' } = \@current_options;
+
+  return \%hash;
+}
+
+####
+# make_toolbar_chooser
+# creates the hash of data used for the user's toolbar
+####
+sub make_toolbar_chooser {
+  my $IDB  = shift;
+
+  my %hash = (
+               'option_based_setup' => 1,
+               'current_values'     => $DRS{ 'tb' },
+               'available_heading'  => 'Possible Toolbar',
+               'current_heading'    => 'Current Toolbar',
+               'available_id'       => 'select_avail',
+               'current_id'         => 'select_toolbar',
+               'list_vals'          => 'user_list_vals',
+               'up_value'           => 'Move Up',
+               'down_value'         => 'Move Down',
+               'add_value'          => 'Add' . " -&gt;",
+               'remove_value'       => "&lt;- " . 'Remove'
+             );
+
+  # make a toolbar object for the user
+  my $init = { 'drs' => \%DRS, 'org' => $ORG->get_all_fields() };
+  my $toolbar = IBEX::Toolbar->new( $IDB, $init );
+  $toolbar->make_all_links;
+
+  # create hashes for all the links and for the current user links
+  my %ulinks;
+  $ulinks{$_->id} = 1 foreach @{$toolbar->get_user_links};
+
+  # determine "possible" toolbars - left list
+  my @available_options;
+  foreach my $link ( @{$toolbar->get_links} ) {
+    next if ( exists $ulinks{$link->id} );
+    push( @available_options,
+          { 'VALUE' => $link->id, 'TEXT' => $link->display } );
+  }
+  $hash{ 'available_options' } = \@available_options;
+
+  # determine "current" toolbars - right list
+  my @current_options;
+  foreach my $ulink ( @{$toolbar->get_user_links} ) {
+    push( @current_options,
+          { 'VALUE' => $ulink->id, 'TEXT' => $ulink->display } );
+  }
+
+  $hash{ 'current_options' } = \@current_options;
+
+  return \%hash;
+}

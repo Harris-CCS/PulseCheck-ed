@@ -1,0 +1,233 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use Crypt::TripleDES;
+use Digest::SHA1 qw(sha1_hex);
+use POSIX;
+
+require 'lib31.ibx';
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex1x');
+
+my ($IBEX, $LOS, $FRAME, $POPUP, $MODE, $PAGE, $PG, $RKEY, $smaller, $IMAGEONLY);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if (substr($NAM, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr($NAM, 4));
+  }
+  elsif ($NAM eq 'p') { $IBEX = $VAL; $IBEX =~ tr/0-9//dc; }
+  elsif ($NAM eq 'l') { $LOS = $VAL; }
+  elsif ($NAM eq 'f' && $VAL) { $FRAME = 'Y'; }
+  elsif ($NAM eq 'pu') { $POPUP = 'Y'; }
+  elsif ($NAM eq 'm')  { $MODE  = $VAL; }
+  elsif ($NAM eq 'pg') {
+    $PAGE = sprintf('%03d', $VAL);
+    $PG = $VAL;
+  }
+  elsif ($NAM eq 'key')     { $RKEY      = $VAL; }
+  elsif ($NAM eq 'smaller') { $smaller   = $VAL; }
+  elsif ($NAM eq 'i')       { $IMAGEONLY = 'Y'; }
+}
+
+my $EKEY;
+my $KEY = substr(IBEX::Time::timestamp(), 0, 8) . $IBEX . $LOS;
+if ($MODE eq 'j') {
+  decryptit(\$RKEY);
+  $ENV{'HTTP_COOKIE'} = $RKEY;
+} else {
+  $EKEY = $ENV{'HTTP_COOKIE'};
+  encryptit(\$EKEY);
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+my $GRID = $DRS->{'grid'};
+IBEX::Utils::wlr('U') unless $GRID;
+
+my $user_grid = IBEX::Permission->new($GRID);
+IBEX::Utils::wlr('G') unless $user_grid->is_at_least_read(IBEX::Permission::IMAGING());
+my $SITE = $DRS->{'site'};
+
+my $ORG = $MP->org()->get_all_fields();
+my $SCANROOT    = $ORG->{'scanroot'};
+my $ROOT        = $ORG->{'root'};
+my $IMAGEAPPLET = substr($ORG->{'opts'}, 119, 1);
+
+my @scandrive;
+my $sql = 'SELECT name from idx where type=? AND site=? AND status=?';
+while (my $res = $IDB->select_rows($sql, 'AL', $SITE, 'A')) {
+  push @scandrive, $res->{'name'};
+}
+
+my $imgpath = IBEX::IMAGES::get_image_path($IBEX, $SITE);
+my $SFILE = $imgpath . $IBEX . $LOS . '.' . $PAGE . '.jpg';
+
+if ($MODE eq 'g' || $MODE eq 'j') {
+  print 'Content-type: image/jpeg', "\n\n";
+  open my $NSTD, ">&STDOUT";
+  binmode $NSTD;
+  open my $IMG, "$SFILE";
+  binmode $IMG;
+  while (<$IMG>) { print $NSTD $_; }
+  close $IMG;
+  close $NSTD;
+  exit 0;
+}
+
+my $patient = $MP->pat($IBEX)->get_all_fields();
+$MP->set_all_params(
+  'screen_name' => 'Imaging',
+  'no_pulsecheck_header' => ($FRAME eq 'Y' || $POPUP eq 'Y'),
+);
+print $MP->get_display();
+
+my $res = $IDB->select_row(
+  'SELECT ibex,name,usr,trxdate,alienkey FROM trx where ibex=? AND site=? AND losecs=? AND type=?',
+  $IBEX, $SITE, $LOS, 'K'
+);
+my $PGS = $res->{'alienkey'};
+my $USR = $res->{'usr'};
+print 
+  '<style>
+    A:link, A:visited {
+      color: blue;
+      text-decoration: none;
+      cursor:pointer;
+    }
+  </style>
+  <P><CENTER>Document: <span class="title_info">',
+  IBEX::Escape::html_escape($res->{'name'}), '</span>', "\n",
+  '<BR>', IBEX::Time::date2str($res->{'trxdate'}), "\n";
+
+my $init = $IDB->select_row('SELECT init FROM drs WHERE num=?', $USR)->{'init'};
+my $pagenum = $PAGE;
+$pagenum =~ s/^0+//;
+$PGS =~ s/^0+//;
+print ' ', $res->{'init'}, ' <span class="title_info">', "Page $pagenum of $PGS</span>\n";
+
+if (!-e $SFILE) {
+  print '<P><span class="strong_info">Image file missing: ', $imgpath, '</span>';
+}
+$res = $IDB->select_row(
+  'SELECT data FROM sgn WHERE ibex=? AND losecs=? AND page=? AND type=? AND site=?',
+  $IBEX, $LOS, $PAGE, 'S', $SITE
+);
+my $digest = $res->{'data'};
+
+my $AUTHENTIC;
+if ($digest) {
+  local $/ = undef;
+  open my $JPG, '<', $SFILE;
+  binmode $JPG;
+  my $DATA = <$JPG>;
+  close $JPG;
+  if ($digest eq sha1_hex($DATA)) {
+    $AUTHENTIC = '<span class="moderate_info">This image is authentic and unchanged from the original</span>';
+  } else {
+    $AUTHENTIC = '<span class="strong_info">This image has been modified from the original</span>';
+  }
+}
+print '<BR>', $AUTHENTIC, "\n";
+
+if ($FRAME ne 'Y') {
+  print '<br>', close_button(), "\n";
+}
+print '<CENTER>', "\n";
+
+my $EXTRAS;
+if ($FRAME     eq 'Y') { $EXTRAS .= '&f=y'; }
+if ($POPUP     eq 'Y') { $EXTRAS .= '&pu=y'; }
+if ($IMAGEONLY eq 'Y') { $EXTRAS .= '&i=y'; }
+
+my $prev_style = ($PGS > 1 && $PG > 1)    ? '' : 'visibility:hidden';
+my $next_style = ($PGS > 1 && $PG < $PGS) ? '' : 'visibility:hidden';
+
+print
+  '<br>',
+  '<A style="' . $prev_style . '" HREF="ibex1x.ibx?p=' . $IBEX . '&f=' . $FRAME . '&l=' . $LOS . '&pg=' . int($PG - 1) . $EXTRAS,
+  '&m=i"><< previous page</A>';
+
+if ($IMAGEAPPLET ne 'R' && $IMAGEONLY ne 'Y' && $PGS > 1 && $PG <= $PGS - 1) {
+  print '<span style="' . $prev_style . '">&nbsp;|&nbsp;</span>';
+}
+
+print
+  '<A style="' . $next_style . '" HREF="ibex1x.ibx?p=' . $IBEX . '&f=' . $FRAME . '&l=' . $LOS . '&pg=' . int($PG + 1) . $EXTRAS,
+  '&m=i">next page >></A>',
+  qq(
+    <script type="text/javascript" src="/javascript/imaging.js"></script>
+    <div style="margin-top: 15px;">
+      <input type="button" value="Rotate Left" class="btn_text btn size_med Blank_mid_normal" onclick="Rotate('L');" />
+      <input type="button" value="Rotate Right" class="btn_text btn size_med Blank_mid_normal" onclick="Rotate('R');" />
+      <input type="button" value="Reset" class="btn_text btn size_med Blank_mid_normal" onclick="Reset();" />
+    </div>
+  ),
+  "\n";
+
+if ($smaller eq 'Y') { $IMAGEAPPLET = 'R'; }
+
+# Get the image size.
+my ($w, $h) = jpgsize($SFILE);
+
+my $width = $w;
+my $height = $h;
+my $max_pixel_size = 1024;
+
+if ($w > $max_pixel_size || $h > $max_pixel_size) { # Needs adjusting
+  if ($w > $h) {
+    $width = 'width=1024';
+  } elsif ($h > $w) {
+    $height = 'height=1024';
+  }
+}
+
+# HTML and Javascript for the image and buttons.
+print qq(
+    <img id="imageViewer" alt="" style="margin: 5px; border: 1px solid gray;" src="/ibex1x.ibx?p=$IBEX&m=g&l=$LOS&pg=$PAGE" $width $height />
+  ),
+  "\n";
+
+if ($FRAME ne 'Y') {
+  print close_button(), "\n";
+}
+print '</CENTER>', $MP->bottom();
+
+sub close_button {
+  return '<br><input type="button" name="close" value="Close" onmousedown="btnMouseDown(this)" class="btn_text btn size_med Blank_mid_normal" onclick="window.close()">'; 
+}
+
+sub decryptit {
+  my ($refdata) = @_;
+  
+  my $des = new Crypt::TripleDES;
+  my $edata = $des->decrypt3($$refdata, $KEY);
+  $$refdata = $edata;
+}
+
+sub encryptit {
+  my ($refdata) = @_;
+  
+  my $des = new Crypt::TripleDES;
+  my $edata = $des->encrypt3($$refdata, $KEY);
+  $edata =~ s/([^a-zA-Z0-9_.-])/uc sprintf("%%%02x",ord($1))/eg;
+  $$refdata = $edata;
+}
+
+sub jpgsize {
+  my $file = shift;
+
+  # Get image size from ImageMagick.
+  my $cmd = $ROOT . 'utils' . $IBEX::DIR . 'ImageMagick' . $IBEX::DIR . qq[identify "$file"];
+  `$cmd` =~ /JPEG\s(\d*)x(\d*)/;
+  return ($1, $2);
+}

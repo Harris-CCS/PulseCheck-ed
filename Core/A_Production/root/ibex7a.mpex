@@ -1,0 +1,342 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use IBEX::die_handler;
+
+use IBEX::CareBridge;
+use IBEX::AUTH;
+use IBEX::PDF;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use strict;
+
+use constant {
+  READ_PERM    => IBEX::Permission::READ_PERM(),
+  WRITE_PERM   => IBEX::Permission::WRITE_PERM(),
+  EXCLUDE_PERM => IBEX::Permission::EXCLUDE_PERM()
+};
+
+require 'lib14.ibx';
+require 'lib34.ibx';
+
+our ( $USER, $DB, $IDB ) = IBEX::AUTH::ibexinit( 'ibex7a', undef, undef, undef, { 'use_dbi' => 1 } );
+
+my ( $IBEX, $CALC, $SQL, $override, $soc );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr $VAL, 0, 14 ;
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ($NAM eq 'mode') {
+    $CALC = $VAL;
+  }
+  elsif ($NAM eq 'override') {
+    $override = $VAL;
+  }
+  elsif ($NAM eq 'soc') {
+    $soc = 1;
+  }
+}
+
+$SQL = "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,ibex,password,type,ctr FROM drs WHERE num=$USER";
+my $DRS = $IDB->select_row($SQL);
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+my $SITE = $DRS->{ site };
+
+my $carebridge = IBEX::CareBridge->new({'ibex'=>$IBEX,'perm'=>$GRID});
+my $PAT = $carebridge->pat;
+my $ORG = $carebridge->org;
+my $ROOT = $ORG->{ root };
+my $OPTS = $ORG->{ opts };
+
+IBEX::Utils::wlr( 'G' )
+  if ( substr($OPTS, 2, 1) eq 'N' ||
+       $GRID->get_perm( IBEX::Permission::CAREBRIDGE() ) eq EXCLUDE_PERM ||
+       ($GRID->get_perm( IBEX::Permission::PHYSICIAN_CHART() ) eq EXCLUDE_PERM &&
+        $GRID->get_perm( IBEX::Permission::NURSE_CHART() ) eq EXCLUDE_PERM )
+     );
+
+if ($CALC) {
+    my $data = $carebridge->calculate();
+    my $result = $carebridge->process_result($data);
+
+    $result->send_json;
+    exit 0;
+}
+elsif ($override) {
+  print IBEX::HEADER::http_headers();
+  if (my $losecs = $carebridge->override($override)) {
+    print $carebridge->get_override_stamp($losecs);
+  }
+  exit 0;
+}
+elsif ($soc) {
+  IBEX::PDF::display_pdf($carebridge->soc_file());
+  exit 0;
+}
+
+$SQL = "SELECT name FROM idx WHERE id=? AND type='E' AND site=?";
+my $dispo_loc = $IDB->select_row($SQL,$PAT->{exitcode},$ORG->{'exitcs'})->{'name'};
+
+$SQL = "SELECT name FROM idx WHERE id=? AND type='ET' AND site=?";
+my $dispo_type = $IDB->select_row($SQL,$PAT->{exittype},$ORG->{'exitcs'})->{'name'};
+
+my @sdiag = $carebridge->get_diagnoses();
+my $pdiag;
+$pdiag = shift @sdiag if ($sdiag[0]->{'primary'});
+
+my $cb_label          = 'Lynx CareBridge';
+my $curr_label        = 'Current Selection:';
+my $type_label        = 'Disposition Type';
+my $type_cond         = ( $GRID->get_perm( IBEX::Permission::DISPOSITION() ) ne EXCLUDE_PERM );
+my $pdiag_label       = 'Primary Diagnosis';
+my $pdiag_cond        = ( $GRID->get_perm( IBEX::Permission::FINAL_DIAGNOSIS() ) ne EXCLUDE_PERM );
+my $dispo_label       = 'Disposition';
+my $sdiag_label       = 'Additional Diagnosis';
+my $exittype          = ($PAT->{'exittype'} eq 'INPT' || $PAT->{'exittype'} eq 'OBS') ? $PAT->{'exittype'} : qw{};
+my $calc_cond         = ( $GRID->get_perm( IBEX::Permission::CAREBRIDGE() ) eq WRITE_PERM );
+
+my $data = $carebridge->get_last;
+my $calc_label = ($data) ? 'Re-Calculate' : 'Calculate';
+my @msg;
+if ( $calc_cond ) {
+    push @msg, '<LI>A disposition type of Observation or Inpatient Admission</LI>' if (!$exittype);
+    push @msg, '<LI>Primary Diagnosis</LI>' if (!$pdiag);
+    push @msg, '<LI>Age</LI>' if (!$PAT->{'age'});
+    push @msg, '<LI>Gender</LI>' if (!$PAT->{'gender'});
+    unshift @msg, 'The following field(s) are required to perform CareBridge evaluations:' if (@msg > 0);
+}
+
+my $touchscreen_cond  = ( substr( $DRS->{ 'shw' }, 4, 1 ) eq 'Y' );
+
+my $menu = IBEX::CHARTING::menu( $ROOT, $USER, $SITE, $IBEX, $GRID, $PAT, $ORG, 1 );
+
+IBEX::HEADER::header(
+                      $PAT,
+                      'Charting',
+                      undef, $ORG,  $DRS, undef,
+                      undef,  undef, undef,
+                      { 'javascript' => ['/javascript/chart_menu.js'] }
+                    );
+
+print "<script>\n";
+print 'loadJS("/javascript/override.js");';
+print 'loadCSS("/touchscreen.css");',"\n" if ( $touchscreen_cond );
+print 'loadCSS("/stylesheet/Charting.css");',"\n";
+my $have_override_perm = $GRID->get_perm(IBEX::Permission::CAREBRIDGE_OVERRIDE()) eq IBEX::Permission::WRITE_PERM() ?
+                         'true' :
+                         'false';
+                qw{};
+print  <<"EOHTML";
+function calculate(button) {
+    if (!button) {
+        button = this;
+    }
+    var indicator = {
+        actions:[{
+            action:'update',
+            id:'calc_button',
+            attribs:{
+                onClick:null,
+                onMouseDown:null
+            }
+        },
+        {
+            action:'append',
+            id:'calc_button',
+            tag:'img',
+            attribs:{
+                src:'rmi/images/hourglass_ani.gif',
+                style:'vertical-align:middle'
+            }
+        }]
+    };
+    sendRequest('ibex7a.mpex?mode=calc&p=$IBEX',{indicator:indicator, handler:displayResult, type:'json'});
+}
+
+var newWindow;
+function displaySummaryOfCare() {
+  var urltxt = "ibex7a.mpex?p=$IBEX&soc=1";
+  newWindow = window.open("","SoC",'toolbar=no,resizable=yes');
+  if (newWindow) {
+    newWindow.focus();
+    var htm = "<html><head><title>CareBridge Summary of Care</title></head>";
+    htm += '<frameset id="outerframe">';
+    htm += "<frame src='" + urltxt +"' id='frame' name='frame' width='100%' frameborder='0' noresize>";
+    htm += "</frameset>";
+    htm += "</html>"
+    newWindow.document.write(htm);
+    window.onunload = function() { newWindow.close(); };
+  }
+}
+
+function createOverrideLink(display) {
+  if ($have_override_perm) {
+    return '<a class="ibexlist" style="vertical-align: middle" href="javascript:changeOverride();">' + display + '</a>';
+  }
+  else {
+    return '';
+  }
+}
+
+function displayResult(data) {
+  ajaxJsonHandler(data);
+  addOverrideClick();
+  addSummaryOfCareClick();
+}
+
+function addSummaryOfCareClick() {
+  var soc_link = document.getElementById('soc_link');
+  if (soc_link)
+    soc_link.href = 'javascript:displaySummaryOfCare();';
+}
+
+function addOverrideClick() {
+  var reason = document.getElementById('override_reason_display');
+  var reason_stamp = document.getElementById('override_reason_stamp');
+
+  if (reason) {
+    var edit_link = ($have_override_perm ?  ' - '
+                                         : '')
+                    + createOverrideLink('edit');
+    if (!reason.innerHTML.match(/\\S/)) {
+      reason.innerHTML = createOverrideLink('Add');//If there isn't an override, give the option to add one
+      reason_stamp.innerHTML = '';
+    }
+    else {
+      reason.innerHTML += edit_link;//if we already have it, then have the link show they're editing
+    }
+    
+    eventAttach(document.getElementById('override_button'),'onclick',
+        function() {
+            if (document.getElementById("hidden_override_reason").value.match(/\\S/)) {
+                reason.innerHTML = document.getElementById("hidden_override_reason").value + edit_link;
+                reason_stamp.innerHTML = document.getElementById('hidden_override_stamp').value;
+                var override = document.getElementById("hidden_override_reason").value.replace(/\\r\\n/g, " ");
+                sendRequest('ibex7a.mpex?p=$IBEX&override=' + override, {handler:checkOverrideStore, type:'html'});
+            }
+        }
+    );
+  }
+}
+
+function checkOverrideStore(data) {
+  if (data) {
+    document.getElementById('override_reason_stamp').innerHTML = data;
+    document.getElementById('hidden_override_stamp').value = data;
+    document.getElementById('override_reason_display').className = "info";
+    document.getElementById('override_reason_stamp').className = "info";
+  } else {
+    alert('Error storing override reason.');
+  }
+}
+
+function changeOverride() {
+  displayOverride();
+}
+
+</script>
+
+<style type="text/css">
+  DIV.border_div {
+    background-color:#F0F7FE;
+    font-size:11px;
+    border:1px solid #AAACAE;
+    padding:4px;
+  }
+  SPAN.span_style {
+    margin-left:4px;
+    margin-right:4px;
+    margin-bottom:-2px;
+    width:100%;
+  }
+</style>
+
+<DIV CLASS="fixed_header" ID="fixed_header">
+<span id="menuSpan">$menu</span>
+</DIV>
+
+<DIV id="fixed_content" class="border_div">
+    <DIV class="title_info">$cb_label</DIV>
+    <DIV class="border_div" id="carebridge_fields" style="text-align: center">
+      <DIV class="title_info" style="width=100%;text-align:left;">$curr_label</DIV>
+      <TABLE CLASS="template">
+        <TR CLASS="template_row">
+          <TH colspan=2>
+            CareBridge Components Current Values
+          </TH>
+        </TR>
+        <TR CLASS="template_row">
+          <TD CLASS="template_header" ALIGN=center>
+EOHTML
+            print '<a href="ibex11.ibx?p=',$IBEX,'" target="_top">',"\n" if($type_cond);
+            print '<span class="required_field">'.$type_label.'</span>';
+            print '</a>' if ($type_cond);
+            print '</TD><TD CLASS="template_header" ALIGN=center>';
+            print '<a href="ibex4d.ibx?p=',$IBEX,'" target="_top">',"\n" if($pdiag_cond);
+            print '<span class="required_field">'.$pdiag_label.'</span>';
+            print '</a>' if ($pdiag_cond);
+print <<"EOHTML";
+          </TD>
+        </TR>
+        <TR><TD width=200></TD><TD width=200></TD></TR>
+        <TR CLASS="template_row">
+          <TD CLASS="template" ALIGN=center>$dispo_type&nbsp;</TD>
+          <TD CLASS="template" ALIGN=center>
+EOHTML
+          print ($pdiag ? $pdiag->{'display'} : '&nbsp;');
+print <<"EOHTML";
+          </TD>
+        </TR>
+        <TR CLASS="template_row">
+          <TD CLASS="template_header" ALIGN=center>$dispo_label</TD>
+          <TD CLASS="template_header" ALIGN=center>$sdiag_label</TD>
+        </TR>
+        <TR CLASS="template_row">
+          <TD CLASS="template" ALIGN=center>$dispo_loc&nbsp;</TD>
+          <TD CLASS="template" ALIGN=center>
+EOHTML
+            foreach my $sdiag (@sdiag) {
+                print '<DIV class="CT_bg" style="border:1px solid #F0F7FE">',$sdiag->{'display'},'</DIV>',"\n";
+            }
+            print '</TD>',"\n",
+                  '</TR>',"\n";
+
+            if ($calc_cond && $pdiag && $exittype && $PAT->{'age'} && $PAT->{'gender'}) {
+                print <<"EOHTML";
+        <TR CLASS="template_footer">
+          <TD COLSPAN=2 ALIGN=CENTER>
+            <button id="calc_button" type="button" class="btn size_mlrg Blank_mlrg_normal" NAME="cb" onclick="calculate(this);" onmousedown="btnMouseDown(this)">
+              <span class="btn_text">$calc_label</span>
+            </button>
+          </TD>
+        </TR>
+EOHTML
+            }
+            print <<"EOHTML";
+      </TABLE>
+    </DIV>
+EOHTML
+
+if (@msg) {
+  print '<DIV class="border_div"><center><TABLE><TR><TD>',"\n",
+        '<span class="required_field" style="display:inline;vertical-align:middle;">',@msg,'</span>',"\n",
+        '</TD></TR></TABLE></center></DIV>',"\n";
+}
+
+if (keys %{$data}) {
+    my $result = $carebridge->process_result($data);
+    print $result->get_html;
+    print <<"EOHTML";
+      <script>
+        queueOnload('addOverrideClick()');
+        queueOnload('addSummaryOfCareClick()');
+      </script>
+EOHTML
+}
+print IBEX::HEADER::bottom();

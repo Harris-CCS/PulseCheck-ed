@@ -1,0 +1,1585 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use Win32::Service;
+use POSIX qw(strftime);
+use JSON;
+
+use lib55;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DrugDB;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::OrgOptions::Admin;
+use IBEX::SitePreferences;
+use IBEX::Settings::Site;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Picklist;
+
+# Format specifiers (and their descriptions) that can be used for short and
+# long date formats.
+use constant SUPPORTED_DATE_SPECIFIERS => [
+  {'format' => 'm', 'desc' => "Two-digit month" },
+  {'format' => 'b', 'desc' => "Locale's abbreviated month" },
+  {'format' => 'B', 'desc' => "Locale's full month" },
+  {'format' => 'd', 'desc' => "Day of the month (dd), zero padded" },
+  {'format' => 'y', 'desc' => "Two-digit year" },
+  {'format' => 'Y', 'desc' => "Four-digit year" },
+  {'format' => 'j', 'desc' => "Day of the year, zero padded" },
+  {'format' => 'w', 'desc' => "Day of week, starting with Sunday as 0" },
+  {'format' => 'a', 'desc' => "Weekday, abbreviated" },
+  {'format' => 'A', 'desc' => "Weekday, full" },
+  {'format' => 'U', 'desc' => "Week number, using Sunday as first day of week" },
+  {'format' => 'W', 'desc' => "Week number, using Monday as first day of week" },
+  {'format' => 'x', 'desc' => "Locale's date representation" },
+  {'format' => 'Z', 'desc' => "Time zone" },
+];
+
+require 'lib45.ibx';
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex2d');
+
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my (@ERRORS, $RTRY, $ADM, $DOAUTH, $DOENT, $SVC, $SHOWFILES, $SITE, $SVCOP, $SVCNO, $SVCAM, $PIENO);
+my %SETS;
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'e')         { push @ERRORS, $VAL; }
+  if ($NAM eq 'pwd')       { $RTRY      = $VAL; }
+  if ($NAM eq 'adm')       { $ADM       = $VAL; $DOAUTH = 1; }
+  if ($NAM eq 'ent')       { $DOENT     = 1; }
+  if ($NAM eq 'svc')       { $SVC       = $VAL; }
+  if ($NAM eq 'svcop')     { $SVCOP     = $VAL }
+  if ($NAM eq 'showfiles') { $SHOWFILES = 1; }
+  if ($NAM eq 's')         { $SITE      = $VAL; }
+  if ($NAM eq 'newsvc')    { $SVCOP     = "Add"; $SVC = $VAL; }
+  if ($NAM eq 'svcno')     { $SVCNO     = $VAL; }
+  if ($NAM eq 'svcam')     { $SVCAM     = $VAL; }
+  if ($NAM eq 'pieno')     { $PIENO     = $VAL; }
+  $SETS{$NAM} = $VAL;
+}
+
+my $DRS = $IDB->select_row("SELECT first,last,site,short_date_fmt,long_date_fmt FROM drs WHERE num=$USER");
+my $USERNAME = $DRS->{'first'} . ' ' . $DRS->{'last'};
+my $DSITE    = $DRS->{'site'};
+
+my $ORG = $IDB->select_row("SELECT site FROM org WHERE site=$DSITE");
+
+if ($SETS{'ajax'} == 1) {
+  my $JSON = new JSON;
+  my $res;
+  # Do exists checks here to allow for blank inputs
+  if ( exists $SETS{'fmt'} ) {
+    $res = date_from_format($SETS{'fmt'}, $SETS{'fmt_type'});
+  } elsif ( exists $SETS{'val'} ) {
+    $res = process_validate($SETS{'val'});
+  }
+  $res->{'id'} = $SETS{'id'};
+
+  print HTTP_CONTENT_TEXT(), "\n", HTTP_NO_CACHE(), "\n\n", $JSON->objToJson($res);
+  exit;
+} elsif ($SETS{'showFormats'} == 1) {
+  $MP->set_all_params('screen_name' => 'Date Format Specifiers');
+  $MP->no_fixed_header(1);
+  print $MP->get_display(),
+        qq[<center><table class="TEMPLATE" width="95%" style="margin-top:5px">\n],
+        qq[<tr class="template_row"><th>Specifier</th><th>Description</th><th>Example</th></tr>\n];
+  foreach(@{SUPPORTED_DATE_SPECIFIERS()}) {
+    print qq[<tr class="template_row"><td class="TEMPLATE"><b>&nbsp;%$_->{'format'}</b></td><td class="TEMPLATE">$_->{'desc'}</td><td class="TEMPLATE">], date_from_format('%' . $_->{'format'})->{'date'}, "</td></tr>\n";
+  }
+  print qq[</table><br><input type="button" value="Close" class="btn size_med blank_mid_normal" onmousedown="btnMouseDown(this)" style="margin-top:-8px" onclick="window.close()"></center>],
+        $MP->bottom();
+  exit;
+}
+
+if ($ORG->{'site'} eq '') { $SITE = ''; }
+if (!$SITE) { $SITE = $DSITE; }
+
+$ORG = $IDB->select_row("SELECT * FROM org WHERE site=$SITE");
+my $org_preferences = IBEX::SitePreferences->new($IDB, $SITE)->{'prefs'}->{IBEX::SitePreferences::ORG_PREFERENCES()};
+
+my $rcopia = $IDB->select_row('select vendor_name, vendor_code from rcopia where site = ?', $SITE);
+foreach (keys %{$rcopia}) {
+  $ORG->{$_} = $rcopia->{$_};
+}
+
+my $HOSP    = $ORG->{'name'} . ' - <A HREF=#end>' . $USERNAME . '</A>';
+my $TIMEOUT = $ORG->{'timeout'};
+my $OPTS    = $ORG->{'opts'};
+my $ROOT    = $ORG->{'root'};
+my $RISKCS  = $ORG->{'riskcs'};
+
+my $site_settings = IBEX::Settings::Site->new({
+	'site' => $SITE,
+	'db'   => $IDB
+});
+foreach (
+  'erx_epcs',
+  'erx_only',
+  'erx_engine',
+  'i_and_i_name',
+  'i_and_i_id',
+  'i_and_i_uri',
+) {
+  # the '*' identifies values from IBEX::Settings
+  # the backend will remove the tag before saving the updated info
+  $ORG->{'*'.$_} = $site_settings->get($_);
+}
+
+my $opt_admin = IBEX::OrgOptions::Admin->new($OPTS);
+
+# items that are site 1 only will overwrite the corresponding items read for the
+# working site and will not be editable when doing admin operations for other sites
+my $SITE_1 = $IDB->select_row("SELECT root,extranet,opts,rules_ip,rules_port,rules_path,bio_ip,bio_port FROM org WHERE site=1");
+foreach (keys %{$SITE_1}) {
+  $ORG->{$_} = $SITE_1->{$_};
+}
+
+# Determine if drug entries or Quick List entries have been done for the site in;
+#  1) Known Allergies
+#  2) Current Medications
+#  3) Medication Services
+#  4) Prescriptions
+my ( $drug_db_vendor, $drug_db_title );
+my @drug_area = IBEX::DrugDB::drug_areas_used($SITE);
+my @available_db_list = IBEX::DrugDB::available_db_list();
+if ( @drug_area ) {
+  my $vendor_code = $opt_admin->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+  $drug_db_vendor = [ grep { $_->{'code'} eq $vendor_code } @available_db_list  ]->[0]->{'name'};
+  $drug_db_vendor = "[Drug DB Vendor code = '$vendor_code']" unless $drug_db_vendor;
+  $drug_db_title  = "PulseCheck areas with coded drug entries\n  " . join ( "\n  ", @drug_area );
+  $drug_db_vendor = 'H|Vendor: <span title="' . $drug_db_title . '">' . $drug_db_vendor . '</span>';
+}
+elsif (@available_db_list) {
+  $drug_db_vendor =
+    'S|' . IBEX::OrgOptions::DRUG_DB_VENDOR() . '|Vendor|' .
+    join ( '|', map { ( $_->{'code'}.':'.$_->{'name'} ) } @available_db_list );
+}
+else {
+  $drug_db_vendor = 'H|<span>(No drug database is available for use)</span>';
+}
+
+# MedSVC Picklist External ID
+my $pl_obj = IBEX::Picklist->new($IDB, $SITE);
+my $picklist_fields = $pl_obj->get_additional_fields($SITE, 'S');
+my @picklist;
+push @picklist, map {{'text' => $picklist_fields->{$_}, 'value' => $_}} keys %{$picklist_fields};
+my @pl_extID = $pl_obj->get_external_id($SITE, 'S');
+my $medsvc_pl = multi_dropdown(\@picklist,'medsvc_pl_extID',\@pl_extID);
+my $medsvc_pl_extID = 'SP|medsvc_pl_extID|Picklist External ID|' . $medsvc_pl;
+
+
+# Create entries in the org table to match these names to provide a common means of providing the
+#   default values and to allow the orderentry values to be passed by name to ibex2e
+#
+my $ORDENT = $ORG->{'orderentry'};
+$ORG->{'gotmeditech'}   = substr($ORDENT, 0, 1);
+$ORG->{'gotorddetails'} = substr($ORDENT, 1, 1);
+$ORG->{'gotordcodes'}   = substr($ORDENT, 2, 1);
+$ORG->{'gotordsite'}    = substr($ORDENT, 3, 1);
+$ORG->{'gottasksite'}   = substr($ORDENT, 4, 1);
+
+my $ORGYEAR = substr($ORG->{dateadd}, 0, 4);
+if ($ORGYEAR lt '1998') { $ORGYEAR = '1998'; }
+
+my @sitelist;
+my $sql = "SELECT site,name,status,root FROM org ORDER BY site";
+while (my $res = $IDB->select_rows($sql)) {
+  push @sitelist, { 'site' => $res->{'site'}, 'name' => $res->{'name'} };
+  $ROOT ||= $res->{'root'};
+}
+
+my $SECFILE = $ROOT . 'temp' . $IBEX::DIR . 'secfile.dat';
+
+my ($AUTHGOOD, $sesskey);
+if ($DOAUTH) {
+  require 'lib52.pm';
+  IBEX::Utils::wlr('G') unless IBEX::LOGIN::CRYPT::encrypt_pw($ADM, $ORG->{'admpass'}) eq $ORG->{'admpass'};
+  $AUTHGOOD = 1;
+  $sesskey  = IBEX::Utils::crand(12);
+  open SF, ">$SECFILE";
+  print SF $sesskey;
+  close(SF);
+}
+
+my @timezones;
+while ( my $tz = $IDB->select_rows("SELECT num,timezone,gmt_offset FROM timezones ORDER BY gmt_offset DESC, timezone") ) {
+  push @timezones, $tz;
+}
+
+if (!defined $AUTHGOOD) {
+  require IBEX::Constants;
+  &top;
+
+  if (@ERRORS) {
+    print
+      '<CENTER><TABLE class="grid">',
+      join ( '', map { '<TR><TD style="background-color: yellow;">'.$_.'</TD></TR>' } @ERRORS ),
+      '</TABLE><BR>', "\n";
+  }
+
+  print '<FORM METHOD=POST ACTION=ibex2d.ibx>', "\n";
+  print
+    '<TABLE class="TEMPLATE"><TR class="template_header"><TD class="template_header">Administrator Password</TD></TR>',
+    "\n";
+  print
+    '<TR class="template_row"><TD class="TEMPLATE" style="text-align: center"><INPUT NAME=adm TYPE=password SIZE=15 MAXLENGTH=', IBEX::Constants::PASSWORD_MAXLENGTH(), '></TD></TR>',
+    "\n";
+  print
+    '<TR class="template_footer"><TD class="template_footer"><INPUT NAME=auth TYPE=SUBMIT VALUE=Enter></TD></TR>',
+    "\n";
+  print '<TR class="template_footer"><TD class="template_footer">';
+
+  foreach (@sitelist) {
+    print qq[<INPUT NAME="s" TYPE="RADIO" VALUE="$_->{'site'}"], ($SITE == $_->{'site'}) ? ' CHECKED' : '', '>', $_->{'name'}, "\n";
+  }
+
+  print '</TD></TR></TABLE><P>', "\n";
+  print
+    '<INPUT TYPE=CHECKBOX NAME=showfiles VALUE=1>Show inc files and processes?<BR>',
+    "\n";
+  my $TESTEVAL = '<A HREF="ibex5g.ibx?';
+
+  my %roles = (
+    'A' => 'Administrator',
+    'S' => 'Associate',
+    'D' => 'Doctor',
+    'N' => 'Nurse',
+  );
+  if (-e $ROOT . 'htdocs' . $IBEX::DIR . 'evaluation.txt') {
+    print $TESTEVAL, 't=e&checkalleval=1">Read Evaluations</A> &nbsp;',;
+  }
+  foreach my $arole (keys %roles) {
+    if (-e $ROOT . 'htdocs' . $IBEX::DIR . 'pulsechecktest' . $arole . '.txt') {
+      print $TESTEVAL , 'a=1&r=', $arole, '">Make Key for PulseCheck ', $roles{$arole}, ' Test</A> &nbsp;';
+      if (-e $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'eval' . $IBEX::DIR . 'key' . $arole . '.test') {
+        print $TESTEVAL , 'checkall=1&r=', $arole, '">Check PulseCheck ', $roles{$arole}, ' Test Results</A> &nbsp;';
+      }
+    }
+  }
+  print '<BR><A HREF=index.mpex>Main</A></FORM><A NAME=end></A></BODY></HTML>';
+  exit 0;
+}
+
+print "Set-Cookie: " . get_cookie_value('seedG77a') . "=$sesskey;\n";
+&top;
+require IBEX::Print;
+
+my $off_label        = 'Off';
+my $rules_engine     = 'Insight';
+my $charge_rules     = 'Charge';
+my $pat_chart_rules  = 'Patient Chart';
+my $department_rules = 'Department';
+
+# Each hash key is made up of 2 parts separated by a '|'.
+#   1) a number identifying the section of the chart
+#   2) the name to be displayed in the header.
+#   3) '1' if the value is restricted to site 1 (all other sites share value), otherwise it is not specified
+#
+# The hash value is handled in one of 2 ways
+#   1) if no name is specified in the hash key, the hash value is the text for the row header.
+#   2) the value is an array if definitions used to define the inputs for the row
+#
+# The input definition is an array of strings where each string defines the input object
+#   The array elements are:
+#    0: type - 'S' = select dropdown, 'T' = text box ( attach a -1 if this is only for site 1), 'H' = HTML: Display content in field 1
+#    1: either a numeric value selecting the value in the OPT string, or the name of a column in the org table, or HTML content to display
+#    2: a name to be displayed with the input object
+#    3: a list of select keys or key:name entries separated by a '|' or the maxlen of the textbox
+#    4: For 'T' fields, a JavaScript function string to include in the <input> element.
+
+my $sites = join('|', map { $_->{'site'} . ':' . $_->{'name'} } @sitelist);
+
+my %opts1 = (
+  '1|Chart View' => [
+    'S|43|Physician|N|Y',
+    'S|44|Nurse|N|Y',
+  ],
+  '1|Risk' => [
+    'S|45||N|Y',
+    'S|230|Vendor|0|1|2|3',
+  ],
+  '1|Mobile' => [
+    'S|83||N|Y',
+  ],
+  '1|Charge-by-doc' => [
+    'S|144|CPT (altcodes must be Y)|N|Y',
+    'S|94|altcodes|N|Y',
+  ],
+  '1|Physician Billing' => [
+    'S|99||I|E',
+  ],
+  '1|CCOW On/Off/Debug'  => [
+    'S|116||Y|N|D',
+  ],
+  '1|Transcription Audio On/Off' => [
+    'S|226||N|Y',
+  ],
+  '1|Imaging uses applet viewer' => [
+    'S|119||Y|N|R',
+  ],
+  '1|Obscure MRN?<br>&nbsp;&nbsp;(Last ' . IBEX::Print::UNMASKED_LENGTH() . ' characters will not be obscured)' => [
+    'S|16||N|Y',
+  ],
+  '1|Obscure Custom Insurance ID?' => [
+    'S|57||N|Y|M:All except last 4',
+  ],
+  '1|Date Format|<a href="#" onclick="showFormats();return false" title="Show supported date format specifiers">' => [
+    'T|short_date_fmt|Short|20|onkeyup="update_ex(this)"',
+    'H|<span style="padding-left:16px">Ex:&nbsp;</span><span id="short_date_fmt_ex" style="width:230px;white-space:nowrap">' . date_from_format($DRS->{'short_date_fmt'}, IBEX::Time::SHORT_DATE_FLAG())->{'date'} . '</span>',
+    'T|long_date_fmt|Long|20|onkeyup="update_ex(this)"',
+    'H|<span style="padding-left:16px">Ex:&nbsp;</span><span id="long_date_fmt_ex" style="width:230px;white-space:nowrap">' . date_from_format($DRS->{'long_date_fmt'}, IBEX::Time::LONG_DATE_FLAG())->{'date'} . '</span',
+  ],
+  '1|Chart Admin' => [
+    'S|142||Y|N|R',
+    'S|240|Template Builder|N:Off|P:Prod Server|Y:Test Server|A:Picis Admin',
+  ],
+  '1|ResourceView' => [
+    'S|132||N|Y',
+  ],
+  '1|Physician Portal' => [
+    'S|133||N|Y',
+  ],
+  '1|Text Index' => [
+    'S|136||N|Y',
+  ],
+  '1|PulseCheck Lite' => [
+    'S|183|-(most other modules need to be N)|N|Y',
+  ],
+  '1|Browser' => [
+    'S|209|CSS Default Style Sheet|1|2|3|4|5|6|7|8|9',
+    'S|222|CSS workaround|X:Off|C:CGI|W:Website redirect|I:Inline',
+    'S|233|HTML force No-Cache|N|Y',
+    'S|48|IE Mode|X:IE Default|E:Edge mode|5:Quirks mode',
+  ],
+  '1|Broselow' => [
+    'S|215||N|Y',
+  ],
+  '1|Main HIS Integration' => [
+    'S|220||X:Off|M:Meditech',
+  ],
+  '1|MDM Score' => [
+    'S|223||Y:On|N:Off',
+  ],
+  '1|Performance Monitor' => [
+    'S|241||N|Y',
+  ],
+  '1|Case-Sensitive Passwords' => [
+    'S|251||N:Off|Y:On',
+  ],
+
+
+  '2|Tracking Board' => [
+    'S|46|PulseCheck Lite|N|Y',
+    'S|234|Aerial View|X:Off|Y:On',
+  ],
+  '2|Anonymous Tracking Board' => [
+    'S|219|Hide as Comment|X:Off|M:medrec',
+  ],
+
+  '3|Print Labels' => [
+    'T|ssnlabel|SSN|4',
+    'T|urglabel|Urgency|8',
+    'T|ziplabel|Zip Code|12',
+	  'T|dealabel|DEA|20',
+  ],
+  '3|Print Options' => [
+    'S|64|Postscript Logo|N|Y',
+    'S|85|Suppress chart indent (2.x)|N|Y',
+  ],
+  '3|Print Queue' => [
+    'S|118||N|Y',
+    'T|prtinterval|interval|3',
+  ],
+  '3|Digital Signature' => [
+    'S|gotdsign||N|Y',
+  ],
+  '4|Drug DB' => [
+    $drug_db_vendor,
+    'S|' . IBEX::OrgOptions::DRUG_RESTRICTED_ORDER() . '|Restricted Ordering|N|Y',
+  ],
+  '7|Medication Services' => [
+    'S|gotmeds||N|Y',
+	$medsvc_pl_extID
+  ],
+  '7|Prescription' => [
+    'S|gotrx|Writer|N|Y',
+    'S|6|e-Rx|N:Off|H:History|O:Order|Y:Both',
+  ],
+
+  '9|Discharge Instructions' => [
+    'S|95||B:B-hosta/Mad Scientist|C:C-Patient Care (ps)|D:D-MedQuest (ps)|E:E-Epic|F:F-MedQuest|G:G-Callibra|H:H-Micromedex|I:I-ExitWriter|J:J-ExitWriter (ps)|M:M-Exitwriter Web Service (pdf)|K:K-Callibra (ps)|Z:Z-Off',
+    'S|96|Font Type|V:Variable|F:Fixed',
+    'S|184|Pharmacy Instructions|N|Y',
+    'T|dci_web_url|WebService URL|150',
+    'T|info_button_url|Infobutton URL|150',
+  ],
+  '8|Historical Lookup (Discharge Inst/ RX)' => [
+    'S|218||N|Y',
+    'S|recall_days|Recall Days|30|60|90',
+  ],
+
+  '5|Known Allergies' => [
+    'S|9|Accept Coded Allergies|N|Y',
+    'S|51|Treat Multi-Component Drug as|D:Drug|C:Components',
+    "S|52|Limit Known Allergy Search|A:Alg IDs Only|M:Med IDs Only",
+    "S|53|Limit Admin Pick List Search|A:Alg IDs Only|M:Med IDs Only|X:All IDs",
+  ],
+  '5|Treat HX Allergies as Confirmed' => [
+    'C|7|PulseCheck|Y',
+    'C|8|Inbound ADT|Y',
+  ],
+  '6|Auto-Confirm Current Meds From External' => [
+    'S|30||N:Off|Y:On',
+  ],
+
+  '1|Insurance Tracking' => [
+    'S|gotins||N|Y',
+  ],
+  '1|User Survey' => [
+    'S|gotsurvey||N|Y',
+  ],
+  '1|Snomed' => [
+    'S|gotsnomed||N|Y',
+  ],
+  "1|Facility Level Model - Show All" => [
+    'S|11||N|Y',
+  ],
+  '1|Extelligence' => [
+    'S|gotextel||N|Y',
+  ],
+  '1|Pulse View' => [
+    'S|gotpulseview||N|Y',
+  ],
+  '1|Direct Messaging' => [
+    IBEX::OrgOptions::DIRECT_MESSAGING(),
+  ],
+);
+
+my $state_province = 'State/Province';
+my @states = @{ IBEX::address::get_states($IDB) };
+for ( @states ) {
+  if ( $_->{'id'} && $_->{'id'} eq $ORG->{'hospstate'} ) {
+    $state_province = $_->{'country'} eq 'US' ? 'State' : 'Province';
+    last;
+  }
+}
+my %opts2 = (
+  '0|root' => [
+    'T-0|root||',       # only display, never edit
+  ],
+  '0|admpass' => [
+    'T-0|admpass||13',  # only display, never edit
+  ],
+  '1|ibexcorp' => [
+    'T|ibexcorp||30',
+  ],
+  '3|maxdepts' => [
+    'S|maxdepts||' . join('|', (1 .. 30)),
+  ],
+  '2|'.$state_province => [
+    'S|hospstate||' . join('|', map { $_->{'id'} . ':' . $_->{'nam'} } @states),
+  ],
+  '3|Timezones' => [
+    'S|site_timezone|Site Location|0: |' . join('|', map { sprintf ( '%d:(%s) %s', $_->{'num'}, $_->{'gmt_offset'}, $_->{'timezone'} ) } @timezones),
+    'S|site_use_dst|Site uses DST|Y|N',
+    'S-1|services_timezone|Services Location|0: |' . join('|', map { sprintf ( '%d:(%s) %s', $_->{'num'}, $_->{'gmt_offset'}, $_->{'timezone'} ) } @timezones),
+    'S-1|services_use_dst|Services uses DST|Y|N',
+    'T-1|services_ip|Services IP|32',
+  ],
+  '3|Canadian' => [
+    'S|61||N|Y',
+    'PD|ectas|eCTAS|N|Y',
+  ],
+  '4|root dir' => [
+    'T|penroot|Pen|40',
+    'T|weblogroot|Web Log|30',
+    'T|scanroot|Scan|30',
+    'T|mailroot|Mail|30',
+    'T|webroot|Web|',
+    'T|pgproot|PGP|40',
+    'T|idxroot|Text Index|30',
+  ],
+  '4|alert' => [
+    'T|alert||40',
+  ],
+  '5|ptrack' => [
+    'T|ptrackip|IP|15',
+    'T|ptrackport|Port|5',
+  ],
+  '5|mon' => [
+    'T|monip|IP|15',
+    'T|monport|Port|5',
+  ],
+  '5|sqllimit' => [
+    'T|sqllimit||15',
+  ],
+  '5|Report' => [
+    'T|reportproxy|Proxy|20',
+    'T|altrepdb|Alt Db|12',
+    'S|repdaylimit|Day Limit|1|2|3|4|5|6|7|8|9|10',
+  ],
+  '6|Templates' => [
+    'S|mdtplsite|MD|' . $sites,
+    'S|rntplsite|RN|' . $sites,
+  ],
+  '6|risk site' => [
+    'S|riskcs||' . $sites,
+  ],
+  '7|Charge Calculator' => [
+    'S|242|Provider|N:Off|Y:Lynx|I:Injections and Infusions',
+    '=|Lynx Options',
+    'S|12|Charging Debug|N|Y',
+    'T|lynxaddr|Charge Calculator Service|100',
+    'T|lynx_uri|Charge Calculator URI|40',
+    'T|lynxtimeout|timeout|2',
+    'S|lynxtries|tries|1|2|3|4|5|6|7|8|9|10',
+    'S|2|CareBridge|N|Y',
+    'T|carebridgeaddr|CareBridge Service|100',
+    'T|carebridgeuri|CareBridge URI|100',
+    'S|3|Show Extended CareBridge Debug|T|F',
+    'S|4|Hide Unmapped CareBridge Diagnoses|T|F',
+    'S|5|Hide Unmapped CareBridge Prompts (Clinical IDs)|T|F',
+    '=|Injections and Infusions Options',
+    'T|*i_and_i_name|Client Name|40',
+    'T|*i_and_i_id|Access ID|40',
+    'T|*i_and_i_uri|I & I Service URI|100',
+  ],
+  '7|Dosing Decision Support' => [
+    'S|13|Dosing Decision Support|N|Y',
+    'S|14|Dosing Decision Support Debug|N|Y',
+    'T|ddsaddr|Dosing Decision Support URL|100',
+    'T|ddstimeout|Dosing Decision Support timeout|2',
+  ],
+  '7|pepid' => [
+    'T|pepidaddr|IP|100',
+    'T|pepiduri|uri|100',
+    'T|pepidid|id|25',
+  ],
+  '7|Fax' => [
+    'S|gotfax||N|Y|E',
+    'T|faxserverip|IP|15',
+    'T|faxroot|root|60',
+  ],
+  "7|$rules_engine" => [
+    "S|214||X:$off_label|D:$department_rules|P:$pat_chart_rules|A:$charge_rules|B:$department_rules & $pat_chart_rules|C:$department_rules & $charge_rules",
+    'T-1|rules_ip|IP|40',
+    'T-1|rules_port|Port|10',
+    'T-1|rules_path|Path|60',
+  ],
+  '7|Biometrics' => [
+    'S|gotbio||A|N',
+  ],
+  '7|BioSurveilance' => [
+    'S|gotextra||N|Y',
+    'T-1|extranet|extranet|30',
+  ],
+  '7|ICD-10 Transition Date' => [
+    'T|icd10date||8|onkeyup="validate_val(this)"',
+    'H|<span id="icd10date_" style="width:230px;white-space:nowrap">'
+     . process_validate($ORG->{'icd10date'})->{'display'} . '</span>',
+  ],
+  '7|e-Rx (Rcopia)' => [
+    'T|erx_practicename|Practice Name|80',
+    'T|erx_practiceusername|Practice User Name|80',
+    'P|erx_external_id|External ID|40',
+    'T|erx_station|Station|80',
+    'T|vendor_name|Vendor Name|25',
+    'T|vendor_code|Vendor Password|25',
+    'T|erx_url|Middleware URL|255',
+    'T|erx_url2|Upload URL|255',
+    'T|erx_url3|Engine URL|255',
+    'S|*erx_epcs|Enable EPCS|N|Y',
+    'S|*erx_only|e-Rx Only (no printing)|N|Y',
+    'T|*erx_engine|Dr. First Engine Version|5',
+    'T|erx_ui_url|Dr. First UI Launch URL|255'
+  ],
+);
+
+my %interfaces = (
+  '4|gotadt'    => ['S|gotadt||N|Y'],
+  '4|gotchg'    => ['S|gotchg||N|Y'],
+  '4|gothie'    => ['S|gothie||N|Y'],
+  '4|gotord'    => ['S|gotord||N|Y|S'],
+  '4|gotrad'    => ['S|gotrad||N|Y|S'],
+  '4|gottxt'    => ['S|gottxt||N|Y'],
+  '4|gottriadt' => ['S|gottriadt||N|Y'],
+  '4|gotmon'    => ['S|gotmon||N|Y'],
+  '4|gotbil'    => ['S|gotbil||N|Y'],
+  '4|gotclin'   => ['S|185||N|Y'],
+  '4|gotmed'    => ['S|193||N|Y'],
+  '4|gottrans'  => ['S|202||N|Y'],
+  '4|gotbbd'    => ['S|204||N:Off|C:Core Only|I:Core with Interface|Y:Custom'],
+  '4|gotioe'    => ['S|217||N|Y'],
+);
+
+my %interface_opts = (
+  '1|gotdemo'        => ['S|gotdemo||N|Y'],
+  '2|gotresframe'    => ['S|186||N|Y'],
+  '3|gotresconfig'   => ['S|203||N|Y'],
+  '4a|Database Results' => ['S|21||N|Y'],
+  '4|gotmeditech'    => ['S|gotmeditech||N|Y'],
+  '5|gotorddetails'  => ['S|gotorddetails||N|Y'],
+  '6|gotordcodes'    => ['S|gotordcodes||N|Y'],
+  '7|gotordsite'     => ['S|gotordsite||N|Y'],
+  '8|gottasksite'    => ['S|gottasksite||N|Y'],
+  '9a|Lynx Interface' => ['S|gotecode||P:Pro Only|F:Fac Only|B:Both|N:None'],
+  '9b|VS Trigger'    => [IBEX::OrgOptions::PRIOR_VITALS_TRIGGERS()],
+  '10|Billing Trigger Format' => [
+    IBEX::OrgOptions::TRIGGER_BIL(),
+  ],
+  '10|Charge Trigger Format' => [
+    IBEX::OrgOptions::TRIGGER_CHG(),
+  ],
+  '10|Discrete Trigger Format' => [
+    IBEX::OrgOptions::TRIGGER_CLN(),
+  ],
+  '10|Ecode Trigger Format' => [
+    IBEX::OrgOptions::TRIGGER_ECD(),
+  ],
+  '10|Text Trigger Format' => [
+    IBEX::OrgOptions::TRIGGER_TXT(),
+  ],
+  '10|Med Svc Custom/Text Trigger' => [
+    IBEX::OrgOptions::TRIGGER_MED_CUSTOM(),
+  ],
+  '10|Med Svc HSF Trigger' => [
+    IBEX::OrgOptions::TRIGGER_MED_HSF(),
+  ],
+);
+
+my %AddServiceHash = (
+  'Ibex ADT Interface'           => 'ibexadt',
+  'Ibex ORDER Interface'         => 'ibexord',
+  'Ibex CHG Interface'           => 'ibexchg',
+  'Ibex SND Interface'           => 'ibexsnd',
+  'Ibex TEXT Interface'          => 'ibextxt',
+  'Ibex RAD Interface'           => 'ibexrad',
+  'Ibex TRI Interface'           => 'ibextri',
+  'Ibex MON Interface'           => 'ibexmon',
+  'Ibex BIL Interface'           => 'ibexbil',
+  'Ibex MFU Interface'           => 'ibexmfu',
+  'Ibex Transcription Interface' => 'ibextrn',
+  'Picis ADM Interface'          => 'ibexadm',
+  'Ibex PIE'                     => 'pie'
+);
+
+my %CurrentState = (
+  '1' => "Stopped",
+  '2' => " Running",
+  '4' => " Running",
+  '7' => " Paused"
+);
+
+if (index($IBEX::OS, 'unix') == -1) {
+  if ($SVCOP ne '') {
+    my ($service_name, %service_display_name, %ServiceState, $svcstate);
+    $service_name = $SVC;
+    Win32::Service::GetStatus("", $service_name, \%ServiceState);
+    $svcstate = $ServiceState{CurrentState};
+    my ($class, $status);
+    my $rc   = -1;
+    if ($SVCOP eq 'Start') {
+      $rc = Win32::Service::StartService("", $service_name)
+    } elsif ($SVCOP eq 'Stop') {
+      $rc = Win32::Service::StopService("", $service_name)
+    } elsif ($SVCOP eq 'Add') {
+      use Config;
+      use Win32::TieRegistry(TiedHash => '%reg');
+
+      my $params;
+      if ($AddServiceHash{$SVC} eq 'pie') {
+        if ($PIENO < 1) {
+          $status = sprintf ("Instance number (%d) is invalid; Add Service canceled.", $PIENO);
+        }
+        else {
+          $service_name = $SVC.' '.$PIENO;
+          $params = $ROOT . 'link' . $IBEX::DIR . 'pie'. $IBEX::DIR . 'pie.ibx '. $PIENO;
+        }
+      } else {
+        $service_name = substr($SVC, 0, length($SVC) - 10) . $SVCNO . substr($SVC, -10);
+        $params = $ROOT . 'link' . $IBEX::DIR . $AddServiceHash{$SVC} . $SVCNO . '.ibx';
+      }
+      if($params) {
+        my $service_key  = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\";
+        my $exists;
+        foreach (keys %{$reg{$service_key}}) {
+          if (/^$service_name\\/i) {
+            $exists = 1;
+            last;
+          }
+        }
+        if ($exists) {
+          $status = "Service already exists; Add Service canceled.";
+        } else {
+          if ($params) {
+            $params =~ s/\\\\/\\/g;
+            my $syscall = $ROOT . 'utils' . $IBEX::DIR . 'instsrv.exe "' . $service_name . '" ' . $ROOT . 'utils' . $IBEX::DIR . 'srvany.exe';
+            $syscall =~ s/\\\\/\\/g;
+            system($syscall);
+            my $perl = $Config{'perlpath'};
+            $reg{ $service_key.$service_name."\\Parameters" } = { Application => $perl, AppParameters => $params };
+            if ($SVCAM eq 'Manual') {
+              $reg{ $service_key.$service_name."\\Start" } = [ '0x0003', "REG_DWORD" ];
+            } else {
+              $reg{ $service_key.$service_name."\\Start" } = [ '0x0002', "REG_DWORD" ];
+            }
+            $status = 'Service successfully added<br>Set to ' . $SVCAM . ' Start';
+            $class  = 'data_row0';
+          }
+        }
+      }
+    }
+    else {
+      $class  = 'data_row0';
+      $status = "Invalid Operation ($SVCOP)"
+    }
+    if ($rc == 0) {
+      $class  = 'data_row_inactive';
+      $status = "'$SVCOP' operation FAILED"
+    } elsif ($rc > 0) {
+      $class  = 'data_row0';
+      $status = "'$SVCOP' operation COMPLETED"
+    }
+    sleep(1);
+    Win32::Service::GetStatus("", $service_name, \%ServiceState);
+    if ($svcstate == $ServiceState{CurrentState}) {
+      sleep(1);
+      Win32::Service::GetStatus("", $service_name, \%ServiceState);
+    }
+    $svcstate = $ServiceState{CurrentState};
+    my $state =
+      (exists $CurrentState{$svcstate}) ? $CurrentState{$svcstate} :
+                                          "<$svcstate>";
+    print '<TABLE class="grid"><TR class="grid_header"><TH COLSPAN=2>';
+    print(($SVCOP eq 'Add') ? 'Add Service Result' :
+            'Update Services Result');
+    print '</TH></TR>', "\n";
+    print
+      '<TR class="data_row0"><TD class="rowlabel">Service</TD><TD class="grid">',
+      $service_name, '</TD></TR>';
+    print '<TR class="', $class, '"><TD COLSPAN=2 class="grid">', $status;
+    print " - Service is '$state'" if $svcstate;
+    print "</TD></TR></TABLE>\n";
+    print '<P><A HREF="ibex2d.ibx">Ibex Administration Login</A></BODY></HTML>';
+    exit 0;
+  }
+}
+
+print <<JS;
+<script type="text/javascript">
+  function ow(parm) { _popup('rep42.ibx?f=ibex2e&k=' + parm); }
+
+  function showFormats() { _popup('ibex2d.ibx?showFormats=1'); }
+
+  var newWin;
+  var _windowParams = 'toolbar=0,location=0,status=0,menubar=0,scrollbars=yes,resizable=yes,height=310,width=550,alwaysRaised=yes';
+  function _popup(url) {
+    if (newWin) {
+      newWin.close();
+    }
+    newWin = window.open(url, 'new', _windowParams);
+    if (newWin) {
+      eventAttach(window, 'unload', function() { newWin.close(); })
+    }
+  }
+
+  var pid, enterBtn;
+  function update_ex(elem) {
+    enterBtn = document.getElementsByName('commit').item(0);
+    enterBtn.disabled = true;
+    enterBtn.title = "Changes cannot be saved with invalid date formats";
+    var fmt = elem.value;
+    var fmt_type = elem.name.replace(/_fmt\$/, '');
+    var url = "ibex2d.ibx?ajax=1&id=" + elem.name + "&fmt=" + escape(fmt) + "&fmt_type=" + fmt_type;
+    clearTimeout(pid);
+    var f = function(){sendRequest(url, _exResponseHandler);};
+    pid = setTimeout(f,500);
+    var otherID = (elem.name == 'short_date_fmt') ? 'long_date_fmt' : 'short_date_fmt';
+    var otherElem = document.getElementsByName(otherID).item(0);
+    otherElem.disabled = true;
+  }
+
+  function _exResponseHandler(xmlhttp1) {
+    try {
+      eval("var res = " + xmlhttp1.responseText);
+      var elem = document.getElementById(res['id'] + "_ex");
+      var otherID = (res['id'] == 'short_date_fmt') ? 'long_date_fmt' : 'short_date_fmt';
+      var otherElem = document.getElementsByName(otherID).item(0);
+      var otherExElem = document.getElementById(otherID + "_ex");
+      otherElem.disabled = false;
+      var icd10dateElem = document.getElementById("icd10date_");
+
+      if (/\\S/.test(res['error'])) {
+        elem.innerHTML = res['error'];
+        elem.className = 'strong_info';
+      } else {
+        elem.innerHTML = res['date'];
+        elem.className = 'default';
+      }
+      if (elem.className != 'strong_info' && otherExElem.className != 'strong_info'
+       && icd10dateElem.className != 'strong_info') {
+        enterBtn.disabled = false;
+        enterBtn.title = '';
+      }
+    } catch(e) { }
+  }
+
+  function validate_val(elem) {
+    enterBtn = document.getElementsByName('commit').item(0);
+    enterBtn.disabled = true;
+    enterBtn.title = "Changes cannot be saved with an invalid ICD-10 transition date";
+    var val = elem.value;
+    var url = "ibex2d.ibx?ajax=1&id=" + elem.name + "&val=" + escape(val);
+    clearTimeout(pid);
+    var f = function(){sendRequest(url, _valResponseHandler);};
+    pid = setTimeout(f,500);
+  }
+
+  function _valResponseHandler(xmlhttp1) {
+    try {
+      eval("var res = " + xmlhttp1.responseText);
+      var elem = document.getElementById(res['id'] + "_");
+      var SDFElem = document.getElementById("short_date_fmt_ex");
+      var LDFElem = document.getElementById("long_date_fmt_ex");
+
+      if (/\\S/.test(res['error'])) {
+        elem.className = 'strong_info';
+        elem.innerHTML = res['error'];
+      } else {
+        elem.className = 'default';
+        elem.innerHTML = res['value'];
+      }
+      if (elem.className != 'strong_info' && SDFElem.className != 'strong_info'
+       && LDFElem.className != 'strong_info') {
+        enterBtn.disabled = false;
+        enterBtn.title = '';
+      }
+    } catch(e) { }
+  }
+</script>
+JS
+my $res = $IDB->select_row("SELECT num FROM aud WHERE site=$SITE AND prog='ibex2e' AND audkey='$SITE' AND dte>'0'");
+print '<A HREF="javascript:ow(' . "'" . $SITE . "'" . ');">Change Record</A><BR>', "\n"
+  if $res->{'num'};
+
+print '<FORM METHOD=POST ACTION=ibex2e.ibx >', "\n", '<TABLE>', "\n", '<TR><TD VALIGN=TOP>', "\n";
+
+build_table(\%opts1, 'Options');
+
+print '</TD><TD VALIGN=TOP>', "\n";
+
+build_table(\%opts2, 'Options');
+
+print '</TD></TR><TR><TD VALIGN=TOP>', "\n";
+
+build_table(\%interfaces, 'Interfaces');
+
+print '</TD><TD VALIGN=TOP>', "\n";
+
+build_table(\%interface_opts, 'Interface Options');
+
+print '</TD></TR>', "\n", '</TABLE>', "\n", '</TD></TR></TABLE>', "\n", '<CENTER>', "\n", qq[<INPUT TYPE=HIDDEN NAME=sec VALUE="$sesskey">\n], qq[<P><TABLE class="TEMPLATE">
+<TR class="template_header"><TD class="template_header" COLSPAN=3>ADT purge</TD></TR>
+<TR class="template_header"><TD class="template_header">&nbsp;</TD><TD class="template_header"> Date</TD>
+<TD class="template_header">Name</TD></TR>\n];
+$sql = "SELECT msgdate,msgid,last,first,acctnum FROM adt where site = $SITE ORDER BY last";
+
+while ($res = $IDB->select_rows($sql)) {
+  my $name = $res->{'first'} . ' ' . $res->{'last'};
+  my $date = $res->{'msgdate'};
+  my $id   = $res->{'acctnum'};
+  print qq[<TR class="template_row"><TD class="TEMPLATE"><INPUT TYPE=CHECKBOX NAME="adtpurge" VALUE="$id"</TD>
+           <TD class="TEMPLATE">$date</TD><TD class="TEMPLATE">$name</TD></TR>\n];
+}
+print '</TABLE>', "\n";
+
+print '<INPUT TYPE=HIDDEN NAME=s VALUE=', $SITE, '>', "\n";
+print '<P><A HREF="ibex54.ibx?t=j" TARGET="N1" onClick="window.open';
+print "('','N1','')";
+print '">Chart Scoring MD Report</A>',                 "\n";
+print '<BR><A HREF=ibex56.ibx>Audit Field Labels</A>', "\n";
+
+my $RNAME = 'Load riskf.txt from ' . $ROOT . 'inc' . $IBEX::DIR . $RISKCS;
+if (-e $ROOT . 'inc' . $IBEX::DIR . $RISKCS . $IBEX::DIR . 'riskf.txt') {
+  print qq[<P><INPUT TYPE=SUBMIT NAME=loadrisk VALUE="$RNAME">\n];
+}
+
+print '<P><INPUT TYPE=SUBMIT NAME=commit VALUE=Enter></FORM><HR>', "\n";
+
+print
+  '<BR><FORM METHOD=POST NAME="ibex2d" ACTION="ibex3c.ibx" onSubmit="return(check_query());">',
+  "\n";
+print qq[<INPUT TYPE=HIDDEN NAME=sec VALUE="$sesskey">\n];
+print '<TEXTAREA NAME=sql ROWS="3" COLS="90" onfocus="queryFocus=true" onblur="queryFocus=false"></TEXTAREA>', "\n";
+print '<BR><INPUT TYPE=SUBMIT VALUE="Run Query">',         "\n";
+print '</FORM>',                                           "\n";
+
+my $messages;
+if (-e 'reload_messages.txt' && open my $file, '<', 'reload_messages.txt') {
+  my @msgs = <$file>;
+  chomp @msgs;
+  if (my $confirm = shift @msgs) {
+    $messages = 'var _reloadIndex = '.int(rand(@msgs))."\nvar _confirmMsg = '$confirm'\nvar _reloadMsgs = [".join(',', map {"'$_'"} @msgs)."];\n";
+  }
+  close $file;
+}
+
+print <<EOJS;
+<script type="text/javascript">
+  var queryFocus = false;
+  $messages
+  document.onkeydown = checkForQuery;
+
+  function checkForQuery(e) {
+    if (!e) {
+      e = window.event;
+    }
+    if (e.keyCode == 116) {
+      if (queryFocus == true && /\\S/.test(document.forms['ibex2d'].elements['sql'].value)) {
+        setTimeout("submitSQL()", 100);
+        if (e.preventDefault) {
+          e.preventDefault();
+        }
+        else {
+          e.returnValue = false;
+          e.keyCode = 0;
+        }
+        return false;
+      }
+    }
+    if (typeof _reloadIndex != 'undefined') {
+      if (_reloadIndex >= _reloadMsgs.length) {
+        _reloadIndex = 0;
+      }
+      var msg = _reloadMsgs[_reloadIndex].split(': ', 2);
+      COVERCOLOR = msg[0];
+      MESSAGE = msg[1]+'\\n\\n'+_confirmMsg;
+      _reloadIndex++;
+    }
+
+    checkKey(e);
+  }
+
+  function submitSQL() {
+    if (document.forms['ibex2d'].onsubmit()) {
+      document.forms['ibex2d'].submit();
+    }
+  }
+
+  function onNewSvcChange() {
+    var svc = document.getElementById('newsvc');
+    var svcno = document.getElementById('svcno');
+    var pieno = document.getElementById('pieno');
+    if (svc.options[svc.selectedIndex].value == 'Ibex PIE') {
+      svcno.style.display = "none";
+      pieno.style.display = "block";
+    }
+    else {
+      pieno.style.display = "none";
+      pieno.value = "";
+      svcno.style.display = "block";
+    }
+  }
+
+  function onNumeric(e) {
+    var unicode=e.charCode? e.charCode : e.keyCode;
+    if (unicode!=8 && unicode!=9) { // not backspace or tab
+      if (unicode < 48 || unicode > 57)
+        return false;
+    }
+    return true;
+  }
+
+  function onLoad() {
+    var svc = document.getElementById('newsvc');
+    if(svc) {
+      svc.selectedIndex = 0;
+    }
+    loadJSfiles();
+  }
+
+  window.onload=onLoad;
+</script>
+EOJS
+
+if (index($IBEX::OS, 'unix') == -1) {
+  my %service_display_name;
+  Win32::Service::GetServices("", \%service_display_name);
+  my %ServiceState;
+  print "<FORM METHOD=POST NAME='selsvc' ACTION='ibex2d.ibx'>\n";
+  print qq(<TABLE class="TEMPLATE"><TR class="template_header"><TD class="template_header" colspan='2'>Update Services</TD></TR>\n);
+  print qq(<TR class="template_row"><TD class="rowlabel">Service</TD><TD class="TEMPLATE">\n);
+  print "<INPUT TYPE=HIDDEN NAME=adm VALUE=$ADM>\n";
+  print '<SELECT NAME="svc">';
+
+  foreach (sort (keys(%service_display_name))) {
+    Win32::Service::GetStatus("", $service_display_name{$_}, \%ServiceState);
+    my $id = $ServiceState{CurrentState};
+    my $state = exists $CurrentState{$id} ? $CurrentState{$id} : "ID($id)";
+    print '<OPTION VALUE="', $service_display_name{$_}, '">', $_, ' &lt;', $state, '&gt;</OPTION>', "\n";
+  }
+  print '</SELECT></TD></TR>';
+  print qq(<TR class="template_row"><TD class="rowlabel">State</TD><TD class="TEMPLATE">\n);
+  print '<SELECT NAME="svcop">';
+  foreach ('Stop', 'Start') {
+    print "<OPTION VALUE='$_'>", $_, "</OPTION>\n";
+  }
+  print '</SELECT></TD></TR>';
+  print
+    '<TR class="template_footer"><TD COLSPAN=2 class="template_footer"><INPUT TYPE=SUBMIT VALUE="Update Service"></TD></TR>',
+    "\n";
+  print '</TABLE></FORM>', "\n";
+
+  print "<FORM METHOD=POST NAME='addsvc' ACTION='ibex2d.ibx'>\n";
+  print qq(<TABLE class="TEMPLATE"><TR class="template_header"><TD class="template_header" colspan='2'>Add Services</TD></TR>\n);
+  print qq(<TR class="template_row"><TD class="rowlabel">Service</TD><TD class="TEMPLATE">\n);
+  print "<INPUT TYPE=HIDDEN NAME=adm VALUE=$ADM>\n";
+  print '<SELECT NAME="newsvc" ONCHANGE="javascript:onNewSvcChange();">';
+  foreach (sort (keys(%AddServiceHash))) {
+    print '<OPTION VALUE="', $_, '">', $_, '</OPTION>', "\n";
+  }
+  print '</SELECT></TD></TR>';
+  print qq(<TR class="template_row"><TD class="rowlabel">Interface #</TD><TD class="TEMPLATE">\n);
+  print '<SELECT ID="svcno" NAME="svcno">';
+  foreach ('1' .. '9') {
+    if   ($_ eq '1') { print "<OPTION VALUE=''>(None)</OPTION>\n"; }
+    else             { print "<OPTION VALUE='$_'>$_</OPTION>\n"; }
+  }
+  print '</SELECT><INPUT TYPE="text" NAME="pieno" ID="pieno" MAXLENGTH="3" STYLE="display:none;height:20px;width:30px;padding:0px 2px;vertical-align:center;" ONKEYPRESS="return onNumeric(event);"></INPUT></TD></TR>';
+  print qq(<TR class="template_row"><TD class="rowlabel">Start Option</TD><TD class="TEMPLATE">\n);
+  print '<SELECT NAME="svcam">';
+  foreach ('Automatic', 'Manual') {
+    print "<OPTION VALUE='$_'>", $_, "</OPTION>\n";
+  }
+  print '</SELECT></TD></TR>';
+  print
+    '<TR class="template_footer"><TD COLSPAN=2 class="template_footer"><INPUT TYPE=SUBMIT VALUE="Add Service"></TD></TR>',
+    "\n";
+  print '</TABLE></FORM>', "\n";
+}
+
+my ($SS, $MN, $HH, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+my $TDTR = "</TD></TR>\n";
+my $EOS  = "</SELECT>\n";
+
+print "<FORM METHOD=POST NAME='active' ACTION='ibex2e.ibx'>\n";
+print qq(<TABLE class="TEMPLATE"><TR class="template_header"><TD class="template_header" colspan='4'>Activate/Inactivate Patients</TD></TR>\n);
+print
+  '<TR class="template_row"><TD class="rowlabel">Triage Date Range</TD><TD class="TEMPLATE">',
+  "\n";
+my $LY = $YY;
+my $LM = $MM;
+print '<SELECT NAME=adfrommm>';
+my $M = $LM;
+&mos('adfrommm');
+print '<SELECT NAME=adfromdd>';
+$M = '01';
+&dys('adfromdd');
+print '<SELECT NAME=adfromyy>';
+$M = $LY;
+&yrs('adfromyy');
+print '<SELECT NAME=adfromhh>';
+$M = $HH;
+&hrsf('adfromhh');
+print '<SELECT NAME=adfrommn>';
+$M = $MN;
+&minf('adfrommn');
+print '<SELECT NAME=adfromss>';
+$M = $SS;
+&secf('adfromss');
+print '&nbsp;<BR>';
+print '<SELECT NAME=adthrumm>';
+$M = $LM;
+&mos('adthrumm');
+print '<SELECT NAME=adthrudd>';
+$M = IBEX::Time::days_in_month($LM - 1);
+&dys('adthrudd');
+print '<SELECT NAME=adthruyy>';
+$M = $LY;
+&yrs('adthruyy');
+print '<SELECT NAME=adthruhh>';
+$M = $HH;
+&hrst('adthruhh');
+print '<SELECT NAME=adthrumn>';
+$M = $MN;
+&mint('adthrumn');
+print '<SELECT NAME=adthruss>';
+$M = $SS;
+&sect('adthruss');
+print $TDTR;
+print
+  '<TR class="template_footer"><TD class="template_footer" COLSPAN=4>',
+  "\n";
+print '<INPUT TYPE=SUBMIT NAME="active" VALUE="Activate">',     "\n";
+print '<INPUT TYPE=SUBMIT NAME="inactive" VALUE="Inactivate">', "\n";
+print '<INPUT TYPE=HIDDEN NAME=s VALUE=',                       $SITE, '>', "\n";
+print qq[<INPUT TYPE=HIDDEN NAME=sec VALUE="$sesskey">\n];
+print $TDTR;
+print '</TABLE></FORM>', "\n";
+
+print <<"EOH";
+  <center><TABLE><TR><TD>
+  <form method=post name=ftu action='ibex5m.ibx'>
+  <input type=submit value='File Transfer Utility'>
+  <input type=hidden name=sessid value="$sesskey">
+  </form>
+  </TD><TD>
+  <form method=post name=pse action='ibex5y.ibx'>
+  <input type=submit value='Execute Perl Script'>
+  </form>
+  </TD></TR></TABLE></center>
+EOH
+
+print '<A NAME=end></A>';
+print '</CENTER>',                                          "\n";
+print '<HR>Open or create a file in $ROOT/inc/$SITE/<BR>',  "\n";
+print '<FORM METHOD=POST NAME="file" ACTION="ibex3z.ibx">', "\n";
+print qq[<INPUT TYPE=HIDDEN NAME=sec VALUE="$sesskey">\n];
+print qq[<INPUT TYPE=HIDDEN NAME=s VALUE="$SITE">\n];
+print '<INPUT TYPE=TEXT NAME=file> <INPUT TYPE=SUBMIT VALUE=Load>', "\n";
+
+if (-e $ROOT . 'temp' . $IBEX::DIR . 'printdebug' . $USER) {
+  print '&nbsp;&nbsp;<INPUT TYPE=SUBMIT NAME="printdebug" VALUE="Download printer debug file">';
+}
+print '</FORM>', "\n";
+
+if ($SHOWFILES) {
+  opendir INC, $ROOT . 'inc' . $IBEX::DIR . $SITE;
+  print join "<BR>\n", sort grep {
+    if (-d $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $_) {
+      0;
+    } else {
+      1;
+    }
+  } readdir(INC);
+  close(INC);
+  print '<HR>', "\n";
+  open PS, $ROOT . 'utils' . $IBEX::DIR . 'ps_win32.exe |';
+  while (<PS>) { print $_, '<BR>', "\n"; }
+  close(PS);
+}
+
+print '<HR>', "\n";
+print display_upload('user');
+
+print '<A NAME=end></A></BODY></HTML>', "\n";
+
+sub build_table {
+  my $info        = shift;
+  my $table_title = shift;
+  print ' <TABLE class="TEMPLATE" WIDTH=100%>', "\n", '  <TR class="template_header"><TD class="template_header" colspan=2>', $table_title, '</TD></TR>', "\n";
+  foreach my $sort_key (sort keys %{$info}) {
+    # the first element before the '|' is a grouping identifier only used for the sort
+    my ($num, $name, $href) = (split /\|/, $sort_key);
+
+    if ($name =~ /\S/) {
+
+      # Display the name in column 1
+      print '  <TR class="template_row">', "\n", '   <TD class="rowlabel" valign="center">&nbsp;', $href, $name, ($href ? '</a>' : ''), '</TD>', "\n", '   <TD class="TEMPLATE"><TABLE>', "\n";
+
+      # generate the input items in column
+      foreach (@{ $info->{$sort_key} }) {
+        my ($type, $opt, $disp_text, @extra) = split /\|/, $_;
+        if ($_ =~ /^\d+$/) {
+          $opt = $_;
+        }
+
+        my $do_restrict = index($type, '-') != -1 ? 1 : 0;
+        ($type, my $site_restrict) = split /-/, $type;
+        $site_restrict = 1 if exists $SITE_1->{$opt};    # always restrict items tied to site 1 only
+        my ($element_name, $default);
+        if ($opt =~ /^\d+$/) {
+          $element_name = 'opt_' . $opt;
+          $default = substr($OPTS, $opt, 1);
+        } elsif ($type eq 'P' || $type eq 'PD') {
+          $element_name = $opt;
+          $default = $org_preferences->{$opt};
+        } else {
+          $element_name = $opt;
+          $default = ($opt eq 'short_date_fmt' || $opt eq 'long_date_fmt') ? $DRS->{$opt} : $ORG->{$opt};
+        }
+
+        print '    <TR><TD>', "\n";
+        my $after;
+        if ( substr( $disp_text, 0, 1 ) eq '-' ) {
+          $after = 1;
+          $disp_text = substr( $disp_text, 1 );
+        }
+        print "$disp_text:&nbsp;" if ( $type ne 'C' && $disp_text =~ /\S/ && ! $after );
+        if ($do_restrict && $SITE ne $site_restrict) {
+          if ($type eq 'S') {
+            foreach (@extra) {
+              my ($id, $name) = split /:/, $_, 2;
+              $name = $id unless $name;
+              print $name if $id eq $default;
+            }
+          } else {
+            print $default;
+          }
+        } else {
+          if ( $do_restrict ) {
+            # All sites need to be written when an entry can only be entered on a single site.
+            # Historical code reads site 1, but to avoid overhead, only local site reads will be required
+            print '     <INPUT TYPE=HIDDEN name="all_sites" VALUE="', $element_name, '">', "\n";
+          }
+          if ($type eq '=') {
+            print "--- $element_name ---";
+          } elsif ($type eq 'PD' || $type eq 'S') {
+            my $pref = $type eq 'PD' ? 'P-' : '';
+            print '     <SELECT name="', $pref . $element_name, '">', "\n";
+            foreach (@extra) {
+              my ($id, $name) = split /:/, $_, 2;
+              $name = $id unless $name;
+              print '      <OPTION VALUE="', $id, '"', ($id eq $default ? ' SELECTED' : ''), '>', $name, '</OPTION> ', "\n";
+            }
+            print '     </SELECT>', "\n";
+
+          } elsif ($type eq 'SP') {
+            print @extra, "\n";
+          } elsif ($type eq 'P' or $type eq 'T') {
+            my $max_length = $extra[0] || 40;
+            my $size = $max_length < 20 ? $max_length : 20;
+            my $function = $extra[1];
+            my $pref = $type eq 'P' ? 'P-' : '';
+            print qq[<input type="text" name="$pref$opt" value="], IBEX::Escape::html_escape($default) , qq[" size="$size" maxlength="$max_length"];
+            if ($function) {
+              print qq[ $function];
+            }
+            print '>';
+          } elsif ($type eq 'C') {
+            print '<input type="hidden" name="', $element_name, '" value="N">';
+            print '<input type="checkbox" name="', $element_name, '"', ' value="', $extra[0], '"', ($extra[0] eq $default ? ' checked' : ''), '>', "\n";
+            print "&nbsp;$disp_text";
+          } elsif ($type eq 'H') {
+            print $opt;
+          }
+          else {
+            print $opt_admin->build_dropdown($opt);
+          }
+        }
+        print "&nbsp;$disp_text" if ( $type ne 'C' && $disp_text =~ /\S/ && $after );
+
+        print '    </TD></TR>', "\n";
+      }
+      print '    </TABLE>', "\n", '   </TD></TR>', "\n";
+    } else {
+
+      # used to generate a new table header row in the table
+      print $info->{$sort_key}, "\n";
+    }
+  }
+  print '  </TD></TR>', "\n", ' </TABLE>', "\n";
+}
+
+sub get_cookie_value {
+  my $CNAM = $_[0];
+  foreach my $cookie (split(/;/, $ENV{'HTTP_COOKIE'})) {
+    my ($nam, $val) = split(/=/, $cookie);
+    $nam =~ s/^\s+//;
+    if ($nam eq $CNAM) { return $val }
+  }
+  return "";
+}
+
+sub top {
+  $MP->set_all_params('screen_name' => 'Administration');
+  $MP->no_fixed_header(1);
+  print $MP->get_display();
+  print '<script type="text/javascript">', "\n";
+  print <<EOF;
+  function check_query() {
+    var qa = new String(document.forms["ibex2d"].elements["sql"].value);
+    qa = qa.toLowerCase();
+    if(qa.indexOf("update") != -1) {
+      return(confirm("Are you sure that you want to update these records? Please make sure the WHERE clause is correct for this update."));
+    } else { return(true); }
+  }
+EOF
+  print '</script>', "\n";
+  print "<center>\n";
+  print '<div class="larger">', $HOSP, '<BR>Ibex Administration Site ', $SITE, '</div>', "\n";
+}
+
+sub mos {
+  print '<OPTION VALUE="  "';
+  if ($M eq '  ') { print ' SELECTED'; }
+  print '> </OPTION>';
+  for (my $IX = 1; $IX < 13; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval;
+    if (($IX == $M && $SETS{ $_[0] } eq '') ||
+        ($SETS{ $_[0] } eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', IBEX::Time::abbrev_months($optval - 1), '</OPTION>';
+  }
+  print $EOS;
+}
+
+sub dys {
+  for (my $IX = 1; $IX < 32; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval;
+    if (($IX == $M && $SETS{ $_[0] } eq '') ||
+        ($SETS{ $_[0] } eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, '</OPTION>';
+  }
+  print $EOS;
+}
+
+sub yrs {
+  for (my $IX = $ORGYEAR; $IX <= $YY; $IX++) {
+    print '<OPTION VALUE=', $IX;
+    if (($IX == $M && $SETS{ $_[0] } eq '') ||
+        ($SETS{ $_[0] } eq $IX)) {
+      print ' SELECTED';
+    }
+    print '>', $IX, '</OPTION>';
+  }
+  print $EOS;
+}
+
+sub hrs {
+  for (my $IX = 0; $IX < 24; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval, '00';
+    if ($IX == $M) { print ' SELECTED'; }
+    print '>', $optval, ':00</OPTION>';
+  }
+  print $EOS;
+}
+
+sub hrsf {
+  for (my $IX = 0; $IX < 25; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval, '00';
+    if (($IX == 0 && $SETS{ $_[0] } eq '') ||
+        (substr($SETS{ $_[0] }, 0, 2) eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, ':00</OPTION>';
+  }
+  print $EOS;
+}
+
+sub hrst {
+  for (my $IX = 0; $IX < 25; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval, '00';
+    if (($IX == 24 && $SETS{ $_[0] } eq '') ||
+        (substr($SETS{ $_[0] }, 0, 2) eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, ':00</OPTION>';
+  }
+  print $EOS;
+}
+
+sub minf {
+  for (my $IX = 0; $IX < 60; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval, '00';
+    if (($IX == 0 && $SETS{ $_[0] } eq '') ||
+        (substr($SETS{ $_[0] }, 0, 2) eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, ':00</OPTION>';
+  }
+  print $EOS;
+}
+
+sub mint {
+  for (my $IX = 0; $IX < 60; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval, '00';
+    if (($IX == 59 && $SETS{ $_[0] } eq '') ||
+        (substr($SETS{ $_[0] }, 0, 2) eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, ':00</OPTION>';
+  }
+  print $EOS;
+}
+
+sub secf {
+  for (my $IX = 0; $IX < 60; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval;
+    if (($IX == 0 && $SETS{ $_[0] } eq '') ||
+        ($SETS{ $_[0] } eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, '</OPTION>';
+  }
+  print $EOS;
+}
+
+sub sect {
+  for (my $IX = 0; $IX < 60; $IX++) {
+    my $optval = $IX;
+    if ($IX < 10) { $optval = '0' . $optval; }
+    print '<OPTION VALUE=', $optval;
+    if (($IX == 59 && $SETS{ $_[0] } eq '') ||
+        ($SETS{ $_[0] } eq $optval)) {
+      print ' SELECTED';
+    }
+    print '>', $optval, '</OPTION>';
+  }
+  print $EOS;
+}
+
+# Method:  date_from_format
+#
+# Purpose: Given a string containing date format specifiers, process the string
+#          into an example of the current date.
+#
+# Params:  0: Format string
+#          1: Type of format requested (only necessary when format string does
+#             not contain non-whitespace, so that the system default can be
+#             returned as the example date.
+#
+# Returns: Hash ref with the following:
+#          - 'format' : The modified format string after processing done by
+#                       process_format
+#          - 'error'  : Possible error message from process_format
+#          - 'date'   : Example of current date using provided (or default)
+#                       format string
+sub date_from_format {
+  my $fmt = process_format(shift);
+  my $type = shift;
+
+  unless($fmt->{'error'}) {
+    if ($fmt->{'format'} !~ /\S/) {
+      my $long_format = IBEX::Time::CURRENT_LOCALE() =~ /English_United States/ ? '%a %b %d %Y' : '%c';
+      $fmt->{'format'} = $type eq IBEX::Time::SHORT_DATE_FLAG() ? '%x' : $long_format;
+    }
+    my ($year, $month, $day, $hour, $min) = unpack('A4A2A2A2A2', IBEX::Time::timestamp());
+    $fmt->{'date'} = strftime($fmt->{'format'}, 0, $min, $hour, $day, $month - 1, $year - 1900);
+  }
+
+  return $fmt;
+}
+
+# Method:  process_format
+#
+# Purpose: Check the validity of a provided formatting string for date
+#
+# Params:  0: Formatting string
+#
+# Returns: Hash ref with the following:
+#          - 'error'  : Possible error message for format string
+#          - 'format' : Modified format string (see regexes below)
+sub process_format {
+  my $fmt = shift;
+
+  $fmt =~ s/^\s+//;
+  $fmt =~ s/\s+$//;
+  $fmt =~ tr/\n\t\r//d;
+  $fmt =~ tr/ / /s;
+
+  my $res = { 'error' => '', 'format' => $fmt };
+
+  my $unsupported_match = '(%(?:[^' . join('', map { $_->{'format'} } @{SUPPORTED_DATE_SPECIFIERS()}) . ']|$))';
+
+  if ($fmt =~ /$unsupported_match/) {
+    $res->{'error'} = "Unsupported format specifier: '$1'";
+  } elsif ($fmt eq '%') {
+    $res->{'error'} = "Incomplete format: '%'";
+  } elsif ($fmt =~ /\S/ && $fmt !~ /\%/) {
+    $res->{'error'} = "'$fmt' lacks format specifiers";
+  }
+
+  return $res;
+}
+
+# Method:  process_validate
+#
+# Purpose: Given a date string, process the string for validity
+#
+# Params:  0: Date string
+#
+# Returns: Hash ref with the following:
+#          - 'value'   : The date string
+#          - 'error'   : Possible error message from validate
+#          - 'display' : What is displayed to user
+sub process_validate {
+  my $rval    = validate(shift);
+
+  unless ($rval->{'error'}) {
+    $rval->{'value'} = IBEX::Time::date2str($rval->{'value'}, 1);
+    $rval->{'display'} = $rval->{'value'};
+  }
+  else {
+    $rval->{'display'} = $rval->{'error'};
+  }
+
+  return $rval;
+}
+
+# Method:  validate
+#
+# Purpose: Check the validity of a provided ibex date
+#
+# Params:  0: date string
+#
+# Returns: Hash ref with the following:
+#          - 'error'  : Possible error message for date string
+#          - 'value'  : Date string
+sub validate {
+  my $val = shift;
+
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+  $val =~ tr/\n\t\r//d;
+
+  my $res = { 'error' => '', 'value' => $val };
+
+  if ($val =~ /^\d{8}$/) {
+    unless ( IBEX::Time::is_sane_date($val) ) {
+      $res->{'error'} = "Please enter a valid ibex format date";
+    }
+  }
+  else {
+    $res->{'error'} = "Please enter an 8 digit ibex format date";
+  }
+
+  return $res;
+}
+
+sub multi_dropdown {
+  my ($list, $list_name, $list_vals) = @_;
+
+  require IBEX::MultiSelect;
+	my $multi_select = IBEX::MultiSelect->new({
+      'id'         => $list_name,
+      'select_all' => IBEX::MultiSelect::NONE(),
+      'options'    => $list,
+      'selected'   => $list_vals,
+      'style'      => 'background-color: white',
+      'data_entry' => 1,
+    });
+
+  my $render_element = $multi_select->get_display();
+  $render_element->set_style('width'=>'15%');
+  return $render_element->get_html();
+}

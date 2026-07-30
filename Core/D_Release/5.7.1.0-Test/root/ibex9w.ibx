@@ -1,0 +1,441 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Scanner qw(MULTIPAGE_SCANNER);
+use CGI;
+use JSON;
+use IBEX::MasterPage::Constants;
+
+use Digest::SHA1 qw(sha1_hex);
+use Socket;
+
+use constant {
+  CAMERA_TYPE       => 'C',
+  NETWORK_SCAN_TYPE => 'O',
+  SCAN_TYPE         => 'S',
+  MULTIPAGE_SCAN_TYPE => IBEX::Scanner::MULTIPAGE_SCANNER()->{'ID'},
+  MULTIPAGE_SCAN_DESCRIPTION => IBEX::Scanner::MULTIPAGE_SCANNER()->{'DESCRIPTION'},
+};
+
+require 'lib31.ibx';
+require 'lib34.ibx';
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex9w');
+
+my $cgi = new CGI;
+
+my $DRS = $MP->drs();
+my $GRID = $DRS->get_field('grid');
+IBEX::Utils::wlr('U') if ($GRID !~ /\S/);
+my $user_grid = IBEX::Permission->new($GRID);
+
+IBEX::Utils::wlr('G') unless $user_grid->is_write(IBEX::Permission::IMAGING());
+my $SITE = $DRS->get_field('site');
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+my $SCANROOT = $ORG->get_field('scanroot');
+$SCANROOT .= $IBEX::DIR unless $SCANROOT =~ /$IBEX::DIR$/;
+my $UTILS_ROOT = $ROOT . $IBEX::DIR . 'utils' . $IBEX::DIR . 'ImageMagick';
+
+my (
+     $DODEL, $DOUDEL, $IS_ADDED_TO,
+     $TRXNAME, $SCAN, $document,
+ );
+
+# Shared by subroutines
+my ($PAGE_DATA, $TOTAL_PAGE_COUNT, @ED_MESSAGES, $SCANFILE, $LOSECS, $METHOD);
+my ($PAGE_NUM, $PREVIOUS_PAGE_COUNT, $PAGE_DATA);
+my $KEEP_CURRENT_PAGES = 0; # number of pages to keep from a partial scan
+my $JSON_OBJECT_FOR_APPLET = {
+  'losecs' => 0,
+  'initialPageCount' => 0,
+  'errorMessages' => [],
+  'error' => 'false',
+  'trxStatus' => 'false',
+};
+
+our ($IBEX) = ();
+
+# Dispatch table of methods applet asks us to perform
+my %applet_methods = (
+  'newLosecs'      => \&generate_new_losecs,
+  'savePage'       => \&save_page,
+  'deletePages'    => \&delete_partial_scan, # The applet detected an error, and the user opted to delete the partial scan rather than keep it.
+  'keepPagesBelow' => \&keep_partial_scan,   # The applet detected an error, and the user opted to keep the partial scan rather than delete it.
+  'trx'            => \&trx,                 # Write final trx entry for document.
+);
+
+my $params;
+$params = $cgi->Vars;
+foreach my $NAM (keys %$params) {
+  my $VAL = $params->{$NAM};
+  if (substr($NAM, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr($NAM, 4));
+  }
+  if ($NAM eq 'p')  {
+    $VAL =~ tr/0-9//dc;
+    $IBEX = $VAL;
+  } elsif ($NAM eq 'documentName')  {
+    $TRXNAME = $VAL;
+  } elsif ($NAM eq 'deviceId') {
+    $SCAN = $VAL;
+  } elsif ($NAM eq 'page' ) { # this is the scanner's idea of the current page number in the document being scanned
+    $VAL =~ tr/0-9//dc;
+    $PAGE_NUM = $VAL;
+  } elsif ($NAM eq 'initialPageCount') {
+    # This was the value of alienkey in trx before scanning started; it gets passed back and forth with the scanning applet
+    # so that adding pages to an existing document, and deleting the current scan (on errors) without deleting that prior
+    # document, can be done correctly.
+    $PREVIOUS_PAGE_COUNT = $VAL;
+  } elsif ($NAM eq 'losecs') {
+    $LOSECS = $VAL;
+  } elsif ($NAM eq 'remoteFile') {
+    $PAGE_DATA = $VAL;
+  } elsif ($NAM eq 'method') {
+    # An action requested by the applet
+    $METHOD = $VAL;
+  } elsif ($NAM eq 'numberOfPages') {
+    $TOTAL_PAGE_COUNT = $VAL;
+  }
+}
+
+my $FIRSTNCT = $ORG->get_field('firstnct');
+my $NCT = ($FIRSTNCT =~ /\S/ && $FIRSTNCT le $IBEX) ? 'Y' : 'N';
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $TRXDATE = substr($SYSDATE, 0, 12);
+my $PRTDATE = IBEX::Time::date2str($TRXDATE);
+if ($SCAN =~ /\S/ && $DRS->get_field('scan') != $SCAN) {
+  $IDB->execute('UPDATE drs SET scan=? WHERE num=?', $SCAN, $USER);
+}
+
+if (defined($METHOD) && exists($applet_methods{$METHOD})) {
+  # Need to determine if this document is being added to or is a new document.
+  if ( defined($LOSECS) && $LOSECS > 0 ) {
+    $IS_ADDED_TO = 1;
+  }
+
+  # Call requested method.
+  $applet_methods{$METHOD}->();
+  # Respond with json object.
+  print construct_json_response();
+}
+
+exit;
+
+## Method: write_pages_to_chart
+##
+## Params: 0
+##
+## Description: Write all page entries to chart. This method should be called at the end of trx.
+sub write_pages_to_chart {
+  my $keep_these_pages = $PREVIOUS_PAGE_COUNT + $KEEP_CURRENT_PAGES;
+
+  if ($NCT) { # NCT is the newer chart format. Most writes should occur here. The else block is for the old chart writes.
+    # Get trx entry.
+    my $sql = 'SELECT name AS trxn,alienkey FROM trx WHERE ibex=? AND losecs=? AND site=? AND type=?';
+    my $res = $IDB->select_row($sql, $IBEX, $LOSECS, $SITE, 'K');
+
+    # Assign $TRXNAME if it exists.
+    if ($res->{'trxn'}) {
+      $TRXNAME = $res->{'trxn'};
+    }
+
+    # New chart entry.
+    my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+
+    unless ($document->{'trxname'}) {
+      # Document to be written to chart.
+      $document = {
+        'doct'       => $IS_ADDED_TO,
+        'losecs'     => $LOSECS,
+        'np'         => $TOTAL_PAGE_COUNT,
+        'trxname'    => $TRXNAME,
+      };
+    }
+
+    # Array of entries to be written to chart; this will get passed to $EMR->write_lines.
+    my @new_entries;
+
+    my $start_page = $PREVIOUS_PAGE_COUNT + 1;
+
+    for my $page ($start_page .. $TOTAL_PAGE_COUNT) {
+      # Generate text that will be written to the chart.
+      my $value;
+      $value = "Page " . sprintf("%d", $page) . " added. " if $document->{'doct'};
+      $value .= "Image captured from " . lc(MULTIPAGE_SCAN_DESCRIPTION());
+
+      # Data line segment for chart entry.
+      my $data = IBEX::EMR::Line::DataSegment->new({
+        'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+        'value' => $value,
+      });
+
+      # The chart entry.
+      my $entry = IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'losecs'   => $document->{'losecs'},
+        'nct'      => IBEX::EMR::NCT_IMAGING(),
+        'section'  => 'IMAGING',
+        'part'     => uc($document->{'trxname'}),
+        'data'     => $data,
+      });
+
+      # Add the chart entry and write it to the chart file.
+      push(@new_entries, $entry);
+    }
+
+    $EMR->write_lines(@new_entries);
+
+    # Using user number 0 here to create queue files but not store a sigaud
+    # entry, since Imaging is not a signable event in the chart.
+    IBEX::CHART::on_chart_write($IDB, $IBEX, 0, $SITE, $ORG->get_all_fields());
+  } else {
+    # TODO: Can we get rid of this?
+    # This is for the old chart format.
+
+    my $ESC  = chr(27);
+    my $BOLD = $ESC . '(s1B';
+    my $NORM = $ESC . '(s0B';
+    my $PATH = substr($IBEX, 0, 4) . $IBEX::DIR . substr($IBEX, 4, 2) . $IBEX::DIR . $IBEX . '.txt';
+    foreach ('nurse', 'house') {
+      my $FL = $ROOT . $_ . $IBEX::DIR . $PATH;
+      open my $TX, '>>', $FL;
+      print $TX "\n  ", $BOLD, 'IMAGING', $NORM,
+        " ($PRTDATE by ", $DRS->get_field('first'), ' ', $DRS->get_field('last'), "\n";
+      print $TX "  Document ", uc($TRXNAME), " - ";
+      if ($DODEL || $DOUDEL) {
+        print $TX "Deleted partial scan." .
+          ($keep_these_pages ? " Deleted all pages higher than $keep_these_pages." : '') . "\n";
+      } elsif ($IS_ADDED_TO) {
+        print $TX "Page $TOTAL_PAGE_COUNT added.\n";
+      } else {
+        print $TX "Image captured from " . MULTIPAGE_SCAN_DESCRIPTION() . "\n";
+      }
+      close $TX;
+    }
+  }
+}
+
+# construct_json_response
+# Makes a string with appropriate header and JSON object, which will be sent back to the applet
+# It uses the global $JSON_OBJECT_FOR_APPLET, be sure to construct that before calling this routine.
+# Inputs: none
+# Returns: string with header and JSON object
+sub construct_json_response {
+  my $response = IBEX::MasterPage::Constants::HTTP_CONTENT_JSON() . "\n" . IBEX::MasterPage::Constants::HTTP_NO_CACHE() . "\n\n" .
+  to_json($JSON_OBJECT_FOR_APPLET);
+  return $response;
+}
+
+# delete_partial_scan
+# If flag to delete a partial scan is received, deletes all images with given $IBEX and $LOSECS numbers with pages higher than $PREVIOUS_PAGE_COUNT
+# Inputs:  none
+# Outputs: none
+sub delete_partial_scan {
+  # TODO: implement deletion of single page with supplied page number sent from applet
+  if ( $IBEX !~ /^\d+$/ || $LOSECS !~ /^\d+$/ ) {
+    top("Non-numeric ibex ($IBEX) or losecs ($LOSECS) received.");
+    return;
+  }
+
+  my $keep_these_pages = $PREVIOUS_PAGE_COUNT + $KEEP_CURRENT_PAGES;
+
+  my $SCANDIR = dir();
+  opendir my $SCANDIR_HANDLE, $SCANDIR or return;
+  foreach my $file (readdir $SCANDIR_HANDLE) {
+    if ( $file =~ /^${IBEX}${LOSECS}\.(\d\d\d).jpg$/ && $1 > $keep_these_pages) {
+      unlink $SCANDIR . $file; # $SCANDIR already has the directory separator appended to it.
+      $IDB->execute( 'DELETE FROM sgn WHERE ibex=? AND losecs=? AND site=? AND type=? AND page=?', # if scanning failed, we don't want bogus entries in sgn table
+                     $IBEX, $LOSECS, $SITE, 'S', $1 );
+    }
+  }
+}
+
+sub dir {
+  my $directory = $SCANROOT . IBEX::IMAGES::get_date_path($IBEX);
+  IBEX::Utils::create_directory($directory);
+
+  return $directory;
+}
+
+# generate_new_losecs
+# The applet sends multiple pages asynchronously, so it needs a losecs number before start of scan (to send it back with each page).
+# Ths routine generates one but does not save it anywhere; if the user aborts scan or whatever the resulting number can safely be
+# discarded.
+# Inputs: none (the dispatch table has functions with no arguments, so we have to use globals where needed)
+# Outputs: none (the generated losecs is stored in the JSON object, which is then printed, and the page exits)
+sub generate_new_losecs {
+  my $losecs = IBEX::Time::diff_seconds( $IBEX, $SYSDATE ) || 1;
+  $JSON_OBJECT_FOR_APPLET->{'losecs'} = $losecs;
+}
+
+# keep_partial_scan
+# If flag to keep a partial scan is received, deletes all images with given $IBEX and $LOSECS numbers with pages higher than $PREVIOUS_PAGE_COUNT + $PAGE_NUM
+# Inputs:  none
+# Outputs: none
+sub keep_partial_scan {
+  $KEEP_CURRENT_PAGES = $PAGE_NUM;
+  delete_partial_scan();
+  $TOTAL_PAGE_COUNT = $PAGE_NUM;
+  trx();
+}
+
+
+## Method: store_jpg
+##
+## Params: 1
+##   losecs
+## Description: Writes the jpg image with the ibex/losecs.page
+sub store_jpg {
+  my $losecs = shift;
+
+  $PAGE_NUM += $PREVIOUS_PAGE_COUNT;
+  $PAGE_NUM = sprintf("%03d", $PAGE_NUM);
+
+  $SCANFILE = dir() . $IBEX . $losecs . '.' . $PAGE_NUM . '.jpg';
+  open my $IMG, '>:raw', $SCANFILE;
+  print $IMG $PAGE_DATA;
+  close $IMG;
+  if (length($PAGE_DATA) != (-s $SCANFILE)) {
+    top('Image write failed. Possible cause may be inadequate drive space.');
+  }
+
+  my $cmd = $UTILS_ROOT . $IBEX::DIR . qq[identify -format "%m" "$SCANFILE"];
+  my $cmd_output = `$cmd`;
+
+  if ($cmd_output !~ /JPEG/) {
+    my $scanner = IBEX::Scanner->new({
+      'root' => $ROOT,
+      'site' => $SITE,
+    });
+    my $dpi = $scanner->get_multipage_scanner_dpi();
+    my $density = ($dpi =~ /^\d+$/) ? qq[-density $dpi] : ''; # Worst case scenario, if nothing useful in site admin VALID_OPTS, then leave it blank
+    $cmd = $UTILS_ROOT . $IBEX::DIR . qq[convert $density "$SCANFILE" "$SCANFILE"];
+    $cmd_output = `$cmd`;
+    open my $IMG, '<:raw', $SCANFILE;
+    my $buffer;
+    my $converted_data = '';
+    while (read($IMG, $buffer, 1024)) {
+      $converted_data .= $buffer;
+    }
+    close $IMG;
+    if (length($converted_data) != (-s $SCANFILE)) {
+      top('Image conversion failed.');
+    } else {
+      $PAGE_DATA = $converted_data;
+    }
+  }
+
+  my $digest = sha1_hex($PAGE_DATA);
+  $IDB->execute(
+    'INSERT INTO sgn (ibex,losecs,site,type,page,data) VALUES (?,?,?,?,?,?)',
+    $IBEX, $losecs, $SITE, 'S', $PAGE_NUM, $digest,
+  );
+}
+
+sub top {
+  my $messages = shift;
+
+  push @{$JSON_OBJECT_FOR_APPLET->{'errorMessages'}}, (ref $messages eq ref [] ? @{$messages} : $messages);
+  $JSON_OBJECT_FOR_APPLET->{'error'} = 'true';
+}
+
+## Method: save_page
+##
+## Params: 0
+##
+## Description: Saves a single page from an HTTP request.
+sub save_page {
+  if ($PAGE_DATA) {
+    store_jpg($LOSECS);
+  } else {
+    push @ED_MESSAGES, <<EOERR;
+No data received from multipage scanner.
+You could be receiving this message for a number of reasons.
+Please verify the following:
+
+1. The scanner/camera is connected and supported.
+2. The scanner/camera is not busy.
+3. The correct scanner driver system has been selected on the Site Administration page.
+
+If everything appears to be OK with the scanner/camera, contact ED PulseCheck Support for help.
+EOERR
+    top(\@ED_MESSAGES);
+  }
+}
+
+## Method: trx
+##
+## Params: 0
+##
+## Description: Writes final document entry in trx table, including page count.
+sub trx {
+  my $sql = '';
+
+  # Get any existing record.
+  $sql = 'SELECT name AS trxn,alienkey FROM trx WHERE ibex=? AND losecs=? AND site=? AND type=?';
+  my $res = $IDB->select_row($sql, $IBEX, $LOSECS, $SITE, 'K');
+
+  if (exists $res->{'trxn'}) {
+    $TRXNAME = $res->{'trxn'};
+
+    # Number of pages, including previous pages.
+    $TOTAL_PAGE_COUNT += $PREVIOUS_PAGE_COUNT;
+
+    # Update existing trx entry.
+    $sql = 'UPDATE trx SET alienkey=? WHERE ibex=? AND losecs=? AND site=?';
+    $IDB->execute($sql, $TOTAL_PAGE_COUNT, $IBEX, $LOSECS, $SITE);
+    my $ERR = $IDB->error();
+
+    if ($ERR->num() > 0) {
+      # Prepare and send json response with failed trx status.
+      top("Error writing trx entry for scan: $ERR");
+      $JSON_OBJECT_FOR_APPLET->{'trxStatus'} = 'false';
+      print construct_json_response();
+
+      IBEX::Utils::dtfl($sql, $ERR->text(), $ROOT, $SITE);
+      IBEX::Utils::wlr('F');
+
+      return;
+    }
+  } else {
+    my %trxhash = (
+      'service'  => '0',
+      'type'     => 'K',
+      'name'     => $TRXNAME,
+      'alienkey' => $TOTAL_PAGE_COUNT,
+                  );
+
+    my $PAT = $MP->pat($IBEX);
+
+    IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, \%trxhash, {'losecs' => $LOSECS});
+  }
+
+  @{$JSON_OBJECT_FOR_APPLET}{'losecs', 'initialPageCount'} = ($LOSECS, $PREVIOUS_PAGE_COUNT);
+
+  $document = {
+    'doct'       => $IS_ADDED_TO,
+    'losecs'     => $LOSECS,
+    'np'         => $TOTAL_PAGE_COUNT,
+    'trxname'    => $TRXNAME,
+  };
+
+  write_pages_to_chart();
+
+  $JSON_OBJECT_FOR_APPLET->{'trxStatus'} = 'true';
+}

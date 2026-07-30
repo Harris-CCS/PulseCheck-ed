@@ -1,0 +1,1242 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::AUTH;
+use IBEX::die_handler;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Indicators::Actions;
+use IBEX::CustomIndicators;
+use IBEX::MasterPage;
+use JSON;
+
+use Config;
+use locale;
+
+# Permission values
+use constant WRITE_PERM => IBEX::Permission::WRITE_PERM();
+
+# Specific permissions we are concerned about
+use constant CODES => IBEX::Permission::CODES();
+
+my ( $USER, undef, $IDB, $MP ) =  IBEX::AUTH::ibexinit( 'ibex5p', undef, 1 );
+
+my $ORG = $MP->org();
+my $custom_indicators = IBEX::Indicators::Actions->new($ORG);
+my @current_indicators = $custom_indicators->get_current_indicators($ORG->{'site'});
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $ORG->{'site'});
+our $ci_codes = $ci_obj->get_all_code_data();
+
+my %current_indicators_options;
+foreach my $ci (@current_indicators) {
+  foreach my $option (keys %{$ci_codes->{$ci->{'source_site'}}->{$ci->{'code'}}}) {
+    my $template = $ci_obj->get_code_data($ci->{'code'}, $option, $ci->{'source_site'});
+    push @{$current_indicators_options{$ci->{'source_site'} . '-' . $ci->{'code'}}}, $template if keys %{$template};
+  }
+}
+my $JSON = new JSON;
+my $cioJSON = $JSON->objToJson(\%current_indicators_options);
+
+use constant NOTIFY_FLAGS =>  (
+  'notify_attending',    'page_attending',
+  'notify_primarynurse', 'page_primarynurse',
+  'notify_resident',     'page_resident',
+  'notify_drextender',   'page_drextender',
+  'notify_extender',     'page_extender',
+);
+use constant TRACKING_MESSAGE_PREFIX    => 'rule_message';
+use constant TRACKING_MESSAGE_ID_PREFIX => TRACKING_MESSAGE_PREFIX . '_id';
+
+my $add_label  = 'Add';
+my $edit_label = 'Edit';
+
+my ( $action, $ruleid, $rule_for_check, $syntaxonly, $savetype, $svccode, $hdr_action, $super_admin );
+my ( %parms );
+$parms{ 'mode' } = 'p';    # Default to patient mode
+
+# Array initializations
+$parms{ 'pulsemail_users' } = [];
+$parms{ 'negate' } = [];
+$parms{ 'service_codes' }  = [];
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $name = $_->{ 'name' };
+  my $val  = $_->{ 'val' };
+  if ( $name eq 'r' ) {
+    $action     = 'edit';
+    $ruleid     = $val;
+    $hdr_action = ' ' . $edit_label;
+  }
+  elsif ( $name eq 'add' ) {
+    $action     = 'add';
+    $hdr_action = ' ' . $add_label;
+  }
+  elsif ( $name eq 'delsvc' ) {
+    $action  = 'delsvc';
+    $svccode = $val;
+  }
+  elsif ( $name eq 'save' ) {
+    $action   = 'save';
+    $savetype = $val;
+  }
+  elsif ( $name eq 'id' ) {
+    $ruleid = $val;
+  }
+  elsif ( $name eq 'pulsemail_users' ) {
+    push @{ $parms{ 'pulsemail_users' } }, $val;
+  }
+  elsif ( $name eq 'negate' ) {
+    push @{ $parms{ 'negate' } }, $val;
+  }
+  elsif ( $name eq 'service_codes' ) {
+    $val =~ s/^\s+//;
+    $val =~ s/\s+$//;
+    $val =~ s/\|/sprintf '%%%02X', ord( '|' )/eg;
+    push @{ $parms{ 'service_codes' } }, $val if $val;
+  }
+  elsif ( $name eq 'rule_for_check' ) {
+    $rule_for_check = $val;
+    $syntaxonly     = 1;
+  }
+  elsif ( $name eq 'x' ) {
+    $super_admin = 1;
+  }
+  elsif ( $name eq 'mode' ) {
+    my %modes;
+    @modes{'d', 'p', 'b'} = ();
+    if (exists $modes{$val} ) {
+      $parms{'mode'} = $val;
+    }
+  }
+  else {
+    $parms{ $name } = $val;
+  }
+}
+my $res = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,init FROM drs WHERE num=$USER"
+);
+our %drs      = %{ $res };
+our $USERNAME = "$drs{'last'}, $drs{'first'}";
+my $SITE = $drs{ 'site' };
+my $GRID = IBEX::Permission->new( $drs{ 'grid' } );
+if ( $parms{ 'inact' } ) {
+  substr( $drs{ 'shw' }, 7, 1 ) = $parms{ 'inact' };
+  $IDB->execute( "UPDATE drs SET shw='$drs{'shw'}' WHERE num=$USER" );
+}
+
+# 'clear' is currently only vald for Department rules.
+if ( $parms{ 'mode' } eq 'd' && $parms{ 'clear' } ) {
+  my $num = $parms{ 'clear' };
+  $IDB->execute(
+                sprintf(
+                         "UPDATE org SET %s='', %s='' WHERE site=$SITE",
+                         TRACKING_MESSAGE_PREFIX . $num,
+                         TRACKING_MESSAGE_ID_PREFIX . $num
+                       )
+               );
+}
+
+my $mess_cols = join(
+  ', ',
+  map {
+        TRACKING_MESSAGE_PREFIX
+      . $_ . ', '
+      . TRACKING_MESSAGE_ID_PREFIX
+      . $_
+    } ( 1 .. 5 )
+);
+my $res = $IDB->select_row( "SELECT rules_ip, rules_port FROM org WHERE site=1" );
+my $server = $res->{ 'rules_ip' };
+my $portno = $res->{ 'rules_port' };
+
+$res = $IDB->select_row(
+  "SELECT site, timeout, nct, opts, name, ccowclsid, ccowsuffix, ccowpage, generic, penroot,
+     root, gotadt, gotord, gottxt, gotrad, gotchg, ptrackip, ptrackport, nct, maxdepts, gotfax,
+     anyname1, anyname2, anyname3, anyname4, anyname5, anyname6, anyname7, anyname8,
+     gotmail, smtpserver, smtpport, nctcs, rulescs, $mess_cols, extender, drextender
+   FROM org WHERE site = $SITE"
+                       );
+our %org = %{ $res };
+my $opts = $org{ 'opts' };
+my $root = $org{ 'root' };
+
+
+my ( %all_drs, %sel_drs );
+my %types;
+if ( $org{ 'gotmail' } ne 'N' ) {
+  my %id =
+    ( 'A' => 'admins', 'D' => 'dctrs', 'N' => 'nurses', 'S' => 'ssoc' );
+  my $sql =
+    "SELECT num, last, first, type FROM drs WHERE site = $SITE AND status = 'A'";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    my $num   = $res->{ 'num' };
+    my $last  = $res->{ 'last' };
+    my $first = $res->{ 'first' };
+    my $type  = $res->{ 'type' };
+    $all_drs{ $num }                 = "$last, $first";
+    $sel_drs{ $id{ $type } }{ $num } = "$last, $first";
+    $types{ $num }                   = $type;
+  }
+}
+
+my %em_desc;
+my $sql = "SELECT id, name FROM idx WHERE site=$SITE AND type='ES'";
+while (my $res = $IDB->select_rows($sql)) {
+  $em_desc{$res->{'id'}} = IBEX::Escape::html_escape($res->{'name'});
+}
+
+my $rule_label       = 'Rule';
+my $rules_label      = 'Rules';
+my $department_rules = 'Department';
+my $pat_chart_rules  = 'Patient Chart';
+my $charge_rules     = 'Charge';
+my $insightED        = 'Insight';
+
+my %title = (
+              'd' => "$insightED $department_rules",
+              'p' => "$insightED $pat_chart_rules",
+              'b' => "$insightED $charge_rules"
+            );
+
+require 'lib14.ibx';
+&lib14top( \%drs, $title{ $parms{ 'mode' } } . ' Rules ' . $hdr_action, \%org )
+  if ( !$syntaxonly );
+
+use IBEX::Rules;
+my $rules = IBEX::Rules->new( $IDB, \%org );
+my $ruleset = $rules->get_ruleset(
+    ( $parms{ 'mode' } eq 'd' ) ? 'ibexdeptrules.xml' : 'ibexrules.xml',
+    1 );
+
+if ( $syntaxonly ) {
+  use XML::Simple;
+  my %xml_info = ( 'rule' => $rule_for_check, 'site' => $SITE );
+  my $err      = "";
+  my $valid    = 0;
+  my %client   = ( 'server' => $server, 'portno' => $portno );
+  $client{ 'config_set' } = $client{ 'config_set' }
+    || (
+         $parms{ 'mode' } ne 'd'
+         ? 'pulsecheck patients'
+         : "pulsecheck dept $SITE"
+       );
+  my $validator = new RULE::CLIENT( %client );
+  if ( !$validator ) {
+    $err = err ( $RULE::CLIENT::ERROR );
+  }
+  elsif ( $validator->syntax_ok( XMLout( \%xml_info ) ) ) {
+    $valid = 1;
+    $err = $RULE::CLIENT::WARNING;
+  } else {
+    $err = $RULE::CLIENT::ERROR;
+  }
+  if ( $err ) {
+    $err =~ s/'/\\'/g; #'
+    $err =~ s/"/&quot;/g; #"
+    $err =~ s/[<]/&lt;/g;
+    $err =~ s/\n/<BR>/g;
+  }
+  if ( $err eq "" ) { $valid = 1; }
+  print "Content-type:text/plain\n";
+  print IBEX::HEADER::HTTP_CACHE() . "\n\n";
+  print "{'valid' : $valid, 'msg' : '$err'}";
+  exit;
+}
+
+if ( $action eq 'edit' ) {
+  if ( $ruleid && $ruleset->get_rule_by_id( $ruleid ) ) {
+    my $rule = $ruleset->get_rule_by_id( $ruleid );
+
+    $parms{ 'name' }        = IBEX::Escape::html_escape($rule->get_name());
+    $parms{ 'rule' }        = $rule->get_rule();
+    $parms{ 'create_info' } = $rule->get_create_info();
+    $parms{ 'change_info' } = $rule->get_change_info();
+    $parms{ 'status' }      = $rule->get_status();
+    $parms{ 'ldesc' }       = $rule->get_long_description();
+    @{ $parms{ 'negate' } } = $rule->get_meta_data( 'negate' );
+    $parms{ 'chart_num' }   = $rule->get_meta_data( 'chart_num' );
+    $parms{ 'group_num' }   = $rule->get_meta_data( 'group_num' );
+    if ( $parms{ 'mode' } eq 'p' || $parms{ 'mode' } eq 'b' ) {
+      $parms{ 'flag_at_remove' }       = $rule->get_flag( 'flag_at_remove' );
+      $parms{ 'flag_on_rx' }           = $rule->get_flag( 'flag_on_rx' );
+      $parms{ 'flag_on_medsvc' }       = $rule->get_flag( 'flag_on_medsvc' );
+      $parms{ 'flag_on_tracking' }     = $rule->get_flag( 'flag_on_tracking' );
+      $parms{ 'rn_flag_on_tracking' }  = $rule->get_flag( 'rn_flag_on_tracking' );
+      $parms{ 'tsg_flag_on_tracking' } = $rule->get_flag( 'tsg_flag_on_tracking' );
+      @{ $parms{ 'service_codes' } }   = grep { length } $rule->get_meta_data( 'service_codes' );
+      $parms{ 'auto_check' }           = $rule->get_flag( 'auto_check' );
+    }
+    else {
+      $parms{ 'dept_level' } = $rule->get_meta_data( 'dept_level' );
+      $parms{ 'track_brd_msg' } = $rule->get_meta_data( 'track_brd_msg' );
+    }
+    if ( $org{ 'gotmail' } ne 'N' ) {
+      if ( $parms{ 'mode' } eq 'p' || $parms{ 'mode' } eq 'b' ) {
+        $parms{ $_ } = $rule->get_flag( $_ ) for ( NOTIFY_FLAGS );
+        if ( $rule->get_flag( 'notify_other' ) ) {
+          $parms{'notify_resident'} = $parms{'notify_drextender'} = $parms{'notify_extender'} = 1;
+        }
+      }
+      @{ $parms{ 'pulsemail_users' } } = $rule->get_meta_data( 'pulsemail_users' );
+    }
+    if ( $org{ 'smtpserver' } ) {
+      $parms{ 'email' } = $rule->get_meta_data( 'email' );
+      $parms{ 'email_subject' } = $rule->get_meta_data( 'email_subject' );
+      $parms{ 'email_msg_hdr' } = $rule->{ 'email_msg_hdr' };
+    }
+    $parms{ 'ruleid' } = $ruleid;
+    $parms{ 'action' } = 'save';
+    $parms{ 'blabel' } = 'Save';
+    
+    if ( $parms{ 'mode' } eq 'p' ) {
+      $parms{ 'indicator' }            = $rule->get_meta_data( 'indicator' );
+      $parms{ 'indicator_option' }     = $rule->get_meta_data( 'indicator_option' );
+      $parms{ 'indicator_option_img' } = $rule->get_meta_data( 'indicator_option_img' );
+    }
+  }
+  else {
+    $parms{ 'status' } = 'A';          # Force active on display
+    $parms{ 'action' } = 'save';
+    $parms{ 'blabel' } = $add_label;
+    if ($parms{'mode'} eq 'p' || $parms{'mode'} eq 'b') {
+      $parms{ 'flag_on_tracking' } = 1;
+      $parms{ 'rn_flag_on_tracking' } = 1;
+      $parms{ 'tsg_flag_on_tracking' } = 1;
+    }
+    $parms{ 'dept_level' } = 'n' unless $parms{ 'mode' } eq 'p';
+  }
+
+  edit_screen( \%parms );
+  print qq(<a name="end"></body></html>\n);
+  exit;
+
+}
+elsif ( $action eq 'add' ) {
+  $parms{ 'action' } = 'save';
+  $parms{ 'blabel' } = $add_label;
+  if ( $parms{ 'mode' } eq 'p' ) {
+    $parms{ 'flag_at_remove' }      = 0;
+    $parms{ 'flag_on_rx' }          = 0;
+    $parms{ 'flag_on_medsvc' }      = 0;
+    $parms{ 'flag_on_tracking' }    = 1;
+    $parms{ 'rn_flag_on_tracking' } = 1;
+    $parms{ 'tsg_flag_on_tracking' } =0;
+    $parms{ $_ } = 0 for NOTIFY_FLAGS;
+    
+    $parms{ 'indicator' } = '';
+    $parms{ 'indicator_option' } = '';
+    $parms{ 'indicator_option_img' } = '';
+  }
+  else {
+    $parms{ 'dept_level' } = 'n';
+  }
+  $parms{ 'status' } = 'A';    # Force active on display
+
+  edit_screen( \%parms );
+  print qq(<a name="end"></body></html>\n);
+  exit;
+
+}
+elsif ( $action eq 'save' ) {
+  my ( $rule, $oldrule );
+  map {
+    unless ( ref $_ )
+    {
+      s/%([0-9a-f][0-9a-f])/chr(hex($1))/egi;
+      tr/\r//d;
+      s/\n\n/\n/g;
+      s/\s*$//
+    }
+  } values %parms;
+  if ( $savetype =~ /add/i ) {
+    $parms{ 'type' } = 'risk_rule';
+    delete $parms{ 'status' } unless $parms{ 'status' };
+    $rule = new IBEX::RULE( \%parms );
+    $ruleset->add_rule( $rule );
+    $ruleid = $rule->get_id();
+  }
+  else {
+    $rule    = $ruleset->get_rule_by_id( $ruleid );
+    $oldrule = $rule->get_rule();
+    $rule->set_name( $parms{ 'name' } );
+    $rule->set_rule( $parms{ 'rule' } );
+
+    # Determine if any flags changed
+    if ( $parms{ 'mode' } eq 'p' || $parms{ 'mode' } eq 'b' ) {
+      $parms{ 'flag_at_remove' }       = exists $parms{ 'flag_at_remove' } ? 1 : 0;
+      $parms{ 'flag_on_rx' }           = exists $parms{ 'flag_on_rx' } ? 1 : 0;
+      $parms{ 'flag_on_medsvc' }       = exists $parms{ 'flag_on_medsvc' } ? 1 : 0;
+      $parms{ 'flag_on_tracking' }     = exists $parms{ 'flag_on_tracking' } ? 1 : 0;
+      $parms{ 'rn_flag_on_tracking' }  = exists $parms{ 'rn_flag_on_tracking' } ? 1 : 0;
+      $parms{ 'tsg_flag_on_tracking' } = exists $parms{ 'tsg_flag_on_tracking' } ? 1 : 0;
+      $parms{ 'auto_check' }           = exists $parms{ 'auto_check' } ? 1 : 0;
+      for ( NOTIFY_FLAGS ) {
+        $parms{ $_ } = exists $parms{ $_ } ? 1 : 0;
+      }
+    }
+  }
+  $rule->set_long_description( $parms{ 'ldesc' } ) if exists $parms{ 'ldesc' };
+  $rule->set_status( $parms{ 'status' } ) if exists $parms{ 'status' };
+  $rule->set_flag( 'flag_at_remove', $parms{ 'flag_at_remove' } ) if exists $parms{ 'flag_at_remove' };
+  $rule->set_flag( 'flag_on_rx', $parms{ 'flag_on_rx' } ) if exists $parms{ 'flag_on_rx' };
+  $rule->set_flag( 'flag_on_medsvc', $parms{ 'flag_on_medsvc' } ) if exists $parms{ 'flag_on_medsvc' };
+  $rule->set_flag( 'flag_on_tracking', $parms{ 'flag_on_tracking' } ) if exists $parms{ 'flag_on_tracking' };
+  $rule->set_flag( 'rn_flag_on_tracking', $parms{ 'rn_flag_on_tracking' } ) if exists $parms{ 'rn_flag_on_tracking' };
+  $rule->set_flag( 'tsg_flag_on_tracking', $parms{ 'tsg_flag_on_tracking' } ) if exists $parms{ 'tsg_flag_on_tracking' };
+  $rule->set_flag( 'auto_check', $parms{ 'auto_check' } ) if exists $parms{ 'auto_check' };
+
+  for ( NOTIFY_FLAGS ) {
+    $rule->set_flag( $_, $parms{ $_ } ) if exists $parms{ $_ };
+  }
+
+  $rule->set_meta_data( 'negate', $parms{ 'negate' } );
+
+  $rule->set_meta_data( 'chart_num', $parms{ 'chart_num' } );
+  $rule->set_meta_data( 'group_num', $parms{ 'group_num' } );
+
+  # Department mode settings
+  $rule->set_meta_data( 'dept_level', $parms{ 'dept_level' } ) if exists $parms{ 'dept_level' };
+  $rule->set_meta_data( 'track_brd_msg', $parms{ 'track_brd_msg' } ) if exists $parms{ 'track_brd_msg' };
+
+  $rule->set_meta_data( 'pulsemail_users', $parms{ 'pulsemail_users' } );
+
+  # Do a cursory check to see if email is an email address
+  $rule->set_meta_data( 'email', $parms{ 'email' } ) if exists $parms{ 'email' };
+  $rule->set_meta_data( 'email_subject', $parms{ 'email_subject' } ) if exists $parms{ 'email_subject' };
+  $rule->_set_field( 'email_msg_hdr', $parms{ 'email_msg_hdr' } ) if exists $parms{ 'email_msg_hdr' };
+
+  if ( $parms{ 'mode' } eq 'p' ) {
+    $rule->set_meta_data( 'indicator', $parms{ 'indicator' });
+    $rule->set_meta_data( 'indicator_option', $parms{ 'indicator_option' });
+    $rule->set_meta_data( 'indicator_option_img', $parms{ 'indicator_option_img' });
+  }
+
+  # Make sure all service codes are unique
+  if ( exists $parms{ 'service_codes' } ) {
+    my %svcs = map { $_ => 1 } @{ $parms{ 'service_codes' } };
+    @{ $parms{ 'service_codes' } } = keys %svcs;
+  }
+  $rule->set_meta_data( 'service_codes', $parms{ 'service_codes' } );
+
+  my %client = (
+                 'server'     => $server,
+                 'portno'     => $portno,
+                 'config_set' => $parms{ 'mode' } eq 'p'
+                 ? 'pulsecheck patients'
+                 : "pulsecheck dept $SITE"
+               );
+
+    err ( $rules->save_error() ) if !$rules->save_ruleset();
+
+# The rule has been saved.
+# If it had syntax errors or the rules engine did not respond it was forced to inactive
+# We only need to do a ruleset reload request if the rules engine responds.
+  my $validator = new RULE::CLIENT( %client );
+  if ( $validator ) {
+    my $res = $validator->admin_message(
+                             "RELOAD RULESET '$client{'config_set'}'" );
+      err ( 'Error reloading configuration' )
+      unless $res and $res->succeed();
+  }
+}
+elsif ( $action eq 'delsvc' ) {
+
+  # Delete service code
+  my $rule = $ruleset->get_rule_by_id( $ruleid );
+  @{ $parms{ 'service_codes' } } = grep !/^\Q$svccode\E$/, grep { length } $rule->get_meta_data( 'service_codes' );
+  $rule->set_meta_data( 'service_codes', $parms{ 'service_codes' } );
+  err ( $rules->save_error() ) if !$rules->save_ruleset();
+}
+
+print '<CENTER><FORM><TABLE CLASS="grid">', "\n";
+if ( $ruleset ) {
+
+  my %messages;
+  foreach my $amess ( 1 .. 5 ) {
+    $messages{ $org{ TRACKING_MESSAGE_ID_PREFIX . $amess } } = $amess;
+  }
+
+  my $show_hide = '&nbsp;';
+  my @rules;
+  my @conditions;
+  my @all_rules;
+  foreach ( $ruleset->get_all_rules() ) {
+    $_->{'sort_name'} = lc $_->{'name'};
+    push @all_rules, $_;
+  }
+  foreach ( sort { $a->{'sort_name'} cmp $b->{'sort_name'} } @all_rules ) {
+    if ( $_->{ 'status' } eq 'A' ) {
+      push @rules, $_;
+    }
+    elsif ( $_->{ 'status' } eq 'C' ) {
+      push @conditions, $_;
+    }
+    else {
+      if ( substr( $drs{ 'shw' }, 7, 1 ) ne 'H' ) {
+        $show_hide = qq[<A HREF="ibex5p.ibx?mode=$parms{'mode'}&inact=H">Show Active</A>];
+        push @rules, $_;
+      }
+      else {
+        $show_hide = qq[<A HREF="ibex5p.ibx?mode=$parms{'mode'}&inact=S">Show All</A>];
+      }
+    }
+  }
+  my @table_info = (
+    { 'title' => 'Rules',           'show_hide' => $show_hide, 'info' => \@rules },
+    { 'title' => 'Rule Conditions', 'show_hide' => '',         'info' => \@conditions }
+  );
+  foreach ( @table_info ) {
+
+    my @rules = @{ $_->{'info'} };
+    next unless @rules || $_->{'show_hide'};
+
+    my $rows = ( @rules > 0 ) ? int( ( ( @rules - 1 ) / 3 ) + 1 ) : 0;
+
+    print '<TR CLASS="grid_header"><TH WIDTH=33%>&nbsp;</TH><TH>',
+      $title{ $parms{'mode'} }, ' ', $_->{'title'}, '</TH><TH ALIGN=RIGHT WIDTH=33%>',
+      $_->{'show_hide'}, '</TH></TR>', "\n";
+
+    if ( $rows ) {
+      foreach my $row ( 0 .. ( $rows - 1 ) ) {
+        print '<TR CLASS="data_row', ( $row % 2 ), '">', "\n";
+        foreach my $sel ( $row, ( $row + $rows ), ( $row + $rows + $rows ) ) {
+          if ( $rules[$sel] ) {
+            my $name   = $rules[$sel]->{ 'name' };
+            my $status = $rules[$sel]->{ 'status' };
+            ( my $tooltip = $rules[$sel]->{ 'long_description' } ) =~ s/^\s+//;
+            $tooltip =~ tr/'"//d;    #"' Remove any quote chars
+            $tooltip =~ s/^(.{77}).*$/$1.../s if length $tooltip > 80; # Grab only the first 77 chars and pad with '...'
+            my $id    = $rules[$sel]->{ 'id' };
+            print '<td CLASS="grid', ( $status eq 'I' ? '_inactive' : '' ), '">';
+            print qq(<A HREF="ibex5p.ibx?r=$id&mode=$parms{'mode'}" title="$tooltip">$name</A>);
+
+            if ( $GRID->get_perm( CODES ) eq WRITE_PERM && $messages{ $id } ) {
+              my $which = $messages{ $id };
+              print qq( <A CLASS="strong_info" HREF="ibex5p.ibx?mode=d&clear=$which"> (Clear message)</A>);
+            }
+          }
+          else {
+            print qq(<td CLASS="grid">&nbsp;);
+          }
+        }
+        print "</TR>\n";
+      }
+    }
+  }
+}
+
+print '<tr CLASS="entry_row"><TD CLASS="grid" colspan="3">';
+if ( $GRID->get_perm( CODES ) eq WRITE_PERM && $parms{ 'mode' } ne 'b' ) {
+  print qq(<input type="hidden" value="$parms{'mode'}" name="mode">\n);
+  print qq(<input type="submit" value="$add_label $rule_label" name="add">);
+}
+else {
+  print "&nbsp;"
+}
+print "</td></tr>\n";
+print "</table></form>\n";
+print qq(<a name="end"></body></html>\n);
+
+sub err {
+  my $err = $_[0];
+  IBEX::HEADER::editcheck( \%drs, \%org, 1, [$err] );
+}
+
+sub edit_screen {
+  my $parms = shift;
+  my $err = shift if @_;
+
+  my $name_required = 'Name required.';
+  my $rule_required = 'Rule is required';
+  
+  print <<"EOJS";
+  <script>
+  var checks = 0;
+  
+  jQuery(document).ready(function() {
+    jQuery('option.inactive').css('background-color', 'rgb(220,220,220)');
+    jQuery('option.inactive').css('font-style', 'italic');
+
+    jQuery('#indicator').on('change', function() {
+      displaySelectedIndicatorOptions(this);
+    });
+    
+    jQuery('#indicator_option').on('change', function() {
+      var id = jQuery(this).find(':selected').attr('img');
+      displaySelectedIndicatorImage(id);
+    });
+    
+    populateSavedIndicator();
+  })
+  
+  function populateSavedIndicator() {
+    
+    if ('$parms{indicator}' && '$parms{indicator_option}') {
+
+      displaySelectedIndicatorOptions({value: '$parms{indicator}'});
+      jQuery('#indicator').val('$parms{indicator}');
+      jQuery('#indicator_option').val('$parms{indicator_option}');
+
+      if ('$parms{indicator_option_img}') {
+        jQuery('#indicator_image').attr('src', '/ibex6z.ibx?mode=ci&id=' + '$parms{indicator_option_img}').show();
+        jQuery('#indicator_option_img').val('$parms{indicator_option_img}');
+      }
+    }
+  }
+
+  function displaySelectedIndicatorOptions(sel) {
+    
+    if (sel) {               
+      var obj = $cioJSON; 
+
+      jQuery('#indicator_option').empty().append('<option></option>');
+      jQuery('#indicator_image').attr('src', '').hide();
+      jQuery('#indicator_option_img').val('');
+
+      var options = obj[sel.value];
+      options.sort(function(a, b) { return a.description.toLowerCase() > b.description.toLowerCase() ? 1 : -1; });
+
+      jQuery.each(options, function(o, option) {
+        jQuery('#indicator_option').append(jQuery('<option>', {
+          value: option.code,
+          text: (option.status === 'I' ? '*' : '') + option.description,
+          img: option.id
+        }));
+      });
+
+      jQuery('#indicator_option').show();
+    }
+  }
+  
+  function displaySelectedIndicatorImage(id) {
+
+    if (id) {
+      jQuery('#indicator_option_img').val(id);
+      jQuery('#indicator_image').attr('src', '/ibex6z.ibx?mode=ci&id=' + id);
+      jQuery('#indicator_image').show();
+
+    } else {
+      jQuery('#indicator_option_img').val('');
+      jQuery('#indicator_image').attr('src', '');
+      jQuery('#indicator_image').hide();
+    }
+  }
+  
+  function ow(which,parm) {
+    var urltxt=which + '?w=w&x=' + parm;
+    newWindow = window.open(urltxt,'new','toolbar=0,location=0,status=0,menubar=yes,scrollbars=yes,resizable=yes,height=300,width=500,alwaysRaised=yes');
+  }
+
+  function isblank(s) {
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      if ((c != ' ') && (c != '\\n') && (c != '')) return false;
+    }
+    return true;
+  }
+
+  var status;
+  function validate() {
+    var name = document.edit.name.value;
+    var rule = document.edit.rule.value;
+    var errs = '';
+    var msg;
+
+    if ('$parms{mode}' != 'b') {
+      if ((name == null) || (name == '') || isblank(name)) {
+        errs += "$name_required\\n";
+      }
+    }
+    if ((rule == null) || (rule == '') || isblank(rule)) {
+      errs += "$rule_required\\n";
+    }
+    if ( errs ) {
+      msg = "The rule could not be saved due to the following error(s):\\n\\n";
+      msg += errs;
+      alert(msg);
+      return false;
+    }
+    if ( document.edit.status ) {
+      if ( document.edit.status.item(2).checked == false ) {
+        status = "";
+        do_syntax_check(1);
+        if ( syntax_status != "OK" ) {
+          document.edit.status.item(2).checked = true;
+          alert ( syntax_status );
+        }
+      }
+    }
+    var quote_err = 0;
+    quote_err += quote_check ( document.edit.name, 0 );
+    quote_err += quote_check ( document.edit.ldesc, 0 );
+    quote_err += quote_check ( document.edit.rule, 0 );
+    quote_err += quote_check ( document.edit.email, 0 );
+    quote_err += quote_check ( document.edit.email_subject, 0 );
+    quote_err += quote_check ( document.edit.email_msg_hdr, 0 );
+    if ( quote_err ) {
+      alert ( "Accented Quotes entered will be converted to Single Quotes" );
+    }
+    return true;
+  }
+
+  function quote_check(item,now) {
+    if (!item) {
+      return 0;
+    }
+
+    var pattern = /\x60|\xB4|\x91|\x92|\x93|\x94/;
+    var ret_val = 0;
+    if (item.value != undefined) {
+      var str = item.value;
+      if ( pattern.exec(item.value) ) {
+        ret_val = 1;
+        str = str.replace ( /\x60|\xB4|\x91|\x92|\x93|\x94\/g, "'" );
+        if ( now ) { alert ( "Accented Quotes entered will be converted to Single Quotes" );  }
+      }
+      /* Character checks that require double interpolation */
+      /* \\\- to allow for the - character */
+      /* \\\\ to allow for the \ character */
+      /* \\\[ to allow for the [ character */
+      /* \\\] to allow for the ] character */
+      /* \\\\ to allow for the \ character */
+      item.value = str.replace ( /[^A-Za-z0-9~!@#\$\%^&*()_\\\-+={\\\[}\\\]\|\\\\:;"'<,>.?/]/g, " " );
+    }
+    return ret_val;
+  }
+
+  var ruleshttp = null;
+  function do_syntax_check(sel) {
+    if (document.edit.rule.length == 0) { return; }
+    document.edit.check_syntax.disabled = true;
+    checks++;
+    var base_url = "ibex5p.ibx";
+    var qry_str = "rule_for_check=";
+    var rule_val = escape(document.edit.rule.value).replace('+', '%2B');
+        rule_val = rule_val.replace(/^[ ]+/,"");
+        rule_val = rule_val.replace(/[ ]+\$/,"");
+
+    document.getElementById('rule_msg').innerHTML = "";
+
+    ruleshttp = null;
+    if (window.XMLHttpRequest) {
+      // If IE7, Mozilla, Safari, and so on: Use native object.
+      ruleshttp = new XMLHttpRequest();
+    }
+    else {
+      try {
+        ruleshttp = new ActiveXObject("Msxml2.XMLHTTP.6.0");
+      }
+      catch(e) {
+        try {
+          ruleshttp = new ActiveXObject("Msxml2.XMLHTTP");
+        }
+        catch(e) {
+        }
+      }
+    }
+    if (ruleshttp != null) {
+      try {
+        if ( sel == 0 ) {
+          ruleshttp.onreadystatechange = returnSyntaxResults;
+        } else {
+          ruleshttp.onreadystatechange = saveCheck;
+        }
+        ruleshttp.open("POST", base_url, false);
+        ruleshttp.send(qry_str + rule_val + "&checks=" + checks + "&mode=" + document.forms['edit'].mode.value);
+      } catch(e) { }
+    }
+  }
+
+  function returnSyntaxResults() {
+    if (ruleshttp.readyState == 4) {
+      if (ruleshttp.status == 200) {
+        try {
+          checkResult = eval('(' + ruleshttp.responseText + ')');
+          if (checkResult['valid'] == 1) {
+            msg = "Syntax OK";
+            if ( checkResult['msg'] ) {
+              msg = "WARNING: " + checkResult['msg'];
+            } 
+            cls = "select_info";
+          } else {
+            msg = checkResult['msg'];
+            cls = "strong_info";
+          }
+        } catch (e) {
+          msg = "No Response from the Rules Engine server";
+          cls = "strong_info";
+        }
+
+        document.getElementById('rule_msg').innerHTML = msg;
+        document.getElementById('rule_msg').className = cls;
+        document.forms['edit'].check_syntax.disabled = false;
+      }
+    }
+  }
+
+  function saveCheck() {
+    if (ruleshttp.readyState == 4) {
+      if (ruleshttp.status == 200) {
+        try {
+          checkResult = eval('(' + ruleshttp.responseText + ')');
+          if (checkResult['valid'] == 1) {
+            syntax_status = "OK";
+          } else {
+            syntax_status = "Syntax Error on rule\\nSaving rule as inactive";
+          }
+        } catch (e) {
+          syntax_status = "No Response from the Rules Engine server\\nSaving rule as inactive";
+        }
+      }
+    }
+  }
+
+  function status_check( id ) {
+    var state;
+    if ( id == 'C' ) {
+      state = "none";
+    } else {
+      state = "block";
+    }
+    for ( i = 1; i < 15; i++ ) {
+      if ( document.getElementById( "row_disp_" + i ) ) {
+        document.getElementById( "row_disp_" + i ).style.display = state;
+      }
+    }
+  };
+
+  </script>
+
+EOJS
+
+  print
+    '<form name="edit" method="post" action="ibex5p.ibx" onsubmit="return validate();">',
+    "\n",
+    '<center>',                              "\n",
+    '<table width="80%"><tr><td>',           "\n",
+    '<table CLASS="TEMPLATE" WIDTH="100%">', "\n",
+    '<tr CLASS="template_row">',             "\n",
+    '<td CLASS="rowlabel">Name:</TD>',       "\n",
+    '<TD CLASS="template"', ( $parms{ 'mode' } eq 'b' ? ' COLSPAN=3' : ($parms{ 'mode' } eq 'p' ? ' colspan=3' : '')), '>', "\n",
+    '<input type="text" name="name" size="60" maxlength="60" onChange="quote_check(this,1);" value="',
+    $parms->{ 'name' }, '"',
+    ( $parms{ 'mode' } eq 'b' ? ' DISABLED' : '' ), '>', "\n",
+    '</td>', "\n";
+  if ( $parms{ 'mode' } ne 'b' ) {
+    print '<td CLASS="rowlabel">Status:</td>', "\n", '<td CLASS="template"' ,$parms{ 'mode' } eq 'p' ? ' colspan=1' : '' ,'>', "\n";
+    for ( 'Active', 'Condition', 'Inactive' ) {
+      my $id = substr ( $_, 0, 1 );
+      my $checked = $parms->{'status'} eq $id ? ' checked' : '';
+      print '<input type="radio" name="status" onclick="status_check(', "'$id'", ')" value="', $id. '"', $checked, '>', $_, '<br>', "\n";
+    }
+    print '</td>', "\n";
+  }
+  print '</tr>', "\n";
+  if ( $parms{ 'mode' } eq 'b' ) {
+    print '<input type="hidden" name="name" value="', $parms->{ 'name' }, '">', "\n",
+      '<input type="hidden" name="ldesc" value="', $parms->{ 'ldesc' }, '">', "\n";
+  }
+  if ( my $info = $parms->{ 'create_info' } ) {
+    $info =~ s/ by.*// if $parms{ 'mode' } eq 'b';
+    print '<tr CLASS="template_row">', "\n",
+      '<td CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>', $info, '</td>', "\n",
+      '</tr>', "\n";
+  }
+  if ( $parms->{ 'change_info' } ) {
+    print '<tr CLASS="template_row">', "\n",
+      '<td CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>', $parms->{ 'change_info' }, '</td>', "\n",
+      '</tr>',  "\n";
+  }
+  $parms->{ 'ldesc' } =~ s/\n/<BR>/g if $parms{ 'mode' } eq 'b';
+  $parms->{ 'ldesc' } =~ s/^\s+//;
+  my $show_state = $parms->{'status'} eq 'C' ? 'HIDE' : 'SHOW';
+  print '<tr CLASS="template_row">', "\n",
+    '<td CLASS="rowlabel"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>Description:</td>', "\n",
+    '</tr>',                                              "\n",
+    '<tr CLASS="template_row">',                          "\n",
+    '<td CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>',                  "\n",
+    (
+    $parms{ 'mode' } eq 'b'
+    ? (
+      '<TABLE BORDER="1" CELLPADDING="2" CELLSPACING="2" WIDTH="50%"><TR><TD>',
+      $parms->{ 'ldesc' },
+      '</TD></TR></TABLE>',
+      "\n"
+      )
+    : (
+      '<textarea rows="4" cols="60" name="ldesc" onChange="quote_check(this,1);">',
+      $parms->{ 'ldesc' },
+      '</textarea>',
+      "\n"
+    )
+    ),
+    '</td>',                             "\n",
+    '</tr>',                             "\n",
+    '<tr CLASS="template_row">',         "\n",
+    '<td CLASS="rowlabel"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>', $rule_label, ':</td>', "\n",
+    '</tr>',                             "\n",
+    '<tr CLASS="template_row">',         "\n",
+    '<td CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>', "\n",
+    '<TABLE BORDER="0" CELLPADDING="0" CELLSPACING="0" WIDTH="100%">',
+    "\n",
+    '<tr><TD ROWSPAN="2" WIDTH="10%">', "\n",
+    '<textarea rows="10" cols="60" name="rule" onChange="quote_check(this,1);">'
+    . $parms->{ 'rule' }
+    . '</textarea></td>', "\n",
+    '<TD VALIGN="TOP" ALIGN="CENTER">', "\n",
+    '<BR>',                             "\n",
+    '<INPUT TYPE="BUTTON" VALUE="Check Syntax" NAME="check_syntax" onClick="do_syntax_check(0);">',
+    "\n",
+    '<BR><BR><SPAN ID="rule_msg" CLASS="strong_info"></SPAN>', "\n",
+    '</TABLE></td>',                                           "\n",
+    '</tr>',                                                   "\n",
+    '<TR CLASS="template_row ', $show_state, '" ID="row_disp_1">', "\n", '<TD CLASS="rowlabel">',
+    ( $parms{ 'mode' } eq 'd' ? 'Emergency State' : 'Notification Flags' ),
+    ':</TD>', "\n";
+  if ( $parms->{ 'mode' } ne 'd' ) {
+    print '<TD CLASS="template">', "\n",
+      '<input type="checkbox" name="flag_at_remove" value="1"',
+      ( $parms->{ 'flag_at_remove' } ? ' checked' : '' ),
+      '>&nbsp;at Dispo&nbsp;&nbsp;--&nbsp;&nbsp;', "\n",
+      '<input type="checkbox" name="flag_on_rx" value="1"',
+      ( $parms->{ 'flag_on_rx' } ? ' checked' : '' ),
+      '>&nbsp;on RX&nbsp;&nbsp;--&nbsp;&nbsp;', "\n",
+      '<input type="checkbox" name="flag_on_medsvc" value="1"',
+      ( $parms->{ 'flag_on_medsvc' } ? ' checked' : '' ),
+      '>&nbsp;on Med Svc ',    "\n",
+      '</TD>',                 "\n",
+      '<TD CLASS="rowlabel">', "\n",
+      'on Tracking Board:',
+      '<TD CLASS="template">', "\n",
+      '<input type="checkbox" name="flag_on_tracking" value="1"',
+      ( $parms->{ 'flag_on_tracking' } ? ' checked' : '' ),
+      '>MD&nbsp;&nbsp;', "\n",
+      '<input type="checkbox" name="rn_flag_on_tracking" value="1"',
+      ( $parms->{ 'rn_flag_on_tracking' } ? ' checked' : '' ), '>RN', "\n",
+      '</TD>',                 "\n";
+      
+      if ($parms{ 'mode' } eq 'p') {
+        print '<TD CLASS="rowlabel">', "\n",
+          'Indicator:',
+          '</TD>', "\n",
+          '<TD CLASS="template">', "\n",
+
+          '<select id="indicator" name="indicator" style="width:200px">', "\n",
+          '<option value=""></option>', "\n";
+          
+          foreach my $ci (@current_indicators) {
+            my $class = 'site' . $ci->{'site'};
+            $class .= ($ci->{'status'} eq 'A' ? ' active' : ' inactive');
+            print "<option class='$class' value='" . $ci->{'source_site'} . "-" . $ci->{'code'} . "'>" . ($ci->{'status'} eq 'A' ? '' : '*') . $ci->{'description'} . ' ('. $ci->{'name'} . ")</option>\n";
+          }
+          print '</select>', "\n",
+          
+          '<SELECT id="indicator_option" name="indicator_option" style="display: none; width:80px">', "\n",
+          '</SELECT>', "\n",
+          
+          '<img id="indicator_image" style="display:none; height:16px;">', "\n",
+          '<input type="hidden" id="indicator_option_img" name="indicator_option_img">', "\n",
+          '</TD>', "\n";
+      }
+      
+    if ( $super_admin ) {
+      # when in the super admin mode, display the checkbox entry
+      print '<input type="checkbox" name="tsg_flag_on_tracking" value="1"', ( $parms->{'tsg_flag_on_tracking'} ? ' checked' : '' ),'>Risk Management Rule', "\n";
+    } else {
+      # when in the normal admin mode, provide the hidden value when necessary to mimic the checked checkbox
+      if ( $parms{ 'tsg_flag_on_tracking' } ) {
+        print '<input type="hidden" name="tsg_flag_on_tracking" value="1">', "\n";
+      }
+    }
+  }
+  else {
+
+    # Radio buttons for screen levels
+    print '<TD CLASS="template" colspan="3">', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="n"',
+      ( $parms->{ 'dept_level' } eq 'n' ? ' checked' : '' ),
+      '>&nbsp;Off</span>', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="9"',
+      ( $parms->{ 'dept_level' } eq '9' ? ' checked' : '' ),
+      '>&nbsp;Set ',( ($em_desc{'Bypass'} =~ /\S/) ? $em_desc{'Bypass'} . ' (Bypass)' : 'Bypass' ),'</span>', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="1"',
+      ( $parms->{ 'dept_level' } eq '1' ? ' checked' : '' ),
+      '>&nbsp;Set ',( ($em_desc{'Level 1'} =~ /\S/) ? $em_desc{'Level 1'} . ' (Level 1)' : 'Level 1' ),'</span>', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="2"',
+      ( $parms->{ 'dept_level' } eq '2' ? ' checked' : '' ),
+      '>&nbsp;Set ',( ($em_desc{'Level 2'} =~ /\S/) ? $em_desc{'Level 2'} . ' (Level 2)' : 'Level 2' ),'</span>', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="3"',
+      ( $parms->{ 'dept_level' } eq '3' ? ' checked' : '' ),
+      '>&nbsp;Set ',( ($em_desc{'Level 3'} =~ /\S/) ? $em_desc{'Level 3'} . ' (Level 3)' : 'Level 3' ),'</span>', "\n",
+      '<span style="white-space:nowrap;"><input type="radio" name="dept_level" value="0"',
+      ( $parms->{ 'dept_level' } eq '0' ? ' checked' : '' ),
+      '>&nbsp;Set ',( ($em_desc{'Level 4'} =~ /\S/) ? $em_desc{'Level 4'} . ' (Level 4)' : 'Level 4' ),'</span>&nbsp;', "\n";
+  }
+  print "</TD></TR>\n";
+
+  if ( $parms{ 'mode' } ne 'd' and $ruleset->get_count() > 1 ) {
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_2">', "\n",
+      '<TD CLASS="rowlabel">Clear Previous<BR>Rule Status:</TD>', "\n",
+      '<TD CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=5' : 'colspan=3'), '>', "\n",
+      '<SELECT MULTIPLE SIZE=5 NAME="negate">',          "\n";
+
+    my @rules = $ruleset->get_all_rules();
+    foreach(@rules) {
+      $_->{'sort_name'} = lc $_->{'name'};
+    }
+    my @not_selected;
+    for ( sort { $a->{'sort_name'} cmp $b->{'sort_name'} } @rules ) {
+      my $id = $_->get_id();
+      next if $id eq $ruleid;
+      next if $_->get_status() eq 'C';
+      if ( grep { $id eq $_ } @{ $parms->{'negate'} } ) {
+        print '<OPTION VALUE="', $id, '" SELECTED>', $_->get_name(), '</OPTION>', "\n";
+      } else {
+        push @not_selected, $_;
+      }
+    }
+    foreach ( @not_selected ) {
+      print '<OPTION VALUE="', $_->get_id(), '">', $_->get_name(), '</OPTION>', "\n";
+    }
+    print '</SELECT></TD></TR>', "\n";
+  }
+
+  if ( $parms{ 'mode' } ne 'd' ) {
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_3">', "\n",
+      '<TD CLASS="rowlabel">Link to:</TD>', "\n",
+      '<TD CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=5' : ' colspan=3'), '>', "\n",
+      '<SELECT NAME="chart_num">',          "\n",
+      '<OPTION VALUE=""></OPTION>',         "\n";
+    my $links = $rules->get_link_ids();
+    foreach my $name ( sort keys %{ $links } ) {
+      print '<OPTION VALUE="', $links->{ $name }, '" ',
+        ( $links->{ $name } eq $parms->{ 'chart_num' } )
+        ? ' SELECTED'
+        : '', '>', $name, '</OPTION>', "\n";
+    }
+    print '</SELECT></TD></TR>', "\n";
+  }
+  
+  if ( $parms{ 'mode' } eq 'p' ) {
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_19">', "\n",
+      '<TD CLASS="rowlabel">Link to Group:</TD>', "\n",
+      '<TD CLASS="template" colspan=5>', "\n",
+      '<SELECT NAME="group_num">', "\n",
+      '<OPTION VALUE=""></OPTION>', "\n";
+      
+      my $data = $rules->get_groups(['C','M']); #altcode C - Clinical Pathways, M - Medications
+      foreach my $grptype ( sort keys %{ $data } ) {
+        foreach my $group (@{$data->{$grptype}->{'groups'}}) {
+          print '<OPTION VALUE="', $group->{'num'}, '" ',
+            ( $group->{'num'} eq $parms->{'group_num'} ) 
+            ? ' SELECTED'
+            : '', '>', $group->{'linktogroup_name'}, '</OPTION>', "\n";
+        }
+      }
+      print '</SELECT></TD></TR>', "\n";
+  }
+
+  if ( $parms{ 'mode' } eq 'd' ) {
+    print '<tr CLASS="template_row ', $show_state, '" ID="row_disp_4">', "\n",
+      '<td COLSPAN=4 CLASS="rowlabel">Message on tracking board:</td>',
+      "\n",
+      '</tr>',                     "\n",
+      '<TR CLASS="template_row ', $show_state, '" ID="row_disp_5">', "\n",
+      '<td CLASS="template" colspan=4><input type=text maxlength=255 size=60 name=track_brd_msg value="',
+      $parms->{ 'track_brd_msg' }, '"></td>', "\n",
+      '</tr>', "\n";
+  }
+  if ( $org{ 'gotmail' } ne 'N' || $org{ 'smtpserver' } ) {
+    my %en_types = (
+                     'A' => 'Administrators',
+                     'D' => 'Physicians',
+                     'N' => 'Nurses',
+                     'S' => 'Associates'
+                   );
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_6">', "\n",
+      '<td CLASS="rowlabel">Notify user(s):</td>', "\n",
+      '<td CLASS="template" colspan=',
+      ( $parms{ 'mode' } ne 'd' ? ($parms{'mode'} eq 'p' ? 3 : 1) : 3 ), '>', "\n",
+
+      '<table border="0" cellpadding="0" cellspacing="0">', "\n",
+      '<tr>',                                               "\n",
+      '<td>',                                               "\n";
+    print '<select name="pulsemail_users" size="7" multiple>',  "\n";
+    for ( qw(admins dctrs nurses ssoc) ) {
+      next unless $sel_drs{ $_ };
+      print qq(<option value=""></option>\n) if $_ ne "admins";
+      print '<option value="">-- ' . uc( $en_types{ uc( substr( $_, 0, 1 ) ) } ) . " --</option>\n";
+      for my $drsnum (
+        sort {
+          lc $sel_drs{ $_ }{ $a } cmp lc $sel_drs{ $_ }{ $b }
+        } keys %{ $sel_drs{ $_ } }
+        )
+      {
+        print qq(<option value="$drsnum");
+        print ' selected'
+          if grep { $drsnum == $_ } @{ $parms->{ 'pulsemail_users' } };
+        print ">$all_drs{$drsnum}</option>\n";
+      }
+    }
+    print "</select>\n";
+    print "</TD>";
+    print qq(<td valign="top">\n);
+    my @users = @{ $parms->{ 'pulsemail_users' } };
+    if ( ( $#users >= 0 ) && ( $users[0] ne "" ) ) {
+      my $pos;
+      for my $drsnum ( @users ) {
+        $pos++;
+        print $all_drs{ $drsnum } . "&nbsp;($types{$drsnum})";
+        if   ( ( $pos % 2 ) == 0 ) { print ";&nbsp;<BR>\n" }
+        else                       { print ";&nbsp;" if $#users != 0 }
+      }
+    }
+    print "</td></tr></table></td>\n";
+
+    my @staff_notifications = (
+      { 'id' => 'attending',     'title' => 'Attending Physician', 'org' => 0 },
+      { 'id' => 'resident',      'title' => 'Resident',            'org' => 0 },
+      { 'id' => 'drextender',    'title' => 'DR Extender',         'org' => 1 },
+      { 'id' => 'primarynurse',  'title' => 'Primary Nurse',       'org' => 0 },
+      { 'id' => 'extender',      'title' => 'RN Extender',         'org' => 1 },
+    );
+    if ( $parms->{ 'mode' } ne 'd' && ( $org{'gotmail'} ne 'N' || $org{ 'smtpserver' } ) ) {
+      print '<TD CLASS="template" COLSPAN=2 ALIGN="CENTER">', "\n",
+        '<TABLE BORDER="0" CELLPADDING="0" CELLSPACING="0">', "\n",
+        '<TR><TD ALIGN="CENTER">', ( $org{'gotmail'} ne 'N' ? ' Notify ' : '' ), '</TD>','<TD>&nbsp;</TD>',
+        '<TD ALIGN="CENTER"> ', ( $org{ 'smtpserver' } ? 'Alpha Page' : '' ), ' </TD></TR>', "\n",
+        '</TD></TR>', "\n";
+
+      for my $sel ( @staff_notifications ) {
+        if ( $sel->{'org'} && $org{$sel->{'id'}} ne 'Y' ) {
+          next;
+        }
+        print '<TR><TD ALIGN="CENTER">', "\n";
+        if ( $org{'gotmail'} ne 'N' ) {
+          print '<INPUT TYPE="CHECKBOX" NAME="notify_', $sel->{'id'}, '" VALUE="1"', ( $parms->{'notify_'.$sel->{'id'}} ? ' checked' : '' ), ">&nbsp;\n";
+        }
+        print '</TD><TD> ', $sel->{'title'}, ' </TD><TD ALIGN="CENTER">', "\n";
+        if ( $org{ 'smtpserver' } ) {
+          print '&nbsp;<INPUT TYPE="CHECKBOX" NAME="page_', $sel->{'id'}, '" VALUE="1"', ( $parms->{'page_'.$sel->{'id'}} ? ' checked' : '' ), ">\n";
+        }
+        print '</TD></TR>', "\n";
+      }
+
+      print
+        '</TABLE>', "\n",
+
+        '</TD>', "\n";
+    }
+    print '</TR>', "\n";
+  }
+
+  if ( $org{ 'smtpserver' } ) {
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_7">', "\n",
+      '<TD CLASS="rowlabel">Email address:</TD>', "\n",
+      '<TD CLASS="template" COLSPAN="2"><input type="text" size="23" name="email" onChange="quote_check(this,1);" value="',
+      $parms->{ 'email' }, '">', "\n",
+      '</td>',                                    "\n",
+      '<td class="template strong_info">PHI may be included in the email. Please verify email domain is secure!',
+      '</td>',                                    "\n",
+      '</tr>',                                    "\n",
+      '<TR CLASS="template_row ', $show_state, '" ID="row_disp_8">',                "\n",
+      '<TD CLASS="rowlabel">Email subject:</TD>', "\n",
+      '<TD', ($parms{ 'mode' } eq 'p' ? ' colspan=5 ' : ' colspan=3 '), 'CLASS="template"><input type="text" size="60" maxlength="80" name="email_subject" onChange="quote_check(this,1);" value="',
+      $parms->{ 'email_subject' }, '">', "\n",
+      '</td>',                     "\n",
+      '</tr>',                     "\n",
+      '<TR CLASS="template_row ', $show_state, '" ID="row_disp_9">', "\n",
+      '<td', ($parms{ 'mode' } eq 'p' ? ' colspan=6 ' : ' colspan=4 '), 'CLASS="rowlabel">Email message header:</td>',
+      "\n",
+      '</tr>',                     "\n",
+      '<TR CLASS="template_row ', $show_state, '" ID="row_disp_10">', "\n",
+      '<td CLASS="template"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '><textarea rows="4" cols="60" name="email_msg_hdr" onChange="quote_check(this,1);">',
+      $parms->{ 'email_msg_hdr' }, '</textarea></td>', "\n",
+      '</tr>', "\n";
+  }
+
+  # Service codes
+  if ( $parms->{ 'mode' } ne 'd' ) {
+    print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_11">', "\n",
+      '<TD', ($parms{ 'mode' } eq 'p' ? ' colspan=6 ' : 'colspan=4 '), 'CLASS="rowlabel"><a href="javascript:ow( \'ibex95.mpex\', \'rules\' );">Service codes:</a></TD>',
+      "\n",
+      '</tr>',                           "\n",
+      '<TR CLASS="template_row ', $show_state, '" ID="row_disp_12">',       "\n",
+      '<TD', ($parms{ 'mode' } eq 'p' ? ' colspan=6 ' : 'colspan=4 '), 'CLASS="template">', "\n",
+      '<table width=100%>',              "\n";
+
+    # List all service codes
+    if ( exists $parms->{ 'service_codes' }
+         and @{ $parms->{ 'service_codes' } } )
+    {
+      my @sorted = sort @{ $parms->{ 'service_codes' } };
+      my $offset = int( @sorted / 4 ) + ( @sorted % 4 ? 1 : 0 );
+      my %cols;
+      @{ $cols{ $_ } } = splice @sorted, 0, $offset for 1 .. 4;
+      while ( @{ $cols{ 1 } } ) {
+        print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_13">', "\n";
+        for ( 1 .. 4 ) {
+          my $code = shift @{ $cols{ $_ } } || '&nbsp;';
+          unless ( $code eq '&nbsp;' ) {
+            print '<td class="template"><a href="ibex5p.ibx?delsvc=',
+              $code, '&id=', $parms->{ 'ruleid' },
+              '" TITLE="Delete Service Code">', $code, '</a></td>',
+              "\n",
+              '<input type=hidden name=service_codes value="', $code,
+              '">',                                            "\n";
+          }
+          else {
+            print '<td class="template">', $code, '</td>', "\n";
+          }
+        }
+        print "</tr>\n";
+      }
+    }
+
+    # Print a 3 by 4 array of service_codes inputs
+    for ( 1 .. 3 ) {
+      print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_14">', "\n";
+      for ( 1 .. 4) {
+        print qq(<td class="template"><input type="text" size="20" maxlength="20" name="service_codes"></td>\n);
+      }
+      print "</tr>\n";
+    }
+
+    if ( exists $parms->{ 'service_codes' }
+         and @{ $parms->{ 'service_codes' } } )
+    {
+      print '<TR CLASS="template_row ', $show_state, '" ID="row_disp_15">', "\n",
+        '<TD', ($parms{ 'mode' } eq 'p' ? ' colspan=6 ' : 'colspan=4 '), 'CLASS="template">', "\n",
+        '<center>',                        "\n",
+        '<input type="checkbox" name="auto_check" value="1"',
+        ( $parms->{ 'auto_check' } ? ' checked' : '' ),
+        '> Automatically select the order on Orders page', "\n",
+        '</center>',                                        "\n",
+        '</td>',                                            "\n",
+        '</tr>',                                            "\n";
+    }
+    print '</table>', "\n", '</tr>', "\n";
+  }
+
+  my $id = $parms->{ 'ruleid' };
+  print
+    '</DIV>', "\n",
+    '<tr CLASS="template_footer">', "\n",
+    '<td CLASS="template_footer"', ($parms{ 'mode' } eq 'p' ? ' colspan=6' : 'colspan=4'), '>', "\n",
+    ( $GRID->get_perm( CODES ) eq WRITE_PERM
+        ? ( '<input type="submit" value=" ', $parms->{ 'blabel' }, ' " name="', $parms->{ 'action' }, '">', "\n" )
+        : ''
+    ),
+    '</td>', "\n",
+    '</tr>', "\n",
+    '</table></center>', "\n",
+    ( exists $parms->{ 'ruleid' }
+        ? ( '<input type="hidden" name="id" value="', $id, '">', "\n" )
+        : ''
+    ),
+    '<input type="hidden" name="mode" value="', $parms{ 'mode' }, '">', "\n",
+    '</form>', "\n";
+}

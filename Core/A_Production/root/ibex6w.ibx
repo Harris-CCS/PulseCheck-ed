@@ -1,0 +1,1722 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+
+use IBEX::die_handler;
+
+use IBEX::AdmissionRequest;
+use IBEX::AUTH;
+use IBEX::Codes;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::FinalDiagnosis;
+use IBEX::Mail::External;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use strict;
+
+require 'lib12.ibx';
+
+our ($USER, $DB, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex6w');
+
+use constant {
+  NONE_TEXT => IBEX::Codes::NONE_TEXT(),
+
+  # Chart section/subsection constants
+  ADMREQ  => "ADMISSION REQUEST",
+  PATDAT  => "PATIENT DATA CHANGE",
+  ADMIN   => "ADMIN",
+  DISPO   => "DISPOSITION",
+  PATIENT => "PATIENT",
+
+  # Indicator constants
+  ADMREQ_FLAG  => "A",
+  REQ_COLOR    => "red",
+  ASSIGN_COLOR => "orange",
+  READY_COLOR  => "green",
+  CANCEL_COLOR => "grey",
+  NO_COLOR     => "blank",
+};
+
+# Link chart sections to their NCT numbers
+our %nct = (ADMREQ() => '223',
+            DISPO()  => '16',
+            ADMIN()  => '9',
+);
+
+our (%INP, %CUSTOMINDS) = ();
+my ($IBEX, $ID, %queries, @alpha_pages);
+foreach (IBEX::Utils::get_params()) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+  if ($name eq 'p') {
+    $IBEX = $value;
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($name eq 'id') {
+    $ID = $value;
+  }
+  unless ($name =~ /^query_/) {
+    $INP{$name} = $value;
+
+    # Query input processing
+  } else {
+    my $mnemonic = $name;
+    $mnemonic =~ s/^query_//;
+    my @parts = split(/\|/, $mnemonic);
+    $mnemonic = $parts[0];
+    my $type = $parts[1];
+
+    # If this is a time or dateonly field, skip the input unless the
+    # field name ends with '_val'.  That field is the timestamp created
+    # by the date widget.
+    if ($type =~ /^time/ || $type =~ /^dateonly/) {
+      if ($type !~ /_val$/ && $type ne 'timeonly') {
+        next;
+      }
+
+      # Clear out empty inputs (seconds are preserved in input, so you'll
+      # see a string of 0s with 2 of any digit at the end)
+      $value = '' if ($value =~ /^0{8}\d+$/);
+
+      # Otherwise, skip the input if it's an 'other' type and is not the
+      # text box part of the "Drop down or other" query input
+    } elsif ($type eq 'other') {
+      next unless $parts[2] eq '2';
+    } elsif ($type eq 'email') {
+      push(@alpha_pages, { 'email' => $value, 'mnemonic' => $mnemonic });
+    }
+
+    # Queries that can have multiple stored values as input (such as
+    # checkboxes) store their values in an array.  The presence of
+    # the 'value' key as an array lets the save routines know that
+    # this is a multi-value input
+    if (exists $queries{$mnemonic}->{'value'} && ref($queries{$mnemonic}->{'value'}) ne ref []) {
+      $queries{$mnemonic}->{'value'} = [ $queries{$mnemonic}->{'value'} ];
+    }
+    my $query_ref = { 'value' => $value, 'mnemonic' => $mnemonic, 'id' => '' };
+    if (ref($queries{$mnemonic}->{'value'}) eq ref []) {
+      push(@{ $queries{$mnemonic}->{'value'} }, $value);
+    } else {
+      $queries{$mnemonic} = $query_ref;
+    }
+  }
+}
+
+# Do not continue if we did not get an ibex number
+IBEX::Utils::wlr('K') unless ($IBEX =~ /^\d{14}$/);
+
+# Handle final diagnosis input processing
+my $diagnoses = IBEX::FinalDiagnosis->process_params(\%INP);
+foreach my $id (@{IBEX::FinalDiagnosis->get_primary_ids()}) {
+  if ($INP{$id} =~ /\S/) {
+    $INP{'diagnosis'} = $INP{$id};
+    last;
+  }
+}
+
+# This list specifies which inputs/pat/hst table columns should be checked
+# against the current admission request when determining items that have been
+# changed and will write as a "Patient Data Change" entry under the Admin
+# section of the Chart.
+my @patient_data_change_fields = qw(admdoc attdoc refdoc);
+
+# An addition to the list above, separate becauase the ordering of fields
+# defined here dictates the order that changes are written to the chart, and
+# we want admit room and admit area to come after dispo changes and query
+# changes
+my @patient_data_change_fields_2 = qw(admitroom admitarea);
+
+# This list specifies which inputs/pat/hst table columns should be checked
+# against the current admission request when determining items that have been
+# changed and will write as a "Patient" entry under the Disposition section of
+# the Chart.
+my @dispo_change_fields = qw(exittype exitcode concode);
+
+# This list specifies which inputs/pat table columns should be checked against
+# the current admission request when determining items that have been changed
+# and will write as an "Entry" or "Update" entry under the Admission Request
+# section of the Chart.
+my @save_params = (@dispo_change_fields, @patient_data_change_fields, @patient_data_change_fields_2);
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+
+my $PAT = $MP->pat($IBEX);
+my $table  = 'pat';
+my $status = 'P';
+if ($PAT->archived()) {
+  $table  = 'hst';
+  $status = 'A'
+}
+
+###   Return control to Admission screen if Admission Request already exists            ###
+###   Parm will be set to trigger an alert that admission request was already created   ###
+unless ($INP{'update'} or $INP{'cancel'}) {
+  my $current_request = $IDB->select_row(
+    'SELECT ibex FROM admission_request WHERE ibex=? AND site=? AND status=?', $IBEX, $SITE, $status
+  );
+  if ( $current_request->{ 'ibex' } =~ /\S/) {
+    my $loc = "ibex6x.ibx?p=$IBEX&m=m";
+    IBEX::Utils::loc($loc);
+  }
+}
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') if !$GRID->is_write( IBEX::Permission::ADMISSION_REQUEST() );
+
+# - If a parameter is not passed from the admission request screen, pull it
+#   from the pat or hst table, depending on where this patient's information
+#   currently resides.
+# - If a parameter is passed and is not the same as what is currently in the
+#   admission request table, (which also means it could have been passed in
+#   via an "Enter" button click to create a new request), mark it as being
+#   changed by this user.
+my $current_request = $IDB->select_row('SELECT * FROM admission_request WHERE ibex=? AND id=? AND site=?',
+                                       $IBEX, $ID, $SITE
+);
+
+my $inds = IBEX::PatientIndicators::get_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB,'admreq'=>'Y'});
+if (! keys %{$inds}) {
+  $inds = IBEX::PatientIndicators::get_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'db'=>$IDB,'admreq'=>'N'});
+}
+foreach my $type (keys %{$inds}) {
+  $current_request->{'ci_'.$type} = $inds->{$type}->{'code'};
+}
+
+IBEX::Utils::wlr('K') unless ($PAT->get_field('ibex'));
+my @changed;
+foreach (@save_params) {
+  if (!exists($INP{$_})) {
+    $INP{$_} = $PAT->get_field($_);
+  }
+  elsif ($INP{$_} ne $current_request->{$_}) {
+    unless ($INP{$_} eq ' ' && $current_request->{$_} !~ /\S/) {
+      push(@changed, $_);
+    }
+  }
+}
+
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::ADMISSION_REQUEST()});
+my $data_items = $di_obj->get_hash();
+
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+foreach my $type (keys %{$ci_vals} ) {
+  if ($INP{'ci_'.$type} ne $current_request->{'ci_'.$type} && $data_items->{'ci_'.$type} ne 'A') {
+    if (($INP{'ci_'.$type} =~ /\S/ || $current_request->{'ci_'.$type} =~ /\S/)) {
+      push @changed, 'ci_'.$type;
+    }
+  }
+}
+my $ci_hash = {};
+foreach my $type (keys %{$ci_vals}) {
+  $ci_hash->{$type} = $INP{'ci_'.$type} if $INP{'ci_'.$type} =~ /\S/;
+}
+if (keys %{$inds}) {
+  foreach my $indicators (values %{$inds}) {
+    $ci_hash->{$indicators->{'type'}} = $indicators->{'code'} if $data_items->{'ci_'.$indicators->{'type'}} eq 'A' ## absent
+                                                              || !$ci_vals->{$indicators->{'type'}}                ## non current codes
+                                                              || $INP{'admission_only'};                           ## pending ED Admit update room/area 
+  }
+}
+
+our $full_date = IBEX::Time::timestamp();
+my $short_date = substr($full_date, 0, 12);
+my $ready_date = 'NULL';
+
+# Set ready_date_time if we get the input flag and don't already have a
+# ready_date_time.  Keep track of whether or not the bed status was changed.
+if ($INP{'bed_ready'} eq 'Y') {
+  if ($current_request->{'ready_date_time'} !~ /^\d+$/) {
+    $ready_date = $short_date;
+    push(@changed, 'bed_ready');
+  } else {
+    $ready_date = $current_request->{'ready_date_time'};
+  }
+} elsif ($INP{'bed_ready'} eq 'N' &&
+         $current_request->{'ready_date_time'} =~ /^\d+$/) {
+  push(@changed, 'bed_ready');
+}
+
+# Required field validation
+# Re-examine this code to determine what is needed
+#  Checks are being done via ibex6v.ibx/ibex6v.tmpl
+my @error_messages;
+my %display_name = %IBEX::AdmissionRequest::display_name;
+my $AdmissionRequest = IBEX::AdmissionRequest->new($IDB, $PAT->get_all_fields(), $ORG->get_all_fields());
+
+# Only check a possible cancel reason field if the request is being canceled
+if ($INP{'cancel'}) {
+  if ($data_items->{IBEX::DataItems::CANCEL_REASON()} eq 'R' &&
+      $INP{'cancel_reason'} !~ /\S/) {
+    push(@error_messages, $display_name{'cancel_reason'});
+  }
+
+  # Otherwise check all possible fields, unless this input came from an
+  # admission-only screen, because that does not have any required fields.
+} elsif (!$INP{'admission_only'}) {
+
+  # PCP names
+  foreach (qw(admdoc attdoc refdoc)) {
+    $display_name{$_} = $ORG->get_field($_);
+  }
+
+  # Fields to check, in order of their appearance on the screen
+  foreach (@dispo_change_fields, 'diagnosis',
+           @patient_data_change_fields_2,
+           @patient_data_change_fields) {
+    if ($data_items->{$_} eq 'R' && $INP{$_} !~ /\S/) {
+      push(@error_messages, $display_name{$_});
+    }
+  }
+  
+  # Custom Indicators
+  foreach my $type ( keys %{$ci_vals} ) {
+    $display_name{'ci_'.$type} = $ci_vals->{$type}->{'description'};
+    if ($data_items->{'ci_'.$type} eq 'R' && $INP{'ci_'.$type} !~ /\S/) {
+      push(@error_messages, $display_name{'ci_'.$type});
+    }
+  }  
+
+  # Check queries and do some pre-save setup
+  #
+  # We need to add missing query mnemonics to the saved queries so that the
+  # queries that we changed to be empty (and thus were not sent to this
+  # script), get updated as empty in the database.  So get the list of all
+  # query mnemonics that we *could* have seen, and for any values that we
+  # did not receive, set them to empty.  This comparison is different from
+  # the one later on in the script, since we want to know what was displayed
+  # to the user at the time of submission, not what is already in the database.
+  # Don't combine them, lest strange things happen when queries are set to
+  # display on enter but not on update, or vice-versa.
+  my $empties_check_list =
+    $INP{'update'} ? $AdmissionRequest->get_update_queries() :
+                     $AdmissionRequest->get_entry_queries();
+  foreach (@{$empties_check_list}) {
+    my $mnemonic = $_->{'mnemonic'};
+    if (!exists($queries{$mnemonic})) {
+      $queries{$_->{'mnemonic'}} = { 'value' => '', 'mnemonic' => $mnemonic };
+    }
+    elsif ($_->{'req'} eq 'Y' && $AdmissionRequest->get_db_value($queries{$mnemonic}->{'value'}) !~ /\S/) {
+      push(@error_messages, $_->{'description'});
+    }
+  }
+}
+
+# Throw error messages if we found any missing required fields
+if (@error_messages) {
+  $MP->editchecks(map { "$_ is required" } @error_messages);
+  print $MP->get_display();
+  exit;
+}
+
+# Start saving information to the database and writing to the Chart
+# TODO: Wrap this in a transaction
+#
+
+# Override input values for PCPs and custom codes if the user did not have
+# permission to change them.  This is an extra check over what the front end
+# already does. Certain items should only be updated if the user has the
+# appropriate permissions.
+if ( !$GRID->is_write( IBEX::Permission::CHANGE_PATIENT() ) ) {
+  foreach (@patient_data_change_fields, @patient_data_change_fields_2) {
+    $INP{$_} = $PAT->get_field($_);
+  }
+}
+
+our %order_indicators;
+# Update a request
+if ($INP{'update'}) {
+  my %params;
+  @INP{'ready_date_time','status','change_user','change_timestamp'} = ($ready_date,$status,$USER,$short_date);
+  # Filter out fields which are absent to not update
+  foreach my $fld (
+    qw(ready_date_time admdoc attdoc refdoc exitcode concode admitarea change_user change_timestamp exittype) )
+  {
+    $params{$fld} = $INP{$fld} if $data_items->{$fld} ne 'A';
+  }
+
+  # Handle appropriate pat/hst table changes
+  my $sql = "UPDATE admission_request SET " . join(',', map { "$_=?" } keys %params);
+  $IDB->execute("$sql WHERE id=? AND site=? AND status=?", values(%params), $ID, $SITE, $status);
+
+  # update custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB,'admreq'=>'Y'},{'type'=>$ci_hash,'admreq'=>'Y'});
+
+  # set order indicator for Admin Req for active pats only
+  if ( $status eq 'P' ) {
+    if ( $ready_date =~ /^\d+$/ ) {
+      if ( $current_request->{'ready_date_time'} !~ /^\d+$/ ) {
+        # Changed from unready to ready, change indicator color to green
+        $order_indicators{ ADMREQ_FLAG() } = READY_COLOR;
+      }
+    }
+    elsif ( $current_request->{'ready_date_time'} =~ /^\d+$/ ) {
+      # it means that bed is changed to not ready, then depends on admitroom,
+      # order indicator can be changed from green to organge or red
+      $order_indicators{ ADMREQ_FLAG() } = $INP{'admitroom'} ? ASSIGN_COLOR : REQ_COLOR;
+    } elsif ( $current_request->{'admitroom'} && !$INP{'admitroom'} ) {
+      # Bed was not ready before. Admitroom changed from assigned to unassigned, then indicator
+      # should be changed to color red (for Admission Required).
+      $order_indicators{ ADMREQ_FLAG() } = REQ_COLOR;
+    } elsif ( !$current_request->{'admitroom'} && $INP{'admitroom'} ) {
+      # Bed was not ready before. Admitroom changed from unassigned to assigned, then indicator
+      # should be changed to color orange (for Assigned).
+      $order_indicators{ ADMREQ_FLAG() } = ASSIGN_COLOR;
+    }
+  }
+} elsif ($INP{'cancel'}) { # Cancel a request
+  $IDB->execute(
+    "UPDATE admission_request_diagnosis SET status='C',
+                 cancel_user=?, cancel_timestamp=? WHERE ibex=? AND site=?
+                 AND id=?", $USER, $short_date, $IBEX, $SITE, $ID
+  );
+  $IDB->execute(
+    "UPDATE admission_request SET status='C', cancel_reason=?,
+                 change_user=?, change_timestamp=? WHERE ibex=? AND site=?
+                 AND id=?", $INP{'cancel_reason'}, $USER, $short_date,
+    $IBEX,
+    $SITE, $ID
+  );
+  $order_indicators{ ADMREQ_FLAG() } = CANCEL_COLOR;
+} else { # Adding a new request
+  $IDB->execute(
+    "INSERT INTO admission_request
+                 (site,ibex,request_date_time,ready_date_time,status,admdoc,
+                  attdoc,refdoc,exitcode,concode,cancel_reason,
+                  admitarea,add_user,add_timestamp,change_user,change_timestamp,exittype)
+                 VALUES
+                 ($SITE,?,?,?,'P',?,
+                  ?,?,?,?,'NULL',
+                  ?,$USER,?,NULL,NULL,?)",
+    $IBEX,            $short_date,      $ready_date,      $INP{'admdoc'},
+    $INP{'attdoc'},   $INP{'refdoc'},   $INP{'exitcode'}, $INP{'concode'},
+    $INP{'admitarea'},$short_date,      $INP{'exittype'}
+  );
+  $ID = $IDB->select_row(
+    "SELECT id FROM admission_request WHERE ibex=? AND site=$SITE
+            AND status='P'", $IBEX )->{'id'};
+  # update custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB,'admreq'=>'Y'},{'type'=>$ci_hash,'admreq'=>'Y'});
+
+  $order_indicators{ ADMREQ_FLAG() } = REQ_COLOR;
+}
+
+IBEX::OE::update_order_indicators( $IBEX, $SITE, \%order_indicators ) if $order_indicators{ADMREQ_FLAG()};
+
+# Keep admission_request_diagnosis table in sync with TRX table entries for
+# primary and additional diagnoses, whether or not the user actually changed
+# them in this request.  Also figure out if diagnoses have changed from when
+# the last request was submitted and include the diagnoses list in the
+# Admission request section of the chart if this is the case.  Write changes
+# to Admin->Patient Data Change and Disposition sections as well.
+#
+# Don't worry about this if the request is being canceled.
+my (@diagnoses_data,            # Final Diagnosis chart line data segments
+    @changed_data,              # Admission Request changes data segments
+    @patient_data_changes_data, # Patient Data changes data segments
+    @dispo_changes_data,        # Disposition changes data segments
+    @check_query_list,          # List of query inputs to examine for changes
+);
+
+unless ($INP{'cancel'}) {
+  my %params;
+
+  # Get input query information for this patient and use it to determine
+  # which queries have been changed
+  my %input_query_db_values = map { $_->{'mnemonic'} => $AdmissionRequest->get_db_value($_->{'value'}) } values(%queries);
+
+  # Determine which list of queries we need to compare against.
+  @check_query_list = @{$AdmissionRequest->get_entry_queries()};
+  push(@check_query_list, @{$AdmissionRequest->get_update_queries()}) if $INP{'update'};
+
+  # Get all saved query information for this patient
+  my %saved_queries = %{ $AdmissionRequest->get_saved_queries($ID) };
+
+  # Loop through all possible input queries and see what we've got and what has
+  # changed.
+  # 1) If we didn't get a non-whitespace value in the input and the saved query
+  #    has a value, mark it as the NONE_TEXT constant.
+  # 2) If we got a mnemonic in the input and it's not in the saved query
+  #    information, mark it as an update
+  my (@changed_queries, %seen_mnemonics);
+  foreach (@check_query_list) {
+    next unless exists($queries{$_->{'mnemonic'}});
+    next if $seen_mnemonics{$_->{'mnemonic'}}++;
+
+    # Do not write "Hidden" or "Instruction" queries to the chart.
+    next if ($_->{'displaytype'} eq 'hidden' ||
+             $_->{'displaytype'} eq 'instruction');
+
+    my $input_value = $input_query_db_values{ $_->{'mnemonic'} };
+    if ($input_value !~ /\S/ && $input_value ne $saved_queries{ $_->{'mnemonic'} }->{'value'}) {
+      push(@changed_queries, { 'name' => $_->{'description'}, 'value' => NONE_TEXT });
+    }
+    elsif ($input_value =~ /\S/ && $input_value ne $saved_queries{ $_->{'mnemonic'} }->{'value'}) {
+
+      # TODO: These data structures blow. (I designed them expecting hashes from
+      # the database, not a single value) Add routines to
+      # IBEX::AdmissionRequest that will make this simpler, or set up a hash
+      # here and use it later.
+      my $convert_hash = { $_->{'mnemonic'} => { 'mnemonic' => $_->{'mnemonic'}, 'value' => $input_value } };
+      my $display_value = $AdmissionRequest->convert_to_printing_display($convert_hash, { $_->{'mnemonic'} => $_ })->{ $_->{'mnemonic'} }->{'value'};
+      push @changed_queries, {
+        'name'  => $_->{'description'},
+        'value' => $display_value
+      };
+    }
+  }
+
+  # Save input queries to the database
+  $AdmissionRequest->save_queries($ID, \%queries);
+
+  # Update admission request admit room and assigned timestamp if necessary.
+  if ( $GRID->is_write( IBEX::Permission::CHANGE_PATIENT() ) ) {
+    $AdmissionRequest->update_admission_request_admit_info(\%INP);
+  }
+
+  # Check and filter out fields which are absent to not update
+  foreach my $fld (
+    qw(admdoc attdoc refdoc admid attid refid exitcode exittype concode admitarea) )
+  {
+    $params{$fld} = $INP{$fld} if $data_items->{$fld} ne 'A';
+  }
+
+  if (($INP{'exittype'} =~ /\S/ || $INP{'exitcode'} =~ /\S/) && !$PAT->get_field('exitcode')  && !$PAT->get_field('exittype') && $table eq 'pat') {
+    $params{'readytogo'} = 'Y';
+  }
+
+  if ($PAT->get_field('exittype') ne $INP{'exittype'} || @{$diagnoses} > 0) {
+    $params{'carebridge_doc_change'} = 'Y';
+  }
+
+  # Handle appropriate pat/hst table changes
+  my $sql = "UPDATE $table SET " . join(',', map { "$_=?" } keys %params);
+  $IDB->execute("$sql WHERE ibex=? AND site=?", values(%params), $IBEX, $SITE);
+
+  # update custom indicators
+  my $ret = IBEX::PatientIndicators::set_customindicators({'ibex'=>$IBEX,'site'=>$SITE,'user'=>$USER,'db'=>$IDB},{'type'=>$ci_hash});
+
+  # Update faxing entries in trx for patients still on the MTB
+  if ($table eq 'pat') {
+    foreach my $pcd_type ('adm', 'att', 'ref') {
+      $AdmissionRequest->provider_fax(
+        { 'type' => $pcd_type,
+          'num'  => $INP{ $pcd_type . 'follow' },
+          'name' => $INP{ $pcd_type . 'doc' },
+          'prev' => $PAT->get_field($pcd_type.'doc'),
+        }
+      );
+
+      ## If we don't have a name, make sure to wipe out the hospid 
+      ## This is in case there was a contact, then they wiped out the field 
+      ## before the autocomplete loaded and cleared the hidden input
+      unless ($INP{$pcd_type . 'doc'}) {
+        $INP{$pcd_type . 'id'} = '';
+      }
+    }
+  }
+
+  # Update the dispo column in the pat table only if the disposition code/type
+  # is being entered for the first time for a patient
+  # or if the patient has been re-admitted within 24hrs.
+  if ( ($INP{exittype} =~ /\S/ || $INP{exitcode} =~ /\S/) && !$PAT->get_field('dispo') &&
+       $GRID->is_write( IBEX::Permission::DISPOSITION() ) ) {
+    $IDB->execute("UPDATE pat SET dispo=? WHERE ibex=? AND site=?", time(), $IBEX, $SITE);
+
+    if ( !$PAT->get_field('exitcode')  && !$PAT->get_field('exittype') ) {
+      IBEX::Timers::create_auto_timer({
+        'db'      => $IDB,
+        'patient' => $PAT->get_all_fields(),
+        'timer'   => IBEX::Timers::DISPO(),
+        'user'    => $DRS->get_all_fields(),
+      });
+    }
+  }
+
+  # Write final diagnosis to database tables and chart, assuming that the user
+  # has write permission for Final Diagnosis.  This information is automatically
+  # written to the "Final Diagnosis" section of the chart by the "save_diagnoses"
+  # routine in IBEX::FinalDiagnosis, but is conditionally written to the chart
+  # by this screen.
+  if ( $GRID->is_write( IBEX::Permission::FINAL_DIAGNOSIS() ) ) {
+    my $FD = IBEX::FinalDiagnosis->new('pat'=>$PAT,'org'=>$ORG,'drs'=>$DRS);
+
+    if (@{$diagnoses}) {
+      my $FDPRT = $FD->save_diagnoses($diagnoses);
+      if ($FDPRT =~ /\S/) {
+        require 'lib34.ibx';
+        IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG->get_all_fields());
+      }
+    }
+
+    my @old_diagnoses;
+    my $sql = "SELECT service, alienkey, name FROM admission_request_diagnosis WHERE ibex=? AND site=? AND status='$status'";
+    while (my $res = $IDB->select_rows($sql, $IBEX, $SITE)) {
+      push(@old_diagnoses, $res);
+    }
+
+    my @new_diagnoses;
+    $sql = "SELECT service, alienkey, name, riskgreen FROM trx WHERE type='Q' AND status='A' AND service IN (200,201) AND ibex=? AND site=?";
+    while (my $res = $IDB->select_rows($sql, $IBEX, $SITE)) {
+      push(@new_diagnoses, $res);
+    }
+
+    if (@new_diagnoses) {
+      $IDB->execute("DELETE FROM admission_request_diagnosis WHERE ibex=? AND site=? AND id=?", $IBEX, $SITE, $ID);
+      foreach (@new_diagnoses) {
+        $IDB->execute("INSERT INTO admission_request_diagnosis VALUES (?,$SITE,?,?,?,?,?,$USER,?,NULL,NULL,?)", $ID, $IBEX, $_->{'service'}, $status, $_->{'alienkey'}, $_->{'name'}, $short_date, $_->{'riskgreen'});
+      }
+    }
+
+    my $diagnoses_changed = (@new_diagnoses != @old_diagnoses);
+    unless ($diagnoses_changed) {
+      @new_diagnoses = sort { $a->{'name'} cmp $b->{'name'} } @new_diagnoses;
+      @old_diagnoses = sort { $a->{'name'} cmp $b->{'name'} } @old_diagnoses;
+
+      foreach my $position (0 .. $#new_diagnoses) {
+        if ($new_diagnoses[$position]->{'name'} ne $old_diagnoses[$position]->{'name'} ||
+            $new_diagnoses[$position]->{'service'} ne $old_diagnoses[$position]->{'service'}) {
+          $diagnoses_changed = 1;
+          last;
+        }
+      }
+    }
+
+    if ($diagnoses_changed) {
+      my $segments = $FD->create_fd_chart_string();
+      foreach(@{$segments}) {
+        $_->abnormal(0); 
+      }
+      push(@diagnoses_data, @{$segments});
+    }
+  }
+
+  # Hash defining input elements and their respective names, current (from
+  # input) display values, and entered (already in the database) display
+  # values.  Used for identifying fields that have changed when writing
+  # that information to the chart.
+  my %input_names = ('admitarea' => [ "Admit Area",
+                                      ($INP{'admitarea'} =~ /\S/ ? $INP{'admitarea'} : NONE_TEXT),
+                                      ($PAT->get_field('admitarea') =~ /\S/ ? $PAT->get_field('admitarea') :
+                                         NONE_TEXT
+                                      )
+                     ],
+                     'admitroom' => [ "Admit Room",
+                                      ($INP{'admitroom'} =~ /\S/ ? $INP{'admitroom'} : NONE_TEXT),
+                                      ($PAT->get_field('admitroom') =~ /\S/ ? $PAT->get_field('admitroom') :
+                                         NONE_TEXT
+                                      )
+                     ],
+                     'bed_ready' => [ "Bed Status", ($INP{'bed_ready'} eq 'Y') ? 'Bed Ready' : 'Bed Not Ready' ],
+  );
+
+  # Check for changes to disposition and condition if the user has Dispo write
+  # permission.  Note that these fields can also be input from Patient Data, but
+  # since the Admission Request work flow involves Disposition, we're checking
+  # that permission.  This may change in the future.
+  if ( $GRID->is_write( IBEX::Permission::DISPOSITION() ) ) {
+    my $Codes = IBEX::Codes->new($IDB, $PAT->get_all_fields(), $ORG->get_all_fields(), undef, $DRS->get_all_fields());
+    my @concodes  = @{ $Codes->get_idx_codes('concode',  'D',  $ORG->get_field('concs')) };
+    my @exitcodes = @{ $Codes->get_idx_codes('exitcode', 'E',  $ORG->get_field('exitcs')) };
+    my @exittypes = @{ $Codes->get_idx_codes('exittype', 'ET', $ORG->get_field('exitcs')) };
+    $input_names{'concode'} = [ "Condition", (
+                                 $INP{'concode'} =~ /\S/ ? find_name(\@concodes, $INP{'concode'}) :
+                                   NONE_TEXT
+                                ),
+                                find_name(\@concodes, $PAT->get_field('concode'))
+    ];
+    $input_names{'exitcode'} = [ "Disposition", (
+                                  $INP{'exitcode'} =~ /\S/ ? find_name(\@exitcodes, $INP{'exitcode'}) :
+                                    NONE_TEXT
+                                 ),
+                                 find_name(\@exitcodes, $PAT->get_field('exitcode'))
+    ];
+    $input_names{'exittype'} = [ "Disposition Type", find_name(\@exittypes, $INP{'exittype'}), find_name(\@exittypes, $PAT->get_field('exittype')) ];
+  }  
+  
+  # Loop through inputs and create changed Chart strings for Admission Request,
+  # Admin->Patient Data, and Disposition.
+  my (@patient_data_changes, @dispo_changes);
+  foreach my $change (@changed) {
+
+    if ($change =~ /doc$/) {
+      $input_names{$change} = [
+        $ORG->get_field($change) . ' Doctor',
+        ($INP{$change} =~ /\S/ ? $INP{$change} : NONE_TEXT),
+      ];
+    }
+    elsif ($change =~ /^ci_(\S+)$/) {  # Custom indicators
+      my $name     = $1;
+
+      my $new_name = custom_ind($name, $INP{$change});
+      $new_name = NONE_TEXT unless $new_name =~ /\S/;
+
+      my $original_name = custom_ind($name, $current_request->{$change});
+      $original_name = NONE_TEXT unless $original_name =~ /\S/;
+
+      $input_names{$change} = [ $ci_vals->{$name}->{'description'}, $new_name, $original_name ];
+      if ($inds->{$name}->{'code'} ne $INP{$change}) {
+        push(@patient_data_changes, $change);
+      }
+    }
+
+    # Admin->Patient Data Change
+    if (grep { $_ eq $change } (@patient_data_change_fields, @patient_data_change_fields_2)) {
+
+      # Define the "from" value text if it does not already exist
+      unless ($input_names{$change}->[2]) {
+        $input_names{$change}->[2] = $PAT->get_field($change) =~ /\S/ ? $PAT->get_field($change) : NONE_TEXT;
+      }
+      if ($PAT->get_field($change) ne $INP{$change}) {
+        push(@patient_data_changes, $change);
+      }
+
+      # Disposition.  Same logic as above, but does not keep track of "from"
+      # and "to" values, so we don't need to define the third position in the
+      # %input_names hash value.
+    } elsif (grep { $_ eq $change } @dispo_change_fields) {
+      if ($PAT->get_field($change) ne $INP{$change}) {
+        push(@dispo_changes, $change);
+      }
+    }
+  }
+  
+  # Changed information for Admission Request section
+  foreach(@changed) {
+    push(@changed_data, IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => $input_names{$_}->[0] . ': ' . $input_names{$_}->[1] . "\n",
+    }));
+  }
+
+  # Admin->Patient Data Change writes look different based on whether this
+  # patient is currently on the board, or an Archive patient.
+  foreach(@patient_data_changes) {
+    my $value = $input_names{$_}->[0];
+    $value .= ($table eq 'hst' ? ' changed from ' . $input_names{$_}->[2] . ' to ' : ': ');
+    $value .= $input_names{$_}->[1];
+    push(@patient_data_changes_data, IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => $value,
+    }));
+  }
+
+  # Disposition data segments
+  foreach(@dispo_changes) {
+    push(@dispo_changes_data, IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => $input_names{$_}->[0] . ': ' . $input_names{$_}->[1],
+    }));
+  }
+
+  # Add query value changes and Final Diagnosis information on to the Admission
+  # Request chart string if necessary
+  foreach(@changed_queries) {
+    push(@changed_data, IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => $_->{'name'} . ': ' . $_->{'value'} . "\n",
+    }));
+  }
+  if (@diagnoses_data) {
+    push(@changed_data, @diagnoses_data);
+  }
+  
+  # Remove extra newline from the last data change entry, to avoid a blank
+  # line in the chart display.
+  chomp($changed_data[-1]->{'value'}) if (@changed_data);
+}
+
+# Write information to the Chart, and create an interface queue file
+my (@lines, $queue_type);
+if ($INP{'update'}) {
+  push(@lines, chart_line(ADMREQ, 'UPDATE', \@changed_data));
+  $queue_type = IBEX::AdmissionRequest::UPDATE_ORDER;
+} elsif ($INP{'cancel'}) {
+  my $value = 'Request Canceled: ';
+  # Legacy code to display 'Request Canceled: (none)' if there is no reason
+  $value .= ($INP{'cancel_reason'} =~ /\S/ ? $INP{'cancel_reason'} : NONE_TEXT);
+  my $cancel_data = [
+    IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => $value,
+    }),      
+  ];
+  push(@lines, chart_line(ADMREQ, 'CANCEL', $cancel_data));
+  $queue_type = IBEX::AdmissionRequest::CANCEL_ORDER
+} else {
+  push(@lines, chart_line(ADMREQ, 'ENTRY', \@changed_data));
+  $queue_type = IBEX::AdmissionRequest::NEW_ORDER;
+}
+unless ($INP{'cancel'}) {
+  if(@patient_data_changes_data) {
+    push(@lines, chart_line(ADMIN, PATDAT, \@patient_data_changes_data));
+  }
+  if (@dispo_changes_data) {
+    push(@lines, chart_line(DISPO, PATIENT, \@dispo_changes_data));
+  }
+}
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+$EMR->write_lines(@lines);
+
+# Trigger the creation of an interface queue file unless we came from the
+# "mini" update screen.
+unless ($INP{'admission_only'}) {
+  $AdmissionRequest->interface_queue($queue_type, $ID);
+}
+
+# Create Outbound ADT trigger file if needed and dispo code is entered.
+if ( $ORG->get_field('gottriadt') eq 'Y' && $INP{'exitcode'} =~ /\S/ ) {
+  my $gottri = $ROOT . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . '38_D_' . $IBEX;
+  open my $TX, '>', $gottri;
+  print $TX $USER;
+  close $TX;
+}
+
+# Print admission request if updating only
+if ($INP{'pt'} eq 'yes') {
+  my $ptype = $IDB->select_row('SELECT ptype FROM dvc WHERE site=? AND num=?', $ORG->get_field('site'), $INP{'prn'})->{'ptype'};
+
+  my $outfile = $ORG->get_field('root') . 'temp\\' . $USER . 'adm_req.txt';
+
+  # Used to retrieve query info from a provided query mnemonic
+  my %print_query_info;
+
+  # Store query info for each mnemonic and add the query description to the list of fields
+  foreach my $query (@check_query_list) {
+    $print_query_info{ $query->{'mnemonic'} } = $query;
+  }
+
+  print_request($ORG, $PAT, $DRS, $ptype, $outfile, $IDB, $ID, \%print_query_info, \@check_query_list, $status, $table, \%INP);
+
+  IBEX::Print::make_print($INP{'prn'}, $outfile, $ORG->get_field('admcopy'), undef, $INP{'pt'} eq 'yes' ? 0 : 1);
+}
+
+# Update printer selection
+if ((exists $INP{'prn'}) && $INP{'prn'} != $DRS->get_field('admprn')) {
+  $IDB->execute("UPDATE drs SET admprn=$INP{'prn'} WHERE num=$USER");
+}
+
+# alpha-page processing and error update
+# Send alpha pages only when smtperver and smtpport are configured.
+if ( @alpha_pages ) {
+  my @error_messages;
+  if ( $ORG->get_field('smtpserver') =~ /\S/ ) {
+    my $message = "Contact ED; Admission Request " . ($INP{'update'} ? 'Updated' : 'Entered');
+    my $mail_obj = IBEX::Mail::External->new({'db'         => $IDB,
+                                              'site'       => $SITE,
+                                              'smtpserver' => $ORG->get_field('smtpserver'),
+                                              'smtpport'   => $ORG->get_field('smtpport')});
+
+    foreach (@alpha_pages) {
+      unless ( $mail_obj->send_message({'to'      => $_->{'email'},
+                                      'from'    => $_->{'email'},
+                                      'subject' => $message,
+                                      'message' => $message}
+                                    )
+             )
+      {
+        push(@error_messages, "Alpha page to '$_->{'email'}' failed");
+      }
+    }
+  }
+  else {
+    push @error_messages, 'Alpha page failed due to unconfigured SMTP server';
+  }
+  # TODO: Does this error need to be recorded anywhere other than on the screen?
+  if (@error_messages) {
+    $MP->editchecks(@error_messages);
+    print $MP->get_display();
+    exit;
+  }
+}
+
+# Redirect to other screens based on user action
+my $loc;
+if ($INP{'enter'}) {
+  $loc = $DRS->get_field('home');
+} elsif ($INP{'enterd'}) {
+  if ( $GRID->is_at_least_read( IBEX::Permission::DISPOSITION() ) ) {
+    $loc = "ibex11.ibx?p=$IBEX";
+  } else {
+    $loc = $DRS->get_field('home');
+  }
+} elsif ($INP{'entercb'}) {
+  $loc = "ibex70.mpex?f=d&w=cb&p=$IBEX";
+} else {
+  $loc = "ibex6x.ibx?p=$IBEX";
+}
+IBEX::Utils::loc($loc);
+
+# Generate an IBEX::EMR::Line object to store information in the chart
+#
+# Parameters:
+#   0: $section: The section name
+#   1: $part: The part name where information should be written.
+#   2: $data: Reference to an array of IBEX::EMR::Line::DataSegment objects
+#
+# Keep in mind that this determines the NCT num by looking up the $section key
+# in the %nct hash defined at the start of this program
+#
+# Returns: IBEX::EMR::Line object
+sub chart_line {
+  my ($section, $part, $data) = @_;
+  
+  return unless @{$data};
+  
+  return IBEX::EMR::Line->new({
+    'sys_time' => $full_date,
+    'user'     => $USER,
+    'nct'      => $nct{$section},
+    'section'  => $section,
+    'part'     => $part,
+    'data'     => $data,
+  });
+}
+
+# Get a string which represents a custom indicator code description
+#
+# Parameters:
+#   0: $type: The code type
+#   1: $id:   The code id
+#
+# Returns: A reference to a hash of information from the idx table for the
+#          specified type/id combination.ule
+sub custom_ind {
+  my ($type, $id) = @_;
+
+  unless (%CUSTOMINDS) {
+    foreach my $type_code (keys %{$ci_vals}) {
+      my $results = $ci_obj->get_template_data($type_code);
+      foreach my $sub_inds (@{$results}) {
+        $CUSTOMINDS{ $type_code . '|' . $sub_inds->{'code'} } = $sub_inds->{'description'};
+      }
+    }
+  }
+
+  my $key = $type . '|' . $id;
+  return exists $CUSTOMINDS{$key} ? $CUSTOMINDS{$key} : '';
+}
+
+# Look in codesets to find the name associated with a particular ID.
+# TODO: Move this into the IBEX::Codes package, improve, and recomment
+sub find_name {
+  my ($list_ref, $id) = @_;
+  my @list = @{$list_ref};
+  if ($id !~ /\S/) {
+    return NONE_TEXT;
+  }
+  my $match = (grep { $_->{'id'} eq $id } @list)[0];
+  return (ref $match eq ref {}) ? $match->{'name'} : $id;
+}
+
+# Print the addmission request
+#
+# Parameters:
+#   0: hash reference to ORG table data
+#   1: hash reference to PAT table data
+#   2: hash reference to DRS table data
+#   3: hash reference to ADMISSION_REQUEST table data
+#   4: device ptype value
+#   5: complete path to file where output will be stored
+#   6: database handle
+#
+sub print_request {
+  my ($org, $pat, $drs, $ptype, $outfile, $DB, $id, $pending_info, $pending_queries, $status, $table, $inp) = @_;
+
+  require IBEX::Print;
+  require IBEX::PostScript;
+  require IBEX::PostScript::Template;
+
+  my %template;
+
+  my $page            = 1;
+  my $horizontal_line = '-' x 80;
+
+  my $esc   = chr(27);
+  my $bold  = $esc . '(s1B';
+  my $norm  = $esc . '(s0B';
+  my $title = "Admission Request";
+
+  my $drs_ref = $DB->select_row('SELECT last, first FROM drs WHERE num=? AND site=?', $pat->get_field('doctor'), $org->get_field('site'));
+  my $ed_doc  = "$drs_ref->{'first'} $drs_ref->{'last'}";
+
+  my $adm_req = $IDB->select_row('SELECT * FROM admission_request WHERE ibex=? AND id=? AND site=? AND status=?', $pat->get_field('ibex'), $id, $org->get_field('site'), $status);
+
+  my $inds = IBEX::PatientIndicators::get_customindicators({'ibex'=>$pat->get_field('ibex'),'site'=>$org->get_field('site'),'db'=>$IDB,'admreq'=>'Y'});
+  foreach my $type (keys %{$inds}) {
+    $adm_req->{'ci_'.$type} = $inds->{$type}->{'code'};
+  }
+
+  my $pat_name = $pat->get_name();
+  my $dob = IBEX::Time::date2str($pat->get_field('dob'), 1);
+
+  my $request_date_time = IBEX::Time::date2str($adm_req->{'request_date_time'});
+  my $change_date_time  = IBEX::Time::date2str($adm_req->{'change_timestamp'});
+  my $triage_date_time  = IBEX::Time::date2str($adm_req->{'ibex'});
+  my $printed_date_time = IBEX::Time::date2str(IBEX::Time::timestamp());
+
+  my $drs_add    = $DB->select_row("SELECT last, first FROM drs WHERE num = $adm_req->{'add_user'} AND site=?", $org->get_field('site'));
+  my $entered_by = $drs_add->{'first'} . ' ' . $drs_add->{'last'};
+
+  my $drs_change = $DB->select_row("SELECT last, first FROM drs WHERE num = $adm_req->{'change_user'} AND site=?", $org->get_field('site'));
+  my $updated_by = $drs_change->{'first'} . ' ' . $drs_change->{'last'};
+
+  my $printed_by = $drs->get_field('init');
+
+  my $gender_age = ucfirst($pat->get_gender(1)).' '.$pat->get_age();
+  my $weight = $pat->get_weight();
+  my $height = $pat->get_height;
+
+  my $adm_req_fin_dia = $DB->select_row("SELECT name, alienkey FROM admission_request_diagnosis WHERE ibex='$adm_req->{ibex}' AND site=? AND status = '$status' AND service = '201'", $org->get_field('site'));
+  my $fin_dia         = $adm_req_fin_dia->{'alienkey'} . ' ' . $adm_req_fin_dia->{'name'};
+
+  my @add_dia;
+  my $sql = "SELECT name, alienkey FROM admission_request_diagnosis WHERE ibex='$adm_req->{ibex}' AND site=? AND status = '$status' AND service = '200'";
+  while (my $adm_req_add_dia = $DB->select_rows($sql, $org->get_field('site'))) {
+    push @add_dia, "$adm_req_add_dia->{'alienkey'} $adm_req_add_dia->{'name'}";
+  }
+
+  my $idx_sql = "SELECT name FROM idx WHERE id=? AND type=? AND site=? AND status IN ('A','D')";
+  my $dispo_type = $DB->select_row($idx_sql, $inp->{'exittype'}, 'ET', $org->get_field('exitcs'))->{'name'};
+  my $dispo = $DB->select_row($idx_sql, $adm_req->{'exitcode'}, 'E', $org->get_field('exitcs'))->{'name'};
+  my $dispo_string = ($dispo_type =~ /\S/ ? "Disposition Type: $dispo_type; " : '') . "Disposition: $dispo";
+  my $condition = $DB->select_row($idx_sql, $adm_req->{'concode'}, 'D', $org->get_field('concs'))->{'name'};
+
+  # Get query info
+  my (@patient_queries, %seen_mnemonics);
+
+  # TODO:  There must be some way of getting this information out of data
+  # above, rather than repulling it from the database.  I think.
+  my $saved_queries = $AdmissionRequest->get_saved_queries($adm_req->{'id'});
+  my %display_queries = %{ $AdmissionRequest->convert_to_printing_display($saved_queries, $pending_info) };
+  foreach (@{$pending_queries}) {
+    next if $seen_mnemonics{$_->{'mnemonic'}}++;
+    push(@patient_queries, $display_queries{ $_->{'mnemonic'} });
+  }
+
+  my $ward = $pat->get_field('ward');
+  my $bed = $pat->get_field('bed');
+
+  my $line_limit = ($ptype eq 'P') ? 25 : 53;
+
+  open my $OUT, '>', $outfile;
+  my $vertical = 2.0;
+  my $hard     = 1;
+  if ($ptype eq 'P') {
+    my $line;
+
+    $template{'_fontsize'} = '10';
+    $template{'_width'}    = '21.7';
+    $template{'_left'}     = '0.7';
+
+    ps_top(\%template,        \$vertical,         \$hard,
+           $org->get_field('name'),    $title,             $printed_date_time,
+           $entered_by,       $change_date_time,  $printed_by,
+           $pat_name,         $gender_age,        $pat->get_field('medrec'),
+           $pat->get_field('acctnum'), $request_date_time, $updated_by,
+           $ward,             $bed,               $dob,
+           $weight,           $height,            $triage_date_time,
+           $pat->get_field('complaint')
+    );
+
+    my @ps_page_params = (
+      \$vertical,                   \$hard,                      \$page,
+      \%template,                   $org->get_field('name'),     $request_date_time,
+      $title,                       $printed_date_time,          $printed_by,
+      $pat_name,                    $gender_age,                 $entered_by,
+      $pat->get_field('medrec'),    $pat->get_field('acctnum'),  $ward,
+      $bed,                         $change_date_time,           $dob,
+      $weight,                      $height,                     $triage_date_time,
+      $pat->get_field('complaint'), $updated_by
+    );
+
+    if ($data_items->{IBEX::DataItems::DIAGNOSIS()} ne 'A') {
+
+      # Diagnosis
+      $template{"_hard$hard"} = "1.0#$vertical#10B#Diagnosis";
+      $hard++;
+      $vertical += 0.4;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+      $template{"_hard$hard"} = "1.0#$vertical#10#Final: $fin_dia";
+      $hard++;
+      $vertical += 0.4;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+      $template{"_hard$hard"} = "1.0#$vertical#10#Additional:";
+      $hard++;
+
+      foreach (@add_dia) {
+        $template{"_hard$hard"} .= "2.7#$vertical#10#$_";
+        $vertical += 0.4;
+        $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+        $hard++;
+      }
+
+      $vertical += 0.2;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+      $template{'_line2'} = "0.8#$vertical#20.0";
+      $vertical += 0.6;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+    }
+
+    # Physicians
+    $template{"_hard$hard"} = "1.0#$vertical#10B#Physicians";
+    $hard++;
+    $vertical += 0.4;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    $template{"_hard$hard"} = "1.0#$vertical#10#ED Physician:";
+    $hard++;
+
+    $template{"_hard$hard"} = "3.2#$vertical#10#$ed_doc";
+    $hard++;
+    $vertical += 0.4;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    unless ($data_items->{IBEX::DataItems::ADMDOC()} eq 'A' &&
+            $data_items->{IBEX::DataItems::ATTDOC()} eq 'A' &&
+            $data_items->{IBEX::DataItems::REFDOC()} eq 'A') {
+      $template{"_hard$hard"} = "1.0#$vertical#10#";
+      if ($data_items->{IBEX::DataItems::ADMDOC()} ne 'A') {
+        $template{"_hard$hard"} .= $org->get_field('admdoc').": $adm_req->{'admdoc'}"
+      }
+      if ($data_items->{IBEX::DataItems::ATTDOC()} ne 'A') {
+        $template{"_hard$hard"} .= '          '.$org->get_field('attdoc').": $adm_req->{'attdoc'}"
+      }
+      if ($data_items->{IBEX::DataItems::REFDOC()} ne 'A') {
+        $template{"_hard$hard"} .= '          '.$org->get_field('refdoc').": $adm_req->{'refdoc'}"
+      }
+      $hard++;
+      $vertical += 0.6;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+    }
+
+    $template{'_line3'} = "0.8#$vertical#20.0";
+    $vertical += 0.6;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    # Disposition
+    $template{"_hard$hard"} = "1.0#$vertical#10B#Disposition";
+    $hard++;
+    $vertical += 0.4;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    if ($data_items->{IBEX::DataItems::EXITCODE()} ne 'A') {
+      $template{"_hard$hard"} = "1.0#$vertical#10#$dispo_string";
+      $hard++;
+      $vertical += 0.4;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+    }
+
+    if ($data_items->{IBEX::DataItems::CONDITION()} ne 'A') {
+      $template{"_hard$hard"} = "1.0#$vertical#10#Condition: $condition";
+      $hard++;
+      $vertical += 0.4;
+      $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+    }
+
+    $template{"_hard$hard"} = "1.0#$vertical#10#Admit Room: $adm_req->{'admitroom'}";
+    $hard++;
+    $vertical += 0.4;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    $template{"_hard$hard"} = "1.0#$vertical#10#Admit Area: $adm_req->{'admitarea'}";
+    $hard++;
+    $vertical += 0.6;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    $template{'_line4'} = "0.8#$vertical#20.0";
+    $vertical += 0.6;
+    $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+
+    # Custom indicator codes
+    if (grep {$data_items->{'ci_'.$_} ne 'A'} ( keys %{$ci_vals} )) {
+      if (grep {$adm_req->{'ci_'.$_} =~ /\S/} ( keys %{$inds} )) {
+        foreach my $type (keys %{$ci_vals}) {
+          my $value = custom_ind($type, $adm_req->{'ci_'.$type});
+          if ($data_items->{'ci_'.$type} ne 'A' && $value =~ /\S/) {
+            $template{"_hard$hard"} = "1.0#$vertical#10#" . $ci_vals->{$type}->{'description'} . ': ' . $value;
+
+            $hard++;
+            $vertical += 0.4;
+            $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+          }
+        }
+        $vertical -= 0.4;    # remove last increment of vertical position
+        $vertical += 0.6;
+        $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+        $hard++;
+
+        $template{'_line5'} = "0.8#$vertical#20.0";
+        $vertical += 0.6;
+        $line .= new_ps_page(@ps_page_params) if $vertical > $line_limit;
+      }
+    }
+
+    # Query manager
+    foreach (@patient_queries) {
+      if ($_->{'value'} =~ /\S/) {
+        my @lines = overflow( $_->{'name'}.': '.$_->{'value'}, 178, 'Y' );
+        # If the line wraps and would overflow onto the next page,
+        # place all the lines on the next page
+        $line .= new_ps_page(@ps_page_params) if ( $vertical + ( 0.4 * scalar ( @lines - 1 ) ) ) > $line_limit;
+        foreach ( @lines ) {
+          $template{"_hard$hard"} = "1.0#$vertical#10#$_";
+          $hard++;
+          $vertical += 0.4;
+        }
+      }
+    }
+
+    my $ps_obj = IBEX::PostScript->new();
+    $line = $ps_obj->ps_start() if $page == 1;
+
+    ps_bottom(\%template, \$hard, $printed_date_time, $printed_by, \$page);
+    $line .= IBEX::PostScript::Template::pstemplate(undef, undef, \%template);
+    $line .= "\nshowpage\n";
+
+    print $OUT $line, "\n";
+  } elsif ($ptype eq 'C') {
+    my @pcl;
+
+    my $line_cnt = pcl_top(\@pcl,             $page,               $pat_name,
+                           $dob,              $gender_age,         $weight,
+                           $height,           $pat->get_field('medrec'),    $triage_date_time,
+                           $pat->get_field('acctnum'), $pat->get_field('complaint'), $ward,
+                           $bed,              $horizontal_line,    $org->get_field('name'),
+                           $title,            $printed_date_time,  $printed_by,
+                           $bold,             $norm,               $request_date_time,
+                           $entered_by,       $change_date_time,   $updated_by
+    );
+
+    my @pcl_page_params = (
+      \$line_cnt,              \@pcl,                      \$page,
+      $pat_name,               $dob,                       $gender_age,
+      $weight,                 $height,                    $pat->get_field('medrec'),
+      $triage_date_time,       $pat->get_field('acctnum'), $pat->get_field('complaint'),
+      $ward,                   $bed,                       $horizontal_line,
+      $org->get_field('name'), $title,                     $printed_date_time,
+      $printed_by,             $bold,                      $norm,
+      $request_date_time,      $entered_by,                $change_date_time,
+      $updated_by
+    );
+
+    # Diagnosis
+    if ($data_items->{IBEX::DataItems::DIAGNOSIS()} ne 'A') {
+      push @pcl, $bold . 'Diagnosis' . $norm . "\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+      push @pcl, "Final: $fin_dia\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+      my $prefix = 'Additional:';
+      push @add_dia, ' ' if @add_dia == 0; # force a blank to allow the label to be output for no attitional diags
+      foreach (@add_dia) {
+        push @pcl, "$prefix $_\n";
+        $prefix = '           ';
+        $line_cnt++;
+        new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+      }
+
+      push @pcl, "$horizontal_line\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+    }
+
+    # Physicians
+    push @pcl, $bold . 'Physicians' . $norm . "\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    push @pcl, "ED Physician: $ed_doc\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    unless ($data_items->{IBEX::DataItems::ADMDOC()} eq 'A' &&
+            $data_items->{IBEX::DataItems::ATTDOC()} eq 'A' &&
+            $data_items->{IBEX::DataItems::REFDOC()} eq 'A') {
+      my $pcp_docs;
+      $pcp_docs = $org->get_field('admdoc').": $adm_req->{'admdoc'}    " if $data_items->{IBEX::DataItems::ADMDOC()} ne 'A';
+      $pcp_docs .= $org->get_field('attdoc').": $adm_req->{'attdoc'}    " if $data_items->{IBEX::DataItems::ATTDOC()} ne 'A';
+      $pcp_docs .= $org->get_field('refdoc').": $adm_req->{'refdoc'}" if $data_items->{IBEX::DataItems::REFDOC()} ne 'A';
+
+      push @pcl, "$pcp_docs\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+      push @pcl, "$horizontal_line\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+    }
+
+    # Disposition
+    push @pcl, $bold . 'Disposition' . $norm . "\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    if ($data_items->{IBEX::DataItems::EXITCODE()} ne 'A') {
+      push @pcl, "$dispo_string\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+    }
+
+    if ($data_items->{IBEX::DataItems::CONDITION()} ne 'A') {
+      push @pcl, "Condition: $condition\n";
+      $line_cnt++;
+      new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+    }
+
+    push @pcl, "Admit Room: $adm_req->{'admitroom'}\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    push @pcl, "Admit Area: $adm_req->{'admitarea'}\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    push @pcl, "$horizontal_line\n";
+    $line_cnt++;
+    new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+
+    # Custom indicator codes
+    if (grep {$data_items->{'ci_'.$_} ne 'A'} ( keys %{$ci_vals} )) {
+      if (grep {$adm_req->{'ci_'.$_} =~ /\S/} ( keys %{$inds} )) {
+        foreach my $type (keys %{$ci_vals}) {
+          my $value = custom_ind($type, $adm_req->{'ci_'.$type});
+          if ($data_items->{'ci_'.$type} ne 'A' && $value =~ /\S/) {
+            push @pcl, $ci_vals->{$type}->{'description'} . ": $value\n";
+            $line_cnt++;
+            new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+          }
+        }
+        push @pcl, "$horizontal_line\n";
+        $line_cnt++;
+        new_pcl_page(@pcl_page_params) if $line_cnt > $line_limit;
+      }
+    }
+
+    # Query manager
+    foreach (@patient_queries) {
+      if ($_->{'value'} =~ /\S/) {
+        my @lines = overflow( $_->{'name'}.': '.$_->{'value'}, 78, 'N' );
+        # If the line wraps and would overflow onto the next page,
+        # place all the lines on the next page
+        new_pcl_page(@pcl_page_params) if ( $line_cnt + scalar @lines - 1 ) > $line_limit;
+        push @pcl, map { $_."\n" } @lines;
+        $line_cnt += scalar @lines;
+      }
+    }
+
+    # Add lines to get to the proper location
+    for (my $i = $line_cnt; $i < 56; $i++) {
+      push @pcl, "\n";
+    }
+
+    push @pcl, "$horizontal_line\n";
+    push @pcl, "               Prepared: $printed_date_time by $printed_by   Page: $page";
+
+    print $OUT @pcl;
+  }
+
+  close $OUT;
+  return;
+}
+
+# Creates the top of the Admission Request print out for PCL
+#
+# Parameters:
+#    0 - page number
+#    1 - name of patient
+#    2 - date of birth
+#    3 - gender/age
+#    4 - weight
+#    5 - heght
+#    6 - medical record
+#    7 - triage date
+#    8 - account number
+#    9 - complaint
+#   10 - ward
+#   11 - bed
+#   12 - line number
+#
+# Return:
+#   Scalar containing the formateed header information
+#
+sub print_header {
+  my ($name, $dob, $gen_age, $wt, $ht, $medrec, $triage_dt, $acct, $compl, $ward, $bed, $request_dt, $enter_by, $update_dt, $update_by) = @_;
+
+  my $out =
+    adjust_format('   Patient: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< DOB: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<',         $name,    $dob) . "\n" .
+    adjust_format('   Gender/Age: @<<<<<<<<<<<<<<<<<<<<<<<<<<< Wt/Ht: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<',       $gen_age, "$wt $ht") . "\n" .
+    adjust_format('   Med Rec: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< Triage Date: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<', IBEX::Print::mask_medrec($medrec),  $triage_dt) . "\n" .
+    adjust_format('   Acct: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<    ED Bed: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<',    $acct,    "$ward $bed") . "\n" . adjust_format('   Complaint: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<', $compl) . "\n\n" .
+    adjust_format('   Requested Date/Time: @<<<<<<<<<<<<<<<<<<<<<<<   Entered By: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<', $request_dt, $enter_by) . "\n\n";
+
+  $out .= adjust_format('   Updated: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<', "$update_dt by $update_by") . "\n\n"
+    if $update_dt && $update_by;
+
+  return $out;
+}
+
+# Creates the top of the PCL printout
+#
+# Parameters:
+#    0 - reference to array storing PCL information
+#    1 - page number
+#    2 - name of patient
+#    3 - date of birth
+#    4 - gender/age
+#    5 - weight
+#    6 - heght
+#    7 - medical record
+#    8 - triage date
+#    9 - account number
+#   10 - complaint
+#   11 - ward
+#   12 - bed
+#   13 - line number
+#   14 - org name
+#   15 - title of page
+#   16 - printed date and time
+#   17 - printed by
+#   18 - bold character
+#   19 - non bold character
+#
+# Return:
+#   The number lines the header uses
+#
+sub pcl_top {
+  my ($pcl,      $page,       $pat_name,
+      $dob,      $gender_age, $weight,
+      $height,   $medrec,     $triage_date_time,
+      $acctnum,  $complaint,  $ward,
+      $bed,      $line,       $org_name,
+      $title,    $printed_dt, $printed_by,
+      $bold,     $norm,       $request_dt,
+      $enter_by, $update_dt,  $update_by
+  ) = @_;
+
+  my $center = (80 - length($org_name)) / 2;
+  push @{$pcl}, ' ' x $center . $bold . $org_name . $norm . "\n";
+
+  $center = (80 - length($title)) / 2;
+  push @{$pcl}, ' ' x $center . $bold . $title . $norm . "\n\n";
+
+  push @{$pcl}, print_header($pat_name, $dob, $gender_age, $weight, $height, $medrec, $triage_date_time, $acctnum, $complaint, $ward, $bed, $request_dt, $enter_by, $update_dt, $update_by);
+
+  push @{$pcl}, "$line\n";
+
+  return 12;    # number of lines the header uses
+}
+
+#  Adds a new page to the PCL print out
+#
+# Parameters:
+#    0 - reference to the line count
+#    1 - reference to array storing PCL information
+#    2 - reference to the page number
+#    3 - name of patient
+#    4 - date of birth
+#    5 - gender/age
+#    6 - weight
+#    7 - heght
+#    8 - medical record
+#    9 - triage date
+#   10 - account number
+#   11 - complaint
+#   12 - ward
+#   13 - bed
+#   14 - line number
+#   15 - org name
+#   16 - title of page
+#   17 - printed date and time
+#   18 - printed by
+#   19 - bold character
+#   20 - non bold character
+#
+# Return:
+#   The number lines the header uses
+#
+sub new_pcl_page {
+  my ($line,       $pcl,      $page,
+      $name,       $dob,      $gender_age,
+      $weight,     $height,   $medrec,
+      $triage_dt,  $acctnum,  $compl,
+      $ward,       $bed,      $horiz_line,
+      $org_name,   $title,    $printed_dt,
+      $printed_by, $bold,     $norm,
+      $request_dt, $enter_by, $update_dt,
+      $update_by
+  ) = @_;
+
+  # Add lines to get to the proper location
+  for (my $i = ${$line}; $i < 56; $i++) {
+    push @{$pcl}, "\n";
+  }
+
+  push @{$pcl}, "$horiz_line\n";
+  push @{$pcl}, "               Prepared: $printed_dt by $printed_by   Page: ${$page}";
+
+  push @{$pcl}, chr(12);
+  ${$page}++;
+
+  ${$line} = pcl_top($pcl,      ${$page},    $name,
+                     $dob,      $gender_age, $weight,
+                     $height,   $medrec,     $triage_dt,
+                     $acctnum,  $compl,      $ward,
+                     $bed,      $horiz_line, $org_name,
+                     $title,    $printed_dt, $printed_by,
+                     $bold,     $norm,       $request_dt,
+                     $enter_by, $update_dt,  $update_by
+  );
+}
+
+# Adjusts the data to match the format that will be used
+#
+# Parameters:
+#   0 - format
+#   1 - data
+#
+# Return:
+#   The new adjusted format and data
+#
+sub adjust_format {
+  my $format = shift;
+  my @data   = @_;
+
+  my $i         = -1;
+  my $datacount = 0;
+
+  my @format = split //, $format;
+
+  for (my $index = 0; $index < @format; $index++) {
+    if ($format[$index] eq '@') {
+      my $justify_left = $format[ $index + 1 ] eq '>' ? 0 : 1;
+
+      my $width = get_len($format, $index);
+
+      my $tdata = $data[$datacount] || ' ';
+
+      $tdata = substr($tdata, 0, $width)
+        if $justify_left && length($tdata) > $width;
+
+      if ($justify_left) {
+        while (length($tdata) < $width) { $tdata .= ' '; }
+      } else {
+        while (length($tdata) < $width) { $tdata = ' ' . $tdata; }
+      }
+
+      foreach (split //, $tdata) {
+        $format[$index] = $_;
+        $index++;
+      }
+      $datacount++;
+    }
+  }
+  join '', @format;
+}
+
+# Calculates the length of the data
+#
+# Parameters:
+#   0 - format
+#   1 - index of where the formt begins
+#
+# Return:
+#   The length of the format
+#
+sub get_len {
+  my ($format, $start) = @_;
+
+  my $i = $start + 1;
+  my $j = 0;
+
+  my $char = substr($format, $i, 1);
+  my @format = split //, $format;
+
+  for (; $format[$i] eq $char; $i++) { $j++; }
+  ++$j;
+}
+
+sub new_ps_page {
+  my ($vert, $hard, $page, $template, $org_name, $request_dt, $title, $print_dt, $print_by, $name, $gen_age, $entered_by, $medrec, $acctnum, $ward, $bed, $change_dt, $dob, $wt, $ht, $triage_dt, $compl, $update_by) = @_;
+
+  ps_bottom($template, $hard, $print_dt, $print_by, $page);
+
+  my $line;
+  my $ps_obj = IBEX::PostScript->new();
+  $line = $ps_obj->ps_start() if ${$page} == 1;
+
+  $line .= IBEX::PostScript::Template::pstemplate(undef, undef, $template);
+  $line .= "\nshowpage\n";
+
+  ${$vert} = 2.0;
+
+  ps_top($template, $vert, $hard, $org_name, $title, $print_dt, $entered_by, $change_dt, $print_by, $name, $gen_age, $medrec, $acctnum, $request_dt, $update_by, $ward, $bed, $dob, $wt, $ht, $triage_dt, $compl);
+
+  return $line;
+}
+
+sub ps_top {
+  my ($template, $vert, $hard, $org_name, $title, $print_dt, $entered_by, $change_dt, $print_by, $name, $gen_age, $medrec, $acctnum, $request_dt, $update_by, $ward, $bed, $dob, $wt, $ht, $triage_dt, $compl) = @_;
+
+  %{$template} = {};
+
+  # Title
+  my $length = (length($title) - length($org_name)) * 0.1;
+  my $start  = 9.4 + $length;
+
+  $template->{"_hard${$hard}"} = "$start#${$vert}#10B#$org_name";
+  ${$vert} += 0.4;
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "9.4#${$vert}#10B#$title";
+  ${$vert} += 0.7;
+  ${$hard}++;
+
+  # Patient Info
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10B#Patient:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "3.5#${$vert}#10#$name";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10B#Gender/Age:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "4.2#${$vert}#10#$gen_age";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10B#Med Rec:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "3.7#${$vert}#10#" . IBEX::Print::mask_medrec($medrec);
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10B#Acct:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "3.1#${$vert}#10#$acctnum";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10B#Complaint:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "4.0#${$vert}#10#$compl";
+  ${$hard}++;
+  ${$vert} = 3.1;    # reset for next column
+
+  $template->{"_hard${$hard}"} = "13.7#${$vert}#10B#DOB:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "14.6#${$vert}#10#$dob";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "13.7#${$vert}#10B#Wt/Ht:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "14.8#${$vert}#10#$wt $ht";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "13.7#${$vert}#10B#Triage Date:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "15.7#${$vert}#10#$triage_dt";
+  ${$hard}++;
+  ${$vert} += 0.4;
+
+  $template->{"_hard${$hard}"} = "13.7#${$vert}#10B#ED bed:";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "15.1#${$vert}#10#$ward $bed";
+  ${$hard}++;
+  ${$vert} += 1.2;
+
+  $template->{"_hard${$hard}"} = "2.2#${$vert}#10#Request Date/Time: $request_dt";
+  ${$hard}++;
+  $template->{"_hard${$hard}"} = "13.0#${$vert}#10#Entered By: $entered_by";
+  ${$hard}++;
+  ${$vert} += 0.8;
+
+  if ($change_dt && $update_by) {
+    $template->{"_hard${$hard}"} = "2.2#${$vert}#10#Updated: $change_dt by $update_by";
+    ${$hard}++;
+    ${$vert} += 0.4;
+  }
+
+  $template->{'_line1'} = "0.8#${$vert}#20.0";
+  ${$vert} += 0.6;
+}
+
+sub ps_bottom {
+  my ($template, $hard, $print_dt, $print_by, $page) = @_;
+
+  $template->{'_line10'} = "0.8#26.7#20.0";
+
+  $template->{"_hard${$hard}"} = "6.5#27#10#Prepared: $print_dt by $print_by   Page: ${$page}";
+
+  $template->{'_line11'} = "0.8#27.1#20.0";
+
+  ${$page}++;
+  ${$hard}++;
+}
+
+
+sub overflow {
+  my ( $linedata, $line_length, $is_postscript ) = @_;
+
+  my @lines;
+  my $indent = '';
+
+  foreach my $line ( split ( "\n", $linedata ) ) {
+    while ( length( $line ) > 0 ) {
+      my $max_length = my $wrap_position = $line_length - length $indent;
+
+      if ( $is_postscript eq 'Y' ) {
+        # Proportional font:
+        # If the check is over the whole line, chars that would never be part of the line affect the adjustment
+        # so only check against the max length of the printable line.
+        # The initial max line length is based on all characters being thin.
+        $max_length = length $line if length $line < $line_length;
+        while ( 1 ) {
+          my $check = substr $line, 0, $max_length;
+          # Find the count of characters that are larger than the chars based on type
+          my $huge   = $check =~ tr/CDGMOQW@_//;
+          my $big    = $check =~ tr/ABEFHJKLNPRSTUVXYZ\-+~&<>?//;
+          my $medium = $check =~ tr/abcdeghkmnopqrsuvwxyz234567890#$%\*\(\)//;
+          my $small  = $max_length - ( $huge + $big + $medium );
+          # Determine how many thin characters would overflow
+          my $adjust = int ( $small + ( $huge * 3.45 ) + ( $big * 2.60 ) + ( $medium * 2.20 ) ) - $line_length;
+          # Accept the line if it will fit
+          last if $adjust < 0;
+          # reduce the length of the line by the number of thin characters that are too big.
+          $max_length--;
+        }
+      }
+
+      $wrap_position = rindex( $line, ' ', $max_length ) if length $line > $max_length;
+      $wrap_position = $max_length if ( $wrap_position < 1 );  #in case there is no space in the line, break line here
+
+      push @lines, $indent . substr $line, 0, $wrap_position;
+
+      $line = substr( $line, $wrap_position );
+      $line =~ s/^\s+//;
+      $indent = '  ';
+    }
+  }
+  return @lines;
+}

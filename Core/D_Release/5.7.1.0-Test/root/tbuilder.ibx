@@ -1,0 +1,834 @@
+use strict;
+use lib 'tbuilder/lib';
+use IBEX::Utils;
+use IBEX::AUTH;
+use IBEX::MasterPage;
+use IBEX::OrgOptions;
+use IBEX::Time;
+
+use TBuilder::Element::Part;
+use TBuilder::Element::Group;
+use TBuilder::Widget;
+use TBuilder::Utils::Serializable;
+use TBuilder::Updater;
+use TBuilder::Updater::Status;
+use TBuilder::Utils::Config;
+
+use Archive::Zip qw( :ERROR_CODES :CONSTANTS );
+use Encode qw/encode decode/;
+use Win32::Process;
+use Win32;
+use JSON;
+
+# Defaults to JSON, just list the exceptions
+use constant HTTP_CONTENT_MAP => {
+  # HTML content
+  'extract_meta_data' => IBEX::MasterPage::HTTP_CONTENT_HTML(),
+  'import'            => IBEX::MasterPage::HTTP_CONTENT_HTML(),
+  'inspect'           => IBEX::MasterPage::HTTP_CONTENT_HTML(),
+  'preview'           => IBEX::MasterPage::HTTP_CONTENT_HTML(),
+
+  # TEXT content
+  'publish_all' => IBEX::MasterPage::HTTP_CONTENT_TEXT(),
+  'remove'      => IBEX::MasterPage::HTTP_CONTENT_TEXT(),
+
+  # Download content
+  'download' => IBEX::MasterPage::HTTP_CONTENT_DOWNLOAD(),
+};
+
+use constant PART_SELECTION_ORDER => ['doctype','template','section'];
+use constant PART_SELECTION_MAP => {
+  'doctype'  => 'doctype',
+  'template' => 'num',
+  'section'  => 'id',
+};
+
+my ($USER, undef, $idb, $MP) = IBEX::AUTH::ibexinit('tbuilder.ibx',undef,1);
+my $params;
+
+# Called from command line
+if ( !$USER ) {
+  $USER = $MP->user(shift);
+  my $action = shift;
+  push @ARGV, 'action='.$action;
+  push @ARGV, 'starttime='.time;
+  $params = join '&', @ARGV;
+}
+IBEX::Utils::wlr( 'U' ) if !$USER;
+
+# Lookup user data
+my $DRS = $MP->drs();
+my $SITE = $MP->site($DRS->get_field('site'));
+
+# lookup site data
+my $ORG = $MP->org($SITE);
+my $OPTS = $ORG->org_options();
+my $ROOT = $ORG->get_field('root');
+
+# Get params
+if (!$params) {
+  my $filename;
+  my $cfg = TBuilder::Utils::Config->new( $SITE );
+  my $exp_dir = $cfg->get_config('exp_dir');
+  my $filepath = $exp_dir.'tbuilder_'.$USER.'.tmp';
+  ($params, $filename) = IBEX::Utils::multi_part_params($filepath);
+  if ($filename && $filename =~ /(\w*\.\w*)/ && -e $filepath) {
+    $filename = $1;
+    rename $filepath, $exp_dir.$filename;
+    $params .= '&filename='.$filename.'&exp_dir='.$exp_dir;
+  }
+  if (!$params) {
+    $params = IBEX::Utils::get_params();
+  }
+}
+
+# TBuilder mode
+my $TMODE = $OPTS->get_option(IBEX::OrgOptions::TEMPLATE_BUILDER());
+
+# Store params for reuse
+my $inputs = {};
+foreach my $p (IBEX::Utils::parse_params($params, ['object'])) {
+  if ($p->{'name'} eq 'x') {
+    $TMODE = IBEX::OrgOptions::PICIS_ADMIN();
+    next;
+  }
+  $inputs->{$p->{'name'}} = utfToLatin($p->{'val'});
+}
+
+if ($TMODE ne IBEX::OrgOptions::PICIS_ADMIN()) {
+  if (!exists $inputs->{'risk_vendor'}) {
+    my $risk_vendor = $OPTS->get_option(IBEX::OrgOptions::RISK_VENDOR_STYLE());
+    $inputs->{'risk_vendor'} = $risk_vendor eq 'X' ? 1 : $risk_vendor;
+  }
+  if (!exists $inputs->{'risk_lights'}) {
+    $inputs->{'risk_lights'} = $OPTS->is_YES(IBEX::OrgOptions::ADV_ADM_RISK_CHART());
+  }
+}
+
+if (!@ARGV) {
+  my $http_content = HTTP_CONTENT_MAP()->{$inputs->{'action'}} || IBEX::MasterPage::HTTP_CONTENT_JSON();
+  if ($inputs->{'action'} eq 'download') {
+    $http_content .= $inputs->{'filename'};
+  }
+  print $http_content."\n".$MP->HTTP_NO_CACHE()."\n\n";
+}
+
+if ( $inputs->{'action'} eq 'store' ) {
+  my $part = TBuilder::Element::Part->new();
+  my $json = $inputs->{'object'};
+  eval {
+    $json = remove_identity( $json ) if $inputs->{'copy'};
+    $part->import_json( $json );
+    die 'Part name connot contain: \ / : * ? " < > | \'' if ($part->name =~ /[\\\/:\*\?"<>\|']/);
+    $part->site( $SITE );
+    $part->layout_cols( $inputs->{'columns'} );
+    $part->trv( 'C' ) if $inputs->{'copy'};
+    $part->begin;
+    $part->store;
+    $part->commit;
+    $json = $part->toJson;
+  };
+  if ($@) {
+    failed( $@ );
+  }
+  print $json;
+  changeLog( 'STORED', $part->name );
+}
+elsif ( $inputs->{'action'} eq 'publish' ) {
+  my $part = TBuilder::Element::Part->new();
+  my $json = $inputs->{'object'};
+  eval {
+    $part->import_json( $json );
+    $part->site( $SITE );
+    $part->risk_vendor( $inputs->{'risk_vendor'} );
+    $part->risk_lights( $inputs->{'risk_lights'} );
+    $part->layout_cols( $inputs->{'columns'} );
+    $part->begin;
+    $part->store;
+    $part->commit;
+    $json = $part->toJson;
+    $part->publish();
+  };
+  if ( $@ ) {
+    failed( $@ );
+  }
+  print $json;
+  changeLog( 'PUBLISHED', $part->name );
+}
+elsif ( $inputs->{'action'} eq 'publish_parts' ) {
+  my $section;
+  my @errors;
+  foreach my $p ( IBEX::Utils::parse_params($params) ) {
+    if ($p->{'name'} eq 'section_id') {
+      $section = {'id'=>$p->{'val'}};
+      next;
+    }
+    elsif ($p->{'name'} eq 'part_field') {
+      $section->{'field'} = $p->{'val'};
+    }
+    elsif ($p->{'name'} eq 'id') {
+      my $part_id = $p->{'val'};
+      my $part_name;
+      if ($part_id) {
+        my $part = TBuilder::Element::Part->new();
+        eval {
+          $part->load($part_id);
+          $part_name = $part->name();
+          $part->risk_vendor( $inputs->{'risk_vendor'} );
+          $part->risk_lights( $inputs->{'risk_lights'} );
+          $part->publish();
+          changeLog( 'PUBLISHED', $part_name );
+        };
+        if ($@) {
+          push @errors, 'Could not publish part: '.$part_name;
+          next;
+        }
+      }
+      $part_name =~ tr/ \t\n/___/;
+      $part_name = ' ' if !length $part_name;
+      if ($idb->execute('UPDATE nct SET '.$section->{'field'}.'=? WHERE site=? AND id=?',$part_name,$SITE,$section->{'id'})) {
+        if (my $nct = $idb->select_row('SELECT num,tname,hname FROM nct WHERE site=? AND id=?',$SITE,$section->{'id'})) {
+          changeLog( join(' ','CHART',$nct->{'num'},$nct->{'tname'},$nct->{'hname'},$section->{'field'}), $part_name );
+        }
+      }
+      else {
+        push @errors, 'Could not store part '.$section->{'field'}.': '.$part_name;
+      }
+    }
+  }
+  print to_json(\@errors);
+}
+elsif ( $inputs->{'action'} eq 'publish_all' ) {
+  spawn();
+  print "Publishing all parts.\n";
+}
+elsif ( $inputs->{'action'} eq 'publish_all_spawn' ) {
+  my $message = 'PUBLISH ALL WITH FORCE '.($inputs->{'force'}?'ENABLED':'DISABLED');
+  changeLog( 'STARTING '.$message );
+
+  my $u = TBuilder::Updater->new( $ORG, $inputs->{'ppid'} );
+  $u->risk_vendor($inputs->{'risk_vendor'});
+  $u->risk_lights($inputs->{'risk_lights'});
+  eval {
+    $u->publish_all($inputs->{'force'});
+  };
+  if ( $@ ) {
+    failed( $@ );
+  }
+  changeLog( 'COMPLETED '.$message );
+}
+elsif ( $inputs->{'action'} eq 'load' ) {
+  my $p = TBuilder::Element::Part->new;
+  eval {
+    if ($inputs->{'id'} && !$inputs->{'name'}) {
+      $p->load( $inputs->{'id'} );
+    }
+    elsif ($inputs->{'name'}) {
+      my $found = [];
+      if ($inputs->{'id'}) {
+        $found = $p->find({'site'   => $SITE,
+            'status' => 'A',
+            'id'     => $inputs->{'id'},
+            'name'   => $inputs->{'name'}});
+      }
+      if (!@{$found}) {
+        $found = $p->find({'site'   => $SITE,
+            'status' => 'A',
+            'name'   => $inputs->{'name'}});
+      }
+      if (@{$found}) {
+        $p->load($found->[-1]);
+      }
+    }
+    if (!$p->name) {
+      die "No TBuilder part found.";
+    }
+  };
+  if ($@) {
+    failed( $@ );
+  }
+  print $p->toJson;
+}
+elsif ( $inputs->{'action'} eq 'load_widget' ) {
+  my $w = TBuilder::Widget->new;
+  eval {
+    $w->load( $inputs->{'id'} );
+  };
+  if ($@) {
+    failed( $@ );
+  }
+  $w->anonymize(1);
+  print $w->toJson();
+}
+elsif ( $inputs->{'action'} eq 'load_group' ) {
+  my $g = TBuilder::Element::Group->new;
+  eval {
+    $g->load( $inputs->{'id'} );
+  };
+  if ($@) {
+    failed( $@ );
+  }
+  $g->anonymize(1);
+  print $g->toJson();
+}
+elsif ( $inputs->{'action'} eq 'preview' ) {
+  my $part = TBuilder::Element::Part->new();
+  eval {
+    if ($inputs->{'object'}) {
+      $part->import_json( $inputs->{'object'} );
+      $part->site( $SITE );
+      $part->layout_cols( $inputs->{'columns'} );
+    }
+    elsif ($inputs->{'id'}) {
+      my $found = $part->find({
+          'site'   => $SITE,
+          'status' => 'A',
+          'id'     => $inputs->{'id'},
+          'name'   => $inputs->{'name'}
+        });
+      if (!@{$found}) {
+        $found = $part->find({
+            'site'   => $SITE,
+            'status' => 'A',
+            'name'   => $inputs->{'name'}
+          });
+      }
+      if (!@{$found}) {
+        die "No TBuilder part found.";
+      }
+      $part->load($found->[-1]);
+      $part->set_unique_names();
+    }
+    else {
+      die "No TBuilder part loaded.";
+    }
+    $part->risk_vendor( $inputs->{'risk_vendor'} );
+    $part->risk_lights( $inputs->{'risk_lights'} );
+    $part->cbd( $inputs->{'cbd'} );
+  };
+  if ($@) {
+    print "Cannot find $inputs->{'name'}: $@";
+  }
+  else {
+    print $part->render;
+  }
+}
+elsif ( $inputs->{'action'} eq 'spell' ) {
+  my $part = TBuilder::Element::Part->new();
+  $part->import_json( xml_escape( $inputs->{'object'} ) );
+  $part->site( $SITE );
+  print to_json({'return_file'=>$part->toXls( $inputs->{'object'} )});
+}
+elsif ( $inputs->{'action'} eq 'find' ) {
+  my $p = TBuilder::Element::Part->new;
+  my $found;
+  eval {
+    my $where = {
+      'site'   => $SITE,
+      'status' => 'A',
+    };
+    $where->{'name'} = '%'.$inputs->{'text'}.'%' if length $inputs->{'text'};
+    $found = $p->find( $where, 1 );
+  };
+  if ( $@ ) {
+    failed( $@ );
+  }
+  print to_json($found);
+}
+elsif ( $inputs->{'action'} eq 'find_panel' ) {
+  my @found;
+  eval {
+    if ( !$inputs->{'type'} || $inputs->{'type'} =~ /Widget/ ) {
+      my $w   = TBuilder::Widget->new;
+      my $found = $w->find( {'name' => $inputs->{'name'}, 'site' => $SITE} );
+      push @found, @{$found};
+    }
+    if ( !$inputs->{'type'} || $inputs->{'type'} =~ /Group/ ) {
+      my $g   = TBuilder::Element::Group->new;
+      my $found = $g->find( {'name' => $inputs->{'name'}, 'site' => $SITE} );
+      push @found, @{$found};
+    }
+  };
+  if ( $@ ) {
+    failed( $@ );
+  }
+  foreach my $row (@found) {
+    $row->{'modification_date'} = IBEX::Time::short_date_time($row->{'modification_date'});
+  }
+  print to_json(\@found);
+}
+elsif ( $inputs->{'action'} eq 'export' ) {
+  my $file;
+  eval {
+    my $part = TBuilder::Element::Part->new;
+    $part->load( $inputs->{'id'} );
+    $part->compatibility_mode($inputs->{'version'}) if $inputs->{'version'} ne $ORG->get_field('mversion');
+    $file = $part->export;
+  };
+  if ($@) {
+    failed( $@ );
+  }
+  print to_json({'return_file'=>$file});
+}
+elsif ( $inputs->{'action'} eq 'export_zip' ) {
+  spawn();
+}
+elsif ( $inputs->{'action'} eq 'export_zip_spawn' ) {
+  my $type = $inputs->{'type'};
+  my $mode = uc(TBuilder::Updater::PACKAGE_DESCRIPTION()->{$type});
+  my $message = 'EXPORT '.$mode;
+  $message .= ' '.$inputs->{'trv_base'} if exists $inputs->{'trv_base'};
+  $message .= ' FOR VERSION '.$inputs->{'version'};
+  changeLog( 'STARTING '.$message );
+
+  my $updater = TBuilder::Updater->new( $ORG, $inputs->{'ppid'} );
+  eval {
+    $updater->create_export_package($inputs);
+    $updater->execute();
+  };
+  if ($@) {
+    failed($@);
+  }
+  changeLog( 'COMPLETED '.$message );
+}
+elsif ( $inputs->{'action'} eq 'export_selectors' ) {
+  my $updater = TBuilder::Updater->new( $ORG );
+  my @types = (
+    {
+      'value'   => 'B',
+      'display' => 'Backup',
+    },
+    {
+      'value'   => 'B',
+      'display' => 'Server move',
+    }
+  );
+  if ($TMODE eq IBEX::OrgOptions::PICIS_ADMIN()) {
+    unshift @types, {
+      'value'   => 'T',
+      'display' => 'TRV',
+    };
+  }
+  my $selectors = {
+    'types'    => \@types,
+    'versions' => $updater->find_compatible_versions(),
+  };
+  print to_json( $selectors );
+}
+elsif ( $inputs->{'action'} eq 'import' ) {
+  open my $file, '<', $inputs->{'exp_dir'}.$inputs->{'filename'};
+  my $json = do { local $\; <$file> };
+  close $file;
+
+  if ( $json !~ /clazz.*TBuilder/ ) {
+    failed('Invalid file format!',1);
+  }
+  my $part = TBuilder::Element::Part->new();
+  eval {
+    $part->import_json(remove_identity($json));
+    $part->anonymize();
+    $part->site( $SITE );
+    $part->begin;
+    $part->store;
+    $part->commit;
+  };
+  if ( $@ ) {
+    failed( $@, 1 );
+  }
+  print '<html><body><script>parent.confirmImportLoad('.$part->_pk.',\''.$part->name.'\');parent.importHandler("'.$inputs->{'fname'}.'");</script></body></html>';
+  changeLog( 'IMPORTED', $part->name );
+}
+elsif ( $inputs->{'action'} eq 'extract_meta_data' ) {
+  if ($inputs->{'filename'} !~ /\w+\.zip$/) {
+    failed( 'Import file must be a zip file: '.$inputs->{'filename'}, 1);
+  }
+  my $json;
+  eval {
+    my $updater = TBuilder::Updater->new($ORG);
+    $json = to_json( $updater->get_import_data($inputs->{'filename'}));
+  };
+  if ($@) {
+    failed($@,1);
+  }
+  print '<html><body><script>parent.importHandler("'.$inputs->{'fname'}.'",'.$json.');</script></body></html>';
+}
+elsif ( $inputs->{'action'} eq 'import_zip' ) {
+  spawn();
+}
+elsif ( $inputs->{'action'} eq 'import_zip_spawn' ) {
+  my $message = 'IMPORT '.uc($inputs->{'import_mode'});
+  changeLog( 'STARTING '.$message.': '.$inputs->{'import_name'} );
+
+  my $updater = TBuilder::Updater->new($ORG, $inputs->{'ppid'});
+  $updater->risk_lights($inputs->{'risk_lights'});
+  $updater->risk_vendor($inputs->{'risk_vendor'});
+
+  eval {
+    if ($inputs->{'import_parts'}) {
+      $inputs->{'import_parts'} = from_json($inputs->{'import_parts'});
+    }
+    $updater->process_import_package($inputs);
+    $updater->execute();
+  };
+  if ($@) {
+    failed($@);
+  }
+  changeLog( 'COMPLETED '.$message );
+}
+elsif ( $inputs->{'action'} eq 'remove' ) {
+    my $p = TBuilder::Element::Part->new;
+    eval {
+        $p->load( $inputs->{'id'} );
+        $p->begin;
+        $p->remove;
+        $p->commit;
+    };
+    if ($@) {
+        failed( $@ );
+    }
+    print $p->name;
+    changeLog( 'REMOVED', $p->name );
+}
+elsif ( $inputs->{'action'} eq 'inspect' ) {
+    foreach my $p ( IBEX::Utils::parse_params($params) ) {
+        next if ( $p->{'name'} eq 'action' );
+        my $string = $p->{'name'} . '=' . $p->{'val'};
+        print $string. '<br>';
+    }
+    print '<input type="button" value="Back" onclick="javascript:history.back()">';
+}
+elsif ( $inputs->{'action'} eq 'status' ) {
+  my $status = TBuilder::Updater::Status->new( $SITE, $inputs->{'ppid'} );
+  if ($inputs->{'response'}) {
+    $status->save_response($inputs->{'response'});
+    print to_json($status->get_response());
+  }
+  else {
+    print to_json($status->get_progress(1));
+  }
+}
+elsif ( $inputs->{'action'} eq 'risk_alert' ) {
+    my $sql = 'SELECT id,description,type,vendor FROM tpl_risk_mapping';
+    if ( $TMODE ne IBEX::OrgOptions::PICIS_ADMIN() ) {
+        $sql .= ' WHERE vendor = '.$inputs->{'risk_vendor'};
+    }
+    $sql .= ' ORDER BY vendor,type,description';
+    my @data;
+    my $type = {
+      'A' => 'Alert',
+      'T' => 'Tutorial',
+      'I' => 'Info',
+    };
+    while (my $row = $idb->select_rows($sql) ) {
+        push @data, {
+            'id'     => $row->{'id'},
+            'name'   => $row->{'description'},
+            'type'   => $type->{$row->{'type'}},
+            'vendor' => $row->{'vendor'},
+        };
+    }
+    print to_json(\@data);
+}
+elsif ( $inputs->{'action'} eq 'risk_factor' ) {
+    if ( $inputs->{'risk_lights'} || $TMODE eq IBEX::OrgOptions::PICIS_ADMIN() ) {
+        my $sql = "SELECT id,name FROM idx WHERE status='A' AND type='AH' ORDER BY name";
+        my @data;
+        while ( my $row = $idb->select_rows($sql) ) {
+            push @data, $row;
+        }
+        print to_json(\@data);
+    }
+}
+elsif ( $inputs->{'action'} eq 'watch' ) {
+  my $fork;
+  if (!Win32::Process::Open($fork,$inputs->{'wpid'},0)) {
+    failed(Win32::FormatMessage( Win32::GetLastError() ));
+  }
+  my $status = TBuilder::Updater::Status->new($SITE,$inputs->{'ppid'});
+  my $last = {
+    'action'  => '',
+    'percent' => 0,
+  };
+  # if nothing happens in 5 minutes, stop it
+  while (running($fork,300000)) {
+    my $progress = $status->get_progress();
+    my $text = '';
+    my $action = '';
+    my $percent = 0;
+    if (exists $progress->{'actions'}) {
+      foreach my $a (@{$progress->{'actions'}}) {
+        $text = $a->{'text'};
+        $action = $a->{'action'};
+        $percent = $a->{'percent'};
+        last if $percent < 100;
+      }
+    }
+    if ($action eq $last->{'action'} && $percent == $last->{'percent'}) {
+      $fork->Kill(0);
+      my $message = $inputs->{'watch'}.' was canceled: '.$text.' timed out.';
+      $status->load_status();
+      $status->errors($message);
+      $status->save_response(1);
+      failed($message);
+    }
+    $last->{'action'} = $action;
+    $last->{'percent'} = $percent;
+  }
+}
+elsif ($inputs->{'action'} eq 'expand') {
+  my $element = {
+    'type'     => $inputs->{'type'},
+    'id'       => $inputs->{'id'},
+    'elements' => [],
+  };
+  if ($inputs->{'type'} eq 'root') {
+    $element->{'elements'} = lookup_doctypes();
+  }
+  elsif ($inputs->{'type'} eq 'doctype') {
+    $element->{'elements'} = lookup_templates($inputs->{'id'});
+  }
+  elsif ($inputs->{'type'} eq 'template') {
+    $element->{'elements'} = lookup_sections($inputs->{'id'});
+  }
+
+  print to_json($element);
+}
+elsif ($inputs->{'action'} eq 'selection') {
+  my $part_field = 'fname';
+  my $part_title = 'Part';
+  if ($inputs->{'lvl'}) {
+    $part_field = 'lvl';
+    $part_title = 'Level II';
+  }
+  my $data = {
+    'sections' => [],
+  };
+  my @path;
+  my @fields = (
+    'idx.name AS doctype_name',   'idx.id AS doctype_id',
+    'nct.tname AS template_name', 'nct.num AS template_id',
+    'nct.hname AS section_name',  'nct.id AS section_id',
+    'nct.fname AS fname',         'nct.lvl AS lvl',
+  );
+  my @tables = ('idx','nct');
+  my @wheres = ('idx.site=nct.site','idx.id=nct.doctype','idx.type=?','nct.site=?','idx.status=?','nct.status=?');
+  my @params = ('Y',$SITE,'A','A');
+  foreach my $level (@{PART_SELECTION_ORDER()}) {
+    my $id = $inputs->{$level.'_id'};
+    last if !$id;
+    push @wheres, 'nct.'.PART_SELECTION_MAP()->{$level}.'=?';
+    push @params, $id;
+    push @path, $inputs->{$level.'_name'};
+  }
+  $data->{'path'} = join ' => ', @path;
+  my $sql = 'SELECT '.join(',',@fields).' FROM '.join(',',@tables).' WHERE '.join(' AND ',@wheres).' ORDER BY idx.name,nct.tname,nct.hseq';
+  while (my $nct = $idb->select_rows($sql, @params)) {
+    next if !$nct->{'section_name'};
+    $nct->{'parts'} = [];
+    push @{$data->{'sections'}}, $nct;
+  }
+  my $part = TBuilder::Element::Part->new();
+  $part->site($SITE);
+  foreach my $nct (@{$data->{'sections'}}) {
+    $nct->{'part_title'} = $part_title;
+    $nct->{'part_field'} = $part_field;
+    if (my $part_name = $nct->{$part_field}) {
+      my @found = $part->find_from_name($part_name);
+      $nct->{'parts'} = \@found;
+    }
+  }
+
+  print to_json($data);
+}
+elsif ($inputs->{'action'} eq 'download') {
+  my $cfg = TBuilder::Utils::Config->new( $SITE );
+  my $exp_dir = $cfg->get_config('exp_dir');
+  my $filename = $inputs->{'filename'};
+  if (open my $file, $exp_dir.$filename) {
+    if ($filename =~ /\.zip$/) {
+      binmode STDOUT;
+      binmode $file;
+    }
+    print <$file>;
+    close $file;
+  }
+}
+
+if ($inputs->{'starttime'} && time - $inputs->{'starttime'} < 2 ) {
+  sleep 1;
+}
+
+# Function: lookup_doctypes
+# Purpose:  lookup all doctypes
+# Params:   none
+# Returns:  arrayref of hashrefs of doctypes
+sub lookup_doctypes {
+  my @doctypes;
+
+  my $sql = 'SELECT id,name FROM idx WHERE site=? AND type=? AND status=? ';
+  my @params = ($SITE, 'Y', 'A');
+  if ($TMODE ne IBEX::OrgOptions::PICIS_ADMIN()) {
+    $sql .= 'AND id!=? ';
+    push @params, 'SYS';
+  }
+  $sql .= 'ORDER BY name';
+  while (my $doctype = $idb->select_rows($sql, @params)) {
+    push @doctypes, {
+      'type' => 'doctype',
+      'id'   => $doctype->{'id'},
+      'name' => $doctype->{'name'},
+      'expandable' => 'true',
+      'clickable'  => 'true',
+    };
+  }
+  return \@doctypes;
+}
+
+# Function: lookup_templates
+# Purpose:  lookup templates for doctype
+# Params:   0: doctype id
+# Returns:  arrayref of hashrefs of templates
+sub lookup_templates {
+  my $doctype = shift;
+  my @templates;
+  my $sql = 'SELECT num,tname FROM nct WHERE site=? AND status=? AND doctype=? GROUP BY num, tname ORDER BY tname';
+  while (my $nct = $idb->select_rows($sql, $SITE, 'A', $doctype)) {
+    push @templates, {
+      'type' => 'template',
+      'id'   => $nct->{'num'},
+      'name' => $nct->{'tname'},
+      'expandable' => 'true',
+      'clickable'  => 'true',
+    };
+  }
+  return \@templates;
+}
+
+# Function: lookup_sections
+# Purpose:  lookup section for template
+# Params:   0: template num
+# Returns:  arrayref of hashrefs of sections
+sub lookup_sections {
+  my $template = shift;
+  my @sections;
+  my $sql = 'SELECT id,hname FROM nct WHERE site=? AND status=? AND num=? ORDER BY hseq';
+  while (my $nct = $idb->select_rows($sql, $SITE, 'A', $template)) {
+    push @sections, {
+      'type' => 'section',
+      'id'   => $nct->{'id'},
+      'name' => $nct->{'hname'},
+      'expandable' => 'false',
+      'clickable'  => 'true',
+    };
+  }
+  return \@sections;
+}
+
+# Function to clean text
+sub utfToLatin {
+  return encode( 'ISO-8859-1', decode( 'UTF-8', shift ) );
+}
+
+# Function to create a detached tbuilder process with a watcher process
+sub spawn {
+  my $action = $inputs->{'action'} . '_spawn';
+  delete $ENV{'HTTP_COOKIE'};
+  if ( my $fork = run_detached($action) ) {
+    if ( !run_detached('watch',{'watch'=>$action,'wpid'=>$fork->GetProcessID()}) ) {
+      $fork->Kill(0);
+      failed(Win32::FormatMessage( Win32::GetLastError() ));
+    }
+  }
+  else {
+    failed(Win32::FormatMessage( Win32::GetLastError() ));
+  }
+  return;
+}
+
+# Function to create a detatched process
+sub run_detached {
+  my $action = shift;
+  my $args = shift;
+  my $cmd = 'perl tbuilder.ibx '.$USER.' '.$action;
+
+  foreach my $params ($inputs, $args) {
+    foreach my $arg (keys %{$params}) {
+      next if $arg eq 'action';
+      $cmd .= ' '.$arg.'='.$params->{$arg};
+    }
+  }
+  my $fork;
+  if (Win32::Process::Create($fork, $^X, $cmd, 0, DETACHED_PROCESS()+IDLE_PRIORITY_CLASS(), $ROOT.'root')) {
+    $fork->Wait(1000);
+    my $exitcode;
+    if ($fork->GetExitCode($exitcode)) {
+      if ($exitcode == Win32::Process::STILL_ACTIVE()) {
+        return $fork;
+      }
+      Win32::SetLastError(119);
+    }
+  }
+  return;
+}
+
+# Function to check if the process is still running
+sub running {
+  my $process = shift;
+  my $wait = shift;
+
+  $process->Wait($wait);
+  my $exitcode;
+  if ($process->GetExitCode($exitcode)) {
+    if ($exitcode == Win32::Process::STILL_ACTIVE()) {
+      return 1;
+    }
+  }
+  return;
+}
+
+# Function to clean for xml use
+sub xml_escape {
+  my $str = shift;
+  $str =~ s/&/&amp;/g;
+  $str =~ s/</&lt;/g;
+  $str =~ s/>/&gt;/g;
+  return $str;
+}
+
+# Function to save info to the change log
+sub changeLog {
+  my $action = shift;
+  my $part = shift;
+  $action .= ' PART '.$part if $part;
+  open my $nctlog, '>>', $ROOT . 'inc/' . $SITE . '/nctlog.txt';
+  print $nctlog IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1).' '.$DRS->get_name().' '.$action."\n";
+  close $nctlog;
+  return;
+}
+
+# Function to store dtfl failures
+sub failed {
+  my $err = shift;
+  my $import = shift;
+
+  if ($err =~ /Cancel called/) {
+    my $action = uc $inputs->{'action'};
+    $action =~ s/_SPAWN$//;
+    changeLog( 'CANCEL CALLED ON '.$action );
+  }
+  else {
+    IBEX::Utils::dtfl('',$err,$ROOT,$SITE);
+  }
+
+  if ($import) {
+    $err =~ tr/\n/ /;
+    $err =~ s/\\/\\\\/g;
+    $err = '<html><body><script>parent.errorHandler('.to_json({'responseText'=>$err}).');parent.importHandler("'.$inputs->{'fname'}.'");</script></body></html>';
+  }
+  else {
+    $err = 'Status: 302: '.$err;
+  }
+
+  print $err;
+  exit;
+}

@@ -1,0 +1,107 @@
+define(function(require){
+
+	var $ = require("jquery");
+	var Backbone = require("backbone");
+	var _ = require("underscore");
+	var PCNG = require("lib/pcng");
+	var Templates = require("lib/templates");
+
+ 	var AjaxSubmit = require("ajaxForm");
+ 	var UploadMappingView = require("views/elements/upload-mapping-view");
+ 	var UploadSummaryView = require("views/nacrs-code-set/upload-summary-view");
+
+	var UploadView = Backbone.View.extend({
+		template: Templates.getTemplate("nacrs-code-set.upload-template"),
+		initialize: function(options) {
+
+			PCNG.setTitle("Upload NACRS Codes");
+
+			this.listenTo(PCNG.events, "go-back", this.render);
+			this.listenTo(PCNG.events, "upload-summary", this.renderSummaryView);
+		},
+
+		events: {
+			"click #upload-btn": "upload",
+			"click #go-back": this.render
+		},
+
+		render: function() {
+		
+			PCNG.setTitle("Upload NACRS Codes");
+
+			if (_.isUndefined(bootstrappedData.codeSetCount) || bootstrappedData.codeSetCount == "Unable to determine") {
+				$.ajax({
+					url: 'pcng/api/nacrscodeset/count',
+					type: 'GET',
+					async: false,
+					success: function(response) {
+						bootstrappedData.codeSetCount = response;
+					},
+					error: function(response) {
+						bootstrappedData.codeSetCount = "Unable to determine";
+					}
+				});
+			}
+
+			var data = {
+				id: 'nacrs-code-set',
+				title: 'NACRS Codes',
+				total: bootstrappedData.codeSetCount
+			};
+
+			this.$el.html(this.template(data));
+
+			return this;
+		},
+
+		upload: function(event) {
+			event.preventDefault();
+
+			var $button = $(event.target);
+			$button.attr('disabled', 'disabled');
+
+			var $form = $button.closest("form");
+
+			$form.ajaxSubmit({
+			dataType: 'json',
+			url: 'nacrs_code_set.ibx?action=upload',
+			success: $.proxy(this.renderMappingView, this),
+			error: function(response) {
+			  $button.removeAttr('disabled');
+			  alert('Could not upload file');
+			}
+			});
+		},
+
+		renderMappingView: function(response) {
+			$("input[type='submit']").removeAttr('disabled');
+			  if (response.error == 1) {
+			    if (response.error_message != null) {
+			      alert(response.error_message);
+			    }
+			    return;
+			  }
+
+			  response.id = "nacrs-code-set";
+			  response.url = "nacrs_code_set.ibx";
+
+			  this.uploadMappingView = new UploadMappingView(response);
+
+			  this.$el.html(this.uploadMappingView.render().el);
+		},
+
+		renderSummaryView: function(response) {
+			response.id = "nacrs-code-set";
+			response.title = "NACRS Codes";
+			response.existingTotal = bootstrappedData.codeSetCount;
+			bootstrappedData.codeSetCount = response.totalRows;
+
+			this.uploadSummaryView = new UploadSummaryView(response);
+
+			this.$el.html(this.uploadSummaryView.render().el);
+		}
+
+	});
+
+	return UploadView;
+});

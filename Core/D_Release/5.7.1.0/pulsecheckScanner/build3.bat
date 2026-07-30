@@ -1,0 +1,2 @@
+@"C:\Program Files (x86)\Java\jdk1.8.0_144\bin\jarsigner" -keystore harris.pfx -storepass fM6x*VQeEsx5 -storetype pkcs12 -tsa http://tsa.starfieldtech.com -debug -verbose:all -certs pulsecheckscanner-5.4.jar 1bb810e7-1b5e-4351-a178-c598a9d6de63
+@"C:\Program Files (x86)\Java\jdk1.8.0_144\bin\jarsigner" -keystore harris.pfx -storepass fM6x*VQeEsx5 -storetype pkcs12 -tsa http://tsa.starfieldtech.com -debug -verbose:all -certs resources/jars/json-simple-1.1.1.jar 1bb810e7-1b5e-4351-a178-c598a9d6de63

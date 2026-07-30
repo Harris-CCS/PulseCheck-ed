@@ -1,0 +1,1 @@
+ALTER TABLE medord_details ALTER COLUMN alienkey VARCHAR(20) NULL;

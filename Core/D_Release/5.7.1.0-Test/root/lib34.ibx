@@ -1,0 +1,837 @@
+#library for creating an exclusive lock for a file
+# emulates a block flock by using a non-blocking flock call in order to avoid deadlock (the flock call will timeout)
+
+#cheap export for bacward compatibility
+*lib34_read_chart     = \&IBEX::CHART::read_chart;
+*lib34_flock          = \&IBEX::CHART::file_lock;
+*lib34_on_chart_write = \&IBEX::CHART::on_chart_write;
+
+use IBEX::die_handler;
+
+package IBEX::CHART;
+use strict;
+
+use IBEX::AUTH;
+use IBEX::DB;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Interfaces::Trigger;
+use IBEX::Org;
+use IBEX::OrgOptions;
+use Fcntl qw(:DEFAULT :flock :seek);
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+
+#
+# DEPRECATED
+#
+# The IBEX::EMR family of packages should be used instead of this function.
+# Retained only for backwards compatibility. (The lib01 module that supports 2.x charts tries to open an nct
+# chart first, if such exists, using this function.)
+#
+#return the rows of a chart file
+#0: file path to chart file
+#1: boolean to suppress the usual error that would occur if aquiring a lock on the chart file fails (i.e. interfaces would want to use this)
+sub read_chart {
+  my ( $chart_file, $suppress_lock_err ) = @_;
+  my $site_pos = -4;
+  $site_pos = -5 if $chart_file =~ /nct/; # position change using new nct charts
+  my @dirs = split(/${IBEX::DIR}+/, $chart_file);
+  return if (@dirs < 5 || $dirs[$site_pos] =~ /\D/ || $dirs[-1] !~ /^(\d+)\.txt$/);
+  my $IBEX = $1;
+  my $SITE = $dirs[$site_pos];
+  
+  my $emr = IBEX::EMR->new($SITE, $IBEX);
+  unless ($emr) {
+    if ( $suppress_lock_err || !$ENV{ 'REQUEST_METHOD' } ) {
+      return ( undef );
+    }
+    else {
+      _lockerror();
+      return;
+    }
+  }
+  
+  my @DATS = map{$emr->change_to_emr_line($_) . "\n"} @{$emr->get_emr_lines()};
+  return @DATS;
+}
+
+#lock a file using a lock that will time out
+#0: file handle of file to lock (must be open)
+#1: boolean value indicating if failing to get the lock is fatal or not
+#2: boolean value indicating whether the purpose of the lock is for reading (shared lock)
+sub file_lock {
+  my ( $fh, $fatal, $read_lock ) = @_;
+  my @lock_failures;
+  my $my_flock = sub {
+    my ( $fh, $retry ) = @_;
+    my $times = $retry || 30;
+    my $lt    = $read_lock ? LOCK_SH : LOCK_EX;
+    for ( 1 .. $times ) {
+      if ( flock( $fh, $lt | LOCK_NB ) ) {
+        return 1;
+      }
+      push @lock_failures, $!, $^E;
+      sleep 1;
+    }
+    return 0;
+  };
+
+  my $got_lock = 0;
+  if ( -e $fh ) {
+    $got_lock = &$my_flock( $fh, undef );
+    if ( !$got_lock ) {    #should rarely ever happen
+      close( $fh );
+      my $msg = join "\n", @lock_failures;
+      IBEX::Utils::dtfl( "Lock file fail $0\n$msg" );
+    }
+  }
+  else {
+    IBEX::Utils::dtfl( "Lock file fail - file does not exist" );
+  }
+  if ( $fatal && !$got_lock && $ENV{ 'REQUEST_METHOD' } ) {
+    IBEX::Utils::loc( 'ibex00.ibx?r=lib34&t=F' );
+  }
+  return ( $got_lock );
+}
+
+sub _lockerror {
+  require 'lib14.ibx';
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'lib34.tmpl' );
+  $tmpl->param( 'retry_label' => 'Retry' );
+  IBEX::HEADER::editcheck(
+                           undef, undef, 1,
+                           [
+                             'Chart is temporarily unavailable',
+                             "Please wait, and then 'Retry'",
+                             $tmpl->output()
+                           ]
+                         );
+}
+
+#event that fires when the chart file is written to
+#0: database handle
+#1: ibex number of patient
+#2: user making the chart entry
+#3: site of user
+#4: org hashref
+sub on_chart_write {
+  my ( $DB2, $ibex, $user, $site, $rORG ) = @_;
+
+  $rORG = ref $rORG eq ref {} ? $rORG : {};
+
+  my $org = IBEX::Org->new($rORG);
+  my $opts = $org->org_options();
+  my $root = $org->get_field('root');
+
+  #rules engine queue
+  my $rules = $opts->get_option(IBEX::OrgOptions::RULES_ENGINE());
+  if ($rules =~ /[ABCP]/) { # A-Finance, B-Dept&Patient, C-Dept&Finance, P-Patient
+    my $q_fh;
+    open $q_fh, '>' . $root . 'link' . $IBEX::DIR . 'rul' . $IBEX::DIR . $ibex;
+    close( $q_fh );
+  }
+
+  #these queues MUST NOT be called from the printing program or the XML program,
+  #otherwise an endless loop could result in the text or clinical interfaces.
+  #as of 10/26/2007 those programs did NOT call this routine... this is a double catch in case it happens sometime in the future
+  if ($IBEX::AUTH::GLPAGE ne 'ibex4h' && $IBEX::AUTH::GLPAGE ne 'ibex5l') {
+
+    #text interface queue 1
+    # Opt 210 Txt interface que - Chart Entry
+    if ( $org->get_field('gottxt') eq 'Y' && $opts->is_YES(IBEX::OrgOptions::TXT_INF_QUE_CHART()) ) {
+      # Write to new trigger file
+      my $arguments = {
+        interface => 'txt',
+        ibex      => $ibex,
+        userid    => $user,
+        source    => '4c',
+        org       => $org,
+      };
+
+      my $error = IBEX::Interfaces::Trigger::create( $arguments );
+      if ( defined $error ){
+        IBEX::Utils::dtfl( "Cannot create ensemble trigger for txt interface. IBEX: $ibex ERROR: $error" );
+      } 
+    }
+
+    #clinical interface queue
+    if ( $opts->is_YES(IBEX::OrgOptions::CLINICAL_INF()) && $opts->is_YES(IBEX::OrgOptions::HL7_INF_QUE_CHART()) ) {
+      my $q_fh;
+      open $q_fh, '>' . $root . 'link' . $IBEX::DIR . 'cln' . $IBEX::DIR . $ibex;
+      # store the last 2 chars of the identifier of the invoking program keeping track of all files doing updates
+      print $q_fh '4c';
+      close( $q_fh );
+    }
+  }
+
+  # chart view audit
+  if ( $user ) {    # interfaces may have a user of zero
+    require IBEX::Signatures::AuditEntry;
+
+    my $signature_audit = IBEX::Signatures::AuditEntry->new({
+      'db' => $DB2,
+      'ibex' => $ibex,
+      'user' => $user,
+      'site' => $site
+      });
+    $signature_audit->save();
+  }
+
+}
+
+1;
+
+# Forms output in HTML and XML
+package IBEX::CHARTING;
+use strict;
+
+use IBEX::DB;
+use IBEX::Time;
+
+sub formdata {
+  my ( $fld, $type ) = @_;
+  my $str    = ' ';
+  my $abnorm = ' ';
+  my @arr    = ();
+  my $IX;
+  my $PREV;
+  $fld =~ tr/+/ /;
+  @arr = split( /&/, $fld );
+
+  for ( $IX = 0; $IX < @arr; $IX++ ) {
+    $arr[$IX] =~ s/%([a-fA-F0-9][a-fA-F0-9])/pack("C",hex($1))/eg;
+    $arr[$IX] =~ tr/\cM/\n/;
+    my $NAM = substr( ( $arr[$IX] ), 0, index( ( $arr[$IX] ), '=' ) );
+    my $VAL =
+      substr( ( $arr[$IX] ), ( ( index( ( $arr[$IX] ), '=' ) ) + 1 ) );
+    my $txt = ' ';
+    if ( $type eq 'xml' ) {
+      $abnorm = ( index( $_, '^U' ) > -1 ) ? 1 : 0;
+    }
+    else { $abnorm = ''; }
+    if ( substr( $NAM, 0, 1 ) ne '^' ) { next; }
+    my $PC = substr( $NAM, 1, 1 );
+    my $EC = substr( $NAM, 2 );
+
+    if ( $PC eq 'H' ) {
+      if ( $type eq 'html' ) { $str .= $txt . '<BR>' . "\n"; }
+      $txt = $VAL;
+    }
+    if ( $PC eq 'D' || $PC eq 'd' || $PC eq 'N' || $PC eq 'n' ) {
+      $txt .= $VAL . ', ';
+    }
+    if ( $PC eq 'C' && $VAL ne '' ) { $txt .= $EC . ' ' . $VAL . '  '; }
+    if ( $PC eq 'E' && $VAL =~ /\S/ ) {
+      $txt .= $EC . ' ' . $VAL . ', ';
+    }
+     
+    if ( $PC eq 'B' ) {
+      $txt .= '<SPAN CLASS="title_info">' . $VAL . '</SPAN> ' if ( $type eq 'html' );
+    }
+    if ( $PC eq 'L' ) { 
+      $txt .= '<HR> ' if ( $type eq 'html' );
+    }
+    
+    if ( ( $PC eq 'S' || $PC eq 's' ) && $VAL =~ /\S/ ) {
+      if ( $EC ne $PREV ) {
+        if ( $PREV ne '' ) { chop $txt; chop $txt; $txt .= '. '; }
+        $txt .= $EC . ' ';
+        $PREV = $EC;
+      }
+      $txt .= $VAL . ', ';
+    }
+
+    if ( $VAL =~ /\S/ && $txt =~ /\S/) {
+      $str .= $txt . "\n";
+    }
+  }
+  
+  
+  return ( $str, $abnorm );
+}
+
+# Method:  chart_lock
+#
+# Purpose: Determine whether or not an archive patient's chart is locked
+#
+# Params:  1: Chart lock period (ORG.chart_lk_period value from patient's site)
+#          2: Exit date: HST.exitdate value for the patient
+#
+# Returns: Flag for whether or not the chart is locked
+sub chart_lock {
+  my ( $chart_lock_period, $exitdate ) = @_;
+
+  my $chart_lock;
+  if ( $chart_lock_period > 0 ) {
+    my $lock_minutes    = $chart_lock_period * 1440;
+    my $elapsed_minutes = IBEX::Time::diff_minutes( $exitdate );
+    $chart_lock = ( $elapsed_minutes > $lock_minutes ) ? 1 : 0;
+  }
+  return $chart_lock;
+}
+
+sub menu {
+
+  require IBEX::Permission;
+  require IBEX::Results;
+
+  # $EXPCOL - set to 1 by the screens that need to reflect the stickiness.
+  # Here they are ibex4b, ibex5a
+  my ( $ROOT, $USER, $SITE, $IBEX, $GRD, $PAT, $ORG, $EXPCOL ) = @_;
+  my @DOCTYPES;
+  my $IDB = IBEX::DB->allocate();
+
+  my $sql = 'SELECT id,name,type,misc,misc2,misc3
+             FROM idx
+             WHERE site=? AND type=? AND status=? ORDER BY name';
+  while ( my $res = $IDB->select_rows( $sql, $ORG->{'nctcs'}, 'Y', 'A' ) ) {
+    push @DOCTYPES, $res;
+  }
+
+  my $rules;
+  if (substr($ORG->{'opts'}, 214, 1) =~ /[ABCP]/) { # A-Finance, B-Dept&Patient, C-Dept&Finance, P-Patient
+    $rules = $IDB->select_row(
+      "SELECT COUNT(ruleid) AS cnt FROM rul WHERE ibex='$IBEX' AND site=$SITE AND type='P'"
+    )->{ 'cnt' };
+  }
+
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'lib34_chart_user_menu.tmpl' );
+
+  # The Expand All/Collapse All button settings change based on the sticky setting for macro and template screens.
+  # settings differ for the other screens like view,delete and move,results,visits.
+  my $expcol_label = 'Collapse All';
+  my $expcol_img   = 'expand';
+  if ( $EXPCOL ) {
+    my $shw = $IDB->select_row('SELECT shw FROM drs WHERE num=? AND site=?', $USER, $SITE)->{'shw'};
+    if (substr( $shw, 2, 1 ) != 1) {
+      $expcol_label = 'Expand All';
+      $expcol_img   = 'collapse';
+    }
+  }
+  $tmpl->param( expcol_label => $expcol_label );
+  $tmpl->param( expcol_img => "/rmi/images/button_" . $expcol_img . "_all.gif" );
+
+  my @menu;
+  my $chart_lock = chart_lock( $ORG->{ 'chart_lk_period' }, $PAT->{ 'exitdate' } );
+
+  foreach my $adoctype ( @DOCTYPES ) {
+    #if System or CORE entry
+    next if ( $adoctype->{ 'id' } eq 'CORE' || substr( $adoctype->{ 'misc' }, 2, 1 ) eq 'Y' );
+
+    my $perm = substr $adoctype->{'misc'}, 0, 1;
+    if ( $perm eq 'D' ) {
+      next if ( !$GRD->is_write( IBEX::Permission::PHYSICIAN_CHART() ) );
+      next if ( substr( $ORG->{ 'opts' }, 43, 1 ) ne 'Y' );
+    }
+    elsif ( $perm eq 'N' ) {
+      next if ( !$GRD->is_write( IBEX::Permission::NURSE_CHART() ) );
+      next if ( substr( $ORG->{ 'opts' }, 44, 1 ) ne 'Y' );
+    }
+    elsif ( $perm eq 'C' ) {
+      next if ( !$GRD->is_write( IBEX::Permission::CARE_COORD_CHART() ) );
+    }
+
+    push @menu, {
+        'idx_num'    => $adoctype->{ 'id' },
+        'idx_name'   => $adoctype->{ 'name' },
+        'mnu_pat'    => $IBEX,
+        'chart_lock' => $chart_lock,
+      };
+  }
+  $tmpl->param( menu_data => \@menu );
+  my $do_results;
+  if ($GRD->is_at_least_read(IBEX::Permission::ORDERS())) {
+    if (IBEX::Results::results_file($PAT->{'acctnum'})) {
+      $do_results = 1;
+    } elsif (substr($ORG->{'opts'}, 21, 1) eq 'Y') {
+      require IBEX::Results::ProcessResultsFiles;
+      my $tbl = IBEX::Results::ProcessResultsFiles::RESULTS_TABLE();
+      foreach my $dsn (IBEX::Results::ProcessResultsFiles::RESULTS_ARCHIVE_DB(), 'ibex') {
+        my $sql = 'SELECT COUNT(ibex) AS cnt FROM ' . $dsn . '..' . $tbl . ' WHERE ibex=? AND site=? AND account_number=?';
+        my $res = $IDB->select_row($sql, @{$PAT}{'ibex','site','acctnum'});
+        if ($res->{'cnt'}) {
+          $do_results = 1;
+          last;
+        }
+      }
+    }
+  }
+
+  my $org = $IBEX::AUTH::MasterPage->org;
+  my $GOTLYNX     = $org->org_options->is_LYNX( IBEX::OrgOptions::CHARGE_CALCULATOR );
+  my $GOT_I_AND_I = $org->org_options->is_I_AND_I( IBEX::OrgOptions::CHARGE_CALCULATOR );
+
+  $tmpl->param(
+    'chart_lock' => $chart_lock,
+    'ibex'       => $IBEX,
+    'do_macro'   => (
+         $GRD->is_write( IBEX::Permission::PHYSICIAN_CHART() )
+      || $GRD->is_write( IBEX::Permission::NURSE_CHART() )
+      || $GRD->is_write( IBEX::Permission::CARE_COORD_CHART() )
+    ),
+    'macro_txt'     => 'Macro',
+    'score_txt'     => 'Score',
+    'do_results'    => $do_results,
+    'resultstarget' => ( substr( $ORG->{ 'opts' }, 186, 1 ) eq 'Y' ),
+    'resultslink'   => (
+                         ( substr( $ORG->{ 'opts' }, 203, 1 ) eq 'Y' )
+                         ? (substr( $ORG->{ 'opts' }, 21, 1 ) eq 'Y' ? 'ibex7g' : 'ibex5r')
+                         : 'site06'
+                     ),
+    'results_txt' => 'Results',
+    'do_rules'  => $rules,
+    'rules_txt' => 'Rules',
+    'do_visit' => (
+                  $PAT->{ 'readmit' } eq 'Y'
+               && $GRD->is_at_least_read( IBEX::Permission::VISIT_HISTORY() )
+    ),
+    'visits_txt'     => 'Visits',
+    'expand_label'   => 'Expand All',
+    'collapse_label' => 'Collapse All',
+    
+    'gotlynx'        => ( ( $GOTLYNX || $GOT_I_AND_I ) && $GRD->is_write(IBEX::Permission::CHART_CODING()) ),
+    'vscalc_txt'     => ( $GOTLYNX ? 'Charge Calculator' : 'I & I Service' ),
+    'calculator'     => ( $GOTLYNX ? 'ibex6r' : 'i_and_i' ),
+    
+    'do_carebridge'  => ( substr( $ORG->{ 'opts' }, 2, 1 ) eq 'Y' &&
+                          $GRD->is_at_least_read( IBEX::Permission::CAREBRIDGE() ) &&
+                          ($GRD->is_at_least_read( IBEX::Permission::PHYSICIAN_CHART() ) ||
+                          $GRD->is_at_least_read( IBEX::Permission::NURSE_CHART() )
+                          )
+                        ),
+    'cb_txt'         => 'CareBridge',
+    'adjust_frame_ratio' => 'Adjust frame ratio',
+  );
+
+  my $MENU = $tmpl->output();
+  $MENU;
+}
+
+# IBEX::CHARTSCORE module to calculate CMS Chart Scoring
+
+package IBEX::CHARTSCORE;
+use strict;
+
+use IBEX::DB;
+
+sub new {
+  my ( $class, $dats, $hpis, $gotmdm ) = @_;
+  my $self = bless {}, $class;
+  $self->{ 'dats' }   = $dats;
+  $self->{ 'hpis' }   = $hpis;
+  $self->{ 'gotmdm' } = $gotmdm;
+  my ( %mdm, $CAVEAT, $SOCHIS, $FAMHIS );
+  my $HPI      = 0;
+  my $ROS      = 0;
+  my $HIS      = 0;
+  my $PHY      = 0;
+  my $COM      = 0;
+  my $MDM      = 0;
+  my $opt_rev  = 0;
+  my $data_rev = 0;
+  my $risk     = 0;
+
+  my $HPIs = {};
+  if ( ref $hpis eq ref [] ) {
+    $HPIs->{ $_ } = 1 foreach ( @{ $hpis } );
+  }
+  elsif ( ref $hpis eq ref {} ) {
+    $HPIs = $hpis;
+  }
+
+  foreach my $line ( @{ $dats } ) {
+    next if ( $line->{'status'} eq IBEX::EMR::INACTIVE() );
+    my $parsed_line = IBEX::EMR::Line->new($line);
+    my @PRS = @{$parsed_line->data()};
+    my $PX = 0;
+    foreach my $data_segment ( @PRS ) {
+      next unless ref $data_segment; # VS entries are plain strings, skip those
+      my $PC = substr( $data_segment->chart_writer(), 0, 1 );
+      my $EC = substr( $data_segment->chart_writer(), 1);
+      my $VAL = $data_segment->value();
+
+      if ( $data_segment->clinical_id() =~ /\S/ && $data_segment->mdm() =~ /\S/ ) {
+        $mdm{ $data_segment->clinical_id() } = $data_segment->mdm();
+      }
+
+      if ( $PC eq uc(IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX()) ||
+           $PC eq uc(IBEX::EMR::Line::DataSegment::TYPE_TEXT())     ||
+           $PC eq    IBEX::EMR::Line::DataSegment::TYPE_ABNORMAL()  ||
+           $PC eq    IBEX::EMR::Line::DataSegment::TYPE_HIGH_ROS()  ||
+           ( $PC eq uc(IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN()) && $VAL =~ /\S/ ) ) {
+          $PX++;
+          $ROS = 10 if ($PC eq IBEX::EMR::Line::DataSegment::TYPE_HIGH_ROS());
+      }
+      elsif ( $PC eq uc(IBEX::EMR::Line::DataSegment::TYPE_HIGH_ROS()) ) {
+          $PX += $EC;
+      }
+      elsif ( $PC eq IBEX::EMR::Line::DataSegment::TYPE_EM_CAVEAT() && $VAL =~ /\S/ ) {
+          $CAVEAT = 'Y';
+          $HIS    = 3;
+          $ROS    = 10;
+          $HPI    = 5;
+      }
+    }
+
+    if ( $line->{'nct'} eq IBEX::EMR::NCT_ROS() ) {
+        $ROS++;
+    }
+    elsif ( $line->{'nct'} eq IBEX::EMR::NCT_PAST_MEDICAL_HISTORY() ) {
+        if ( $line->{'part'} =~ /Social history/i ) {
+            $SOCHIS = 1;
+        }
+        elsif ( $line->{'part'} =~ /Family history/i ) {
+            $FAMHIS = 1;
+        }
+        else {
+            $HIS = 1;
+        }
+    }
+    elsif ( $line->{'nct'} eq IBEX::EMR::NCT_PHYSICAL_EXAM() ) {
+        $PHY += $PX;
+        if ( $PX > 1 ) {
+            $COM++ if ($COM < 12);
+        }
+    }
+    elsif ( $HPIs->{ $line->{'nct'} } ) {
+        $HPI++;
+    }
+  }
+
+  if ( $gotmdm ) {
+    foreach ( keys %mdm ) {
+      if ( $mdm{ $_ } =~ /^(\d)(\d)(\d)$/ ) {
+        $opt_rev  += $1;
+        $data_rev += $2;
+        $risk     += $3;
+      }
+      else {
+        next;
+      }
+    }
+    if ( $opt_rev > 4 )  { $opt_rev  = 4; }
+    if ( $data_rev > 4 ) { $data_rev = 4; }
+    if ( $risk > 4 )     { $risk     = 4; }
+    if ( $opt_rev == 0    || $risk == 0 )        { $MDM = 0; }
+    if ( $risk < $opt_rev || $risk < $data_rev ) { $MDM = $risk; }
+    if ( $risk > $opt_rev && $risk > $data_rev ) {
+      if ( $opt_rev > $data_rev ) {
+        $MDM = $opt_rev;
+      }
+      elsif ( $data_rev > $opt_rev ) {
+        $MDM = $data_rev;
+      }
+      elsif ( $data_rev == $opt_rev ) {
+        $MDM = $data_rev;
+      }
+    }
+    if ( ( $risk == $opt_rev || $risk == $data_rev ) && $opt_rev > 0 ) {
+      $MDM = $risk;
+    }
+  }
+
+  $self->{ 'hpi' }      = $HPI;
+  $self->{ 'ros' }      = $ROS;
+  $self->{ 'his' }      = $HIS;
+  $self->{ 'sochis' }   = $SOCHIS;
+  $self->{ 'famhis' }   = $FAMHIS;
+  $self->{ 'phy' }      = $PHY;
+  $self->{ 'com' }      = $COM;
+  $self->{ 'mdm' }      = $MDM;
+  $self->{ 'opt_rev' }  = $opt_rev;
+  $self->{ 'data_rev' } = $data_rev;
+  $self->{ 'risk' }     = $risk;
+  $self->{ 'caveat' }   = $CAVEAT;
+  $self->{ 'cli' }      = [ keys %mdm ];
+  $self;
+}
+
+sub get_cms {
+  my ( $self, $type, $cms ) = @_;
+  my $hc  = 0;
+  my $val = 0;
+  if ( $type eq 'HPI' ) {
+    $val = $self->{ 'hpi' };
+    if ( $val > 0 ) {
+      if ( $val < 2 ) {
+        $hc = 1;
+      }
+      elsif ( $val < 3 ) {
+        $hc = 2;
+      }
+      elsif ( $val < 4 ) {
+        $hc = 3;
+      }
+      else {
+        $hc = 5;
+      }
+    }
+    if ( $hc < $cms ) {
+      $cms = $hc;
+    }
+  }
+  if ( $type eq 'ROS' ) {
+    $val = $self->{ 'ros' };
+    if ( $val < 1 ) {
+      $hc = 1;
+    }
+    elsif ( $val < 2 ) {
+      $hc = 3;
+    }
+    elsif ( $val < 10 ) {
+      $hc = 4;
+    }
+    else {
+      $hc = 5;
+    }
+    if ( $hc < $cms ) {
+      $cms = $hc;
+    }
+  }
+  if ( $type eq 'HIS' ) {
+    $val = $self->{ 'his' } + $self->{ 'sochis' } + $self->{ 'famhis' };
+    if ( $val < 1 ) {
+      $hc = 3;
+    }
+    elsif ( $val < 2 ) {
+      $hc = 4;
+    }
+    else {
+      $hc = 5;
+    }
+    if ( $hc < $cms ) {
+      $cms = $hc;
+    }
+  }
+  if ( $type eq 'PHY' ) {
+    $val = $self->{ 'phy' };
+    my $com = $self->{ 'com' };
+    if ( $val > 0 ) {
+      $hc = 1;
+    }
+    if ( $val > 5 ) {
+      $hc = 3;
+    }
+    if ( $com > 5 ) {
+      $hc = 4;
+    }
+    if ( $com > 8 ) {
+      $hc = 5;
+    }
+    if ( $hc < $cms ) {
+      $cms = $hc;
+    }
+  }
+  if ( $type eq 'MDM' ) {
+    $val = $self->{ 'mdm' };
+    if ( $val == 1 ) {
+      $hc = 1;
+    }
+    elsif ( $val == 2 ) {
+      $hc = 2;
+    }
+    elsif ( $val == 3 ) {
+      $hc = 4;
+    }
+    elsif ( $val == 4 ) {
+      $hc = 5;
+    }
+    if ( $hc < $cms ) {
+      $cms = $hc;
+    }
+  }
+  return $cms;
+}
+
+sub get_hpi {
+  my ( $self, $score ) = @_;
+  my $pc  = '';
+  my $hpi = $self->{ 'hpi' };
+  my $cms = $self->get_cms( 'HPI', $score );
+  if ( $hpi > 0 ) {
+    if ( $hpi < 2 ) {
+      $pc = 'Brief';
+    }
+    elsif ( $hpi < 3 ) {
+      $pc = 'Brief';
+    }
+    elsif ( $hpi < 4 ) {
+      $pc = 'Brief';
+    }
+    else {
+      $pc = 'Extended';
+    }
+  }
+
+  #if($hc<$cms){$cms=$hc;}
+  return ( $cms, 'HPI', $hpi, $pc );
+}
+
+sub get_ros {
+  my ( $self, $score ) = @_;
+  my $pc  = '';
+  my $ros = $self->{ 'ros' };
+  my $cms = $self->get_cms( 'ROS', $score );
+  if ( $ros < 1 ) {
+    $pc = 'None';
+  }
+  elsif ( $ros < 2 ) {
+    $pc = 'Problem Pertinent';
+  }
+  elsif ( $ros < 10 ) {
+    $pc = 'Extended';
+  }
+  else {
+    $pc = 'Complete';
+  }
+
+  #if($hc<$cms){$cms=$hc;}
+  return ( $cms, 'ROS', $ros, $pc );
+}
+
+sub get_his {
+  my ( $self, $score ) = @_;
+  my $pc = '';
+  my $his =
+    $self->{ 'his' } + $self->{ 'sochis' } + $self->{ 'famhis' };
+  my $cms = $self->get_cms( 'HIS', $score );
+  if ( $his < 1 ) {
+    $pc = 'None';
+  }
+  elsif ( $his < 2 ) {
+    $pc = 'Pertinent';
+  }
+  else {
+    $pc = 'Complete';
+  }
+
+  #if($hc<$cms){$cms=$hc;}
+  return ( $cms, 'HISTORY', $his, $pc );
+}
+
+sub get_phy {
+  my ( $self, $score ) = @_;
+  my $pc  = '';
+  my $phy = $self->{ 'phy' };
+  my $com = $self->{ 'com' };
+  my $cms = $self->get_cms( 'PHY', $score );
+  if ( $phy > 0 ) {
+    $pc = 'Problem focused';
+  }
+  if ( $phy > 5 ) {
+    $pc = 'Expanded problem focused';
+  }
+  if ( $com > 5 ) {
+    $pc = 'Detailed';
+  }
+  if ( $com > 8 ) {
+    $pc = 'Comprehensive';
+  }
+
+  #if($hc<$cms){$cms=$hc;}
+  return ( $cms, 'PHYSICAL', $phy, $com, $pc );
+}
+
+sub get_mdm {
+  my ( $self, $score ) = @_;
+  my $hc        = 0;
+  my $pc        = '';
+  my $mdm       = $self->{ 'mdm' };
+  my $opt_rev   = $self->{ 'opt_rev' };
+  my $data_rev  = $self->{ 'data_rev' };
+  my $risk      = $self->{ 'risk' };
+  my $opt_desc  = '';
+  my $data_desc = '';
+  my $risk_desc = '';
+  my $cms       = $self->get_cms( "MDM", $score );
+  if ( $mdm == 1 ) {
+    $pc = 'Straightforward';
+  }
+  elsif ( $mdm == 2 ) {
+    $pc = 'Low Complexity';
+  }
+  elsif ( $mdm == 3 ) {
+    $pc = 'Moderate Complexity';
+  }
+  elsif ( $mdm == 4 ) {
+    $pc = 'High Complexity';
+  }
+  if ( $opt_rev gt '' ) {
+    $opt_desc = 'Options Considered';
+  }
+  if ( $data_rev gt '' ) {
+    $data_desc = 'Data Reviewed';
+  }
+  if ( $risk gt '' ) {
+    $risk_desc = 'Level of Risk';
+  }
+
+  #if($mdm<$cms){$cms=$mdm;}
+  return ( $cms, 'MEDICAL DECISION MAKING',
+           $mdm, $pc, $opt_rev, $data_rev, $risk, $opt_desc, $data_desc,
+           $risk_desc );
+}
+
+sub get_caveat {
+  my $self   = shift;
+  my $caveat = $self->{ 'caveat' };
+  return ( $caveat );
+}
+
+sub get_cli {
+  my $self = shift;
+  my $cli  = "'" . (join "', '", @{ $self->{ 'cli' } }) . "'";
+  my $DB1  = IBEX::DB->create();
+  return $DB1->select_row(
+    "SELECT count(id) AS cnt FROM cli WHERE id IN($cli) AND ccminlos='Y'"
+  )->{ 'cnt' } ? 'Y' : 'N';
+}
+
+#template/macro grouping
+package parse_template_group;
+use strict;
+use IBEX::Escape;
+use XML::Simple;
+
+sub read_group_file {
+  my $file = shift;
+
+  my %grouping;
+  eval {
+  	%grouping = %{XMLin($file, ForceArray => 1)};
+  };
+
+  foreach(keys(%{$grouping{'GROUP'}})) {
+  	if (ref $grouping{'GROUP'}->{$_}->{'ITEM'} eq ref []) {
+	    $grouping{$_} = [sort {lc $a cmp lc $b} @{$grouping{'GROUP'}->{$_}->{'ITEM'}}];
+	  } else {
+	  	$grouping{$_} = [];
+	  }
+    delete $grouping{'GROUP'}->{$_};
+  }
+  delete $grouping{'GROUP'};
+
+  return %grouping;
+}
+
+sub write_group_file {
+  my ( $file, $rgrouping ) = @_;
+
+  my %grouping = %{ $rgrouping };
+  open my $xmlh, '>', $file;
+  print $xmlh '<template_groups>', "\n";
+  foreach my $agroup (keys(%grouping)) {
+    print $xmlh '<GROUP name="', IBEX::Escape::xml_escape($agroup), '">',"\n";
+    foreach my $aval ( @{ $grouping{ $agroup } } ) {
+      print $xmlh '  <ITEM>', IBEX::Escape::xml_escape($aval), '</ITEM>', "\n";
+    }
+    print $xmlh '</GROUP>', "\n";
+  }
+  print $xmlh '</template_groups>';
+  close $xmlh;
+}
+
+1;

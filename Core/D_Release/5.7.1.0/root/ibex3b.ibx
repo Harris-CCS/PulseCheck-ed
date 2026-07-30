@@ -1,0 +1,320 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###               
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::DataItems;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex3b');
+
+my (
+  $AMB, $LAST,      $TRANSPORT, $DEPT,           $WARD,
+  $BED, $curr_dept, $curr_ward, $curr_bed,       $COMMENT,
+  $DEL, @chartinfo, $COMPLAIN,  $COMPLAINTCOLOR, %INP,         
+);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if (substr($NAM, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr($NAM, 4))
+  } elsif ($NAM eq 'amb') {
+    $AMB = $VAL;
+  } elsif ($NAM eq 'last') {
+    $LAST = substr(edt($VAL), 0, 40);
+  } elsif ($NAM eq 'transcode') {
+    $TRANSPORT = $VAL;
+  } elsif ($NAM eq 'bed') {
+    ($DEPT, $WARD, $BED) = split(/\|/, edt($VAL))
+  } elsif ($NAM eq 'curr_bed') {
+    ($curr_dept, $curr_ward, $curr_bed) = split(/\|/, edt($VAL))
+  } elsif ($NAM eq 'comment') {
+    $COMMENT = edt($VAL)
+  } elsif ($NAM eq 'del') {
+    $DEL = $VAL;
+  } elsif (substr($NAM, 0, 1) eq '^') {
+    push @chartinfo, $NAM . '|' . $VAL
+  } elsif ($NAM eq 'complain') {
+    $COMPLAIN = substr(edt($VAL), 0, 40);
+  } elsif ($NAM eq 'disp') {
+    $COMPLAINTCOLOR = edt($VAL);
+  }
+  $INP{$NAM} = $VAL;
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+IBEX::Utils::wlr('U') unless $DRS->{'grid'};
+my $GRID = IBEX::Permission->new($DRS->{'grid'});
+IBEX::Utils::wlr('G') unless $GRID->is_write(IBEX::Permission::AMBULANCE());
+my $SITE     = $DRS->{'site'};
+my $USERDEPT = $DRS->{'deptview'};
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{'root'};
+
+# Verify ambulance record in grt table still exists
+if ($AMB) {
+  my $amb_rec = $IDB->select_row('SELECT grt FROM grt WHERE site=? AND grt=?', $SITE, $AMB);
+  top('Ambulance record no longer exists') unless $amb_rec->{'grt'};
+}
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::AMBULANCE()});
+my $data_items = $di_obj->get_hash();
+
+if (exists $INP{'mrg'}) {
+  require 'lib48.ibx';
+  my $UFILE = $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $INP{'a'} . '.amb';
+
+  ## have to convert the date that is in the .amb file so we can use it to make the
+  ## entry in the TRX table. It also needs to be converted so we can added to the ADMIN
+  ## section of the chart.
+  open my $amb, '<', $UFILE;
+  my @amb_file = <$amb>;
+  close $amb;
+
+  open my $amb_file, '>', $UFILE;
+  my $date_str;
+  foreach my $line (@amb_file) {
+    if ($line =~ /^.+\|215\|AMBULANCE\|AMBULANCE\|\^.Ambulance:=(\d+)/) {
+      my $amb_time = $1;
+      $date_str = IBEX::Time::date2str($amb_time);
+      $line =~ s/^(.+\|215\|AMBULANCE\|AMBULANCE\|\^.Ambulance:=)$amb_time/$1$date_str/;
+    }
+    print $amb_file $line;
+  }
+  close $amb_file;
+
+  my $msg = lib48_nct_merge($IDB, $USER, 'Ambulance', $INP{'a'}, $UFILE, $INP{'p'}, $SITE, $ORG);
+  top($msg) if $msg;
+  
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+  
+  my $IBEX = $INP{'p'};
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'for_writing' => 1});
+  my $new_entry = IBEX::EMR::Line->new({
+    'sys_time' => IBEX::Time::timestamp(),
+    'user'     => $USER,
+    'nct'      => 13,
+    'section'  => IBEX::EMR::SECT_ADMIN(),
+    'part'     => 'MERGE',
+    'data'     => IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX(),
+      'value' => "Ambulance $date_str",
+    }),
+  });
+  unless($EMR->write_lines($new_entry)) {
+    my $SQL = 'Can not open chart for patient ' . $IBEX . ' for writing';
+    IBEX::Utils::dtfl($SQL, '', $ROOT, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+
+  my $SQL = 'DELETE FROM grt WHERE grt=? AND site=? AND type=?';
+  do_sql($SQL, $INP{'a'}, $SITE, 'A');
+  IBEX::Utils::loc('ibex3a.ibx');
+}
+
+if ($DEL) {
+  my $res = $IDB->select_row('SELECT dept,ward,bed FROM grt WHERE grt=? AND site=? AND type=?', $DEL, $SITE, 'A');
+  update_bed($SITE, @{$res}{'dept','ward','bed'}, IBEX::Bed::EMPTY());    
+
+  $IDB->execute('DELETE FROM grt WHERE grt=? AND site=? AND type=?', $DEL, $SITE, 'A');
+  unlink $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $DEL . '.amb';
+  IBEX::Utils::loc('ibex3a.ibx?c=1');
+}
+
+my @ED_MESSAGES;
+if (($data_items->{IBEX::DataItems::AMB_SERVICE()} eq 'R') && ($LAST !~ /\S/)) {
+  push(@ED_MESSAGES, 'Ambulance Service is required');
+}
+if (($data_items->{IBEX::DataItems::TRIAGE_TRANSPORT()} eq 'R') && ($TRANSPORT !~ /\S/)) {
+  push(@ED_MESSAGES, 'Triage Transport is required');
+}
+if (($data_items->{IBEX::DataItems::COMPLAINT()} eq 'R') && ($COMPLAIN !~ /\S/)) {
+  push(@ED_MESSAGES, 'Complaint is required');
+}
+if (($data_items->{IBEX::DataItems::COMMENT()} eq 'R') && ($COMMENT !~ /\S/)) {
+  push(@ED_MESSAGES, 'Comment is required');
+}
+if (($data_items->{IBEX::DataItems::BED()} eq 'R') && ($BED !~ /\S/)) {
+  push(@ED_MESSAGES, 'Bed is required');
+}
+top(\@ED_MESSAGES) if @ED_MESSAGES;
+
+if ($LAST !~ /\S/ && $TRANSPORT !~ /\S/ && $BED !~ /\S/ && $COMPLAIN !~ /\S/ && $COMMENT !~ /\S/) {
+  IBEX::Utils::loc('ibex3a.ibx?c=1');
+}
+
+my $NOW = time();
+splice(@chartinfo, 1, 0, "^H|AMBULANCE",
+        "^sAmbulance:|" . IBEX::Time::timestamp_no_seconds($NOW),
+        '^sComment:|' . $COMMENT);
+
+my $NEWKEY = $AMB || IBEX::Utils::crand(4);
+if (@chartinfo) {
+  require 'lib48.ibx';
+  if (!lib48_template_store(
+    $USER, 215, 'AMBULANCE', 'NOTES',
+    $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $NEWKEY . '.amb',
+    \@chartinfo,
+  )) {
+    IBEX::Utils::wlr('F');
+  }
+}
+
+$IDB->execute($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION');
+
+# Process a brand new ambulance bed entry  
+# Department defaults to what's set in $USERDEPT  
+if ($BED && !$AMB) {
+  # If the Select doesn't retrieve a record, the bed has become unavailable  
+  if (!get_bed($SITE, $DEPT, $WARD, $BED)) {
+    top("Bed $WARD $BED is no longer available");
+  }
+  update_bed($SITE, $DEPT, $WARD, $BED, IBEX::Bed::AMBULANCE());
+}
+
+# If a bed has changed for a current ambulance record, flip the old bed and set the new bed  
+# No update if someone flips the bed to Absent on Admin->Data Items screen after a bed is    
+# assigned                                                                                   
+if ($AMB) {
+  # Save the current bed if Data Items Bed is switched to Absent after a bed is assigned  
+  if ($data_items->{IBEX::DataItems::BED()} eq 'A') {
+    $DEPT = $curr_dept;
+    $WARD = $curr_ward;
+    $BED  = $curr_bed;
+  } else {
+    if ($curr_dept ne $DEPT || $curr_ward ne $WARD || $curr_bed ne $BED) {
+      # Assigning a bed?  
+      if ($WARD) {
+        # Assign new bed if available  
+        if (!get_bed($SITE, $DEPT, $WARD, $BED)) {
+          top("Bed $WARD $BED is no longer available");
+        }
+        update_bed($SITE, $DEPT, $WARD, $BED, IBEX::Bed::AMBULANCE());
+      }
+      # Change status of old bed to empty
+      update_bed($SITE, $curr_dept, $curr_ward, $curr_bed, IBEX::Bed::EMPTY());
+    }
+  }
+}
+
+my $COMPLAINTICD = $IDB->select_row(
+  'SELECT svc FROM cde WHERE type=? AND site=? AND status<>? AND name=?',
+  'P', $ORG->{'complaintcs'}, 'I', $COMPLAIN,
+)->{'svc'};
+
+my %data = (
+  'bed'            => $BED,
+  'cmt'            => $COMMENT,
+  'complaint'      => $COMPLAIN,
+  'complaintcolor' => $COMPLAINTCOLOR, 
+  'complainticd'   => $COMPLAINTICD,
+  'dept'           => $DEPT,
+  'lname'          => $LAST,
+  'ttranscode'     => $TRANSPORT,
+  'ward'           => $WARD,  
+);
+
+my ($SQL, @params);
+if ($AMB) {
+  $SQL = 'UPDATE grt SET ' . join(', ', map { "$_=?" } keys %data) . ' WHERE grt=? AND site=? AND type=?';
+  @params = (values(%data), $AMB, $SITE, 'A');
+} else {
+  $data{'admitcode'}  = ' ';
+  $data{'cip'}        = 'N';
+  $data{'cit'}        = 0;
+  $data{'dob'}        = ' ';
+  $data{'fname'}      = ' ';
+  $data{'gender'}     = ' ';
+  $data{'grt'}        = $NEWKEY;
+  $data{'height'}     = ' ';
+  $data{'ignoretime'} = '';
+  $data{'language'}   = ' ';
+  $data{'medrec'}     = '';
+  $data{'mname'}      = ' ';
+  $data{'paycode'}    = ' ';
+  $data{'phone'}      = ' ';
+  $data{'race'}       = ' ';
+  $data{'site'}       = $SITE;
+  $data{'ssn'}        = ' ';
+  $data{'t'}          = $NOW;
+  $data{'type'}       = 'A';
+  $data{'usradd'}     = $USER;
+  $data{'wtamt'}      = ' ';
+  $data{'wtdec'}      = ' ';
+  $data{'zip'}        = ' ';
+  
+  $SQL = 'INSERT INTO grt (' . join(',', keys %data) . ') VALUES (' . join(',', (('?') x keys %data)) . ')';
+  @params = (values %data);
+}
+
+do_sql($SQL, @params);
+$IDB->execute('COMMIT');
+IBEX::Utils::loc('ibex3a.ibx?c=1');
+
+sub do_sql {
+  my ($SQL, @params) = @_;
+  
+  foreach(@params) {
+    $_ = '' unless defined $_;
+  }
+
+  $IDB->execute($SQL, @params);
+  my $ERR = $IDB->error();
+  if ($ERR->num() > 0) {
+    $IDB->execute('ROLLBACK');
+    IBEX::Utils::dtfl($SQL, $ERR->text(), $ROOT, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+}
+
+sub edt {
+  my $VAL = shift;
+  $VAL =~ tr/'"//d;
+  $VAL =~ s/\s+$//;
+  return $VAL;
+}
+
+sub get_bed {
+  my ($read_site, $read_dept, $read_ward, $read_bed) = @_;
+  
+  my $occupied_beds = IBEX::Bed::get_occupied_beds_areas({'site' => $read_site, 'dept' => $read_dept, 'ward' => $read_ward, 'bed' => $read_bed});
+  my $key = join('|', $read_dept, $read_ward, $read_bed);
+  
+  return (exists $occupied_beds->{$key}) ? undef : 1;
+}
+
+sub top {
+  my $messages = shift;
+  
+  $MP->editchecks($messages);
+  print $MP->get_display();
+  exit 0;
+}
+
+sub update_bed {
+  my @params = @_;
+  
+  foreach(@params) {
+    $_ = '' unless defined $_;
+  }
+  my ($update_site, $update_dept, $update_ward, $update_bed, $new_status) = @params;
+
+  IBEX::Bed::update_bed({
+    'bed'        => $update_bed,
+    'ward'       => $update_ward,
+    'dept'       => $update_dept,
+    'site'       => $update_site,
+    'user'       => $USER,
+    'new_status' => $new_status,
+  });
+}

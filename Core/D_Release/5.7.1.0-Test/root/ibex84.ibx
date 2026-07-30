@@ -1,0 +1,627 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DataItems;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Mail::Internal;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Vital_signs;
+
+require 'lib04.ibx';
+
+use constant {
+  BP    => 'BP',
+  MAP   => 'MAP',
+  PAIN  => 'Pain',
+  PULSE => 'Pulse',
+  RESP  => 'Resp',
+  TEMP  => 'Temp',
+  TIME  => 'Time',
+  O21   => 'O21',
+  ET    => 'EndTidal',
+ };
+
+my ( $DEL, $REPEAT, $MODE, $IBEX, $MONKEY, $VITALTIME, $values_entered );
+my ( @ED_MESSAGES, @NTY, @extra_mail, @extra_flow );
+my ( %FLOWLISTATTRIBS, %INP );
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex84' );
+
+use Fcntl qw(:DEFAULT :flock);
+
+my $SYSDATE = IBEX::Time::timestamp();
+
+foreach ( IBEX::Utils::get_params() ) {
+
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+
+  next if ( $NAM =~ /^VVETime/ && $NAM !~ /_val$/ );
+  if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+    IBEX::Utils::loc( substr( $NAM, 4 ) );
+  }
+  elsif ( $NAM eq 'd' ) {
+    $DEL = $VAL;
+  }
+  elsif ( $NAM eq 'e' ) {
+    $REPEAT = 'N';
+  }
+  elsif ( $NAM eq 'r' ) {
+    $REPEAT = 'Y';
+  }
+  elsif ( $NAM eq 'm' ) {
+    $MODE = $VAL;
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'n' ) {
+    push( @NTY, $VAL );
+  }
+  elsif ( $NAM eq 'monkey' ) {
+    $MONKEY = $VAL if ( $VAL =~ /\S/ );
+  }
+  elsif ( substr( $NAM, 0, 4 ) eq 'VVEA' ) {
+    next if $VAL !~ /\S/;  # If no value or selection provided from the dropdown, skip
+    $NAM = substr( $NAM, 4 );
+    $NAM =~ s/_\d$//;
+    $VAL = IBEX::Escape::chart_escape($VAL);
+    push @{ $FLOWLISTATTRIBS{ $NAM } }, $VAL;
+  }
+  elsif ( substr( $NAM, 0, 3 ) eq 'VVE' ) {
+    $NAM = substr( $NAM, 3 );
+    if ( $NAM =~ /^Time/ ) {
+      if ( $VAL !~ /\S/ ) {
+        $VITALTIME = $SYSDATE;
+        $VAL       = IBEX::Time::short_date_time( $VITALTIME );
+      }
+      else {
+        $VITALTIME = $VAL;
+        $VAL       = IBEX::Time::short_date_time( $VAL );
+      }
+      $INP{ TIME() } = $VAL;
+    }
+    else {
+      $values_entered++ if $VAL =~ /\S/;
+      $INP{ $NAM } = clean_value( $VAL );
+    }
+  }
+  else {
+    $values_entered++ if $VAL =~ /\S/;
+    push( @extra_mail, $NAM . ':' . $VAL );
+    push( @extra_flow, $VAL );
+  }
+}
+
+my %labels = (
+               'BPS'   => 'B/P',
+               'BPD'   => 'B/P',
+               MAP()   => 'MAP',
+               PULSE() => 'Pulse',
+               RESP()  => 'Respiration',
+               TEMP()  => 'Temperature',
+               PAIN()  => 'Pain',
+               TIME()  => 'Time',
+               O21()   => 'O2 Sat',
+               ET() => 'End-Tidal CO2',
+             );
+
+my @mail_vals = { 'name' => $labels{ TIME() }, 'value' => $INP{ TIME() } };
+if ( $INP{ 'BPS' } || $INP{ 'BPD' } ) {
+  my $VAL = $INP{ 'BPS' } . '/' . $INP{ 'BPD' };
+  $INP{ 'BP' } = $VAL;
+  if ( $FLOWLISTATTRIBS{ 'BP' } ) {
+    $VAL .= ' ' . join( ', ', @{$FLOWLISTATTRIBS{ 'BP' }} );
+  }
+  push( @mail_vals, { 'name' => $labels{ 'BPS' }, 'value' => $VAL } );
+}
+else {
+  $FLOWLISTATTRIBS{'BP'} = [];
+}
+foreach ( MAP, PULSE, RESP, TEMP, PAIN, O21, ET ) {
+  if ( $INP{ $_ } =~ /\S/ ) {
+    my $VAL = $INP{$_};
+    if ($FLOWLISTATTRIBS{$_}) {
+      $VAL .= ' ' . join( ', ', @{$FLOWLISTATTRIBS{ $_ }} );
+    }
+    push @mail_vals, { 'name' => $labels{ $_ }, 'value' => $VAL };
+  }
+  else {
+    $FLOWLISTATTRIBS{$_} = [];
+  }
+}
+
+my $FLOW1 = join(
+               '<BR>',
+               (
+                 map { $_->{ 'name' } . ':' . $_->{ 'value' } }
+                   @mail_vals
+               ),
+               @extra_mail
+             );
+
+my @ordering_list = ( BP, PULSE, RESP, TEMP, PAIN, O21, TIME, MAP, ET );
+my @flow = ( @INP{ @ordering_list }, @extra_flow );
+
+$IDB->execute( "UPDATE drs SET ibex=? WHERE num = ?", $IBEX, $USER );
+
+my @flow_attribs = ( @FLOWLISTATTRIBS{ @ordering_list }, ( map { $_ = undef } @extra_flow ) );
+
+@flow_attribs = map { defined $_ ? join(', ', @{$_}) : undef} @flow_attribs;
+
+my %USERDATA = %{$MP->drs()->get_all_fields()};
+my $GRID = IBEX::Permission->new($USERDATA{'grid'});
+IBEX::Utils::wlr( 'G' ) if ( $GRID->get_perm( IBEX::Permission::FLOWSHEET() ) ne IBEX::Permission::WRITE_PERM() );
+
+my $SITE     = $USERDATA{ 'site' };
+my $HOME     = $USERDATA{ 'home' };
+
+my $org_opts = $MP->org()->org_options();
+my %SITEORG = %{$MP->org()->get_all_fields()};
+my $ROOT        = $SITEORG{ 'root' };
+my $OPTS        = $SITEORG{ 'opts' };
+my $GOTRISK     = substr( $OPTS, 45, 1 );
+my $GOTRN       = substr( $OPTS, 44, 1 );
+
+my $emr = IBEX::EMR->new( $SITE, $IBEX, {'idb' => $IDB} );
+
+if ( $DEL ) {
+  IBEX::Vital_signs::delete_vs_entry ( $MP, $IBEX, $emr, $DEL, $USER );
+}
+
+# Create a data items object and get the vitals value
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::FLOWSHEET()});
+my $data_item = $di_obj->get(IBEX::DataItems::VITALS());
+
+require IBEX::Patient;
+my $patient = IBEX::Patient->new($IBEX);
+IBEX::Utils::wlr( 'K' ) unless $patient->get_field( 'ibex' );
+my $PATORHST = $patient->archived() ? 'H' : 'P';
+my $PATNAME  = $patient->get_name();
+
+my $AGE      = $patient->get_age();
+my $AGEUNITS = $patient->get_field( 'ageunits' );
+my $DOB      = $patient->get_field( 'dob' );
+my $RNTIMER  = $patient->get_field( 'rntimer' );
+my $PATRNTIMER =
+  ( $patient->get_field( 'rntimerset' ) > 0 ) ? $patient->get_field( 'rntimerset' ) : $SITEORG{ 'rntimer' };
+
+my %PATVS;
+foreach my $key ('vsdia','vssys','vsmap','vspulse','vsresp','vspain','vsendtidal','vstemp') {
+  $PATVS{ $key } = $patient->get_field( $key );
+}
+$PATVS{ 'vso21' }   = $patient->get_field( 'vso2' );
+
+if ( $data_item eq 'R' ) {
+  if ( $DOB !~ /\S/ ) {
+    push( @ED_MESSAGES, "No Date of Birth entered for this patient" );
+  }
+  if (    ( $INP{ 'BPD' } !~ /\S/ || $INP{ 'BPS' } !~ /\S/ )
+       && $AGEUNITS eq 'Y'
+       && $AGE > 2 )
+  {
+    push( @ED_MESSAGES,
+          "BP is required when patient is more than two years old" );
+  }
+
+  push (@ED_MESSAGES, 'MAP is required')
+    if ($INP{ MAP() } !~ /\S/);
+  push( @ED_MESSAGES, "Pulse is required" )
+    if ( $INP{ PULSE() } !~ /\S/ );
+  push( @ED_MESSAGES, "Resp is required" )
+    if ( $INP{ RESP() } !~ /\S/ );
+  push( @ED_MESSAGES, "Temp is required" )
+    if ( $INP{ TEMP() } !~ /\S/ );
+  push( @ED_MESSAGES, "Pain is required" )
+    if ( $INP{ PAIN() } !~ /\S/ );
+  push( @ED_MESSAGES, "O2 Sat is required" )
+    if ( $INP{ O21() } !~ /\S/ );
+  push( @ED_MESSAGES, 'End-Tidal CO2 is required')
+    if ( $INP{ ET() } !~ /\S/)
+
+}
+if ( $INP{ PAIN() } =~ /\S/
+     && ( $INP{ PAIN() } < 0 || $INP{ PAIN() } > 10 ) )
+{
+  push( @ED_MESSAGES, "Pain scale is zero to ten" );
+}
+if ( $INP{ 'BPD' } !~ /\S/ && $INP{ 'BPS' } =~ /\S/ ) {
+  push( @ED_MESSAGES,
+        "Diastolic is required when Systolic is entered" );
+}
+if ( $INP{ 'BPD' } =~ /\S/ && $INP{ 'BPS' } !~ /\S/ ) {
+  push( @ED_MESSAGES,
+        "Systolic is required when Diastolic is entered" );
+}
+my $vitals = IBEX::Vital_signs->new( $SITEORG{ 'vscs' } );
+if (    $vitals->get_show_req( IBEX::Vital_signs::BP() ) eq 'R'
+     && ( $INP{ 'BPD' } =~ /\S/ || $INP{ 'BPS' } =~ /\S/ )
+     && scalar @{$FLOWLISTATTRIBS{ BP() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for BP';
+}
+
+if ($vitals->get_show_req(IBEX::Vital_signs::MAP()) eq 'R'
+     && $INP{ MAP() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ MAP() }}) {
+  push @ED_MESSAGES, 'Attribute required for MAP';
+}
+
+if (    $vitals->get_show_req( IBEX::Vital_signs::PULSE() ) eq 'R'
+     && $INP{ PULSE() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ PULSE() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for Pulse';
+}
+if (    $vitals->get_show_req( IBEX::Vital_signs::RESP() ) eq 'R'
+     && $INP{ RESP() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ RESP() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for Resp';
+}
+if (    $vitals->get_show_req( IBEX::Vital_signs::TEMP() ) eq 'R'
+     && $INP{ TEMP() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ TEMP() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for Temp';
+}
+if (    $vitals->get_show_req( IBEX::Vital_signs::PAIN() ) eq 'R'
+     && $INP{ PAIN() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ PAIN() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for Pain';
+}
+if (    $vitals->get_show_req( IBEX::Vital_signs::O2_SAT() ) eq 'R'
+     && $INP{ O21() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ O21() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for O2 Sat';
+}
+if (    $vitals->get_show_req( IBEX::Vital_signs::ET_CO2() ) eq 'R'
+     && $INP{ ET() } =~ /\S/
+     && scalar @{$FLOWLISTATTRIBS{ ET() }} )
+{
+  push @ED_MESSAGES, 'Attribute required for End-Tidal CO2';
+}
+
+err () if ( @ED_MESSAGES > 0 );
+
+unless ( $values_entered ) {
+  my $LOC = ( $REPEAT eq 'N' ) ? $HOME : "ibex83.ibx?p=$IBEX&m=$MODE";
+  IBEX::Utils::loc( $LOC );
+}
+
+require 'lib34.ibx';
+if ( @flow ) {
+  my $rand = IBEX::Utils::crand( 4 );
+  my $losecs = IBEX::Time::diff_seconds( $IBEX, $SYSDATE );
+
+  my $line1 = IBEX::EMR::Line->new({
+               'sys_time' => $SYSDATE,
+               'user'     => $USER,
+               'doc_id'   => $rand,
+               'chart_xref' => $losecs,
+               'user_time' => $VITALTIME,
+               'nct'      => IBEX::EMR::NCT_FLOWSHEET(),
+               'section'  => IBEX::EMR::SECT_FLOWSHEET(),
+               'data'     => \@flow,
+             });
+
+  $emr->write_lines( $line1 );
+
+  my $line2 = IBEX::EMR::Line->new({
+               'sys_time' => $SYSDATE,
+               'user'     => $USER,
+               'doc_id'   => $rand,
+               'chart_xref' => $losecs,
+               'user_time' => $VITALTIME,
+               'nct'      => IBEX::EMR::NCT_FLOWSHEET(),
+               'section'  => IBEX::EMR::SECT_FLOWSHEET_ATTRIB(),
+               'data'     => \@flow_attribs,
+             });
+  $emr->write_lines( $line2 );
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, \%SITEORG );
+}
+
+## update patient header
+$emr->reload_emr();
+update_pat_header();
+
+# If the trigger vitals all option is set or the time for this entry is more
+# recent than the most recent vitals date, we may need to write out trigger
+# files. Using >= because vsdate does not hold seconds.
+if ($org_opts->is_TRIGGER_VITALS_ALL(IBEX::OrgOptions::PRIOR_VITALS_TRIGGERS()) || substr($VITALTIME, 0, 12) >= $patient->get_field('vsdate')) {
+  my %vitals;
+  foreach my $type (@{IBEX::VITALS::VS_INPUT_LIST()}) {
+    my $modified_type = $type ne 'O2' ? $type : O21();
+    my $val = $INP{$modified_type};
+    next unless $val =~ /\S/;
+    $vitals{uc $type} = {'attr' => ( $FLOWLISTATTRIBS{$modified_type} ? join(", ", @{$FLOWLISTATTRIBS{$modified_type}}) : '' ), 'value' => $val, 'time' => $VITALTIME};
+  }
+  if (%vitals) {
+    IBEX::VITALS::vs_triggers(\%vitals, $patient, \%SITEORG, \%USERDATA);
+  }
+}
+
+if ( $PATORHST eq 'P' ) {
+  if ( $GOTRISK eq 'Y' && $GOTRN eq 'Y' && $PATRNTIMER > 0 ) {
+    my $rntimer = $RNTIMER || time();
+    my $threshold = $PATRNTIMER * 60;
+    $rntimer = time() if ( $rntimer == 0 );
+    my $left = $threshold - ( time - $rntimer );
+    $left = int( $left / 60 );
+    $left = -1 if ( $left == 0 );
+    if ( $left < 0 ) {
+      trx( 400, 'R', 'RN Timer', $left );
+    }
+  }
+  my $sqlrntimer = '';
+  if ( $GOTRISK eq 'Y' && $GOTRN eq 'Y' ) {
+    my $now = time();
+    $sqlrntimer = ", rntimer=$now, rntimerusr=$USER";
+  }
+  $IDB->execute(
+    "UPDATE pat SET ord16='F' $sqlrntimer WHERE ibex='$IBEX' AND site=$SITE"
+  );
+}
+
+if ( scalar @NTY > 0 ) {
+  my $mail = IBEX::Mail::Internal->new({'db'       => $IDB,
+                                        'site'     => $SITE,
+                                        'mailroot' => $SITEORG{'mailroot'}});
+
+  my %mail_params = ('message' => "New flowsheet entry: \n$FLOW1",
+                     'subject' => "Notification: $PATNAME - $patient->get_field( 'bed' )",
+                     'from'    => $USER
+                    );
+  foreach ( @NTY ) {
+    unless ($mail->send_message({'to' => $_, %mail_params})) {
+      IBEX::Utils::wlr( 'F' );
+    }
+  }
+}
+
+if ( $MONKEY ) {
+  my $monfile = $ROOT . 'link' . $IBEX::DIR . 'mon' . $IBEX::DIR . $IBEX;
+  my @mon;
+  open my $MON, '<', $monfile;
+  while ( <$MON> ) {
+    if ((split /\|/, $_)[0] ne $MONKEY) {
+      push @mon, $_;
+    }
+  }
+  close $MON;
+  open $MON, '>', $monfile;
+  print $MON $_ foreach ( @mon );
+  close $MON;
+}
+
+#######################################
+## Create Discrete Interface Trigger ##
+#######################################
+
+# If 'Vital Signs' Trigger is checked on the Interfaces and Services page
+if ( $org_opts->is_YES(IBEX::OrgOptions::HL7_INF_QUE_VITALS()) eq '1' ){
+
+  my $arguments = {
+    interface => 'cln',
+    ibex      => $IBEX,
+    userid    => $USER,
+    source    => '84',
+    org       => $MP->org(),
+  };
+
+  # Create trigger
+  my $error = IBEX::Interfaces::Trigger::create( $arguments );
+
+  if ( defined $error ){
+    IBEX::Utils::dtfl( "Cannot create ensemble trigger for cln interface. IBEX: $IBEX ERROR: $error" );
+  }
+
+}
+
+#######################################
+
+IBEX::Utils::loc(($REPEAT eq 'N') ? $HOME : "ibex83.ibx?p=$IBEX&m=$MODE");
+
+sub trx {
+  my ( $TRXNUM,, $TRXTYPE, ,$TRXNAME, ,$TRXKEY ) = @_;
+  my %trxhash = (
+                  'service'  => $TRXNUM,
+                  'type'     => $TRXTYPE,
+                  'name'     => $TRXNAME,
+                  'alienkey' => $TRXKEY
+                );
+
+  IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $patient->get_all_fields(),
+                                      \%trxhash );
+  return;
+}
+
+sub err {
+  $MP->editchecks( \@ED_MESSAGES );
+  print $MP->get_display();
+  exit 0;
+}
+
+sub clean_value {
+  my $VAL = shift;
+  $VAL =~ tr/'"|^//d; #'
+  return $VAL;
+}
+
+sub update_pat_header {
+  my %flowsheet_entry;
+  my %flowsheet_attribute_entry;
+  my $vs_date;
+  foreach my $line ( @{$emr->get_emr_lines(IBEX::EMR::NCT_FLOWSHEET())} ) {
+    # Append the sytem time to ensure the keys are unique
+    my $key = substr($line->{'user_time'}, 0, 12)  . $line->{'sys_time'};
+
+    if ( $line->{ 'section' } eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB() ) {
+      $flowsheet_attribute_entry{ $key } = IBEX::EMR::Line->new($line)->data()
+        if $line->{ 'status' } ne IBEX::EMR::INACTIVE();
+    }
+    elsif ( $line->{ 'section' } eq IBEX::EMR::SECT_FLOWSHEET()  ) {
+      $flowsheet_entry{ $key } = IBEX::EMR::Line->new($line)->data()
+        if $line->{ 'status' } ne IBEX::EMR::INACTIVE();
+    }
+  }
+
+  my ( $bp, $pulse, $resp, $temp, $pain, $o2_sat, $map, $end_tidal );
+  my ( $bps, $bpd );
+  my ( $o21, $o22 );
+  my $vitaltime_no_secs;
+  my %VS;
+  my %patvs;
+  my $most_recent_vs;
+
+  foreach my $key ( sort { $b cmp $a } keys %flowsheet_entry ) {
+    if ($vitaltime_no_secs < $key) {
+      $vitaltime_no_secs = $key;
+      $vs_date = substr($vitaltime_no_secs, 0, 12);
+    }
+
+
+    my @vitals = @{$flowsheet_entry{ $key }};
+
+    $bp     = $vitals[0] if $bp !~ /\S/;
+    $pulse  = $vitals[1] if $pulse !~ /\S/;
+    $resp   = $vitals[2] if $resp !~ /\S/;
+    $temp   = $vitals[3] if $temp !~ /\S/;
+    $pain   = $vitals[4] if $pain !~ /\S/;
+    $o2_sat = $vitals[5];
+    # Time is at index 6 -> $vitals[6]
+    $map    = $vitals[7] if $map !~ /\S/;
+    $end_tidal = $vitals[8] if $end_tidal !~ /\S/;
+
+
+    ( $bps, $bpd ) = split /\//, $bp if $bps !~ /\S/ && $bpd !~ /\S/;
+
+    unless ( $o21 =~ /\S/ || $o22 =~ /\S/ ) {
+      if ( $o2_sat =~ /\son\s/ ) {
+        ( $o21, $o22 ) = split /\son\s/, $o2_sat;
+      }
+      else {
+        # if already have an attribute set don't bother looking for a O2 value
+        # because someone entered an attribute with no value
+        $o21 = $o2_sat;
+        $o22 = $flowsheet_attribute_entry{$key}->[5];
+      }
+    }
+
+
+    if ( $most_recent_vs ) { # if already collected the most recent vitals get the rest
+      if (    $pulse =~ /\S/
+           || $resp =~ /\S/
+           || $temp =~ /\S/
+           || $pain =~ /\S/
+           || $bps  =~ /\S/
+           || $bpd  =~ /\S/
+           || $o21  =~ /\S/
+           || $o22  =~ /\S/
+           || $map  =~ /\S/
+           || $end_tidal =~ /\S/ )
+      {
+        %patvs = (
+                   'vspulse' => $pulse,
+                   'vsresp'  => $resp,
+                   'vstemp'  => $temp,
+                   'vspain'  => $pain,
+                   'vso21'   => $o21,
+                   'vsdia'   => $bpd,
+                   'vssys'   => $bps,
+                   'vso22'   => $o22,
+                   'vsmap'   => $map,
+                   'vsendtidal' => $end_tidal,
+                 );
+      }
+    }
+    else {    # collect the most recent vitals from the chart
+      if (    $pulse =~ /\S/
+           || $resp =~ /\S/
+           || $temp =~ /\S/
+           || $pain =~ /\S/
+           || $bps  =~ /\S/
+           || $bpd  =~ /\S/
+           || $o21  =~ /\S/
+           || $o22  =~ /\S/
+           || $map  =~ /\S/
+           || $end_tidal =~ /\S/ )
+      {
+        %VS = (
+                'vspulse' => $pulse,
+                'vsresp'  => $resp,
+                'vstemp'  => $temp,
+                'vspain'  => $pain,
+                'vso21'   => $o21,
+                'vsdia'   => $bpd,
+                'vssys'   => $bps,
+                'vso22'   => $o22,
+                'vsmap'   => $map,
+                'vsendtidal' => $end_tidal,
+              );
+        $most_recent_vs = 1;
+      }
+    }
+
+    if (    $pulse =~ /\S/
+         && $resp =~ /\S/
+         && $temp =~ /\S/
+         && $pain =~ /\S/
+         && $bps  =~ /\S/
+         && $bpd  =~ /\S/
+         && ($o21 =~ /\S/ || $o22 =~ /\S/)
+         && $map =~ /\S/
+         && $end_tidal =~ /\S/ )
+    {
+      last;
+    }
+  }
+
+  my $there_is_data;
+  if (    $pulse =~ /\S/
+       || $resp =~ /\S/
+       || $temp =~ /\S/
+       || $pain =~ /\S/
+       || $bps  =~ /\S/
+       || $bpd  =~ /\S/
+       || $o21  =~ /\S/
+       || $o22  =~ /\S/
+       || $map  =~ /\S/
+       || $end_tidal =~ /\S/ )
+  {
+    $there_is_data = 1;
+  }
+
+  my $ord16 = "ord16 = ''," unless $there_is_data;
+
+  if ( $there_is_data ) {
+    my %vsflags =
+      IBEX::VITALS::vscompare( $AGE, $AGEUNITS, \%VS, \%patvs, undef,
+                               $ROOT, $SITEORG{ 'vscs' } );
+
+
+    my $sql = "UPDATE pat SET vsuser = $USER, vsdate = '$vs_date', vssys = '$VS{'vssys'}',
+            vsdia = '$VS{'vsdia'}', vsmap='$VS{'vsmap'}', vspulse = '$VS{'vspulse'}', vsresp = '$VS{'vsresp'}',
+            vstemp = '$VS{'vstemp'}', vspain = '$VS{'vspain'}', vso2 = '$VS{'vsO2'}', vsendtidal = '$VS{'vsendtidal'}',
+            vsmaplevel = '$vsflags{'vsmap'}',
+            vsendtidallevel = '$vsflags{'vsendtidal'}',
+            ord11 = '$vsflags{'vsbp'}', ord12 = '$vsflags{'vspulse'}', ord13 = '$vsflags{'vsresp'}', ord14 = '$vsflags{'vstemp'}',
+            ord15 = '$vsflags{'vspain'}', $ord16 ord23 = '$vsflags{'vso21'}' WHERE ibex = '$IBEX' AND site = $SITE";
+
+
+    $IDB->execute($sql);
+  }
+}

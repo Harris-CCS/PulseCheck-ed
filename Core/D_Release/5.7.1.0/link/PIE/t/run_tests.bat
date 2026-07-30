@@ -1,0 +1,4 @@
+@echo off
+SET PATH=%PATH%;c:/apache22/bin;c:/perl/site/lib;c:/perl/lib;c:/ibex/root;C:/ibex/link/PIE
+CALL _email_addresses.bat
+perl -I.. -MTest::Harness -e "$Test::Harness::switches='-I.. -I../tbuilder/lib'; my $ret = 0; my @tests = <%1*.t>; if( (localtime)[6] == 6 ){ @tests = grep /^weekly/i ,@tests; } else { @tests = grep !/^weekly/i, @tests; } eval{ $ret = runtests(@tests); }; if($@){ print $@; } " 2>&1 | perl _store_tests.pl daily_tests | perl _format_tests.pl | perl _email_tests.pl %MAIL_SERVER% dvose@harriscomputer.com %EMAIL% "EDPC Interface Testing (%DATE% %TIME%) for %COMPUTERNAME% %SERVER_NAME%"  2> testing_mail.err

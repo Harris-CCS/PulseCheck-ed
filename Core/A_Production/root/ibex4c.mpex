@@ -1,0 +1,4375 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::UserPreferences;
+use IBEX::Utils;
+use IBEX::Vital_signs;
+use Time::Local;
+
+use Encode;
+
+use constant {
+  # Signature constants
+  SIGNATURE_SUBMITTED  => '<BR>Chart submitted for signature on ',
+  DIG_SIG_SECTION_NAME => 'DIGITAL SIGNATURE',
+  FOLLOW_UP_NAME       => 'Follow Up',
+  CALLBACK_NAME        => 'CALL BACK',
+
+  # Section name constants
+  ADMIN      => IBEX::EMR::SECT_ADMIN(),
+  FS         => IBEX::EMR::SECT_FLOWSHEET(),
+  FS_ATTRIBS => IBEX::EMR::SECT_FLOWSHEET_ATTRIB(),
+  TRIAGE     => IBEX::EMR::SECT_TRIAGE(),
+  VITAL_SIGNS => IBEX::EMR::SECT_VITAL_SIGNS(),
+
+  # View setting constants
+  ASSOCIATES         => 's',    # Show associates
+  CONTENTS           => 'c',    # Specify chart sections to display
+  CHRONOLOGICAL      => 't',    # Chronological view (from below)
+  CHRONO_BY_SYS_TIME => 's',    # Chronological by system time
+  CHRONO_BY_USR_TIME => 't',    # Chronological by user-entered time
+  DOCTORS            => 'o',    # Show doctors
+  EXP_VIEW           => 'l',    # Expanded view
+  NURSES             => 'n',    # Show nurses
+  SHOW_ALL_UNSIGNED  => 'a',    # Show all unsigned documentation
+  SHOW_DELETES       => 'i',    # Show deletes
+  SHOW_MY_UNSIGNED   => 'y',    # Show user's unsigned documentation
+  USERS              => 'u',    # Specify users to display
+  TYPES              => 'd',    # Specify types to display
+
+  # Vitals constants
+  BP_DIA => 'BPD',
+  BP_SYS => 'BPS',
+  O2_1   => 'O21',
+  O2_2   => 'O22',
+  PAIN   => 'Pain',
+  PULSE  => 'Pulse',
+  RESP   => 'Resp',
+  TEMP   => 'Temp',
+  MAP    => 'MAP',
+  END_TIDAL => 'EndTidal',
+  # Columns to pull for drs table lookups
+  DRS_COLS => "last+', '+first AS name, init, type, num",
+
+  # Others
+  INACTIVE     => IBEX::EMR::INACTIVE(),
+  READ_PERM    => IBEX::Permission::READ_PERM(),
+  WRITE_PERM   => IBEX::Permission::WRITE_PERM(),
+  EXCLUDE_PERM => IBEX::Permission::EXCLUDE_PERM(),
+  SEARCH_CHART => 'r',
+};
+
+# View settings that create a partial view are defined here
+use constant PARTIAL_VIEWS => {
+  CONTENTS()          => 1,
+  TYPES()             => 1,
+  USERS()             => 1,
+  DOCTORS()           => 1,
+  NURSES()            => 1,
+  ASSOCIATES()        => 1,
+  SHOW_MY_UNSIGNED()  => 1,
+  SHOW_ALL_UNSIGNED() => 1,
+};
+
+# By default the in-page search does not match in headers because they are not
+# coming from user documentation. But in some sections, the headers are user
+# documentation and we need to search them. List those ncts here. Values can
+# be either a scalar or a hash ref. In the case of a hash ref, the keys of
+# the hash ref define parts that should or should not be matched (based on
+# value), and any parts not defined are assumed to be searchable.
+use constant SEARCH_HEADERS => {
+  IBEX::EMR::NCT_ALLERGY()            => 1,
+  IBEX::EMR::NCT_FORM()               => 1,
+  IBEX::EMR::NCT_MEDICATIONS()        => 1,
+  IBEX::EMR::NCT_MED_REC()            => {
+    'ADDITIONAL NOTES' => 0,
+  },
+  IBEX::EMR::NCT_MED_SVC()            => 1,
+  IBEX::EMR::NCT_ORDERS()             => 1,
+  IBEX::EMR::NCT_PROBLEM_LIST_AUDIT() => 1,
+  IBEX::EMR::NCT_PRESCRIPTION()       => {
+    'NOTES' => 0,
+  },
+  IBEX::EMR::NCT_RESULTS()            => 1,
+};
+
+require 'lib34.ibx';
+require 'lib04.ibx';
+
+my ($MACRO,                $REDS,
+    @POSTS,                %VITALSIGNPART,
+    $TRUSTED_SIG,          %VITALSIGNATTRIBUTE, $CHART,
+    @UNHIDES,              $PART,               $MED,
+    $CONTS,                $MACIGNORE,          $USERS,
+    $TYPES,                $DOCS,               $NURS,
+    $ASSC,                 $VIEWLENGTH,         $VIEWDELETES,
+    $TNAME,                $VIEWCHRONO,         $VIEWUNSIGNED,
+    $ALLUNSIGNED,          $TIMESTAMP,          $FIRST,
+    $LVL,                  $NOALG,              $ADD,
+    $CHANGE_DOCUMENTATION, @NTY,                $APPEND_MACRO,
+    @MAC_EDIT,             $VNAME,              $SAVE,
+    $SVWS,                 $APPLY_VIEW,
+    %TRXDOCTYPES,          %DOCTYPERN,          @SCORETYPES,
+    %DOCTYPEMISC2,         $NTYMED,             $DOCTYPE,
+    $OLD_TNAME,            $LEVELPT,            $STEAL,
+    $CALLOSECS,            @dt_inputs,          %med_info,
+    $LINE_NUMBER,          $SINGLE_LINE,
+);
+
+
+
+our ($IBEX, $USER, $IDB, %SIGNS, $CODING, $ARCHIVE, %STAFF, %pending_sigs,
+     %img_count, $GREENS, $CHARGES, $SCX, $USERUNSIGNED, $POST, @section_info,
+     %sections, %qtypes, @syscore_info, %syscore_info, $SCROLLTO, $REG_READY,
+     %orp_list_cache, $ENTERED_TIME, @DATS, @NEW_ENTER, @QTYPES, %NEW_ENTRIES,
+     $PARTIALVIEW, $looked_up_sys_core_info, $ERASE, $FROM_EPOINT, $POPUP,
+     $template_input, $DIDMACRO, %MACS, $page, $SEENTIME, $USERTYPE, $WHAT, $seize_time) = ();
+
+
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ($NAM eq 'r') {
+    $REDS = $VAL;
+    next;
+  }
+
+  if (substr($NAM, 0, 1) eq '^') {
+    if ($VAL =~ /\S/ || $NAM =~ /_val$/) {
+      if (substr($NAM, 1, 1) eq 'Y') {
+        $VAL =~ tr/0-9//dc;
+        $VAL =~ s/^0+//;
+        if ($VAL =~ /\S/) {
+          $POST .= $NAM . '=' . $VAL . '&';
+        }
+        next;
+      }
+      if (substr($NAM, 1, 1) eq 'H') {
+        if ($template_input) {
+          chop $POST;
+          push @POSTS, $POST;
+        }
+        $template_input = 0;
+        $POST           = $VAL . '|';
+      } else {
+        $template_input = 1 unless $NAM eq '^h';    # template defined text is not user input.
+        $NAM =~ s/&/<AMP>/g;
+
+        # Only chart escape values for text fields
+        if ($NAM =~ /^\^[uc]/i || $NAM =~ /\^VVEA/) {
+            $VAL = IBEX::Escape::chart_escape($VAL);
+        }
+        if ($CHART != IBEX::EMR::NCT_MED_SVC()) {
+          $POST .= $NAM . '=' . $VAL . '&';
+
+        # Special processing for med svc entries (follow ups)
+        } else {
+
+          # IV site input
+          if ($NAM =~ /iv_site(\d)$/) {
+            my $iv_site = $1;
+            $med_info{'iv_site'} = $iv_site if $VAL =~ /\S/;
+          }
+          
+          # IV unknown stop time
+          if ($NAM =~ /\^CORE_unknown_stoptime/) {
+            my $iv_site = $1;
+            $med_info{'stop_date'} = 'Unknown';
+          }
+
+          # For calendar widget inputs, we only want to add the actual
+          # value fields to the chart.  The value field is found first.
+          # Calander widget values should never need escaping.
+          if ($NAM =~ /^(.+)_val$/) {
+
+            # Store the prefix to allow us to ignore other calendar widget
+            # fields
+            push(@dt_inputs, $1);
+
+            # Store a ^m field in the chart for repopulation
+            my $new_NAM = $NAM;
+            substr($new_NAM, 1, 1, 'm');
+
+            # Add the new fields.  ^m with ibex number format date/time
+            # string, and other field with human-readable date/time string
+            $POST .= $NAM . '_h=' . IBEX::Time::date2str($VAL) . '&' . $new_NAM . '=' . $VAL . '&';
+
+            # Input matching this format is a stop time field.  Store the
+            # value to set the med's stop time
+            if ($NAM =~ /^\^.+\^stop_date/) {
+              $med_info{'stop_date'} = $VAL if $VAL =~ /\S/;
+            }
+
+            # Otherwise, if this field is not a calendar widget field, add it
+            # to the chart as usual
+          } elsif ( !grep { $NAM =~ /^\Q${_}/ } @dt_inputs ) {
+            $POST .= $NAM . '=' . $VAL . '&';
+          }
+        }
+
+        push @QTYPES, '^Q=' . $VAL if ($NAM eq '^Q');
+      }
+
+      my @fields = split /\^/, $NAM;
+      if (substr($fields[2], 0, 4) eq 'VVEA') {
+        my $vital_sign_type = substr($fields[2], 4);
+        if (exists $VITALSIGNATTRIBUTE{$vital_sign_type}) {
+          $VITALSIGNATTRIBUTE{ $vital_sign_type } .= ', ' . $VAL;
+        }
+        else {
+          $VITALSIGNATTRIBUTE{ $vital_sign_type } = $VAL;
+        }
+
+      } elsif (substr($fields[2], 0, 3) eq 'VVE') {
+        my $type = substr($fields[2], 3);
+        $VITALSIGNPART{ $type } = $VAL;
+        if ( $type eq 'BPD') {
+          if ( $VITALSIGNPART{'BPS'} =~ /\S/ || $VAL =~ /\S/ ) {
+            $VITALSIGNPART{'BP'} = $VITALSIGNPART{'BPS'} . '/' . $VAL;
+          }
+        }
+      }
+    }
+    next;
+  }
+
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 'w') {
+    $WHAT = $VAL;
+  } elsif ($NAM eq 'n') {
+    $CHART = $VAL;
+    push(@UNHIDES, $VAL);
+  } elsif ($NAM eq 'ns') {
+    @UNHIDES = split(/,/, $VAL)
+  } elsif ($NAM eq 'm') {
+    $MACRO = edt($VAL)
+  } elsif ($NAM eq CONTENTS) {
+    $CONTS .= edt($VAL . ',')
+  } elsif ($NAM eq USERS) {
+    $USERS .= edt($VAL . ',')
+  } elsif ($NAM eq 'v') {
+    $TYPES .= edt($VAL . ',')
+  } elsif ($NAM eq 'ud') {
+    $DOCS = $VAL
+  } elsif ($NAM eq 'un') {
+    $NURS = $VAL
+  } elsif ($NAM eq 'ua') {
+    $ASSC = $VAL
+  } elsif ($NAM eq 'H') {
+    $PART = edt($VAL)
+  } elsif ($NAM eq 'M') {
+    $MED = edt($VAL)
+  } elsif ($NAM eq 'otn') {
+    $OLD_TNAME = edt($VAL);
+  } elsif ($NAM eq EXP_VIEW) {
+    $VIEWLENGTH = edt($VAL)
+  } elsif ($NAM eq SHOW_DELETES) {
+    $VIEWDELETES = edt($VAL)
+  } elsif ($NAM eq CHRONOLOGICAL) {
+    $VIEWCHRONO = edt($VAL)
+  } elsif ($NAM eq 'ms') {
+    $VIEWUNSIGNED = edt($VAL)
+  } elsif ($NAM eq 'as') {
+    $ALLUNSIGNED = edt($VAL)
+  } elsif ($NAM eq 'ts') {
+    $TIMESTAMP = $VAL
+  } elsif ($NAM eq 'line') {
+    $LINE_NUMBER = $VAL;
+  } elsif ($NAM eq 'f') {
+    $FIRST = 1
+  } elsif ($NAM eq 's') {
+    $CODING = 1
+  } elsif ($NAM eq 'lvl') {
+    $LVL = 1
+  } elsif ($NAM eq 'noalg') {
+    $NOALG = 1
+  } elsif ($NAM eq 'add') {
+    $ADD = $VAL
+  } elsif ($NAM eq 'reg_ready') {
+    $REG_READY = 1
+  } elsif ($NAM eq 'steal') {
+    $STEAL = 1
+  } elsif ($NAM eq 'scrollto') {
+    $SCROLLTO = $VAL
+  } elsif ($NAM eq 'losecs') {
+    $CALLOSECS = $VAL
+  } elsif ($NAM eq 'trusted_signature') {
+    $TRUSTED_SIG = 1;
+  } elsif ($NAM eq 'erase' && $VAL =~ /\S/) {
+    $ERASE = 1;
+  } elsif ($NAM eq 'nty') {
+    push(@NTY, $VAL) if ($VAL !~ /\D/);
+  } elsif ($NAM eq 'appmac') {
+    $APPEND_MACRO = $VAL;
+  } elsif (substr($NAM, 0, 7) eq 'mac_use') {
+    my @flds = split(/\|/, substr($NAM, 7));
+    if ($flds[3]) {
+      my @flds3 = split(/,/, $flds[3]);
+      foreach my $flds3 (@flds3) {
+        push @{$qtypes{$flds[0] . '|' . $flds[2] . '|^U=' . IBEX::Escape::chart_escape($VAL)}}, "^Q=^" . $flds3;
+      }
+      pop @flds;
+    }
+    my $flds = join("|", @flds);
+    push(@MAC_EDIT, $flds . '|^U=' . IBEX::Escape::chart_escape($VAL)) if ($VAL =~ /\S/);
+  } elsif ($NAM eq 'viewname') {
+    # This matches a replacement in charting.js. The two should be updated at the same time.
+    $VAL =~ s/[^a-z0-9\.\;\-\(\)\'\" ]//ig;
+    $VAL =~ tr/ /_/;
+    $VNAME = $VAL . '.vws';
+  } elsif ($NAM eq 'save') {
+    $SAVE = ($VAL eq 'Y')
+  } elsif ($NAM eq 'vws') {
+    $SVWS = $VAL
+  } elsif ($NAM eq 'change') {
+    if ($VAL eq 'Y') {
+      $APPLY_VIEW = 1;
+    } elsif ($VAL eq 'Change') {
+      $CHANGE_DOCUMENTATION = 1;
+    }
+  } elsif ($NAM eq 'time_val' || $NAM eq 'VVETime_val') {
+    $ENTERED_TIME = $VAL;
+  } elsif ($NAM eq 'macignore') {
+    $MACIGNORE = $VAL;
+  } elsif ($NAM eq 'epoint') {
+    $FROM_EPOINT = $VAL;
+  } elsif ($NAM eq 'popup') {
+    $POPUP = $VAL;
+  } elsif ($NAM eq 'seentime') {
+    $SEENTIME = $VAL;
+  } elsif ($NAM eq 'usertype') {
+    $USERTYPE = $VAL;
+  } elsif ($NAM eq 'scribe') {
+    $seize_time = $VAL;
+  } elsif ($NAM eq 'single_line') {
+    $SINGLE_LINE = {'number'=>$VAL};
+  } elsif (substr($NAM, 0, 4) eq 'VVEA') { # O2 Sat text box on templates sends VVEA021 attribute as plain name=val pair with no chart markup
+    my $vital_sign_type = substr($NAM, 4);
+    if (exists $VITALSIGNATTRIBUTE{$vital_sign_type}) {
+      $VITALSIGNATTRIBUTE{ $vital_sign_type } .= ', ' . $VAL;
+    }
+    else {
+      $VITALSIGNATTRIBUTE{ $vital_sign_type } = $VAL;
+    }
+    if ($POST =~ /VVEO21=[^&]+&/) {
+      $POST .= "^S^$NAM=$VAL&";
+    }
+
+  }
+
+}    #end paramter loop
+
+
+# store any post that hasn't been completed.
+if ($template_input) {
+  chop $POST;
+  push @POSTS, $POST;
+}
+
+if ($TRUSTED_SIG) {
+  ($USER, undef, $IDB, $page) = IBEX::AUTH::ibexinit('ibex4c', undef, 1);
+  require 'lib39.ibx';
+  $USER = ibex_stub::verify_trusted_signature($params);
+  $page->user($USER);
+} else {
+  ($USER, undef, $IDB, $page) = IBEX::AUTH::ibexinit('ibex4c');
+}
+$page->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5()); # enable html5/utf8
+binmode(STDOUT, ":utf8"); # actually write out utf8 from print statements
+IBEX::Utils::wlr('C') unless $USER;
+
+err('Please pick a patient') unless $IBEX =~ /\S/;
+
+our $DRS =  $page->drs();
+our $SITE = $DRS->get_field('site');
+our $GRID = $DRS->permissions;
+IBEX::Utils::wlr('G') unless $GRID->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART()) ||
+                             $GRID->is_at_least_read(IBEX::Permission::NURSE_CHART()) ||
+                             $GRID->is_at_least_read(IBEX::Permission::CARE_COORD_CHART());
+
+$page->stylesheets('stylesheet/Charting.css');
+
+our $UTYPE = $DRS->get_field('type');
+
+our $default_write_perm = ($GRID->is_write(IBEX::Permission::PHYSICIAN_CHART()) || $GRID->is_write(IBEX::Permission::NURSE_CHART()) || $GRID->is_write(IBEX::Permission::CARE_COORD_CHART()));
+our $can_edit_signed = $GRID->is_write(IBEX::Permission::CHART_EDIT_POST_SIGN());
+our $has_scribe_perm = $GRID->is_write(IBEX::Permission::SCRIBE());
+our $care_coord_perm = $GRID->get_perm(IBEX::Permission::CARE_COORD_CHART());
+our $ORG = $page->org;
+
+if ($ORG->get_field('firstnct') !~ /\S/ || $IBEX lt $ORG->get_field('firstnct')) {
+  err ('This patient has a 2.x version chart. That chart version is incompatible with this operation.');
+}
+
+our $ROOT               = $ORG->get_field('root');
+our $NCTCS              = $ORG->get_field('nctcs');
+our $OPTS               = $ORG->org_options;
+our $GOTINLINECHARGE    = ($OPTS->get_option(IBEX::OrgOptions::INLINE_CHARGING()) eq IBEX::OrgOptions::YES());
+our $FIRE_CPTS          = ($OPTS->get_option(IBEX::OrgOptions::FIRE_CPT_CODES()) eq IBEX::OrgOptions::YES());
+our $EM_LEVEL_TYPE      = $OPTS->get_option(IBEX::OrgOptions::EM_LEVEL_CALC());
+our $GOTLYNX            = ($OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR()));
+our $GOT_I_AND_I        = $OPTS->is_I_AND_I(IBEX::OrgOptions::CHARGE_CALCULATOR());
+our $DREXTENDERS        = ($ORG->get_field('drextender') eq 'Y');
+my $HISTORY_MAIN_ID     = ($OPTS->get_option(IBEX::OrgOptions::VISIT_HIST_ID()) eq IBEX::OrgOptions::PERSON_ID()) ? 'person' : 'medrec';
+
+my $ords = join(',', map { 'ord' . $_ } (0 .. 28));
+
+## If we aren't about to redirect, set this to be the new home page for the user
+## Also, set the patient now to avoid double-updating it when $page->pat is set
+unless ($FROM_EPOINT || $POPUP || $TRUSTED_SIG) {
+  $DRS->set_fields({'home' => 'ibex70.mpex?f=D', 'ibex' => $IBEX});
+}
+
+# Use $TRUSTED_SIG as the 'no update' flag in pat(), so that drs.ibex is not
+# set to this patient when the screen is called by an interface through lib39.
+our $patient = $page->pat($IBEX, $TRUSTED_SIG);
+IBEX::Utils::wlr('K') unless $patient->get_field('ibex');
+our $TABLE = 'pat';
+if ($patient->archived) {
+  $TABLE = 'hst';
+  $ARCHIVE = 1;
+}
+
+our $SYSDATE = IBEX::Time::timestamp();
+our $TRXDATE = substr($SYSDATE, 0, 12);
+$ENTERED_TIME ||= $SYSDATE;
+our $ICD9 = $OPTS->is_ICD9(IBEX::OrgOptions::ICD_REVISION());
+
+# Base path for view settings and macros
+my $drs_file_path = join($IBEX::DIR, $ROOT, 'inc', $SITE, 'nct', 'drs', $USER);
+
+# Partial view filters
+# The filters being applied to the chart are entered into a default view or a
+# saved view.
+my $docfile = $drs_file_path . $IBEX::DIR . ($SAVE ? $VNAME : 'view.vue');
+
+my $USER_PREFS = IBEX::UserPreferences->new($IDB, $USER);
+my $saved_view = $USER_PREFS->get(IBEX::UserPreferences::CHART_VIEW());
+if ($saved_view =~ /\S/ && ($FIRST || @POSTS || $MACRO)) {
+  $SVWS = $saved_view;
+}
+
+my $VIEW = {};
+if ($APPLY_VIEW || $SAVE) {
+  my @views;
+
+  store_filter(\@views, $VIEW, CONTENTS,          $CONTS);
+  store_filter(\@views, $VIEW, TYPES,             $TYPES);
+  store_filter(\@views, $VIEW, USERS,             $USERS);
+  store_filter(\@views, $VIEW, DOCTORS,           $DOCS);
+  store_filter(\@views, $VIEW, NURSES,            $NURS);
+  store_filter(\@views, $VIEW, ASSOCIATES,        $ASSC);
+  store_filter(\@views, $VIEW, EXP_VIEW,          $VIEWLENGTH);
+  store_filter(\@views, $VIEW, SHOW_DELETES,      $VIEWDELETES);
+  store_filter(\@views, $VIEW, CHRONOLOGICAL,     $VIEWCHRONO);
+  store_filter(\@views, $VIEW, SHOW_MY_UNSIGNED,  $VIEWUNSIGNED);
+  store_filter(\@views, $VIEW, SHOW_ALL_UNSIGNED, $ALLUNSIGNED);
+
+  open my $fh, '>', $docfile;
+  print $fh join("\n", @views);
+  close $fh;
+
+  if ($VNAME =~ /\S/ && $VNAME ne 'Name_View.vws') {
+    $USER_PREFS->set(IBEX::UserPreferences::CHART_VIEW(), $VNAME);
+    $USER_PREFS->save();
+  }
+  if ($SAVE) {
+    my $new_file = $drs_file_path . $IBEX::DIR . 'view.vue';
+    require File::Copy;
+    File::Copy::copy($drs_file_path . $IBEX::DIR . $VNAME, $new_file);
+  }
+} else {
+  # User selected a saved view - do filtering.
+  if ($SVWS =~ /\S/) {
+    unless ($CONTS) {
+      require File::Copy;
+      File::Copy::copy($drs_file_path . $IBEX::DIR . $SVWS, $docfile);
+    }
+
+    # Searching the chart will remove filters, but leave the view file
+    # in place so the user can easily return to it later.
+    read_filters($docfile, $VIEW) unless ($WHAT eq SEARCH_CHART);
+
+  # User selected "Default View" - remove view file
+  } elsif (defined $SVWS) {
+    unlink $docfile;
+  }
+
+  # Only overwrite the saved view name if we received some view name
+  # input. This prevents losing the setting when documenting to the
+  # chart.
+  if (defined $SVWS) {
+    $USER_PREFS->set(IBEX::UserPreferences::CHART_VIEW(), $SVWS);
+    $USER_PREFS->save();
+  }
+}
+
+# Read with lock patient chart
+our $EMR = IBEX::EMR->new($patient->get_field('site'), $patient->get_field('ibex'), { 'idb' => $IDB, 'logged_in_user' =>  $USER});
+@DATS = @{ $EMR->get_emr_lines() };
+if ($SINGLE_LINE) {
+  @DATS = grep {$_->{'line_number'} == $SINGLE_LINE->{'number'}} @DATS;
+  $VIEW->{CHRONOLOGICAL()} = CHRONO_BY_SYS_TIME;
+}
+
+# A follow up is being performed and we received information to use in updating
+# the med.
+if ($MED =~ /\S/ && $CHART == IBEX::EMR::NCT_MED_SVC()) {
+  require IBEX::Medication;
+  my $med_obj = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $CALLOSECS);
+
+  # Deleting a follow up - Look back at previous entries to restore appropriate
+  # IV site number and stop time information
+  if ($ERASE) {
+    update_medication_information($med_obj, \%med_info, $TIMESTAMP);
+
+  } else {
+
+    # Re-Evals should not erase previous information that may exist
+    if ($ADD eq 'Re-Eval') {
+      unless ( $GOT_I_AND_I ) {
+        $med_obj->set_iv_site($med_info{'iv_site'}) if $med_info{'iv_site'};
+      }
+      $med_obj->stop($USER, $med_info{'stop_date'}, $SYSDATE) if $med_info{'stop_date'};
+
+      # Normal adds/changes can put in whatever information they receive, and
+      # possibly clear out existing entries.
+    } else {
+
+      # Set or clear IV site number
+      $med_obj->set_iv_site($med_info{'iv_site'} || '0') unless $GOT_I_AND_I;
+
+      # Set or clear stop date (handles the case where the user is trying to
+      # clear the stop date without changing a follow up
+      if ($med_info{'stop_date'}) {
+        $med_obj->stop($USER, $med_info{'stop_date'}, $SYSDATE);
+      } else {
+        $med_obj->clear_stop();
+      }
+    }
+  }
+}
+
+# In expanded view, repeating phrase removal is not performed.
+if (!$VIEW->{ EXP_VIEW() }) {
+  $EMR->setup_repeating_phrases($NCTCS);
+}
+
+my $SQL = "SELECT id,name,misc,type,misc2 FROM idx
+           WHERE site=? AND type = ? AND status=?
+           ORDER BY name";
+
+while (my $res = $IDB->select_rows($SQL, $NCTCS, 'Y', 'A')) {
+  $TRXDOCTYPES{ $res->{'id'} } = 1 if (substr($res->{'misc'}, 5, 1) eq 'Y');
+  $DOCTYPERN{ $res->{'id'} }   = 1 if (substr($res->{'misc'}, 6, 1) eq 'Y');
+  push(@SCORETYPES, $res->{'id'}) if (substr($res->{'misc'}, 7, 1) eq 'Y');
+  $DOCTYPEMISC2{ $res->{'id'} } = $res->{'misc2'};
+}
+
+# Get current signature information
+read_signatures(\@DATS);
+
+my (@NEW_INACTIVE, $UPDATE);
+###   Verify if macro is legacy or escaped   ###
+my $test_macro_file = $drs_file_path . $IBEX::DIR . $MACRO . '.txt';
+$MACRO = hex_decode($MACRO) unless (-e $test_macro_file);
+
+# Write macro/past history into chart
+if ($MACRO =~ /\S/) {
+  my (@data, %cache);
+
+  if (@MAC_EDIT) {
+    @data = @MAC_EDIT;
+  } elsif (@POSTS) {
+    $APPEND_MACRO = 1;
+    $ERASE        = 0;
+    @data         = @POSTS;
+  } else {
+    open my $fh, '<', $drs_file_path . $IBEX::DIR . $MACRO . '.txt';
+    @data = <$fh>;
+    close($fh);
+  }
+
+  # For each macro submitted
+  foreach (@data) {
+    chomp $_;
+    s/\s+$//;
+    my @MACS = split(/\|/, $_);
+    next unless $MACS[3];
+
+    $MACS[1] = caching_template_lookup($MACS[0], \%cache) || $MACS[1];
+
+    my $found_macro;
+    unless ($APPEND_MACRO) {
+      my @possible_matches =
+        grep { $MACS[0] eq $_->{'nct'} && $MACS[1] eq $_->{'section'} && $MACS[2] eq $_->{'part'} && $_->{'status'} ne INACTIVE } @DATS;
+      if ($MACIGNORE ne 'Y') {
+        $found_macro = ($possible_matches[0]) ? 1 : 0;
+      } else {
+        $found_macro =
+          (grep { $_->{'user'} eq $USER } @possible_matches) ? 1 :
+                                                               0;
+      }
+    }
+
+    # Auto-expand all sections that the macro tries to operate on
+    push(@UNHIDES, $MACS[0]);
+
+    unless ($found_macro) {
+      my $NEW = { 'sys_time'  => $SYSDATE,
+                  'user'      => $USER,
+                  'nct'       => $MACS[0],
+                  'section'   => $MACS[1],
+                  'part'      => $MACS[2],
+                  'data'      => $MACS[3],
+                  'user_time' => $ENTERED_TIME
+      };
+
+      $NEW_ENTRIES{ "$SYSDATE|" . join('|', @MACS[ 0 .. 3 ]) } = 1;
+
+      my @LSX;
+      push @LSX, chg($MACS[3]) if index($MACS[3], '^Q') > -1;
+      @LSX = @{ get_losecs_from_macros(\@MACS) } if (@QTYPES);
+
+      $NEW->{'losecs'} = create_losecs_list('&', @LSX) if (@LSX);
+
+      push(@NEW_ENTER, $NEW);
+      push(@DATS,      $NEW);
+
+      $MACS{ $MACS[0] } = $MACS[1];
+      $DIDMACRO         = 1;
+      $UPDATE           = 'A';
+
+      $SCROLLTO = $MACS[1];
+      $SCROLLTO =~ tr/ //d;
+    }
+
+    # We prefer to scroll to a section where data was changed, but will fail
+    # over to scrolling to a section that the macro tried to operatore on if
+    # no data was changed.
+    unless ($DIDMACRO) {
+      $SCROLLTO = $MACS[1];
+      $SCROLLTO =~ tr/ //d;
+    }
+  }
+
+  $MACIGNORE = 'N' if $MACIGNORE ne 'Y';
+  $IDB->execute('UPDATE drs SET shw=substring(shw,1,3) + ? +
+                 substring(shw,5,40) WHERE num=?', $MACIGNORE, $USER);
+}
+
+# Force expansion of sections where new entries have been made
+my %expand_sections = map { $_ => 1 } (@UNHIDES, map { $_->{'nct'} } @NEW_ENTER);
+my %chart_xref;
+foreach my $line (@DATS) {
+	if ($line->{'sys_time'} eq $seize_time && $line->{'user'} eq $USER) {
+		$expand_sections{$line->{'nct'}} = 1;
+		$SCROLLTO = $line->{'section'} if(!$SCROLLTO);
+		$SCROLLTO =~ tr/ //d;
+	}
+	if ($line->{'chart_xref'} =~ /\S/) {
+	  $chart_xref{$line->{'chart_xref'}}{$line->{'line_number'}} = 1;
+	}
+}
+
+# Add sections where new entries have been made to the view content, if there
+# is a view applied.
+if ($VIEW->{CONTENTS()} =~ /\S/) {
+  $VIEW->{CONTENTS()} .= ',' . join(',', keys %expand_sections);
+}
+
+# Were vitals provided in this submission?
+my $vitals_provided = (%VITALSIGNPART || %VITALSIGNATTRIBUTE);
+
+our $remove_signup_button = 0;
+if (@POSTS) {
+  my $pres = $IDB->select_row(
+    'SELECT tname,doctype,lvlpts FROM nct WHERE num=? AND site=?', $CHART, $NCTCS
+  );
+  $TNAME = $pres->{'tname'};
+
+  # We may be dealing with documentation with a tname that does not match the
+  # tname for a given nct.num in the database.  If this is the case, the user
+  # is Changing or Re-Eval'ing existing documentation where the nct.num's
+  # information has changed since the time of documentation (most likely after
+  # a TRV update.)  When this happens, we need to override tname from the nct
+  # table with the tname provided by the calling screen (ibex4b.)
+  $TNAME = $OLD_TNAME if ($OLD_TNAME =~ /\S/ && $TNAME ne $OLD_TNAME);
+
+  $DOCTYPE   = $pres->{'doctype'};
+  $LEVELPT   = $pres->{'lvlpts'} || 0;
+  $NTYMED    = $TNAME . "\n";
+  $CHARGES   = 0;
+  $UPDATE    = '';
+  $TIMESTAMP = $SYSDATE if ($ADD || $TIMESTAMP !~ /\S/);
+
+  my $vs_doc_id = IBEX::Utils::crand(4);
+
+  my ($PX, $FOLLOWUP_DONE);
+  foreach (@POSTS) {
+    my ($PART, $POST) = split(/\|/, $_);
+
+    unless ($ERASE) {
+      my $medadd = $PX = format_line(extract_data_segments_from_post($PART, $POST), undef, $VIEW);
+      $NTYMED .= chr(9) . $medadd . "\n" if ($medadd =~ /\S/);
+    }
+
+    # Previous chart data
+    my ($inactivated, @LSX);
+    unless ($ADD) {
+      foreach my $line (grep { $_->{'sys_time'} eq $TIMESTAMP &&
+                      $_->{'status'} ne INACTIVE &&
+                      $_->{'user'} eq $USER &&
+                      $_->{'nct'} eq $CHART && $PART eq $_->{'part'}
+                    } @DATS
+      ) {
+        ## Skip signed entries, unless we have permission to change them,
+        ## in which case we need to keep track
+        if (defined($LINE_NUMBER) && $LINE_NUMBER ne $line->{'line_number'}) {
+          next;
+        }
+        if ($line->{'sys_time'} lt $SIGNS{$line->{'user'}}) {
+          next unless $can_edit_signed;
+
+          my ($trx_name, $trx_service);
+          if ($ERASE) {
+            $trx_name = 'SIGNED ENTRY DELETED';
+            $trx_service = 1;
+
+            ## We'll make an entry when deleting documentation so they can see
+            ## something to sign (changing would already make a new entry that
+            ## needs to be signed)
+            push @NEW_ENTER, {
+              'sys_time' => $SYSDATE,
+              'user'     => $USER,
+              'nct'      => IBEX::EMR::NCT_DELETED_SIGNED_ENTRY(),
+              'section'  => ADMIN,
+              'part'     => $trx_name,
+            };
+          }
+          else {
+            $trx_name = 'SIGNED ENTRY CHANGED';
+            $trx_service = 2;
+          }
+
+          trx(
+            'type' => 'E',
+            'name' => $trx_name,
+            'service' => $trx_service,
+            'alienkey' => $line->{'line_number'},
+          );
+        }
+
+        my @current_losecs_list = split('&', $line->{'losecs'});
+        if (@current_losecs_list) {
+          push @LSX, grep { /\S/ } @current_losecs_list;
+        }
+        $inactivated = 1;
+        $DATS[$line->{'line_number'}]->{'status'} = INACTIVE;
+        push @NEW_INACTIVE, $line->{'line_number'};
+
+        if ( $line->{'part'} eq 'VITAL SIGNS' ) {
+          foreach my $vs_line (grep { $_->{'sys_time'} eq $TIMESTAMP &&
+                          $_->{'status'} ne INACTIVE &&
+                          $_->{'user'} eq $USER &&
+                          $_->{'nct'} == IBEX::EMR::NCT_FLOWSHEET() &&
+                          ( $_->{'doc_id'} eq $line->{'doc_id'} || $_->{'sys_time'} eq $line->{'sys_time'} )
+                        } @DATS
+          ) {
+             push @NEW_INACTIVE, $vs_line->{'line_number'};
+          }
+        }
+      }
+    }
+
+    if ($inactivated && @LSX) {
+      foreach my $LSX (@LSX) {
+        my $res = $IDB->select_row('SELECT ibex FROM trx
+                                    WHERE ibex=? AND
+                                          site=? AND
+                                          losecs=? AND status=?',
+          $IBEX, $SITE, $LSX, 'S'
+        );
+        next if ($res->{'ibex'});
+        $IDB->execute('UPDATE trx SET status=?,
+                                      usrchg=?,
+                                      datechg=?
+                       WHERE ibex=? AND site=? AND
+                             losecs=? AND status<>?',
+          'I', $USER, $TRXDATE, $IBEX, $SITE, $LSX, 'S'
+        );
+      }
+    }
+
+    @LSX = ();
+    push(@LSX, chg($POST)) if ($PX && !$ERASE);
+
+    if ($CHART == IBEX::EMR::NCT_CALL_BACK() &&
+        !$FOLLOWUP_DONE) {
+      my ($FOLLOWID, $REASONID);
+      ($POST, $FOLLOWID, $REASONID) = process_call_back($POST);
+      $FOLLOWUP_DONE = ($FOLLOWID || $REASONID);
+
+      # There are entries to work with...
+      if ($FOLLOWUP_DONE) {
+        my $deleting_earlier_callback = 0; # If deleting a callback entry that is not the most recent, we don't update the pat/hst table (which shows most recent entry)
+        my $call_back_status = $IDB->select_row('SELECT name FROM idx WHERE type=? AND status=? AND site=? AND id=?','AQ', 'A', $NCTCS, $FOLLOWID)->{'name'} ||
+          $FOLLOWID;
+        my $call_back_reason = $IDB->select_row('SELECT name FROM idx WHERE type=? AND status=? AND site=? AND id=?','AP', 'A', $NCTCS, $REASONID)->{'name'} ||
+          $REASONID;
+
+        if ( $ERASE ) {
+          my @CALL_BACK_DATS = sort {
+            $a->{'sys_time'} <=> $b->{'sys_time'}
+          } grep {
+            $_->{'nct'} == IBEX::EMR::NCT_CALL_BACK() && $_->{'part'} eq CALLBACK_NAME && ($_->{'status'} ne INACTIVE || $_->{'sys_time'} == $TIMESTAMP);
+          } @DATS;
+
+          # If the most recent callback line (the one that should be listed in the pat/hst table) is being deleted, we need to replace the table
+          # entry with that of the preceding callback line (or ''s if there is no such line).
+          if ( @CALL_BACK_DATS == 0 || $CALL_BACK_DATS[-1]->{'sys_time'} == $TIMESTAMP ) {
+            if ( @CALL_BACK_DATS > 1 ) {
+              ( $FOLLOWID, $REASONID ) = get_callback_ids_from_chartline($CALL_BACK_DATS[-2]);
+            }
+            else {
+              ( $FOLLOWID, $REASONID ) = ('', '');
+            }
+          } else {
+            $deleting_earlier_callback = 1;
+          }
+        }
+        else {
+          push(@LSX,
+               trx(type     => 'C',
+                   service  => IBEX::EMR::NCT_CALL_BACK(),
+                   name     => $call_back_status . ' / ' . $call_back_reason,
+                   amt      => 0,
+                   svctype  => 0,
+                   lvlpts   => 0,
+                   mins     => IBEX::Time::diff_minutes($IBEX, $TRXDATE),
+                   alienkey => $FOLLOWID . '/' . $REASONID
+                  )
+              );
+        }
+        $IDB->execute('UPDATE ' . $TABLE . ' SET follow=?, cbreason=?
+                       WHERE ibex=? AND site=?',
+                      $FOLLOWID, $REASONID, $IBEX, $SITE
+                     ) unless $deleting_earlier_callback;
+      }
+
+    # Event section handling
+    } elsif ($CHART == IBEX::EMR::NCT_EVENTS()) {
+      my $col = exists IBEX::EMR::EVENTS()->{$PART} ? IBEX::EMR::EVENTS()->{$PART} : undef;
+      my $clear_time;
+      if ($col) {
+        # Only run this logic if we're dealing with one of the doctor-type
+        # "I saw the patient" posts
+        my ($fmt, $doc, @extra);
+        foreach (@{extract_data_segments_from_post($PART, $POST)}) {
+          if ($_->chart_writer() eq 'm' && $_->javascript() =~ /^fmt\w+/) {
+            $fmt = $_;
+          } elsif ($_->chart_writer() eq 'd' && $_->javascript() =~ /^seen\w+/) {
+            $doc = $_;
+          } else {
+            push(@extra, $_);
+          }
+        }
+
+        if ($fmt) {
+          $clear_time = 1 unless $doc && $doc->chart_writer() eq 'd' && $doc->javascript() =~ /^seen/;
+          my $docval = $fmt->value();
+          if ($docval =~ /\$\$TIME\$\$/i) {
+            my $replace_time = IBEX::Time::date2str($ENTERED_TIME);
+            $docval =~ s/\$\$TIME\$\$/$replace_time/gi;
+          }
+          if ($docval =~ /\$\$USER\$\$/i) {
+            my $user_name = $DRS->get_field('last') . ', ' . $DRS->get_field('first');
+            $docval =~ s/\$\$USER\$\$/$user_name/gi;
+          }
+          $doc->value($docval) if defined $doc;
+          $POST = rebuild_post_from_data_segments($fmt, $doc, @extra);
+
+          # Do the trx and pat changes for this record.
+          # For inserting new entries, we do not care whether ths user is signed
+          # up for the patient under the role in which they are documenting.
+          my %services = (
+            'ATTENDING'       => 50,
+            'RESIDENT'        => 51,
+            'DOCTOR EXTENDER' => 52,
+          );
+
+          my $caregiver_type = lc($PART);
+          $caregiver_type =~ s/\b(\w+)\b/ucfirst($1)/ge;
+          my $trx_name = "Seen by $caregiver_type";
+          my $trx_date = substr($IBEX, 0, 12);
+          my $trx_thrudate = substr($ENTERED_TIME, 0, 12);
+          my $trx_service = $services{$PART};
+          my $entry_sql = 'SELECT * FROM trx WHERE ibex=? AND site=? AND type=? AND service=?';
+          my $current_entry = $IDB->select_row($entry_sql, $IBEX, $SITE, 'S', $trx_service);
+
+          # We will only need to do something here if the patient does not already
+          # have a trx entry for this documentation, or if this new entry comes
+          # before the existing entry, or if the existing entry was made by this
+          # documentation.
+          if ($trx_thrudate < $current_entry->{'thrudate'} || !$current_entry->{'ibex'} ||
+              $current_entry->{'sysdate'} == $TIMESTAMP) {
+
+            my %new_trx = (
+              'type'     => 'S',
+              'name'     => $trx_name,
+              'service'  => $trx_service,
+              'trxdate'  => $trx_date,
+              'thrudate' => $trx_thrudate,
+              'usr'      => $USER,
+              'sysdate'  => $SYSDATE,
+            );
+
+            # There is a trx entry already...
+            my $new_entry = $clear_time ? 0 : 1;
+            my $updated_entry;
+            if ($current_entry->{'ibex'}) {
+              # The trx entry is associated with the current user, so we can
+              # just do an update if they are changing documentation and the
+              # checkbox is still checked.
+              if ($current_entry->{'usr'} == $USER && $CHANGE_DOCUMENTATION && !$clear_time) {
+                $updated_entry = 1;
+                my $mins = IBEX::Time::diff_minutes($IBEX, $trx_thrudate) || 1;
+                $IDB->execute(
+                  'UPDATE trx SET sysdate=?, thrudate=?, mins=? WHERE ibex=? AND site=? AND type=? AND service=?',
+                  $SYSDATE, $trx_thrudate, $mins, $IBEX, $SITE, 'S', $trx_service,
+                );
+
+              # Otherwise delete the existing trx entry if this one came before
+              # it - if one is necessary a new entry will be created later.
+              } else {
+                if ($trx_thrudate <= $current_entry->{'thrudate'}) {
+                  $IDB->execute(
+                    'DELETE FROM trx WHERE ibex=? AND site=? AND type=? AND service=?',
+                    $IBEX, $SITE, 'S', $trx_service,
+                  );
+                } else {
+                  $new_entry = 0;
+                }
+              }
+            }
+
+            # User is removing the entry or the entry's time, and this entry
+            # is responsible for the trx entry. Try to replace it with the
+            # oldest remaining entry from any user.
+            if ($current_entry->{'sysdate'} == $TIMESTAMP && ($clear_time || $ERASE)) {
+              my @possible_lines =
+                sort { $a->{'user_time'} <=> $b->{'user_time'} }
+                  (grep {
+                  $_->{'nct'} == IBEX::EMR::NCT_EVENTS() &&
+                  $_->{'part'} eq $PART &&
+                  $_->{'status'} ne INACTIVE() &&
+                  $_->{'sys_time'} != $TIMESTAMP
+                } @DATS);
+
+              if (@possible_lines) {
+                $new_entry = 1;
+                my $prev_line = $possible_lines[0];
+                $new_trx{'usr'}     = $prev_line->{'user'};
+                $new_trx{'thrudate'} = substr($prev_line->{'user_time'}, 0, 12);
+                $new_trx{'sysdate'} = $prev_line->{'sys_time'};
+              } else {
+                $new_entry = 0;
+              }
+            }
+
+            $new_trx{'mins'} = IBEX::Time::diff_minutes($IBEX, $new_trx{'thrudate'}) || 1;
+
+            if ($new_entry && !$updated_entry) {
+              require IBEX::Transaction;
+              IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX,
+                $new_trx{'usr'}, $patient->get_all_fields(), \%new_trx,
+              );
+            }
+          }
+
+          # For patients on the MTB, update the seen time column in pat with
+          # the new date if necessary.
+          if (!$ARCHIVE) {
+            my $match_user = $patient->get_field($col);
+            if($match_user) {
+              my $seen_col = $col . '_seen';
+              my $sql = "UPDATE pat SET $seen_col=? WHERE ibex=? AND site=?";
+              my $new_entry = $IDB->select_row($entry_sql, $IBEX, $SITE, 'S', $trx_service);
+              # User is updating previous "I saw the patient" documentation
+              # they've entered, or this is a new user that just signed up, so
+              # the seen time column is blank.
+              if ($new_entry->{'usr'} == $match_user ||
+                  $patient->get_field($col) == $USER && !$patient->get_field($seen_col)) {
+                $IDB->execute($sql, $new_entry->{'sysdate'}, $IBEX, $SITE);
+
+              # No trx entry exists - clear out the column
+              } elsif (!$new_entry->{'usr'}) {
+                $IDB->execute($sql, undef, $IBEX, $SITE);
+              }
+            }
+          }
+
+          # Need to do some JS in this situation to update the MDRN$USERTYPE_$IBEX
+          # span with a new state based on what the user is doing. If they've entered
+          # documentation, remove the signup/document button.
+          if ($SEENTIME & $USERTYPE && $doc) {
+            $remove_signup_button = 1;
+          }
+        }
+      }
+    }
+
+    my $LSX = join('&', @LSX);
+
+    my $NEW = { 'sys_time'   => $SYSDATE,
+                'user'       => $USER,
+                'losecs'     => ($LSX =~ /\S/ ? $LSX : ''),
+                'level'      => ($LVL ? 'Y' : ''),
+                'status'     => '',
+                'doc_id'     => ($vitals_provided && $PART eq VITAL_SIGNS() ? $vs_doc_id : ''),
+                'chart_xref' => ($CHART == IBEX::EMR::NCT_MED_SVC() ? $CALLOSECS : ''),
+                'user_time'  => $ENTERED_TIME,
+                'nct'        => $CHART,
+                'section'    => $TNAME,
+                'part'       => $PART,
+                'data'       => $POST,
+    };
+
+    if ($PX && !$ERASE) {
+      push(@DATS,      $NEW);
+      push(@NEW_ENTER, $NEW);
+      $UPDATE = 'A';
+    }
+  }    #end @POST for loop
+
+  if ($vitals_provided) {
+    $VITALSIGNPART{'Time'} = IBEX::Time::short_date_time($ENTERED_TIME);
+
+    if (!$ERASE && $GRID->is_write(IBEX::Permission::FLOWSHEET())) {
+      # If the trigger vitals all option is set or the time for this entry is more
+      # recent than the most recent vitals date, we may need to write out trigger
+      # files. Using >= because vsdate does not hold seconds.
+      if ($OPTS->is_TRIGGER_VITALS_ALL(IBEX::OrgOptions::PRIOR_VITALS_TRIGGERS()) || substr($ENTERED_TIME, 0, 12) >= $patient->get_field('vsdate')) {
+        my %vitals;
+        foreach my $type (@{IBEX::VITALS::VS_INPUT_LIST()}) {
+          my $modified_type = $type ne 'O2' ? $type : 'O21';
+          my $val = $VITALSIGNPART{$modified_type};
+          next unless $val =~ /\S/;
+          my $attr = $VITALSIGNATTRIBUTE{$modified_type};
+          $vitals{uc $type} = {'attr' => $attr, 'value' => $val, 'time' => $ENTERED_TIME};
+        }
+        if (%vitals) {
+          IBEX::VITALS::vs_triggers(\%vitals, $patient, $ORG, $DRS);
+        }
+      }
+      process_new_vitals(\%VITALSIGNPART, \%VITALSIGNATTRIBUTE, $vs_doc_id)
+    }
+  }
+}    #end @POST if block
+
+
+# Append to patient chart
+if (($vitals_provided && !$ERASE) || $MACRO =~ /\S/ || @POSTS) {
+  $EMR->write_lines(@NEW_ENTER);
+
+  $EMR->inactive(@NEW_INACTIVE);
+
+  IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG->get_all_fields);
+  # append to vitals trigger file if necessary
+  if ( @NEW_INACTIVE ) {
+    my @flow_lines = map {$EMR->get_line_by_index($_)} grep {$EMR->get_line_by_index($_)->{'nct'} eq IBEX::EMR::NCT_FLOWSHEET()} sort @NEW_INACTIVE;
+    my $vitals = IBEX::VITALS::vs_trigger_prep(\@flow_lines);
+    IBEX::VITALS::vs_triggers($vitals, $patient, $ORG, $DRS, 1);
+  }
+}
+elsif ($FIRST || $SAVE || $SINGLE_LINE) {
+  my $chart_view_line = IBEX::EMR::Line->new({'sys_time' => $SYSDATE,
+                                              'user'     => $USER,
+                                              'nct'      => IBEX::EMR::NCT_CHART_VIEW(),
+                                              'section'  => ADMIN(),
+                                              'part'     => 'CHART VIEW',
+                                             });
+  if ($SINGLE_LINE) {
+    my $partial_view_text = 'Partial Chart View - ' . $DATS[0]->{'section'};
+    if (my $part = $DATS[0]->{'part'}) {
+      $partial_view_text .= ' ('.$part.')';
+    }
+
+    $chart_view_line->data({'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_TEXT,
+                            'value'        => $partial_view_text,
+                           });
+  }
+  $EMR->write_lines($chart_view_line);
+  if ($OPTS->get_option(IBEX::OrgOptions::LOG_CHART_VIEWS()) eq IBEX::OrgOptions::YES()) {
+    my $TRXDAY = (localtime)[6];
+    $IDB->execute('INSERT INTO vue(site,usr,ibex,vuedate,vueday,type,ip,ref)
+                               VALUES(?,?,?,?,?,?,?,?)',
+                  $SITE, $USER, $IBEX, $SYSDATE, $TRXDAY, 'V', $ENV{REMOTE_ADDR}, 'ibex4c'
+                 );
+  }
+}
+
+# Send out chart entry notifications if users to notify have been selected
+send_notifications(\@NTY, $NTYMED) if (@NTY);
+
+if (@POSTS || $DIDMACRO) {
+  get_macro_information(\%MACS) if (%MACS);
+
+  my $sign_sysdate = $IDB->select_row('SELECT sysdate FROM trx
+                                      WHERE ibex=? AND site=? AND type=? AND
+                                        service=? AND usr=?',
+    $IBEX, $SITE, 'I', 302, $USER
+  )->{'sysdate'};
+  my $SYSDATE = (!$sign_sysdate) ? 0 : $sign_sysdate;
+  my @POST_DATA;
+  if ($DIDMACRO) {
+    foreach (grep { /^\d+$/ } keys %MACS) {
+      my ($tname, $doctype, $lvl) = split /\|/, $MACS{$_};
+      push(@POST_DATA, [ $_, $doctype, $tname, $lvl ]);
+    }
+  } else {
+    $POST_DATA[0] = [ $CHART, $DOCTYPE, $TNAME ];
+  }
+
+  my %chtnum = (
+    IBEX::EMR::NCT_EKG_INTERPRETATION() => 1,
+    202                                 => 1,
+    IBEX::EMR::NCT_LAB_INTERPRETATION() => 1,
+    IBEX::EMR::NCT_RAD_INTERPRETATION() => 1,
+    IBEX::EMR::NCT_ORDERS()             => 1,
+    IBEX::EMR::NCT_ORDER_DETAILS()      => 1,
+    206                                 => 1,
+    207                                 => 1,
+    208                                 => 1,
+    IBEX::EMR::NCT_MED_SVC()            => 1,
+    IBEX::EMR::NCT_CALL_BACK()          => 1,
+    IBEX::EMR::NCT_ATTENDING()          => 1,
+  );
+
+  my $PATRNTIMER = $patient->get_field('rntimerset') || ($ORG->get_field('rntimer') * 60);
+  my $GOTRN   = ($OPTS->get_option(IBEX::OrgOptions::ADV_ADM_RN_CHART()) eq IBEX::OrgOptions::YES());
+  my $GOTRISK = ($OPTS->get_option(IBEX::OrgOptions::ADV_ADM_RISK_CHART()) eq IBEX::OrgOptions::YES());
+
+  my %ordvals = (IBEX::EMR::NCT_EKG_INTERPRETATION() => 'ord8',
+                 IBEX::EMR::NCT_LAB_INTERPRETATION() => 'ord7',
+                 IBEX::EMR::NCT_RAD_INTERPRETATION() => 'ord6',
+  );
+
+  # In order to handle macro entries making appropriate trx entries (maybe
+  # multiple)... had to put in loop
+  foreach my $apd (@POST_DATA) {
+    my ($CHART, $DOCTYPE, $TNAME) = @{$apd};
+    my $MATCHINGTRX = $TRXDOCTYPES{$DOCTYPE} || $chtnum{$CHART};
+
+    my $res = $IDB->select_row(
+      'SELECT ibex,losecs,riskred,riskgreen,lvlpts
+        FROM trx
+        WHERE ibex=? AND site=? AND
+              usr=? AND type=? AND
+              service=? AND sysdate>? AND
+              status=?',
+      $IBEX, $SITE, $USER, 'I', $CHART, $SYSDATE, 'A'
+    );
+
+
+    if ($MATCHINGTRX && $res->{'ibex'}) {
+      unless ((grep { $_->{'user'} eq $USER && $SIGNS{ $_->{'user'} } lt $_->{'sys_time'} && $_->{'status'} ne INACTIVE } @DATS)) {
+        $IDB->execute(
+          "UPDATE trx
+                       SET status=?, usrchg=?, datechg=?
+                       WHERE ibex=? AND site=? AND usr=? AND
+                             type=? AND service=? AND sysdate > ?",
+          'I', $USER, $TRXDATE, $IBEX, $SITE, $USER, 'I', $CHART, $SYSDATE
+        );
+        $MATCHINGTRX = 0;
+      }
+    }
+
+    if ($MATCHINGTRX) {
+      if (!$res->{'ibex'}) {
+        my $TRXNAME = $TNAME;
+        $TRXNAME .= ' ('.FOLLOW_UP_NAME.')' if $CHART == IBEX::EMR::NCT_MED_SVC();
+        trx(service   => $CHART,
+            type      => 'I',
+            name      => $TRXNAME,
+            lvlpts    => $LEVELPT || $apd->[3],
+            alienkey  => $DOCTYPE,
+            riskred   => $REDS,
+            riskgreen => $GREENS,
+            lmrp      => 'N'
+        );
+      } else {
+        my $nctres = $IDB->select_row('SELECT lvlpts,lvlptsskip
+                                       FROM nct WHERE num=? AND site=?',
+          $CHART, $NCTCS
+        );
+
+        # Add levelpoints on re-eval
+        if (($ADD || $APPEND_MACRO) &&
+            $nctres->{'lvlpts'} &&
+            $nctres->{'lvlptsskip'} ne 'Y') {
+          my $newlvl = $res->{'lvlpts'} + $nctres->{'lvlpts'};
+          $IDB->execute('UPDATE trx
+                         SET lvlpts = ?,status=?,usrchg=?,datechg=?
+                         WHERE ibex=? AND site=? AND losecs=?',
+            $newlvl, 'A', $USER, $TRXDATE, $IBEX, $SITE, $res->{'losecs'}
+          );
+        }
+
+        # Process greens and reds for risk reports
+        if ($REDS =~ /\S/ || $GREENS =~ /\S/) {
+          process_risk_report_data($GREENS, $REDS, $res);
+        }
+      }
+    }
+
+    unless ($ARCHIVE) {
+
+      # On tracking board, adding new
+      if ($UPDATE eq 'A') {
+        my @col_vals;
+        my @use_keys =
+          grep { $_ eq $DOCTYPE || exists $MACS{$_} }
+          keys(%DOCTYPEMISC2);
+        foreach (@use_keys) {
+          my ($col, $val) = (split /\|/, $DOCTYPEMISC2{$_})[ 2, 3 ];
+          push @col_vals, 'ord' . $col . "='" . $val . "'"
+            if ($col && $val);
+        }
+        push @col_vals, "ord8 ='E'"
+          if ($CHART == IBEX::EMR::NCT_EKG_INTERPRETATION() ||
+              $MACS{ IBEX::EMR::NCT_EKG_INTERPRETATION() });
+        push @col_vals, "ord7 ='L'"
+          if ($CHART == IBEX::EMR::NCT_LAB_INTERPRETATION() ||
+              $MACS{ IBEX::EMR::NCT_LAB_INTERPRETATION() });
+        push @col_vals, "ord6 ='X'"
+          if ($CHART == IBEX::EMR::NCT_RAD_INTERPRETATION ||
+              $MACS{ IBEX::EMR::NCT_RAD_INTERPRETATION() });
+        push @col_vals, "ord32='Y'"
+          if ($CHART == IBEX::EMR::NCT_ATTENDING() ||
+              $MACS{ IBEX::EMR::NCT_ATTENDING() });
+
+        # Medication Service needs to reset the RN timer
+        if ((exists $DOCTYPERN{$DOCTYPE} || $vitals_provided || $CHART == IBEX::EMR::NCT_MED_SVC()) &&
+             $GOTRISK && $GOTRN && $PATRNTIMER) {
+          my $rntimer_secs = $patient->get_field('rntimer') || time();
+          my $rntimer_mins = int(($PATRNTIMER - time - $rntimer_secs) / 60) || -1;
+
+          if ($rntimer_mins < 0) {
+            trx(service  => 200,
+                type     => 'R',
+                name     => 'RN Timer',
+                alienkey => $rntimer_mins,
+                qty      => 1,
+                lmrp     => 'N'
+            );
+          }
+          push @col_vals, 'rntimer=' . time() . ',rntimerusr=' . $USER;
+          %VITALSIGNPART = ();
+        }
+
+        if (@col_vals) {
+          $IDB->execute('UPDATE pat SET ' . join(',', @col_vals) . " WHERE ibex=? AND site=$SITE", $IBEX);
+        }
+
+        # On tracking board, delete
+      } else {
+        my $ordval = $ordvals{$CHART};
+        my $clear_ordval;
+
+        if ($ordval) {
+          $clear_ordval = 1 unless ($IDB->select_row('SELECT ibex
+                                                      FROM trx
+                                                      WHERE ibex=? AND site=? AND
+                                                            type=? AND service=?',
+                                      $IBEX, $SITE, 'I', $CHART
+                                    )->{'ibex'}
+          );
+        }
+        elsif ($DOCTYPEMISC2{$DOCTYPE}) {
+          my ($col) = split /\|/, ($DOCTYPEMISC2{$DOCTYPE})[2];
+          $ordval = 'ord' . $col if ($col);
+        }
+        if ($ordval) {
+          my @NUMS = get_chart_services_for_patient($IBEX, $SITE);
+
+          $clear_ordval = 1
+            unless ($IDB->select_row('SELECT num
+                              FROM nct
+                              WHERE site=? AND doctype=? AND
+                              num IN (' . (join ',', ('?') x @NUMS) . ')',
+                    $NCTCS, $DOCTYPE, @NUMS
+              )->{'num'}
+            );
+        }
+
+        if ($clear_ordval) {
+          $IDB->execute("UPDATE pat SET $ordval=' ' WHERE ibex=? AND site=?", $IBEX, $SITE);
+        }
+      }
+    }
+  }    #END @POST_DATA for loop
+
+  if ($CHARGES &&
+      ($OPTS->get_option(IBEX::OrgOptions::CHG_INF_ARCHIVE_CHT()) eq IBEX::OrgOptions::YES()) &&
+      $ARCHIVE &&
+      ($ORG->get_field('gotchg') eq 'Y')) {
+    my $chgfile = $ROOT . 'link' . $IBEX::DIR . 'chg' . $IBEX::DIR . $IBEX;
+    open my $fh, '>', $chgfile;
+    close $fh;
+  }
+
+  update_cms_score(\@DATS, \@SCORETYPES);
+
+}    #END @POSTS || $DIDMACRO if block
+
+# Read new contents of patient's chart
+$EMR->reload_emr();
+
+# Update scribe_status
+our %SCRIBE;
+scribe_perm_lookup($EMR->get_users());
+update_scribe_status() if ($ERASE);
+
+# Update header bar vitals if the user provided vitals and this is not an
+# archive patient
+update_header_vitals() if ($vitals_provided && !$ARCHIVE);
+
+# Get new signature information available after input has been processed
+get_user_signature_status();
+
+# If this is a submission from followup documentation (called from the E/Point
+# calculator, print out some JS to send back the necessary information and
+# close this window...  We're done.
+if ($FROM_EPOINT) {
+  top();
+  my $vals = join(
+    ',',
+    map { '"' . $_ . '"' } (
+      $CALLOSECS, ( $med_info{'stop_date'} eq 'Unknown' ? $med_info{'stop_date'} : IBEX::Time::injection_infusion_date_times($med_info{'stop_date'}) ),
+      (($CHANGE_DOCUMENTATION || $ADD eq 'Enter') ? $SYSDATE : $med_info{'stop_sysdate'} ? $med_info{'stop_sysdate'} : ''),
+      (($med_info{'stop_user'} && $med_info{'stop_user'} != $USER) ? '1' : '0'),
+    )
+  );
+  print '<script type="text/javascript">parent.insertStopTime(', $vals, ');</script>', "\n";
+  exit;
+
+} elsif ($SEENTIME) {
+  # If this is a submission from the "documented as seen" popup, print the header
+  # and exit... We're done.
+  top();
+  exit;
+}
+
+# Start the display of the chart
+top();
+
+my $font_size = 5 + (substr($DRS->get_field('shw'), 10, 1) * 4);
+$font_size = 11 if $font_size < 11;
+
+our %phash = (
+  'ibex'           => $IBEX,
+  'macro_label'    => 'Macro',
+  'delete_label'   => 'Delete',
+  'move_label'     => 'Move',
+  'preview_label'  => 'Preview',
+  'bottom_label'   => 'Bottom',
+  'partial_text'   => 'This is a partial view',
+  'actions_label'  => 'Actions',
+  'adjust_ratio'   => 'Adjust frame ratio',
+  'sign_print_txt' => 'Sign and Print Standard Chart',
+  'sign_txt'       => 'Sign Chart',
+  'print_txt'      => 'Print Standard Chart',
+  'view_label'     => 'View',
+  'chart_label'    => 'Chart',
+  'search_label'   => 'Search',
+  'search_chart'   => ($WHAT eq SEARCH_CHART),
+  'placeholder'    => '-- Enter Search --',
+  'fax_txt'        => 'Fax',
+  'direct_label'   => 'Direct Message',
+  'queue_label'    => 'Queue Chart for Interface',
+  'verify_label'   => 'Verify',
+  'signed_txt'     => 'Your entries are signed.',
+  'unsigned_txt'   => 'You have unsigned entries. Click to sign.',
+  'bottom_text'    => 'Go to bottom of screen',
+  'vws'            => $SVWS,
+  'chart_coding'   => $CODING,
+  'partial'        => $PARTIALVIEW,
+  'font_size'      => $font_size,
+);
+
+if ($DRS->is_physician() && $default_write_perm) {
+  $phash{'scribe_label'} = 'Scribe';
+}
+
+if ($has_scribe_perm) {
+  if (@NEW_ENTER && !$ERASE) {
+    $patient->set_fields('scribe_status', 'E');
+  }
+  if (my $scribe_status = $patient->get_field('scribe_status')) {
+    if ($scribe_status eq 'E') {
+      $phash{'scribe_icon'} = {
+        'img'   => 'note_blank.gif',
+        'title' => 'Mark as ready for review',
+        'link'  => 'ibex5a.mpex?p='.$IBEX.'&w=scribe',
+      };
+    }
+    elsif ($scribe_status eq 'D') {
+      $phash{'scribe_icon'} = {
+        'img'   => 'note_done.png',
+        'title' => 'Scribe documentation ready for review',
+      };
+    }
+  }
+} elsif ($care_coord_perm eq WRITE_PERM()) {
+  if (@NEW_ENTER && !$ERASE) {
+    $patient->set_fields('care_coordinator_status', 'E');
+  }
+}
+if ($care_coord_perm eq READ_PERM() || $care_coord_perm eq WRITE_PERM()) {
+  if (my $status = $patient->get_field('care_coordinator_status')) {
+    require IBEX::CareCoordinator;
+    my $icon = IBEX::CareCoordinator::STATUS_ICON()->{$status};
+    $phash{'care_coord_icon'} = {
+      'img' => $icon->{'src'},
+      'title' => $icon->{'title'},
+    };
+    if ($status ne IBEX::CareCoordinator::DONE() && $care_coord_perm eq WRITE_PERM()) {
+      $phash{'care_coord_icon'}->{'link'} = 'ibex5a.mpex?p='.$IBEX.'&w=CC';
+    }
+  }
+}
+
+# Display the charting menu if appropriate
+menu() unless $CODING;
+
+our (@FSVITALS, %FSVITALATTRIBS, $KNOWN_VITALS_CNT, $KNOWN_FS_ASSESSMENTS_CNT, $VSNUM, %DUP) = ();
+
+my @NCT_NUMS = $EMR->get_nct_nums();
+
+# For 'No Documented <info type>', activate the sections for chartview based
+# on system setup.
+push(@NCT_NUMS, IBEX::EMR::NCT_PRESCRIPTION()) if $ORG->get_field('gotrx') eq 'Y';
+push(@NCT_NUMS, IBEX::EMR::NCT_MEDICATIONS()) if $ORG->get_field('gotmeds') eq 'Y';
+push(@NCT_NUMS, IBEX::EMR::NCT_KNOWN_ALLERGY());    # Allergies is always active.
+push(@NCT_NUMS, IBEX::EMR::NCT_CARE_COORD_REQUEST());    # always active.
+
+our $user_is_a_doctor = ($UTYPE eq 'D');
+our $time_field = ($VIEW->{ CHRONOLOGICAL() } eq CHRONO_BY_SYS_TIME) ? IBEX::EMR::SYS_TIME() : IBEX::EMR::USER_TIME();
+
+if ($ARCHIVE && IBEX::CHARTING::chart_lock($ORG->get_field('chart_lk_period'), $patient->get_field('exitdate'))) {
+  push(@NCT_NUMS, ( $user_is_a_doctor ? IBEX::EMR::NCT_PHYSICIAN_ADDENDUM() : IBEX::EMR::NCT_ADDENDUM()));
+}
+
+my (%HPINUM, $INLINE);
+foreach my $line (@{ $EMR->get_emr_lines() }) {
+  $VSNUM = $line->{'nct'} if ($line->{'section'} eq IBEX::EMR::SECT_VITAL_SIGNS);
+
+  if (substr($line->{'section'}, 0, 3) eq 'HPI' && $line->{'status'} ne INACTIVE) {
+    $HPINUM{ $line->{'nct'} } = 1;
+  }
+
+  if ($GOTINLINECHARGE && !$INLINE) {
+    $INLINE = 1 if ($line->{'losecs'} =~ /\S/);
+  }
+
+  # Remove all flowsheet vital sign entries - they are only used by the flowsheet for names of vitals
+  # Remove all inactive entries - always remove inactive digital signature
+  # entries regardless if show deletes is set or not.
+  if ($line->{'status'} eq INACTIVE && (!$VIEW->{ SHOW_DELETES() } || $line->{'part'} eq DIG_SIG_SECTION_NAME)) {
+    $line = undef;
+    next;
+  }
+
+  if ($line->{'nct'} == IBEX::EMR::NCT_FLOWSHEET_VS()) {
+    my $data_cnt = scalar @{IBEX::EMR::Line->new($line)->data()};
+    if ($line->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS) {
+      $KNOWN_VITALS_CNT = $data_cnt;
+    }
+    else {
+      $KNOWN_FS_ASSESSMENTS_CNT += $data_cnt;
+    }
+    $line = undef;
+    next;
+  }
+
+  if ($line->{'nct'} == IBEX::EMR::NCT_FLOWSHEET()) {
+    if ($line->{'section'} eq FS_ATTRIBS) {
+      $FSVITALATTRIBS{ $line->{'chart_xref'} } = [map {IBEX::Escape::chart_unescape($_)} @{IBEX::EMR::Line->new($line)->data()}];
+      $line = undef;
+    } else {
+      push @FSVITALS, $line;
+      # overwrite or delete when converting to Vital Signs
+    }
+    next;
+  }
+
+  # Handle entries containing ^m markup.  If they only contain ^m markup,
+  # do not display them and do not change the section entry counter
+  my $mark_entry = 1;
+  my @data_segments = @{IBEX::EMR::Line->new($line)->data()};
+  if (grep {$_->chart_writer() =~ /^m/} @data_segments) {
+    unless (grep {$_->chart_writer() =~ /^[^m]/} @data_segments) {
+      $mark_entry = 0;
+      $line       = undef;
+    }
+  }
+
+  if ($mark_entry) {
+    my $time_val = substr($line->{$time_field}, 0, 12);
+    my $dup_key = ($line->{'section'} eq ADMIN) ? ADMIN : $line->{'nct'};
+    if (!$DUP{$dup_key}) {
+      $DUP{$dup_key}->{'time'}  = $time_val;
+      $DUP{$dup_key}->{'user'}  = $line->{'user'};
+      $DUP{$dup_key}->{'inactive_time'} = $line->{'inactive_time'};
+      $DUP{$dup_key}->{'inactive_user'} = $line->{'inactive_user'};
+      $DUP{$dup_key}->{'count'} = 1;
+      next;
+    }
+    if ($DUP{$dup_key}->{'time'} ne $time_val ||
+        $DUP{$dup_key}->{'user'} ne $line->{'user'} ||
+        $DUP{$dup_key}->{'inactive_user'} ne $line->{'inactive_user'}) {
+      $DUP{$dup_key}->{'count'} = 2;
+      next;
+    }
+  }
+}
+
+if (@FSVITALS) {
+  $VSNUM = $IDB->select_row(
+    'SELECT num
+     FROM   nct
+     WHERE  doctype=? AND hname=? AND tname=? AND status=? AND site=?
+    ',
+    'CORE', 'VITAL SIGNS', 'VITAL SIGNS', 'A', $NCTCS
+  )->{'num'};
+
+  add_vitals();
+}
+
+add_magic_sections($VIEW);
+
+my $orders = $EMR->get_orders();
+
+staff_lookup($EMR->get_users(), $EMR->get_magic_orders_users());
+
+our @NUMS = grep { /^\d+$/ } split( /\,/, $VIEW->{ CONTENTS() } );
+my @TYPS  = split( /\,/, $VIEW->{ TYPES() } );
+our @USRS = split( /\,/, $VIEW->{ USERS() } );
+
+# Determine the sections to be skipped and the ordering of sections
+# (non-chronological) based on the NCT definitions
+my $SEQ   = lc($UTYPE);
+my $QVIEW = $SEQ . 'view';
+$SEQ .= 'seq';
+my $order = $SEQ;
+
+# Make sure all sections are present if searching
+if ($WHAT eq SEARCH_CHART) {
+  $SEQ = "(CASE WHEN $SEQ<1 THEN 1000 ELSE $SEQ END) AS $SEQ";
+}
+
+my (@section_order, %prev_read, %NUMS, $admin_section_expanded, $admin_section_shows);
+%NUMS = map { $_ => 1 } @NUMS;
+
+my ($QRY, @params);
+if (@NUMS) {
+  $QRY = 'num in (' . (join ',', ('?') x @NUMS) . ')';
+  push @params, @NUMS;
+} else {
+  if (@NCT_NUMS) {
+    $QRY = 'num in (' . (join ',', ('?') x @NCT_NUMS) . ') OR';
+    push @params, @NCT_NUMS;
+  }
+  $QRY .= ' (doctype=? AND status=?)';
+  push @params, 'CORE', 'A';
+}
+
+if (@TYPS) {
+  $QRY .= ' AND doctype IN (' . join(',', ('?') x @TYPS) . ')';
+  push @params, @TYPS;
+}
+
+my $sql = "SELECT num,tname,hname,fname,gender,age,doctype,readonly,status,
+               macro,rwx,triageview,nopart,$QVIEW,$SEQ
+           FROM nct
+           WHERE ($QRY) AND site=? ORDER BY $order,tname,hseq";
+
+while (my $res = $IDB->select_rows($sql, @params, $NCTCS)) {
+  unless ($VIEW->{ CHRONOLOGICAL() }) {
+
+    # Physician Addendum and Events are readonly for non-doctors
+    unless($user_is_a_doctor) {
+      if ($res->{'num'} == IBEX::EMR::NCT_PHYSICIAN_ADDENDUM() ||
+          $res->{'num'} == IBEX::EMR::NCT_EVENTS()
+      ) {
+        $res->{'readonly'} = 'Y';
+      }
+    }
+    $res->{'nofname'} = 1 unless ($res->{'fname'} =~ /\S/);
+
+    my $key = (($res->{'tname'} eq ADMIN) ? 'ADM' : $res->{'num'}) . "|" . $res->{'tname'};
+
+    # Want to base Admin section position off of the first Admin subsection
+    # we find that is set to display
+    my $no_display = ($res->{$SEQ} eq '0' && !$NUMS{ $res->{'num'} }) ? 1 : 0;
+    if ( ( $res->{'tname'} eq ADMIN && !$no_display ) || $res->{'tname'} ne ADMIN ) {
+      push(@section_order, {
+        'num'        => $res->{'num'},
+        'name'       => $res->{'tname'} ,
+        'rwx'        => $res->{'rwx'},
+        'readonly'   => ( $res->{'num'} == IBEX::EMR::NCT_MED_SVC() || $res->{'status'} ne 'A' ) ? 'Y' : $res->{'readonly'},
+        'view'       => $res->{$QVIEW},
+        'no_display' => $no_display,
+      }) if !exists $prev_read{$key};
+
+      $prev_read{$key} = 1;
+
+      if ( $res->{'tname'} eq ADMIN && !$admin_section_expanded) {
+        $admin_section_shows = 1;
+        $admin_section_expanded = 1 if $res->{ $QVIEW } eq 'Y';
+      }
+    }
+
+    if ( $res->{'num'} == IBEX::EMR::NCT_ORDERS() && $res->{$QVIEW} ) {
+      $EMR->get_magic_orders_output(
+        $ORG->get_field('orderssection'),
+        \%STAFF,
+        {
+          'show_user_unsigned_only' => _should_filter_by_user_unsigned(),
+          'show_all_unsigned_only' => _should_filter_by_all_unsigned()
+        }
+      );
+    }
+
+    if ( $res->{'num'} == IBEX::EMR::NCT_ORDER_DETAILS() && $res->{$QVIEW} ) {
+      $EMR->get_magic_orders_output(
+        $ORG->get_field('orderssection'),
+        \%STAFF,
+        { 'order_details' => 1,
+          'show_deletes' => $VIEWDELETES,
+          'users_to_display' => \@USRS,
+          'show_user_unsigned_only' => _should_filter_by_user_unsigned(),
+          'show_all_unsigned_only' => _should_filter_by_all_unsigned()
+        },
+      );
+    }
+
+    if ($res->{'status'} eq 'A') {
+      push @{ $sections{ $res->{'num'} . '|' . uc($res->{'tname'}) } }, $res;
+    }
+    push @section_info, $res;
+
+    next unless @section_order;
+
+    my $wrong_age_gender =
+      ($res->{'gender'} =~ /\S/ && (($patient->is_male()   && $res->{'gender'} ne IBEX::OrgOptions::NCT_MALE())     ||
+                                    ($patient->is_female() && $res->{'gender'} ne IBEX::OrgOptions::NCT_FEMALE()))) ||
+      ($res->{'age'} eq 'P' && $patient->get_field('ageunits') eq 'Y' && $patient->get_field('age') > $ORG->get_field('pedage')) ||
+      ($res->{'age'} eq 'A' && $patient->get_field('age') > 0 && ($patient->get_field('ageunits') ne 'Y' || $patient->get_field('age') <= $ORG->get_field('pedage')));
+
+    # The section is clickable (readonly='N') only if the parts under the section are active
+    # and they are readonly='N' and they match the age/gender criteria.
+    if (!$wrong_age_gender) {
+      $section_order[-1]->{'age_gender'} = 1 if $res->{'readonly'} ne 'Y' && $res->{'status'} eq 'A';
+    } else {
+      $res->{'wrong_age_gender'} = $res->{'readonly'} ne 'Y';## If we have the wrong age and gender, only mark it as such if the part is not readonly
+      $res->{'readonly'} = 'Y';
+    }
+
+    if ($res->{'status'} eq 'A' && !exists $section_order[-1]->{'age_gender'}) {
+      $section_order[-1]->{'readonly'} = 'Y';
+    } elsif ($res->{'readonly'} ne 'Y' && $res->{'status'} eq 'A' && $res->{'num'} != IBEX::EMR::NCT_MED_SVC()) {
+      $section_order[-1]->{'readonly'} = 'N';
+    }
+  } elsif ( $res->{'num'} == IBEX::EMR::NCT_ORDERS() && $res->{$QVIEW} ) {
+    $EMR->get_magic_orders_output(
+      $ORG->get_field('orderssection'),
+      \%STAFF,
+      {
+        'show_user_unsigned_only' => _should_filter_by_user_unsigned(),
+        'show_all_unsigned_only' => _should_filter_by_all_unsigned()
+      }
+    );
+  } elsif ( $res->{'num'} == IBEX::EMR::NCT_ORDER_DETAILS() && $res->{$QVIEW} ) {
+    $EMR->get_magic_orders_output(
+      $ORG->get_field('orderssection'),
+      \%STAFF,
+      { 'order_details' => 1,
+        'show_deletes' => $VIEWDELETES,
+        'users_to_display' => \@USRS,
+        'show_user_unsigned_only' => _should_filter_by_user_unsigned(),
+        'show_all_unsigned_only' => _should_filter_by_all_unsigned()
+      },
+    );
+  }
+}
+
+
+my $admin_view = $admin_section_expanded ? 'Y' : 'N';
+foreach (@section_order) {
+  next unless $_->{'name'} eq ADMIN;
+  $_->{'view'} = $admin_view;
+  $_->{'no_display'} = !$admin_section_shows;
+}
+
+if (!$SINGLE_LINE) {
+  # Make EMR manipulate the chart lines for filtering and sorting based on user
+  # view criteria
+  apply_filters(\@section_info, $SEQ, $VIEW);
+
+  # Sort the chart lines based on user role or chronological sort choice
+  if ($VIEW->{ CHRONOLOGICAL() }) {
+    $EMR->sort_emr_lines($time_field)
+  } else {
+    $EMR->sort_emr_lines($SEQ);
+  }
+
+  # The chart lines to work with
+  if ($VIEW->{ SHOW_DELETES() }) {
+    @DATS = @{$EMR->get_emr_lines()};
+  } else {
+    @DATS = @{$EMR->get_active_emr_lines()};
+  }
+}
+
+our $form_perm = $GRID->is_at_least_read(IBEX::Permission::FORMS());
+our $med_svc_write_perm = $GRID->is_write(IBEX::Permission::MEDICATION_SVC());
+
+# Display the chart headers and links. (except when in chronological order or single line)
+if ($VIEW->{ CHRONOLOGICAL() }) {
+  @DATS = grep { $_->{'data'} || $_->{'part'} } @DATS;
+  $phash{'sections'} = [ process_orphans(\@DATS, undef, $VIEW, $orders) ] if @DATS;
+} else {
+  my %HPIs;
+  if (%HPINUM) {
+    my @hpi_nums = keys %HPINUM;
+    my $SQL = 'SELECT name, misc FROM idx
+               WHERE  type=? AND id IN ('. join(',', @hpi_nums) . ') AND
+                      site=?';
+    while (my $res = $IDB->select_rows($SQL, '3', @hpi_nums, $NCTCS)) {
+      $HPIs{ substr($res->{'misc'}, 0, 1) . '|' . $res->{'name'} } = 1;
+    }
+  }
+
+  my ($count, @section, %extra_sections);
+  my $view_needs_dats = (
+    $VIEW->{ DOCTORS() }           ||
+    $VIEW->{ NURSES() }            ||
+    $VIEW->{ ASSOCIATES() }        ||
+    $VIEW->{ SHOW_MY_UNSIGNED() }  ||
+    $VIEW->{ SHOW_ALL_UNSIGNED() } ||
+    $VIEW->{ USERS() }             ||
+    $CODING
+  );
+
+  # Loop through sections in the order specified by the nct table entries
+  foreach my $sect (@section_order) {
+    $count++;
+
+    if ($sect->{'num'} == IBEX::EMR::NCT_HIDDEN_SECTION()) {
+      next;
+    }
+
+    next if $sect->{'no_display'};
+
+    my $section_perm = $GRID->get_perm($sect->{'rwx'});
+    my $write_perm = ($section_perm eq EXCLUDE_PERM) ? '' : $default_write_perm;
+
+    my @work_dats = get_dats_for_section($sect, \@DATS, \%extra_sections, \@section_order, $count);
+
+    my $chart_data = (@work_dats) ? 2 : 1;
+
+    next if (
+      $view_needs_dats && (!@work_dats || (($work_dats[0]->{'empty_label'} =~ /\S/ && $work_dats[0]->{'data'} !~ /\S/) && !$CODING)) ||
+      (($sect->{'num'} == IBEX::EMR::NCT_ORDERS() || $sect->{'num'} == IBEX::EMR::NCT_ORDER_DETAILS()) && $work_dats[0]->{'data'} !~ /\S/)
+    );
+
+    my ($section_icon, $div_class);
+
+    my $aname = $sect->{'name'};
+    $aname =~ tr/ //d;
+
+    if ($expand_sections{ $sect->{'num'} } || $sect->{'view'} ne 'N') {
+      $section_icon = 'down';
+      $div_class    = 'SHOW';
+    } else {
+      $section_icon = 'up';
+      $div_class    = 'HIDE';
+    }
+
+    my $section = make_section($sect->{'name'}, $div_class, $section_icon, $VIEW);
+    $section->{'num'}        = $sect->{'num'};
+    $section->{'name'}       = $aname;
+    $section->{'ibex'}       = $IBEX;
+    $section->{'write_perm'} = $write_perm;
+
+    if ($sect->{'num'} == IBEX::EMR::NCT_PAST_MEDICAL_HISTORY() &&
+        $patient->get_field($HISTORY_MAIN_ID) =~ /\S/ &&
+        $section_perm eq WRITE_PERM) {
+      $section->{'past_medical_lookup_text'} = 'Look up past medical history';
+    } elsif (($sect->{'num'} == IBEX::EMR::NCT_CARE_COORD_REQUEST()) &&
+        $patient->get_field($HISTORY_MAIN_ID) =~ /\S/ &&
+        $section_perm eq WRITE_PERM) {
+      $section->{'past_medical_lookup_text'} = 'Lookup past Care Coordination';
+    } elsif ($sect->{'num'} == IBEX::EMR::NCT_KNOWN_ALLERGY()) {
+      $section->{'mode'} = 'A';
+    } elsif ($sect->{'num'} == IBEX::EMR::NCT_MEDICATIONS()) {
+      $section->{'mode'} = 'M';
+    }
+
+    my $dup_key = ($sect->{'name'} eq ADMIN) ? ADMIN : $sect->{'num'};
+    if ($DUP{$dup_key}->{'count'} == 1) {
+      my $scribe_user = $DUP{$sect->{'num'}}->{'inactive_time'} ? '' : $DUP{$sect->{'num'}}->{'inactive_user'};
+      $section->{'sect_date'} = date($VIEW, $DUP{$sect->{'num'}}->{'time'}, $DUP{$sect->{'num'}}->{'user'}, $scribe_user);
+    }
+
+    if ($sect->{'readonly'} eq 'Y' || $section_perm ne WRITE_PERM || $CODING) {
+      $section->{'sect_readonly'} = 1;
+
+      if (@DATS && $chart_data > 1 && !$work_dats[0]->{'empty_label'}) {
+        $section->{'has_data'} = 1;
+      }
+    } elsif ($chart_data > 1) {
+      $section->{'data_cond'} = 1;
+    }
+
+    if (!@work_dats || $work_dats[0]->{'empty_label'}) {
+      set_to_no_data_section($section, $sect, $work_dats[0]);
+    }
+
+    # Loop through the parts that apply to this section
+    my (@subsection, %macro_subsec);
+    foreach my $info (@{ $sections{ $sect->{'num'} . '|' . uc($sect->{'name'}) } || [] }) {
+
+      # Skip subsections if they are age/gender specific and do not match with
+      # the patient's age/gender.
+      my $key = join('|', @{$info}{ 'num', 'tname', 'hname' });
+      if ($sect->{'readonly'} eq 'Y') {
+        $macro_subsec{$key} = 1;
+        next unless (
+          $MACRO ||
+          $info->{'num'} == IBEX::EMR::NCT_ORDERS() ||
+          $info->{'num'} == IBEX::EMR::NCT_ORDER_DETAILS() ||
+          $info->{'num'} == IBEX::EMR::NCT_FORM() ||
+          $info->{'num'} == IBEX::EMR::NCT_INSTRUCTION()
+        );
+      }
+
+      # If the site does not use Doctor Extenders, do not show 'DOCTOR EXTENDER'
+      # in EVENTS, unless someone documented in it.
+      if (!$DREXTENDERS && ($info->{'num'} == IBEX::EMR::NCT_EVENTS && $info->{'hname'} eq 'DOCTOR EXTENDER' && !grep { $_->{'part'} eq 'DOCTOR EXTENDER' } @work_dats)) {
+        next;
+      }
+
+      # Loop over chart entries that apply to this part
+      foreach my $dat (@work_dats) {
+        next if !defined $dat ||
+                ($macro_subsec{$key} && $info->{'hname'} && $dat->{'part'} && $info->{'hname'} ne $dat->{'part'}) ||
+                $info->{'num'} != $dat->{'nct'} ||
+                $info->{'tname'} ne $dat->{'section'};
+
+        my $part = get_part_name($info, $dat);
+        next if (uc $part ne uc $dat->{'part'});
+
+        my $subsec = make_subsection($dat, $VIEW);
+        $subsec->{'chart_coding'} = $CODING;
+        $subsec->{'ia_val'}       = '&ia=' . $dat->{'status'};
+        $subsec->{'losecs_val'}   = '&losecs=' . $dat->{'losecs'};
+        $subsec->{'nopart'}       = 1 if (!$part && $info->{'nopart'} ne 'Y');
+        my $dup_key = ($info->{'tname'} eq ADMIN) ? ADMIN : $sect->{'num'};
+        if ($DUP{$dup_key}->{'count'} != 1) {
+          $subsec->{'sub_date'} = date($VIEW, $dat);
+        }
+
+        add_signature_bar_to_subsection($dat, $subsec, $info->{'tname'});
+
+        if ($info->{'wrong_age_gender'} && $sect->{'readonly'} eq 'N') {
+          $info->{'readonly'} = 'N';
+        }
+
+        finalize_subsection($subsec, $dat, $info, $part, $VIEW);
+
+        # Display proper inline charging icon based upon status of charge
+        $subsec->{'charge_display'} = chgdisp($dat, $orders) if $INLINE;
+
+        push @subsection, $subsec;
+        $dat = undef;
+      }
+
+      if ($macro_subsec{$key} || !$view_needs_dats) {
+        next if @subsection && $subsection[-1]->{'sub_name'} eq $info->{'hname'};
+
+        add_empty_subsection($info, \@subsection, \%HPIs);
+      }
+    }
+    $section->{'subsections'} = [ @subsection, process_orphans(\@work_dats, 1, $VIEW, $orders) ];
+    push @section, $section;
+
+    @DATS = grep { defined $_ } @DATS;
+  }
+
+  # Any entries left in the @DATS are orphaned data items that need to be displayed
+  $phash{'sections'} = [ @section, process_orphans(\@DATS, undef, $VIEW, $orders) ];
+}
+
+output_chart();
+
+# TODO: Add comments to subroutines and possibly change names.
+sub _add_signature_submission_time {
+  my ($subsec, $dat) = @_;
+
+  # Add signature submission time to digital signature timestamp
+  if ($subsec->{'sub_name'} eq DIG_SIG_SECTION_NAME and $subsec->{'sub_class'} ne 'inactive_data') {
+    if (exists $pending_sigs{$USER}{ $dat->{'losecs'} }) {
+      $subsec->{'sub_date'} = IBEX::Time::date2str($dat->{'sys_time'}) . ' ' . $STAFF{$USER}->{'name'} . SIGNATURE_SUBMITTED . IBEX::Time::date2str($pending_sigs{$USER}{ $dat->{'losecs'} });
+    }
+  }
+
+  return;
+}
+
+sub _forms_and_instructions {
+  my ($dat, $subsec) = @_;
+
+  $subsec->{'sub_form_insts'} = 1;
+
+  if ($CODING || $dat->{'status'} eq INACTIVE || $dat->{'no_link'}) {
+    $subsec->{'inactive'} = 1;
+  } else {
+    $subsec->{'header'} = join(':', @{$dat}{ IBEX::EMR::LINE_HEADER() });
+    if ($dat->{'losecs'}) {
+      if ($dat->{'nct'} == IBEX::EMR::NCT_FORM() && !$dat->{'data'}) {
+        $subsec->{'perm'}    = $form_perm;
+        $subsec->{'sub_form_trx'} = 1;
+      } elsif ($dat->{'nct'} == IBEX::EMR::NCT_INSTRUCTION()) {
+        $subsec->{'perm'}    = $GRID->is_at_least_read(IBEX::Permission::INSTRUCTIONS());
+        $subsec->{'sub_inst_trx'} = $dat->{'part'} eq 'DISCHARGE';
+      }
+    } elsif ($dat->{'nct'} == IBEX::EMR::NCT_INSTRUCTION()) {
+      $subsec->{'perm'} = $GRID->is_at_least_read(IBEX::Permission::INSTRUCTIONS());
+    }
+    $subsec->{'sub_form'} = 1 if $dat->{'nct'} == IBEX::EMR::NCT_FORM();
+  }
+
+  return;
+}
+
+sub _get_classes_and_color {
+  my ($dat, $VIEW) = @_;
+
+  my $HSEQCLASS = 'HSEQ';
+  my $DATACLASS = 'DATA';
+  my $COLOR     = 'sub_not_my_data';
+
+  # Highlight new entries created by macros
+  if (
+    $NEW_ENTRIES{ join('|', @{$dat}{ 'sys_time', 'nct', 'section', 'part', 'data' }) } ||
+    ($dat->{'sys_time'} eq $seize_time && $dat->{'user'} eq $USER)
+  ) {
+    $HSEQCLASS .= 'MACRO';
+  } else {
+    if ($SIGNS{ $dat->{'user'} } lt $dat->{'sys_time'}) {
+      if ($VIEW->{ SHOW_ALL_UNSIGNED() }) {
+        $HSEQCLASS = 'HSEQUNSIGNED';
+        $DATACLASS = 'DATAUNSIGNED';
+      } elsif ($VIEW->{ SHOW_MY_UNSIGNED() } && $dat->{'user'} eq $USER) {
+        $HSEQCLASS = 'HSEQUNSIGNEDME';
+        $DATACLASS = 'DATAUNSIGNEDME';
+      }
+    }
+    if ($dat->{'status'} eq INACTIVE) {
+      $COLOR     = 'inactive_data';
+      $DATACLASS = ' inactive_data';
+    }
+  }
+
+  return ($HSEQCLASS, $DATACLASS, $COLOR);
+}
+
+sub _setup_forms_and_instructions {
+  my ($info, $dat, $subsec, $part) = @_;
+
+  if ($dat->{'nct'} == IBEX::EMR::NCT_FORM() || ($dat->{'nct'} == IBEX::EMR::NCT_INSTRUCTION() && ($part eq 'INSTRUCTIONS' || $part eq 'PROCEDURES AND TESTS' || $part eq 'DISCHARGE'))) {
+    _forms_and_instructions($dat, $subsec);
+  }
+
+  return;
+}
+
+sub _should_filter_by_user_unsigned {
+  if ($VIEW->{ SHOW_MY_UNSIGNED() }) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+
+sub _should_filter_by_all_unsigned {
+  if ($VIEW->{ SHOW_ALL_UNSIGNED() }) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+
+sub _should_url_or_steal_enter {
+  my ($dat, $follow_up, $perm) = @_;
+  $perm = 1 unless defined($perm);
+
+  my ($should_url, $steal_enter);
+  if (
+    $dat->{'status'} ne INACTIVE &&
+    !$CODING &&
+    !$dat->{'no_link'} &&
+    !$follow_up &&
+    $dat->{'readonly'} ne 'Y' &&
+    $dat->{'section'}  ne ADMIN &&
+    $perm
+  ) {
+    if ($dat->{'user'} eq $USER) {
+      $should_url = 1;
+      # Doctors are allowed to steal entries from any other user
+    } elsif ($user_is_a_doctor) {
+      $steal_enter = 1;
+    }
+  }
+
+  return ($should_url, $steal_enter);
+}
+
+sub _trim_vitals {
+  my ($VITALINPUT, $VSLIMITS, $position) = @_;
+
+  foreach (keys %{$VITALINPUT}) {
+    if (exists($VSLIMITS->{$_})) {
+      $VITALINPUT->{$_} = substr($VITALINPUT->{$_}, 0, $VSLIMITS->{$_}->[$position]);
+    }
+  }
+
+  return;
+}
+
+sub add_empty_subsection {
+  my ($info, $subsection, $HPIs) = @_;
+
+  my $subsec = {};
+  if ($info->{fname} &&
+      $info->{status} eq 'A' &&
+      $GRID->is_write($info->{rwx}) &&
+      !$CODING) {
+    $subsec->{'disp_lnk'} = 1;
+
+    unless (   ($info->{readonly} eq 'Y')
+            || (
+             $info->{num} eq '1' &&
+             ($info->{'triageview'} eq 'Y' ||
+              $info->{'triageview'} eq '2')
+            )
+            || ($info->{'doctype'} eq 'CC' && !(hex($info->{'triageview'} & 1)))
+      ) {
+      my $sub_class = 'sub_core';
+      if (%{$HPIs} &&
+          ($info->{num} == IBEX::EMR::NCT_ROS() ||
+           $info->{num} == IBEX::EMR::NCT_PHYSICAL_EXAM()) &&
+          $HPIs->{ $info->{'num'} . '|' . $info->{'hname'} }
+        ) {
+        $sub_class .= '_pertinent';
+      }
+
+      $subsec->{'no_skip'}       = 1;
+      $subsec->{'sub_name'}      = $info->{hname};
+      $subsec->{'sub_div_class'} = "HSEQ";
+      $subsec->{'ibex'}          = $IBEX;
+      $subsec->{'nct_num'}       = $info->{'num'};
+      $subsec->{'sub_class'}     = $sub_class;
+    }
+    push @{$subsection}, $subsec;
+  }
+
+  return;
+}
+
+sub add_magic_sections {
+  my $VIEW = shift;
+
+  my $org = $ORG->get_all_fields();
+  $EMR->add_magic_med_admin($USER, $org);
+
+  unless ($VIEW->{ SHOW_ALL_UNSIGNED() } || $VIEW->{ SHOW_MY_UNSIGNED() }) {
+    $EMR->add_magic_allergy($patient->get_field('medrec'));
+    $EMR->add_magic_problem_list($page->pat);
+  }
+  # Add magic orders section regardless because we sign them
+  $EMR->add_magic_orders($org);
+
+  return;
+}
+
+sub add_signature_bar_to_subsection {
+  my ($dat, $subsec, $section) = @_;
+
+  # Do not add a signature bar to the whole subsection if the section is ORDERS
+  if ($section eq IBEX::EMR::SECT_ORDERS()) {
+    return;
+  }
+
+  my @data_segments = @{IBEX::EMR::Line->new($dat)->data()};
+
+  if (
+    $USER eq $dat->{'user'} &&
+    $dat->{'status'} ne INACTIVE &&
+    !no_signature_required($dat->{'nct'}, $dat->{'part'}) &&
+
+    ## ADMIN entries that aren't the deletion of signed entries should be skipped
+    ($dat->{'section'} ne ADMIN || $dat->{'nct'} == IBEX::EMR::NCT_DELETED_SIGNED_ENTRY()) &&
+
+    # If the user removed a patient without entering any disposition codes, no signature is needed.
+    !($dat->{'nct'} eq IBEX::EMR::NCT_DISPOSITION() && @data_segments == 1 && $data_segments[0]->chart_writer() eq 's' && $data_segments[0]->value() eq $ORG->get_field('removal_text'))
+  ) {
+    if ($SIGNS{ $dat->{'user'} } lt $dat->{'sys_time'}) {
+      $subsec->{'sub_unsigned'} = 1;
+      $subsec->{'entry_title'}  = 'Entry not signed';
+    } else {
+      $subsec->{'sub_signed'}  = 1;
+      $subsec->{'entry_title'} = 'Entry signed' . ($can_edit_signed ? '' : '/not editable');
+    }
+  }
+
+  return;
+}
+
+sub add_svcs {
+  my ($SVC, $QNUM, $TRXQTY) = @_;
+
+  my $sql = 'SELECT grp.type,grp.code,icd.code_system,icd.name FROM grp
+            INNER JOIN cde ON cde.num=grp.num LEFT JOIN icd ON grp.code=icd.code
+            AND grp.svctype=icd.code_system
+            WHERE cde.altcode=? AND grp.type<>? AND cde.status=?
+            AND cde.site=? AND grp.site=? AND cde.type=?';
+  while (my $res = $IDB->select_rows($sql, $QNUM, 'X', 'A', $ORG->get_field('svccs'), $ORG->get_field('svccs'), 'G')) {
+    my $id = $res->{'code_system'};
+    # For ICDs, include only results when in ICD-9 mode and ICD-9 code found
+    # or unknown code found or where in ICD-10 mode and ICD-10 code found
+    if ($res->{'type'} eq 'I') {
+      require IBEX::CodeSystem;
+      next if ((($id eq IBEX::CodeSystem::ICD9_DIAG() || !$id) && !$ICD9) || ($ICD9 && $id && $id ne IBEX::CodeSystem::ICD9_DIAG()));
+    }
+    push @{$SVC}, { 'type' => $res->{'type'},
+                    'num'  => $res->{'code'},
+                    'qty'  => $TRXQTY,
+                    'name' => $res->{'name'} };
+  }
+
+  return;
+}
+
+sub add_vitals {
+  $DUP{$VSNUM}->{'count'} = 2;
+
+  my @f = ({'chart_writer' => 'CBP:',            'javascript' => 'VVEBPS',},
+           {'chart_writer' => 'CPulse:',         'javascript' => 'VVEPulse',},
+           {'chart_writer' => 'CResp:',          'javascript' => 'VVEResp',},
+           {'chart_writer' => 'CTemp:',          'javascript' => 'VVETemp',},
+           {'chart_writer' => 'CPain:',          'javascript' => 'VVEPain',},
+           {'chart_writer' => 'CO2 sat:',        'javascript' => 'VVEO21',},
+           {'chart_writer' => 'CTime:',          'javascript' => 'VVETime',},
+           {'chart_writer' => 'CMAP:',           'javascript' => 'VVEMAP',},
+           {'chart_writer' => 'CEnd-Tidal CO2:', 'javascript' => 'VVEEnd-Tidal CO2',},
+          );
+
+  foreach (@FSVITALS) {
+    my $parsed_vital_line = IBEX::EMR::Line->new($_);
+    my @vs = @{$parsed_vital_line->data()};
+
+    ## Handle the case when we have a chart that doesn't know about all of the vital signs.
+    ## IF we have any assessments, we need to shove them behind where the chart thinks vitals will be
+    if ($KNOWN_FS_ASSESSMENTS_CNT && scalar @f > $KNOWN_VITALS_CNT) {
+      push @vs, ('') x (@f - $KNOWN_VITALS_CNT);
+    }
+
+    # Do not show this line unless some vital sign or attribute was entered.
+    # Otherwise, since Flowsheet Assessments are not shown, entering just
+    # assessments without any vitals/attributes will result in a blank line
+    # in the "Vital Signs" section...  And Anthony was displeased by this.
+    my ($vitals_check, $attribs_exist);
+    $vitals_check = join('', @vs[ 0 .. 5 ], @vs[ 7 .. 8]);
+    unless ( $vitals_check =~ /\S/ ) {
+      %{$_} = ();
+      next;
+    }
+
+    for (my $ix = 0; $ix < @vs; $ix++) {
+      $vs[$ix] = '' if ($vs[$ix] eq '/');
+      my %segment_start = ($ix <= $#f) ? %{$f[$ix]} : ('chart_writer' => '');
+      $vs[$ix] = IBEX::EMR::Line::DataSegment->new({(%segment_start),
+                                                    'value' => $vs[$ix],
+                                                   });
+
+      # Time does not have any attributes
+      if ($ix == 6) {
+        next;
+      }
+
+      if ($FSVITALATTRIBS{ $_->{'chart_xref'} }->[$ix] =~ /\S/) {
+        my $displayed_attribute = $FSVITALATTRIBS{ $_->{'chart_xref'} }->[$ix];
+        if ($displayed_attribute !~ /^\(.+\)$/) {
+          $displayed_attribute = '('  . $displayed_attribute . ')';
+        }
+        if ($ix == 5) { #O2 Sat
+          $displayed_attribute = 'on ' . $displayed_attribute;
+        }
+        $vs[$ix]->value($vs[$ix]->value() . ' ' . $displayed_attribute);
+      }
+    }
+
+    # Sort the vitals in order
+    my @sorted_vitals;
+    my @vitals_order = (IBEX::Vital_signs::get_type_order($ORG->get_field('vscs'), $IDB), "Time");
+    for my $type (@vitals_order) {
+      push @sorted_vitals, grep {$_->chart_writer() =~ /^C$type:$/i} @vs;
+    }
+
+    $parsed_vital_line->nct('9999'); # To prevent above created vital signs DataSegment objects from being treated as plain vital signs data
+    $parsed_vital_line->data(\@sorted_vitals);
+
+    $parsed_vital_line->nct($VSNUM);
+    $parsed_vital_line->section('VITAL SIGNS');
+    $parsed_vital_line->part('VITAL SIGNS');
+
+    # Each element of @FSVITALS is also an alias for an element of the list generated by $EMR->get_emr_lines;
+    # if We just said $_ = $parsed_vital_line->emr_line() here, @FSVITALS would contain the new values (references to new hashes),
+    # but the $EMR list would still have the old values.
+    %{$_} = %{$parsed_vital_line->emr_line()};
+    $_->{'no_link'} = 1;
+  }
+
+  return;
+}
+
+sub apply_filters {
+  my ($section_info, $SEQ, $VIEW) = @_;
+
+  $EMR->set_nct($section_info);
+
+  if ($VIEW->{ SHOW_ALL_UNSIGNED() }) {
+    $EMR->apply_filter_all_unsigned($ORG)
+  } elsif ($VIEW->{ SHOW_MY_UNSIGNED() }) {
+    $EMR->apply_filter_user_unsigned($USER, $ORG);
+  }
+
+  if (@NUMS) {
+    $EMR->apply_filter_nct_sections(@NUMS);
+  } else {
+    $EMR->apply_filter_nct_display($SEQ);
+  }
+
+  if (@USRS) {
+    $EMR->apply_filter_users(@USRS);
+  } elsif ($VIEW->{ DOCTORS() }) {
+    $EMR->apply_filter_users(grep { $STAFF{$_}->{'type'} eq 'D' }
+                               keys(%STAFF));
+  } elsif ($VIEW->{ NURSES() }) {
+    $EMR->apply_filter_users(grep { $STAFF{$_}->{'type'} eq 'N' }
+                               keys(%STAFF));
+  } elsif ($VIEW->{ ASSOCIATES() }) {
+    $EMR->apply_filter_users(grep { $STAFF{$_}->{'type'} eq 'S' }
+                               keys(%STAFF));
+  }
+
+  return;
+}
+
+sub caching_template_lookup {
+  my ($num, $cache) = @_;
+
+  unless ($cache->{$num}) {
+    $cache->{$num} = $IDB->select_row('SELECT tname FROM nct WHERE num=? AND site=?', $num, $NCTCS )->{'tname'};
+  }
+
+  return $cache->{$num};
+}
+
+sub chg {
+  my $params = shift;
+
+  my (@SVC, @LSX, %GREEN_VALS);
+  %GREEN_VALS = map { $_ => 1 } (split(/,/, $GREENS));
+
+  my $TRXQTY = 1;
+  foreach (IBEX::Utils::parse_params($params)) {
+    next if (substr($_->{'name'}, 0, 1) ne '^' || !$_->{'val'});
+    my $NAM    = substr($_->{'name'}, 1);
+    my $params = $_->{'val'};
+    my @FLDS   = split(/\^/, $NAM);
+    my ($VAL, $VALQ) = split(/\^/, $params);
+    if (substr($NAM, 0, 1) eq 'Y') {
+      $TRXQTY = $VAL;
+      next;
+    }
+
+    foreach my $QS ($NAM, $FLDS[2], $VALQ) {
+      if (substr($QS, 0, 1) eq 'Q') {
+        my $QTYP = substr($QS, 1, 1);
+        my $QNUM = (split(/ /, substr($QS, 2)))[0];
+
+        if ($QNUM =~ /\S/) {
+          if ($QTYP eq 'X' && $GOTINLINECHARGE) {
+            add_svcs(\@SVC, $QNUM, $TRXQTY);
+          } else {
+            push @SVC, { 'type' => $QTYP,
+                         'num'  => $QNUM,
+                         'qty'  => $TRXQTY };
+          }
+        }
+      }
+      $TRXQTY = 1;
+      if ($FLDS[3] && $FLDS[3] !~ /[a-zA-Z]/ && $VAL) {
+        $GREEN_VALS{ $FLDS[3] }++;
+      }
+    }
+  }
+  $GREENS = join(',', keys %GREEN_VALS);
+
+  foreach my $svc (@SVC) {
+    next unless $svc->{'num'} =~ /\S/;
+
+    my ($TRXCPT, $TRXNUM, $TRXAPC);
+    $svc->{'qty'} ||= '1';
+
+    my $charge_date = $ENTERED_TIME;
+    my $dbres;
+    if ($svc->{'type'} eq 'I') {
+      $dbres = { 'name' => $svc->{'name'} };
+      $TRXNUM = 200;
+      $charge_date = $TRXDATE;
+    } elsif ($svc->{'type'} eq 'P') {
+      $dbres = { 'name' => $svc->{'name'} };
+      $TRXNUM = 201;
+      $charge_date = $TRXDATE;
+    } elsif ($svc->{'type'} eq 'S' && $GOTINLINECHARGE) {
+      $TRXNUM = 210;
+      $dbres = $IDB->select_row('SELECT name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE code=? AND site=?', $svc->{'num'}, $ORG->get_field('svccs'));
+    } elsif ($svc->{'type'} eq 'C' && $GOTINLINECHARGE && $FIRE_CPTS) {
+      $TRXNUM = 220;
+      $dbres = $IDB->select_row('SELECT name,apc,lvlpts,rvu FROM cpt WHERE code=?', $svc->{'num'});
+    } else {
+      next;
+    }
+
+    if ($dbres->{'name'} =~ /\S/) {
+      my $TRXNAME = substr($dbres->{'name'}, 0, 80);
+
+      my $TRXFACE;
+      my ($TRXAMT, $TRXSVCTYPE, $TRXLVL, $TRXRVU) = (0) x 4;
+
+      if ($svc->{'type'} eq 'S') {
+        $TRXAPC     = $dbres->{'apc'};
+        $TRXSVCTYPE = $dbres->{'svctype'};
+        $TRXAMT     = $dbres->{'amt'};
+        $TRXFACE    = $dbres->{'face'};
+        $TRXLVL     = $dbres->{'lvlpts'};
+        $CHARGES++;
+        $TRXCPT = substr($dbres->{'cpt'}, 0, 5);
+      } elsif ($svc->{'type'} eq 'C') {
+        $TRXCPT = $svc->{'num'};
+        $TRXAPC = $dbres->{'apc'};
+        $TRXRVU = $dbres->{'rvu'};
+        $TRXLVL = $dbres->{'lvlpts'};
+      }
+
+      my %trx = (
+        'service'  => $TRXNUM,
+        'type'     => 'Q',
+        'name'     => $TRXNAME,
+        'qty'      => $svc->{'qty'},
+        'alienkey' => $svc->{'num'},
+        'amt'      => $TRXAMT,
+        'face'     => $TRXFACE,
+        'svctype'  => $TRXSVCTYPE,
+        'apc'      => $TRXAPC,
+        'lvlpts'   => $TRXLVL,
+        'rvu'      => $TRXRVU,
+        'lmrp'     => 'N',
+        'cpt'      => $TRXCPT,
+        'trxdate'  => $charge_date,
+      );
+
+      # If the site is using a particular level type other than points,
+      # store the level type id associated with this SVC
+      if ($svc->{'type'} eq 'S' && !$GOTLYNX) {
+        $trx{'riskgreen'} = $EM_LEVEL_TYPE;
+
+        if ($EM_LEVEL_TYPE ne IBEX::OrgOptions::POINT_ADDITION()) {
+          my $sql = 'SELECT * FROM svc_level WHERE site=? AND code=? AND misc2=?';
+          my $res = $IDB->select_rows($sql, $ORG->get_field('svccs'), $svc->{'num'}, $EM_LEVEL_TYPE);
+          $trx{'riskred'} = $res->{'id'};
+        }
+      }
+
+      push(@LSX, trx(%trx));
+    }
+  }
+
+  return @LSX;
+}
+
+sub chgdisp {
+  my ($dat, $orders) = @_;
+  my @disp;
+  my @charges = split /\&/, $dat->{'losecs'};
+  # the first losecs for Med Services in the selector for med/med_details, not a charge
+  # unless it is a followup to an exisiting Med Services item
+  if ($dat->{'nct'} == IBEX::EMR::NCT_MED_SVC()
+      && $dat->{'chart_xref'} !~ /\S/) {
+    shift @charges;
+  }
+
+  foreach my $c ( @charges ) {
+    next unless $orders->{$c};
+    next if ($orders->{$c}->{'cr'} eq 'Y');
+
+    if ($orders->{$c}->{'status'} eq 'S') {
+      push @disp, {
+          'charge_img'  => 'chargeclr',
+          'charge_name' => $orders->{$c}->{'name'}
+        };
+    } elsif ($orders->{$c}->{'status'} eq 'A') {
+      push @disp, {
+          'charge_img'  => 'chargebw',
+          'charge_name' => $orders->{$c}->{'name'}
+        };
+    }
+  }
+
+  return \@disp;
+}
+
+sub create_losecs_list {
+  my $delim = shift;
+
+  return join($delim, grep { /\S/ } @_);
+}
+
+sub date {
+  my $VIEW = shift;
+  my ($edate, $euser, $idate, $iuser);
+
+  if (ref($_[0]) eq ref {}) {
+    my $dat = shift;
+    $edate = $dat->{$time_field};
+    $euser = $dat->{'user'};
+    $idate = $dat->{'inactive_time'};
+    $iuser = $dat->{'inactive_user'};
+  } else {
+    ($edate, $euser, $iuser) = @_;
+  }
+
+  my $inactive_info = '';
+  if ($idate) {
+  	my $str = ' - Updated: ';
+  	$str = ' - Ownership taken: ' if ($STAFF{$iuser}->{'type'} eq 'D' && $SCRIBE{$euser} && $iuser ne $euser);
+    $inactive_info = $str . IBEX::Time::date2str($idate);
+    $inactive_info .= ' ' . $STAFF{$iuser}->{'name'} if ($iuser);
+  } elsif ($iuser) {
+    $inactive_info .= '/' . $STAFF{$iuser}->{'name'};
+  }
+
+  return (IBEX::Time::date2str($edate) . ' ' . $STAFF{$euser}->{'name'} . $inactive_info);
+}
+
+sub edt {
+  my $VAL = shift;
+
+  $VAL =~ tr/<>//d;
+
+  return $VAL;
+}
+
+sub err {
+  my $msg = shift;
+
+  $page->editchecks($msg);
+  print $page->get_display();
+  exit 0;
+}
+
+sub extract_data_segments_from_post {
+  my ($PART, $POST) = @_;
+
+  # Use a mock chart line to get data segments out of $POST via EMR::Line.
+  # We don't have to worry that this mock line will be written to a chart accidentally, because the Line object is discarded,
+  # and only the extracted data segments are returned.
+  return IBEX::EMR::Line->new({'sys_time' => '19000101000000',
+                               'nct'      => '9999',
+                               'section'  => '',
+                               'part'     => $PART,
+                               'data'     => $POST,
+                              })->data();
+}
+
+# Opposite of the previous function
+sub rebuild_post_from_data_segments {
+  my @data_segments = @_;
+
+  return IBEX::EMR::Line->new({'sys_time' => '19000101000000',
+                               'nct'      => '9999',
+                               'section'  => '',
+                               'part'     => '',
+                               'data'     => [@data_segments],
+                              })->emr_line()->{'data'};
+}
+
+# TODO: Clean up variable names and logic here
+sub finalize_subsection {
+  my ($subsec, $dat, $info, $part, $VIEW) = @_;
+
+  my ($perm1, $perm2);
+  my $follow_up =
+    ($dat->{'nct'} == IBEX::EMR::NCT_MED_SVC() && $default_write_perm && $med_svc_write_perm);
+
+  # If info is defined, this is a regular subsection.  If not, it's an orphan
+  # section
+  if (defined($info)) {
+    _setup_forms_and_instructions($info, $dat, $subsec, $part);
+
+    $perm1 = $GRID->is_write($info->{'rwx'});
+    $perm2 = $GRID->is_at_least_read($info->{'rwx'});
+    $dat->{'readonly'} = $info->{'readonly'};
+
+  } else {
+    _setup_forms_and_instructions($dat, $dat, $subsec, $part);
+    $perm1 = $perm2 = 1;
+  }
+
+  if ( $dat->{ 'nct' } == IBEX::EMR::NCT_PRESCRIPTION() ) {
+    $dat->{'sub_data'} .= $EMR->add_magic_erx_events($dat->{'ibex'}, $dat->{'losecs'});
+  }
+
+  if ( $dat->{ 'nct' } == IBEX::EMR::NCT_MED_SVC() ) {
+
+    # losecs => contains losecs for the order and any associated charges for
+    # an order. chart_xref contains the losecs of a medication order if the
+    # entry is a follow-up to an order.  A follow-up entry can contain charge
+    # code losecs values of its own in losecs.  Any staff member with proper
+    # permission can create a follow-up on a medication order (chart_xref is
+    # empty.)  Only the staff member who entered a follow-up can re-eval/
+    # change/delete the follow-up entry.  Once a staff member signs the
+    # chart, those follow-up entries already signed cannot be updated/deleted
+
+    $perm1 = $perm2 = 0; # no stealing of permissions for follow-up links
+    if ( $dat->{'chart_xref'} ) {
+      $subsec->{ 'follow_up_label' } = FOLLOW_UP_NAME;
+      $subsec->{ 'follow_up' } = 1;
+      # every entry with a chart_xref is a Follow Up and will show the tag after the drug name.
+      # only allow editing if permissions/location allow and the entry is not signed for
+      if ( $follow_up && ! $CODING && $USER eq $dat->{'user'} && $SIGNS{ $dat->{'user'} } lt $dat->{'sys_time'} ) {
+        $subsec->{'sub_lnk'} = 1;
+        $subsec->{ 'losecs_val' } = '&losecs=' . $dat->{ 'chart_xref' };
+      }
+
+    } else {
+      # No chart_xref means this is not a follow up entry, but a follow up can
+      # be performed on this entry if permissions allow and we're not in Chart Coding
+      if ( $follow_up && ! $CODING ) {
+        # If the data in this entry matches the regex below, a follow up can be
+        # performed (The med has to have been given, held, canceled, or
+        # acknowledged.)
+        if ( grep {$_->value() =~ /(?:Documented as given|Held|Cancell?ed|Acknowledged) by: /} @{IBEX::EMR::Line->new($dat)->data()}) {
+          $subsec->{ 'follow_up_label' } = '(' . FOLLOW_UP_NAME . ')';
+          $subsec->{ 'follow_up' } = 1;
+          $subsec->{ 'sub_lnk' } = 1;
+          $subsec->{ 'losecs_val' } = '&losecs=' . $dat->{ 'losecs' };
+        }
+      }
+    }
+  }
+
+  my ($should_url, $steal_enter) = _should_url_or_steal_enter($dat, $follow_up, $perm1);
+
+  if ($dat->{'losecs'} &&
+      $perm2 &&
+      !$CODING &&
+      $dat->{'status'} ne INACTIVE &&
+      $dat->{'nct'} == IBEX::EMR::NCT_IMAGING()) {
+    $img_count{ $dat->{'losecs'} }++;
+    if ($USER eq $dat->{'user'} && $subsec->{'sub_lnk'}) {
+      $subsec->{'sub_class'} = 'sub_my_data';
+    }
+
+    if ($GRID->is_at_least_read(IBEX::Permission::IMAGING())) {
+      $subsec->{'imaging'} = 'ibex1x.ibx?p=' . $IBEX . '&m=i&f=1&pg=' . $img_count{ $dat->{'losecs'} } . '&l=' . $dat->{'losecs'};
+    }
+
+    # TODO: This logic really blows.  Clean it up.
+  } elsif ((
+     defined($info) && $subsec->{'sub_data'} && $info->{'status'} eq 'A' && $info->{'nofname'} && ($info->{'doctype'} eq 'SYS' ||
+                                                                                                   $info->{'doctype'} eq 'CORE')
+    ) || (
+      !defined($info) &&
+      $subsec->{'sub_data'} && ((
+         exists $syscore_info{ $dat->{'nct'} . "|" . $dat->{'section'} } &&
+         !grep {
+           $dat->{'part'} eq $_
+         } @{ $syscore_info{ $dat->{'nct'} . "|" . $dat->{'section'} } }
+        ) ||
+        $dat->{'no_link'}
+      )
+    )
+    ) {
+    $subsec->{'nopart'} = 1;
+  } elsif (($subsec->{'sub_data'} || !$info->{'nofname'}) && ($should_url || $steal_enter)) {
+    $subsec->{'sub_lnk'} = 1 unless no_documented($dat->{'nct'});
+
+    if ($steal_enter &&
+        $dat->{'nct'} != IBEX::EMR::NCT_MEDICATIONS() &&
+        !$VIEW->{ CHRONOLOGICAL() }) {
+      $subsec->{'se_val'}    = '&se=1';
+      $subsec->{'sub_class'} = 'sub_steal_data';
+    }
+  } elsif ($info->{'nopart'} eq 'Y' && $should_url) {
+    $subsec->{'nopart_url'} = 1;
+    $subsec->{'ts_val'}     = '&f=' . $dat->{'sys_time'};
+  } else {
+    _add_signature_submission_time($subsec, $dat);
+  }
+
+  return;
+}
+
+sub format_vitals {
+  my @data_segments = @_;
+
+  my $vital_sign_values = {};
+  my $vital_sign_attributes = {};
+  for my $segment (@data_segments) {
+    my $type = $segment->javascript();
+    next unless $type =~ /^VVE/;
+
+    if ($type =~ /^VVEA/) {
+      my $type = $type;
+      $type =~ s/^VVEA//;
+      $type =~ s/_\d+$//;
+      my $value = $segment->value();
+      next if $value !~ /\S/; # Empty attribute value
+
+      unless ($vital_sign_attributes->{$type} =~ /\S/) {
+        $vital_sign_attributes->{$type} = '';
+      }
+
+      if ($vital_sign_attributes->{$type} =~ /\S/) {
+        $vital_sign_attributes->{$type} .= ', ';
+      }
+
+      $vital_sign_attributes->{$type} .= $value;
+    }
+    else {
+      $type =~ s/^VVE//;
+      my $value = $segment->value();
+      next if $value !~ /\S/;
+
+      $vital_sign_values->{$type} = $value;
+    }
+  }
+  $vital_sign_values->{'BP'} .= $vital_sign_values->{'BPS'} if $vital_sign_values->{'BPS'} =~ /\S/;
+  $vital_sign_values->{'BP'} .= ' / ' if $vital_sign_values->{'BPD'} =~ /\S/ && $vital_sign_values->{'BP'} =~ /\S/;
+  $vital_sign_values->{'BP'} .= $vital_sign_values->{'BPD'};
+
+  my @output;
+  my $vital_signs_format;
+
+  for my $display_type (IBEX::Vital_signs::get_type_order($ORG->get_field('vscs'))) {
+    my $type = $display_type;
+    $type = 'O21' if $display_type eq 'O2 Sat';
+    $type = 'EndTidal' if $display_type eq 'End-Tidal CO2';
+
+    next unless $vital_sign_values->{$type} =~ /\S/;
+
+    $vital_signs_format = $display_type . ': ' . $vital_sign_values->{$type};
+
+    if ($vital_sign_attributes->{ $type } =~ /\S/) {
+      my $delimiter = ' ';
+
+      $delimiter = ' on ' if $type eq 'O21';
+
+      $vital_signs_format .= $delimiter . '(' . $vital_sign_attributes->{ $type } . ')';
+    }
+
+    push @output, $vital_signs_format;
+  }
+
+  return join ', ', @output;
+}
+
+sub format_line {
+  my ($pairs, $COLOR, $VIEW) = @_;
+
+  my ($GPOSITIVE, $VP, $new_table_row) = (0) x 3;
+
+
+  my @PRS = (grep {ref($_) && $_->chart_writer() =~ /^G/} @{$pairs}) ? org_grid($pairs) : @{$pairs};
+
+  my( @vals, @retval, $currentpre, $inittab, $ECPREV, @CTTABLE );
+
+  my $cell = 'TD';
+
+  foreach my $chart_data (@PRS) {
+    next unless ref $chart_data;
+
+    my $VAL = $chart_data->value();
+    $VAL =~ s/^\n//;
+    $VP = 1 if $VAL;
+
+    my $PC = substr($chart_data->chart_writer(), 0, 1);
+    my $EC = substr($chart_data->chart_writer(), 1);
+    $EC =~ s/&/&amp;/g;
+    $EC = IBEX::Escape::html_escape(IBEX::Escape::chart_unescape($EC));
+
+    $VAL = IBEX::Escape::html_escape($VAL);
+    if ( uc $PC eq 'U' || uc $PC eq 'I' || ( uc $PC eq 'C' && $EC ) ) {
+      # 'U' or 'I' identifies the common note entry for the template.
+      # 'C' with the textbox selector identifies a specific user entry field
+      # User input from templates must display what was entered.
+      # Users are alowed to force Bold for viewing/printing - restore <B>, </B>
+      $VAL =~ s[&lt;(B|/B)&gt;][<$1>]ig;
+    } else {
+      # other chart info can contain certain text to be processed as html tags
+      # restore <LF>, <BR>, <B>, </B>, <PRE>, </PRE>
+      $VAL =~ s[&lt;(LF|BR|B|/B|PRE|/PRE)&gt;][<$1>]ig;
+    }
+
+    my $POSITIVE = $chart_data->abnormal();
+
+    ## When switching to a new repeating phrase, we want the last group
+    ## to end in a period, not a comma.
+    my $found_new = $EMR->remove_repeating_phrases($VAL);
+    if ($found_new && substr($retval[-1], -2) eq ', ') {
+      substr $retval[-1], -2, 2, '. ';
+    }
+
+    if ($EC eq $ECPREV) {
+      $EC = '';
+    } else {
+      $ECPREV = $EC;
+    }
+
+    if ($PC eq 'U' && $VAL ne '') {
+      $POSITIVE = 'U';
+      $PC       = 'C';
+    } elsif ($PC eq 'u' && $VAL ne '') {
+      $POSITIVE = 'U';
+      $PC       = 'c';
+    } elsif ($PC eq 'I' && $VAL ne '') {
+      $POSITIVE = 'I';
+      $PC       = 'C';
+    } elsif ($PC eq 'G') {
+      @CTTABLE = '<TABLE CLASS="grid">' unless @CTTABLE;
+      $inittab ||= scalar @vals;
+      if (@vals) {
+        push(@CTTABLE,
+          '<TR CLASS="',
+          ( ($EC eq '2') ? 'grid_header' : ('data_row' . ($new_table_row % 2)) ),
+          '">'
+        );
+
+        $inittab ||= scalar @vals;
+        my $span = $inittab - @vals;
+        my $col = 1;
+        $vals[0] .= '&nbsp;';
+        foreach my $value ( @vals ) {
+          my $colspan = ( $span > 0 ? ' COLSPAN=' . ($span+1) : '' ) if $col == @vals;
+          $cell =~ /^(\w+)(.*)/;
+          push(@CTTABLE, '<', $1, $colspan, $2, $value, '</', $1, '>');
+          $col++;
+        }
+
+        push(@CTTABLE, '</TR>');
+      }
+
+      $cell      = ($EC eq '2') ? 'TH' : 'TD CLASS="grid"';
+      $GPOSITIVE = ($EC eq '1') ? 1    : 0;
+      @vals      = ();
+      $new_table_row++;
+    }
+
+    my $color = $COLOR;
+    if (index($color, 'inactive') == -1 && ($POSITIVE eq 'U' || $GPOSITIVE)) {
+      $color = 'abnormal_data';
+    }
+    elsif ( $POSITIVE eq 'I' ) {
+      $color = 'inactive_data';
+    }
+
+
+    my ($POSLT, $POSRT);
+    $color =~ s/^sub_//;
+    # 'not_my_data' is just standard black. Don't wrap text in it.
+    unless($color eq 'not_my_data') {
+      $POSLT = '<SPAN CLASS="' . $color . '">';
+      $POSRT = '</SPAN>';
+    }
+
+    my $VL = '';
+    if ($VAL !~ /\n$/) {
+      $VL = $VIEW->{ EXP_VIEW() } ? '<BR>' : ', ';
+    }
+
+    if ( $PC eq 'g' ) {
+      my $colspan = '>';
+      if ( $EC =~ /^cs(\d+)/ ) {    ## column span
+        $colspan = ' colspan="' . $1 . '">';
+      }
+
+      if ( $EC =~ /KC/ ) {  ## keep the color of the row the same as the previous row
+        $new_table_row--;
+      }
+
+      if ( $EC =~ /B/ ) {  ## bold the text in the cell
+        $POSLT .= '<SPAN style="font-weight: bold;">';
+        $POSRT .= '</SPAN>';
+      }
+
+      push( @vals, $colspan . $POSLT . $VAL . $POSRT );
+    }
+    elsif ( $PC =~ /^[dn]$/i ) {
+      push( @retval, $POSLT . $VAL . $POSRT . $VL );
+    }
+    elsif ( $PC =~ /^c$/i && $VAL ne '' ) {
+      push( @retval, $EC . ' ' . $POSLT . $VAL . $POSRT . $VL );
+    }
+    elsif ( $PC =~ /^[YSs]$/ && $VAL =~ /\S/ ) {
+      push( @retval, $EC . ' ' . $POSLT . $VAL . $POSRT . $VL );
+    }
+    elsif ( $PC eq 'E' && $VAL =~ /\S/ ) {
+      push( @retval, $EC . ' ' . $VAL . $VL );
+    }
+    elsif ( $PC eq 'h' && $VAL =~ /\S/ ) {    # Tag to pre-pend text onto the beginning of the ^H row
+      $currentpre = $VAL;
+    }
+  }
+
+  $EMR->reset_phrase_count();
+  if (@CTTABLE) {
+    push(@CTTABLE, '</TABLE>');
+  }
+
+  if (substr($retval[-1], -2) eq ', ') {
+    $retval[-1] = substr($retval[-1], 0, -2);
+  }
+
+  if (substr($retval[-1], -4) eq '<BR>') {
+    $retval[-1] = substr($retval[-1], 0, -4);
+  }
+
+  # Don't add a period if we already have one or if the last line is empty (which should only happen in a span)
+  if ( $VP && $retval[-1] =~ /[a-zA-Z0-9]/ && substr($retval[-1], -1) ne '.' && $retval[-1] !~ /(?:<LF>|\.)<\/SPAN>$/i ) {
+    ## If there is an empty span then we need to add a <BR> tag to put a blank line
+    if ( $retval[-1] !~ /<SPAN.*><\/SPAN>/ ) {
+      push @retval, '.';
+    }
+    else {
+      push @retval, '<BR>';
+    }
+
+    unshift(@retval, $currentpre, ' ') if $currentpre;
+  }
+
+  my $retval = join('', @CTTABLE, @retval);
+  $retval =~ s/(?:<LF>|\n)/<BR>/g;
+
+  return $retval;
+}
+
+sub get_chart_services_for_patient {
+  my ($IBEX, $SITE) = @_;
+  my @NUMS;
+
+  my $SQL = "SELECT DISTINCT service
+             FROM trx
+             WHERE ibex=? AND site=? AND
+                   type=? AND service>?";
+  while (my $res = $IDB->select_rows($SQL, $IBEX, $SITE, 'I', 303)) {
+    push @NUMS, $res->{'service'};
+  }
+
+  return @NUMS;
+}
+
+sub get_dats_for_section {
+  my ($sect, $DATS, $extra_sections, $section_order, $count) = @_;
+
+  my @work_dats;
+
+  foreach (@{$DATS}) {
+    if ((($_->{'nct'} == $sect->{'num'} || $sect->{'name'} eq ADMIN) && ($_->{'section'} eq $sect->{name} ||
+                                                                         $sect->{'num'} == IBEX::EMR::NCT_PAST_MEDICAL_HISTORY() ||
+                                                                         $sect->{'num'} == IBEX::EMR::NCT_CARE_COORD_REQUEST())
+        ) ||
+        ($_->{'nct'} == $sect->{'num'} && $_->{'empty_label'})
+      ) {
+      push @work_dats, $_;
+      $_ = undef;
+    } elsif ( $_->{'nct'} eq $sect->{'num'} && $_->{'section'} ne $sect->{name} ) {
+      # If the Chart entry's section name does not match the section name
+      # (tname) defined in the nct table for a given num, create a new
+      # section_order entry to display the content under its old heading.
+      # This happens after TRV updates and the Chart needs to display the
+      # names present in the Chart file, not in the nct table.
+      #
+      # Also remove the section header link to the right side of the Chart
+      # since when this nct situation occurs, the user can not add new
+      # documentation to this section.  They can only view and change
+      # existing documentation.
+      unless ( $extra_sections->{ $_->{'nct'} . "|" . $_->{'section'} } ) {
+
+        # We're copying the existing section entry.  Don't change this
+        # to use the reference!
+        my %new_sect = %{$sect};
+        $new_sect{'name'}     = $_->{'section'};
+        $new_sect{'readonly'} = 'Y';
+        splice(@{$section_order}, $count, 0, \%new_sect);
+        $extra_sections->{ $_->{'nct'} . "|" . $_->{'section'} } = 1;
+      }
+    }
+  }
+
+  return @work_dats;
+}
+
+# TODO: Re-evaluate this QTYPES BS and see if we can figure out
+# this stuff without a hash of lists that need to be grep'ed
+sub get_losecs_from_macros {
+  my $MACS = shift;
+  my @losecs;
+
+  my $mac_key = join('|', @{$MACS}[ 0, 2, 3 ]);
+  foreach my $qtype (@QTYPES) {
+    if (grep { $qtype eq $_ } @{ $qtypes{$mac_key} }) {
+      push(@losecs, chg($qtype));
+    }
+  }
+
+  return \@losecs;
+}
+
+sub get_macro_information {
+  my $MACS = shift;
+
+  my @params       = keys %{$MACS};
+  my $placeholders = join',', (('?') x @params);
+  my $SQL          = "SELECT DISTINCT num,doctype,lvlpts
+                      FROM nct
+                      WHERE num IN ($placeholders) AND site=?";
+  while (my $res = $IDB->select_rows($SQL, @params, $NCTCS)) {
+    $MACS->{ $res->{'doctype'} } = 1;
+    $MACS->{ $res->{'num'} } .= '|' . $res->{'doctype'};
+    my $lvl = ($res->{'lvlpts'} or 0);
+    $MACS->{ $res->{'num'} } .= '|' . $lvl;
+  }
+
+  return;
+}
+
+sub get_orphan_lists {
+  my $sel = shift;
+
+  my $cache_key = join('|', @{$sel}{ 'nct', 'tname', 'section', 'part' });
+  unless ($orp_list_cache{$cache_key}) {
+    my @nolink_list =
+      grep { $_->{'num'} eq $sel->{'nct'} && $_->{'tname'} eq $sel->{'section'} && $_->{'status'} eq 'A' && (($_->{'hname'} =~ /\S/ && $_->{'hname'} eq $sel->{'part'}) || $_->{'hname'} !~ /\S/) } @syscore_info;
+
+    my @nofname_list =
+      grep { $_->{'num'} eq $sel->{'nct'} && $_->{'hname'} eq $sel->{'part'} && $_->{'nofname'} } @section_info;
+
+    my @nopart_list =
+      grep { $_->{'num'} eq $sel->{'nct'} && $_->{'hname'} eq $sel->{'part'} && $_->{'nopart'} eq 'Y' } @section_info;
+
+    my @readonly_list =
+      grep { $_->{'num'} eq $sel->{'nct'} && $_->{'hname'} eq $sel->{'part'} && $_->{'readonly'} eq 'Y' } @section_info;
+
+    $orp_list_cache{$cache_key} = [ \@nolink_list, \@nofname_list, \@nopart_list, \@readonly_list ];
+  }
+
+  return ($orp_list_cache{$cache_key}->[0], $orp_list_cache{$cache_key}->[1], $orp_list_cache{$cache_key}->[2], $orp_list_cache{$cache_key}->[3]);
+}
+
+sub get_part_name {
+  my ($info, $dat) = @_;
+
+  return ($info->{'num'} == IBEX::EMR::NCT_MED_SVC() ||
+          $info->{'num'} == IBEX::EMR::NCT_PRESCRIPTION() ||
+          $info->{'num'} == IBEX::EMR::NCT_IMAGING() ||
+          $info->{'num'} == IBEX::EMR::NCT_ALLERGY() ||
+          $info->{'num'} == IBEX::EMR::NCT_FORM() ||
+          $info->{'tname'} eq ADMIN) ?
+    $dat->{'part'} :
+    $info->{'hname'};
+}
+
+sub make_status_icon {
+  my $data = shift;
+
+  my $icon = '<span style="display:inline-block;height:100%;vertical-align:middle;"></span><img class="icon" src="/rmi/images/'.$data->{'img'}.'" title="'.$data->{'title'}.'" style="vertical-align:middle;">';
+  if (my $link = $data->{'link'}) {
+    $icon = '<a target="right" href="'.$link.'" style="height:20px;">'.$icon.'</a>';
+  }
+  else {
+    $icon = '<span style="height:20px;">'.$icon.'</span>';
+  }
+
+  return '&nbsp;'.$icon;
+}
+
+sub scribe_perm_lookup {
+	my @nums = @_;
+
+	@nums = grep { !$SCRIBE{$_} } @nums;
+	if (@nums) {
+    my $sql = 'SELECT num,grid FROM drs WHERE num IN(' . join(',', @nums) . ')';
+    while (my $res = $IDB->select_rows($sql)) {
+      my $GRID = IBEX::Permission->new($res->{'grid'});
+      $SCRIBE{ $res->{'num'} } = 1 if ($GRID->is_write(IBEX::Permission::SCRIBE()));
+    }
+  }
+
+  return (@nums > 1) ? 1 : $SCRIBE{ $_[0] };
+}
+
+sub update_scribe_status {
+  my $MATCH;
+  my $cnt = 0;
+  while (my $line = $EMR->read_emr_lines()) {
+    next if !exists $SCRIBE{$line->{'user'}} || $line->{'status'} eq INACTIVE;
+    next if ($line->{'nct'} == IBEX::EMR::NCT_DIG_SIG());
+    next if ($line->{'section'} eq ADMIN);
+
+    $MATCH = 'N';
+
+    $MATCH = 'Y' if (
+                     ($line->{'nct'} > IBEX::EMR::NCT_TRIAGE() && $line->{'nct'} < IBEX::EMR::NCT_CHART_VIEW()) ||
+                     ($line->{'nct'} eq  IBEX::EMR::NCT_TRIAGE() && $line->{'section'} eq TRIAGE && $line->{'section'} eq VITAL_SIGNS) ||
+                     ($line->{'nct'} eq IBEX::EMR::NCT_FLOWSHEET() && $line->{'section'} eq FS) ||
+                     $line->{'nct'} eq IBEX::EMR::NCT_RESULTS() || $line->{'nct'} eq IBEX::EMR::NCT_CALL_BACK() ||
+                     ($line->{'nct'} > 200 && $line->{'nct'} < IBEX::EMR::NCT_KNOWN_ALLERGY()) || $line->{'nct'} eq IBEX::EMR::NCT_ATTENDING() ||
+                     $line->{'nct'} eq IBEX::EMR::NCT_ADDENDUM() || $line->{'nct'} eq IBEX::EMR::NCT_PHYSICIAN_ADDENDUM() ||
+                     $line->{'nct'} == 299 || $line->{'nct'} > 399
+                    );
+
+    next if $MATCH eq 'N';
+    $cnt++;
+  }
+  if ($cnt == 0 && $ERASE) {
+    $IDB->execute('UPDATE ' . $TABLE . ' SET scribe_status=? WHERE ibex=? AND site=?', '', $IBEX, $SITE);
+  }
+  return;
+}
+
+sub get_user_signature_status {
+
+  while (my $line = $EMR->read_emr_lines()) {
+    my @data_segments = @{IBEX::EMR::Line->new($line)->data()};
+    if ($line->{'nct'} == IBEX::EMR::NCT_DIG_SIG()) {
+      if ($line->{'status'} ne INACTIVE) {
+        $SCX++;
+        if ($line->{'user'} eq $USER) {
+          $USERUNSIGNED = 0;
+        }
+        $SIGNS{ $line->{'user'} } = $line->{'sys_time'};
+
+      } elsif (grep {$_->inactivate_line() =~ /SIGNATURE PENDING/} @data_segments) {
+        # Signatures use a 'data segment' that is just the text 'SIGNATURE PENDING', with no '=value' part, and no
+        # ^ separators in the 'name' (so the text in question ends up in the 'inactivate_line' field).
+        # Trying to write this back to a chartline would be a problem (you get 'SIGNATURE PENDING='),
+        # but just reading the value is ok.
+
+        # Inactive digital signature pending entry
+        # Save system time of this entry
+        $pending_sigs{ $line->{'user'} }{ $line->{'losecs'} } = $line->{'sys_time'};
+      }
+    } elsif (
+      ($line->{'section'} ne ADMIN && !no_signature_required($line->{'nct'}, $line->{'part'})) &&
+      $USER eq $line->{'user'} &&
+
+      # If the user removed a patient without entering any disposition codes, no signature is needed.
+      !($line->{'nct'} eq IBEX::EMR::NCT_DISPOSITION() && @data_segments == 1 && $data_segments[0]->chart_writer() eq 's' && $data_segments[0]->value() eq $ORG->get_field('removal_text'))
+      ) {
+      if ($SIGNS{$USER} lt $line->{'sys_time'}) {
+        $USERUNSIGNED = 1;
+      }
+    }
+  }
+
+  if (!$USERUNSIGNED && $IDB->select_row('SELECT usr FROM sigaud WHERE site=? AND ibex=? AND usr=?', $SITE, $IBEX, $USER)->{'usr'}) {
+    $USERUNSIGNED = 1;
+  }
+
+  return;
+}
+
+sub hex_decode {
+  my $file_name = shift;
+  $file_name =~ s/%([0-9a-f][0-9a-f])/chr(hex($1))/egi;
+  return $file_name;
+}
+
+# To handle SYS and CORE parts with no part file associated with them.
+sub look_up_sys_core_info {
+  $looked_up_sys_core_info = 1;
+  my $sql = "SELECT num,tname,hname,fname,status
+             FROM nct
+             WHERE doctype IN (?,?) AND fname='' AND site=?";
+  while (my $res = $IDB->select_rows($sql, 'SYS', 'CORE', $NCTCS)) {
+    $res->{'nofname'} = 1;
+    if ($res->{'hname'}) {
+      push @{ $syscore_info{ $res->{'num'} . "|" . $res->{'tname'} } }, $res->{'hname'};
+    }
+    push @syscore_info, $res;
+  }
+
+  return;
+}
+
+# This routine takes an orphan entry (lacking nct table information) and
+# performs some logic to set information typically found in nct.  It also
+# adds some new keys to make this structure appear as a hash ref pulled from
+# the chart so that subtle logic differences do not have to be applied based
+# on whether or not the entry is an orphan
+sub make_orphan_into_dat {
+  my $sel = shift;
+
+  my ($nolink_list, $nofname_list, $nopart_list, $readonly_list) = get_orphan_lists($sel);
+
+  $sel->{'tname'} = $sel->{'section'};
+
+  if (grep { $sel->{part} } @{$readonly_list}) {
+    $sel->{'readonly'} = 'Y';
+  }
+  if (grep { $sel->{part} } @{$nofname_list}) {
+    $sel->{'nofname'} = 1;
+  }
+  if (grep { $sel->{part} } @{$nopart_list}) {
+    $sel->{'nopart'} = 'Y';
+  }
+  if (grep { $sel->{nct} eq $_->{num} } @{$nolink_list}) {
+    $sel->{'no_link'} = 1;
+  }
+
+  return $sel;
+}
+
+sub make_section {
+  my ($title, $div_class, $section_icon, $VIEW) = @_;
+
+  return { 'sect_span_class'  => 'section_has_data',
+           'sect_title'       => $title,
+           'sect_date_class'  => 'date_user',
+           'sect_div_class'   => $div_class,
+           'sect_icon'        => $section_icon,
+           'entry_made_label' => 'Entry made in this section',
+           'chart_coding'     => $CODING,
+           'chrono'           => $VIEW->{ CHRONOLOGICAL() },
+  };
+}
+
+sub make_subsection {
+  my ($dat, $VIEW) = @_;
+
+  if ($dat->{'nct'} == IBEX::EMR::NCT_MEDICATIONS()) {
+    my ($med, $med_details) = split(/ : /, $dat->{'part'}, 2);
+    $med_details =~ s/^\s+//;
+    my $parsed_line = IBEX::EMR::Line->new($dat);
+    my @data_segments = @{$parsed_line->data()};
+    if ($med_details =~ /\S/) {
+      $dat->{'part'} = $med;
+      unless (@data_segments) {
+        push @data_segments, IBEX::EMR::Line::DataSegment->new();
+      }
+      $data_segments[0]->chart_writer('c') unless $data_segments[0]->chart_writer();
+      $data_segments[0]->value($med_details . $data_segments[0]->value());
+    }
+    elsif (@data_segments) {
+      my $info = $data_segments[0]->value();
+      $info =~ s/^\<LF\>//;
+      $data_segments[0]->value($info);
+    }
+    $parsed_line->data(\@data_segments) if @data_segments;
+    $dat->{'data'} = $parsed_line->emr_line()->{'data'};
+  }
+
+  my ($HSEQCLASS, $DATACLASS, $COLOR) = _get_classes_and_color($dat, $VIEW);
+  my $chtval;
+  if ($dat->{'empty_label'}) {
+    $chtval = IBEX::Escape::html_escape($dat->{'data'});
+    $chtval =~ s/\\n/<BR>/g;
+  } elsif ($dat->{'part'} eq 'VITAL SIGNS' && $dat->{'section'} ne 'VITAL SIGNS' && $dat->{'section'} ne 'TRIAGE') {
+    $chtval = format_vitals(@{IBEX::EMR::Line->new($dat)->data()});
+  } elsif ($dat->{'part'} eq 'VITAL SIGNS' && $dat->{'section'} eq 'TRIAGE') {
+    # adjust the TTRIAGEHEADER## items to be the appropriate vitial sign IDs
+    my %th_adjust = (
+      12 => 'BP',
+      13 => 'Pulse',
+      14 => 'Resp',
+      15 => 'Temp',
+      16 => 'Pain',
+      17 => 'O21',
+      18 => 'Time',
+
+      19 => 'ABP',
+      20 => 'APulse',
+      21 => 'AResp',
+      22 => 'ATemp',
+      23 => 'APain',
+      24 => 'AO21',
+
+      25 => 'MAP',
+      26 => 'AMAP',
+      27 => 'EndTidal',
+      28 => 'AEndTidal',
+    );
+    my @vitals = @{IBEX::EMR::Line->new($dat)->data()};
+    for ( @vitals ) {
+      my $th_num = substr($_->{'javascript'}, -2 );
+      $_->{'header'} = $_->{'javascript'};
+      $_->{'javascript'} = 'VVE' . $th_adjust{ $th_num };
+    }
+    $chtval = format_vitals( @vitals );
+  } else {
+    my $tmp = IBEX::EMR::Line->new($dat)->data();
+    $chtval = Encode::decode_utf8( format_line($tmp, $COLOR, $VIEW));
+    $chtval =~ s/>\#\#\w*\#\#/>/g if ($dat->{'nct'} == IBEX::EMR::NCT_CALL_BACK());
+  }
+
+  my $admin_cond = ($dat->{'section'} eq ADMIN) ? 1 : 0;
+  my $sub_admin_name;
+  if ($admin_cond) {
+    $sub_admin_name = $dat->{'part'};
+    $sub_admin_name =~ tr/ //d;
+  }
+
+  # Change class name if this element should not be searched
+  if ((!exists SEARCH_HEADERS->{$dat->{'nct'}}) ||
+      (ref SEARCH_HEADERS->{$dat->{'nct'}} eq ref {} &&
+       exists SEARCH_HEADERS->{$dat->{'nct'}}->{$dat->{'part'}} &&
+       !SEARCH_HEADERS->{$dat->{'nct'}}->{$dat->{'part'}})
+  ) {
+    $COLOR .= '_ns';
+  }
+  if ($DATACLASS eq 'DATA' && $chtval =~ /<\/TR>/i) {
+    $DATACLASS = '';
+  }
+
+  if ( $dat->{'nct'} == IBEX::EMR::NCT_PRESCRIPTION ) {
+    $chtval .= $EMR->add_magic_erx_events( $dat->{'losecs'} );
+  }
+  
+  return {
+    'data_class'     => $DATACLASS,
+    'nct_num'        => $dat->{'nct'},
+    'ibex'           => $IBEX,
+    'losecs'         => $dat->{'losecs'},
+    'sub_class'      => $COLOR,
+    'sub_data'       => $chtval,
+    'sub_div_class'  => $HSEQCLASS,
+    'sub_name'       => IBEX::Escape::html_escape(IBEX::Escape::chart_unescape($dat->{'part'})),
+    'ts_val'         => '&ts=' . $dat->{'sys_time'},
+    'line_val'       => '&line=' . $dat->{'line_number'},
+    'sub_admin'      => $admin_cond,
+    'sub_admin_name' => $sub_admin_name,
+    'chart_coding'   => $CODING,
+
+    # TODO: Evaluate the use of nopart.  Setting it here seems wrong.
+    'nopart' => ($dat->{'status'} ne INACTIVE),
+    'inactive' => ($dat->{'status'} eq INACTIVE),
+    'follow_up_label' => FOLLOW_UP_NAME,
+    'sub_name_enc'    => IBEX::Escape::url_escape(IBEX::Escape::chart_unescape($dat->{'part'})),
+  };
+}
+
+sub menu {
+  my $signature_perm = $GRID->get_perm(IBEX::Permission::SIGNATURES());
+  $phash{'archive'} = 1 unless ($default_write_perm && !$ARCHIVE);
+  $phash{'do_sign'} = ($signature_perm eq WRITE_PERM && -e $ROOT . 'sign' . $IBEX::DIR . $USER . '.prv.decrypt');
+  $phash{'signclass'} = $USERUNSIGNED;
+  $phash{'do_fax'} = ($ORG->get_field('gotfax') ne 'N' && $GRID->is_at_least_read(IBEX::Permission::ADDRESS_BOOK()));
+  $phash{'do_interface'} = ($ORG->get_field('gottxt') eq 'Y' && ($OPTS->get_option(IBEX::OrgOptions::TEXT_INF_BUTTON()) eq IBEX::OrgOptions::YES()));
+  $phash{'do_verify'} = ($signature_perm ne EXCLUDE_PERM && $SCX);
+  $phash{'do_direct'} = $OPTS->is_YES(IBEX::OrgOptions::DIRECT_MESSAGING()) && $GRID->is_at_least_read(IBEX::Permission::DIRECT_MESSAGING()) && $DRS->get_field('direct_address');
+
+  return;
+}
+
+sub no_documented {
+  my $nct = shift;
+
+  return IBEX::EMR::NO_DOCUMENTED()->{$nct};
+}
+
+sub no_signature_required {
+  my ($nct, $part) = @_;
+
+  if (exists IBEX::EMR::NO_SIG_REQUIRED()->{$nct}) {
+    if (ref IBEX::EMR::NO_SIG_REQUIRED()->{$nct} eq ref {}) {
+      if (exists IBEX::EMR::NO_SIG_REQUIRED()->{$nct}->{$part}) {
+        return IBEX::EMR::NO_SIG_REQUIRED()->{$nct}->{$part};
+      } else {
+        return 0;
+      }
+    } else {
+      return IBEX::EMR::NO_SIG_REQUIRED()->{$nct};
+    }
+  }
+
+  return 0;
+}
+
+sub org_grid {
+  my $val = shift;
+
+  my @pairs = @{$val};
+  my ($doing_row, @out);
+
+  foreach (@pairs) {
+    my $type = substr($_->chart_writer(), 0, 1);
+    if ($type eq 'G') {
+      $doing_row = 0;
+    } elsif ($type eq 'g') {
+      $doing_row = 1;
+    } elsif ($doing_row) {
+      next;
+    }
+    push(@out, $_);
+  }
+
+  # Catch in case the table pairs do not contain an ending ^G= like they are
+  # supposed to (works around lab result posting bug). This does NOT work when
+  # mixing table items and non-table items on the same nct row.
+  push(@out, IBEX::EMR::Line::DataSegment->new({'chart_writer' => 'G',
+                                                'value'        => '',
+                                               })) if ($doing_row);
+
+  return @out;
+}
+
+sub process_call_back {
+  my $POST = shift;
+  my (@newpost, $FOLLOWID, $REASONID);
+
+  foreach my $parm (split /\&/, $POST) {
+    if ($parm =~ /\^S(\w+):=\#\#([^#]*)\#\#(\C*)$/) {
+      if ($1 eq 'Status') {
+        $FOLLOWID = $2;
+      } elsif ($1 eq 'Reason') {
+        $REASONID = $2;
+      }
+      push @newpost, "^S$1:=$3";
+    } else {
+      push @newpost, $parm;
+    }
+  }
+
+  # Recreate the entry without the Status/Reason idx database keys
+  $POST = join('&', @newpost);
+
+  return ($POST, $FOLLOWID, $REASONID);
+}
+
+sub get_callback_ids_from_chartline {
+  my $chartline = shift;
+  my @data_segments = @{IBEX::EMR::Line->new($chartline)->data()};
+
+  my %callback_names = ('Status' => '',
+                        'Reason' => '',
+                       );
+  my %callback_ids   = %callback_names;
+  my %callback_types = %callback_names;
+  @callback_types{'Status', 'Reason'} = qw(AQ AP);
+  @callback_names{'Status', 'Reason'} = @data_segments[0, 1];
+  foreach my $cbkey ( keys %callback_names ) {
+    my $value = $callback_names{$cbkey}->value();
+    if ($callback_names{$cbkey}->chart_writer() =~ /^S(\w+):$/) {
+      my $name  = $1;
+      if ( $name eq $cbkey ) {
+        $callback_ids{$cbkey} = $IDB->select_row('SELECT id FROM idx WHERE type=? AND status=? AND site=? AND name=?', $callback_types{$cbkey}, 'A', $NCTCS, $value)->{'id'} ||
+          $value;
+      }
+      else {
+        $callback_ids{$cbkey} = "$name:=$value";
+      }
+    } else {
+      $callback_ids{$cbkey} = $value;
+    }
+  }
+
+  return ( @callback_ids{'Status', 'Reason'} );
+}
+
+sub process_new_vitals {
+  my ($VITALSIGNPART, $VITALSIGNATTRIBUTE, $vs_doc_id) = @_;
+
+  my $VSLIMITS = { PULSE()  => [ 14, 20 ],
+                   RESP()   => [ 14, 20 ],
+                   TEMP()   => [ 14, 20 ],
+                   PAIN()   => [ 14, 20 ],
+                   BP_DIA() => [ 14, 20 ],
+                   BP_SYS() => [ 14, 20 ],
+                   MAP()    => [ 14, 50 ],
+                   END_TIDAL() => [ 14, 50],
+   };
+
+  _trim_vitals($VITALSIGNPART,      $VSLIMITS, 0);
+  _trim_vitals($VITALSIGNATTRIBUTE, $VSLIMITS, 1);
+
+  my %VS = (IBEX::VITALS::VS_PULSE() => $VITALSIGNPART->{ PULSE() },
+            IBEX::VITALS::VS_RESP()  => $VITALSIGNPART->{ RESP() },
+            IBEX::VITALS::VS_TEMP()  => $VITALSIGNPART->{ TEMP() },
+            IBEX::VITALS::VS_PAIN()  => $VITALSIGNPART->{ PAIN() },
+            IBEX::VITALS::VS_DIA()   => $VITALSIGNPART->{ BP_DIA() },
+            IBEX::VITALS::VS_SYS()   => $VITALSIGNPART->{ BP_SYS() },
+            IBEX::VITALS::VS_O21()   => $VITALSIGNPART->{ O2_1() },
+            IBEX::VITALS::VS_O22()   => $VITALSIGNPART->{ O2_2() },
+            IBEX::VITALS::VS_MAP()   => $VITALSIGNPART->{ MAP() },
+            IBEX::VITALS::VS_END_TIDAL() => $VITALSIGNPART->{ END_TIDAL() },
+  );
+
+  my %VSATTRIB = get_vital_sign_attributes($VITALSIGNATTRIBUTE);
+
+  my @vs_data;
+  my @vs_attribs;
+  my $vs_has_data;
+  # This code (and that below for attributes) is generating a chart file entry for the added vital sign data,
+  # so it needs to be in the (old) chart file order, not the display order.
+  for (
+    IBEX::VITALS::VS_SYS(), IBEX::VITALS::VS_PULSE(), IBEX::VITALS::VS_RESP(), IBEX::VITALS::VS_TEMP(), IBEX::VITALS::VS_PAIN(), IBEX::VITALS::VS_O21(),
+    'Time',
+    IBEX::VITALS::VS_MAP(), IBEX::VITALS::VS_END_TIDAL()
+  ) {
+    if ( $_ eq IBEX::VITALS::VS_SYS() && $VS{ IBEX::VITALS::VS_SYS() } =~ /\S/ ) {
+      $vs_has_data = 1;
+      push @vs_data, $VS{ IBEX::VITALS::VS_SYS() } . '/' . $VS{ IBEX::VITALS::VS_DIA() };
+      push @vs_attribs, $VSATTRIB{ IBEX::VITALS::VS_SYS() };
+    }
+    elsif ( $_ eq 'Time' ) {
+      push @vs_data, $VITALSIGNPART->{'Time'};
+      push @vs_attribs, '';
+    }
+    elsif ( $VS{ $_ } =~ /\S/ ) {
+      $vs_has_data = 1;
+      push @vs_data, $VS{ $_ };
+      push @vs_attribs, $VSATTRIB{ $_ };
+    }
+    else {
+      push @vs_data, '';
+      push @vs_attribs, '';
+    }
+  }
+
+  if ( $vs_has_data ) {
+    for ( FS(), FS_ATTRIBS() ) {
+      my $line = IBEX::EMR::Line->new({
+        'sys_time'   => $SYSDATE,
+        'user'       => $USER,
+        'doc_id'     => $vs_doc_id,
+        'chart_xref' => IBEX::Time::diff_seconds($IBEX, $SYSDATE),
+        'user_time'  => $ENTERED_TIME,
+        'nct'        => IBEX::EMR::NCT_FLOWSHEET(),
+        'section'    => $_,
+        'data'       => ( $_ eq FS() ? \@vs_data : \@vs_attribs ),
+      });
+      push @DATS,      $line->emr_line();
+      push @NEW_ENTER, $line->emr_line();
+    }
+  }
+
+  return;
+}
+
+
+sub get_vital_sign_attributes {
+  my $vital_sign_attribute_list = shift;
+
+  my %vital_sign_attributes = ();
+
+  for my $attribute (PULSE(), RESP(), TEMP(), PAIN(), 'BP', 'O21', MAP(), END_TIDAL()) {
+
+    my $counter = 0;
+    if ($vital_sign_attribute_list->{ $attribute } =~ /\S/) {
+      $counter++;
+      $vital_sign_attributes{ $attribute } = $vital_sign_attribute_list->{$attribute};
+    }
+    if ($vital_sign_attribute_list->{ $attribute . '_1' } =~ /\S/) {
+      if ($counter) {
+         $vital_sign_attributes{ $attribute } .= ', ';
+      }
+       $vital_sign_attributes{ $attribute } .= $vital_sign_attribute_list->{$attribute . '_1'};
+    }
+  }
+
+  return (  IBEX::VITALS::VS_PULSE() => $vital_sign_attributes{ PULSE() },
+            IBEX::VITALS::VS_RESP()  => $vital_sign_attributes{ RESP() },
+            IBEX::VITALS::VS_TEMP()  => $vital_sign_attributes{ TEMP() },
+            IBEX::VITALS::VS_PAIN()  => $vital_sign_attributes{ PAIN() },
+            IBEX::VITALS::VS_SYS()   => $vital_sign_attributes{'BP'},
+            IBEX::VITALS::VS_O21()   => $vital_sign_attributes{ 'O21' },
+            IBEX::VITALS::VS_MAP()   => $vital_sign_attributes{ MAP() },
+            IBEX::VITALS::VS_END_TIDAL() => $vital_sign_attributes{ END_TIDAL() },
+  );
+
+
+}
+
+# display orphan parts in patient chart if nct record deleted from database
+sub process_orphans {
+  my ($rDATS, $subsect, $VIEW, $CHG) = @_;
+
+  my @rDATS = grep { ref($_) eq ref {} && keys %{$_} } @{$rDATS};
+
+  unless ($VIEW->{ CHRONOLOGICAL() }) {
+    @rDATS = sort { lc($a->{'section'}) cmp lc($b->{'section'}) } @rDATS;
+  }
+
+  # Push a dummy entry onto the DATS array. It will force the last orphan
+  # entry to display and will not be processed
+  push @rDATS, { 'section' => '' };
+  my ($PREV, @orpsection, @work_dats);
+
+  look_up_sys_core_info() unless $looked_up_sys_core_info;
+
+  foreach my $dat (@rDATS) {
+    # Do not show hidden sections in the charting page
+    next if $dat->{'nct'} == IBEX::EMR::NCT_HIDDEN_SECTION();
+
+    if ($dat->{'section'} eq $PREV || !$PREV) {
+      push @work_dats, $dat;
+    } else {
+      my @orpsubsection;
+      my $sect_dat = $work_dats[0];
+
+      foreach my $sel (@work_dats) {
+        $sel = make_orphan_into_dat($sel);
+        my $subsec = make_subsection($sel, $VIEW);
+
+        $subsec->{'charge_display'} = chgdisp($sel, $CHG);
+        $subsec->{'chrono'} = $VIEW->{ CHRONOLOGICAL() };
+        if ($DUP{ $sel->{'nct'} }->{'count'} != 1 ||
+            $subsec->{'chrono'} ||
+            $sel->{'section'} eq ADMIN) {
+          $subsec->{'sub_date'} = date($VIEW, $sel);
+        }
+
+        add_signature_bar_to_subsection($sel, $subsec, $sel->{'section'});
+
+        if (!$sel->{'part'} &&
+            $sel->{'status'} ne INACTIVE &&
+            uc $sel->{part}  ne uc $dat->{'part'}) {
+          $subsec->{nopart} = 1;
+        }
+
+        finalize_subsection($subsec, $sel, undef, $sel->{'part'}, $VIEW);
+
+        push @orpsubsection, $subsec;
+      }
+
+      return @orpsubsection if $subsect;
+
+      my $section = make_section($sect_dat->{'section'}, 'SHOW', 'down', $VIEW);
+      $section->{'sect_date'} = date($VIEW, $sect_dat) if (@work_dats == 1);
+      $section->{'sect_readonly'} = 1;
+      $section->{'has_data'}      = 1;
+      $section->{'subsections'}   = \@orpsubsection;
+
+      push(@orpsection, $section);
+
+      @work_dats = ();
+      push @work_dats, $dat;
+    }
+    $PREV = $dat->{'section'};
+  }
+
+  return @orpsection;
+}
+
+sub process_risk_report_data {
+  my ($GREENS, $REDS, $res) = @_;
+
+  my %REDS = ($res->{'riskred'} => 1);
+  foreach my $red (grep { /\S/ } split /,/, $REDS) {
+    $REDS{$red} = 1;
+  }
+
+  my %GREENS = ($res->{'riskgreen'} => 1);
+  foreach my $green (grep { /\S/ } split /,/, $GREENS) {
+    $GREENS{$green} = 1;
+  }
+
+  my @reds = keys %REDS;
+  my @greens = keys %GREENS;
+
+  $IDB->execute(
+    'UPDATE trx
+       SET riskred=' . join(',', ('?') x @reds) . ',
+           riskgreen=' . join(',', ('?') x @greens) . ',
+           status=?, usrchg=?, datechg=?
+       WHERE ibex=? AND site=? AND losecs=? AND type IN(?,?)',
+    @reds, @greens, 'A', $USER, $TRXDATE, $IBEX, $SITE, $res->{'losecs'}, 'B', 'I'
+  );
+
+  return;
+}
+
+sub read_filters {
+  my ($file, $view) = @_;
+
+  open(my $fh, $file);
+  while (<$fh>) {
+    chomp $_;
+    my $VIEWNAM = substr($_, 0, 1);
+    my $VIEWVAL = substr($_, 1);
+
+    $view->{$VIEWNAM} = $VIEWVAL;
+    $PARTIALVIEW = 1 if (PARTIAL_VIEWS->{$VIEWNAM});
+  }
+  return;
+}
+
+sub read_signatures {
+  my $DATS = shift;
+
+  foreach my $line (grep { $_->{'nct'} == IBEX::EMR::NCT_DIG_SIG() } @{$DATS}) {
+    if ($line->{'nct'} == IBEX::EMR::NCT_DIG_SIG()) {
+
+      # Inactive digital signature pending entry.  Save system time of this entry
+      if (grep {$_->inactivate_line() =~ /SIGNATURE PENDING/} @{IBEX::EMR::Line->new($line)->data()}) {
+        $pending_sigs{ $line->{'user'} }{ $line->{'losecs'} } = $line->{'sys_time'};
+      } else {
+        $SIGNS{ $line->{'user'} } = $line->{'sys_time'};
+      }
+    }
+  }
+
+  return;
+}
+
+sub send_notifications {
+  my ($notify_users, $NTYMED) = @_;
+
+  my $PATNAME  = $patient->get_name();
+  my $maildata = $DRS->get_field('last') . ', ' . $DRS->get_field('first') . ' has made an entry on the chart of patient' . " :\n$PATNAME (" . IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1) . ")\n";
+
+  $NTYMED =~ s/<\/?FONT(?: COLOR=RED)?>//g;
+  $NTYMED =~ s/<\/?SPAN(?: CLASS=[^>]+)?>//ig;
+  $NTYMED =~ s/,/,\x0D\x09/g;
+  $NTYMED =~ s/##\w+##//g;
+  $maildata .= $NTYMED;
+  require IBEX::Mail::Internal;
+  my $mailobj = IBEX::Mail::Internal->new({ 'db'       => $IDB,
+                                            'site'     => $SITE,
+                                            'mailroot' => $ORG->get_field('mailroot')
+                                          }
+  );
+  my %m = ('subject' => 'Chart Entry Notification',
+           'message' => $maildata,
+           'from'    => $USER
+  );
+
+  foreach (@{$notify_users}) {
+    $mailobj->send_message({ 'to' => $_, %m });
+  }
+
+  return;
+}
+
+sub set_to_no_data_section {
+  my ($section, $sect, $dat) = @_;
+
+  $section->{'sect_span_class'} = 'section_no_data';
+  $section->{'nodata_lbl'}      = $dat->{'empty_label'};
+
+  if ($dat->{'data'} =~ /\S/) {
+    $section->{'has_data'} = 1;
+    $section->{'no_data'}  = 0;
+  }
+  else {
+    my ($perm, $href, $link_text, $org_setting_flag);
+    if ($section->{'num'} == IBEX::EMR::NCT_KNOWN_ALLERGY()) {
+      $perm = IBEX::Permission::ALLERGIES();
+      $href = "ibex1s.ibx?aorm=A&p=$section->{'ibex'}";
+      $link_text = 'Allergies';
+      $org_setting_flag = $ORG->get_field('gotrx') eq 'Y';
+    }
+    elsif ($section->{'num'} == IBEX::EMR::NCT_MEDICATIONS()) {
+      $perm = IBEX::Permission::CHANGE_PATIENT();
+      $href = "ibex1s.ibx?aorm=M&p=$section->{'ibex'}";
+      $link_text = 'Current Meds';
+      $org_setting_flag = $ORG->get_field('gotmeds') eq 'Y';
+    }
+    elsif ($section->{'num'} == IBEX::EMR::NCT_PROBLEM_LIST()) {
+      $perm = IBEX::Permission::PROBLEM_LIST();
+      $href = "ibex7e.ibx?p=$section->{'ibex'}";
+      $link_text = 'Problem List';
+      $org_setting_flag = $OPTS->get_option(IBEX::OrgOptions::PROBLEM_LIST()) eq IBEX::OrgOptions::YES();
+    }
+
+    if ($org_setting_flag && $GRID->is_write($perm)) {
+      $section->{'sect_href'} = $href;
+      $section->{'nodata_lbl_lnk'} = $link_text;
+    }
+
+    $section->{'no_data'} = 1;
+  }
+
+  return;
+}
+
+sub staff_lookup {
+  my @nums = @_;
+
+  @nums = grep { !$STAFF{$_} } @nums;
+  if (@nums) {
+    my $sql = 'SELECT ' . DRS_COLS . ' FROM drs WHERE num IN(' . join(',', @nums) . ')';
+    while (my $res = $IDB->select_rows($sql)) {
+      $STAFF{ $res->{'num'} } = $res;
+    }
+  }
+
+  return;
+}
+
+sub store_filter {
+  my ($list, $view, $name, $value) = @_;
+
+  if ($value =~ /\S/) {
+    $value =~ s/,$//;
+    push(@{$list}, $name . $value);
+
+    $view->{$name} = $value;
+    $PARTIALVIEW = 1 if (PARTIAL_VIEWS->{$name});
+  }
+
+  return;
+}
+
+sub top {
+  my $onload;
+  unless ($FROM_EPOINT || $POPUP) {
+    if (index($POST, '^VVE') > -1) {
+      $onload = "parent.frames[0].refresher($IBEX)";
+    }
+    $onload .= ";scrollto('$SCROLLTO')" if $SCROLLTO;
+    $page->javascript({'/javascript/charting.js' => 'load'});
+  }
+  if ($SEENTIME) {
+    if ($remove_signup_button) {
+      $onload .= ";parent.removeButton('$IBEX','$USERTYPE')";
+    }
+    $onload .= ";setTimeout('parent.seenTimeIFrame.close()', 10)";
+  }
+  if ($WHAT eq SEARCH_CHART) {
+    $page->javascript({'/javascript/page_search.js' => 'load'});
+    $onload .= ";PageSearch('searcher', {'minLength':3,'matchCount':'search_results','matchLinking':true,'selectors':'div.DATA, span.sub_not_my_data, TD.GRID', 'beforeSearch':function(){accordian_all(true)}});";
+  }
+  $page->set_all_params({
+    'screen_name' => 'Charting',
+    'no_fixed_header' => 1,
+    'onload' => $onload,
+    'namespace' => 'IBEX=""',
+  });
+  print $page->get_display;
+
+  return;
+}
+
+sub trx {
+  my %trxhash = @_;
+
+  require IBEX::Transaction;
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $patient->get_all_fields(), \%trxhash);
+}
+
+# CMS 95 score
+sub update_cms_score {
+  my $DATS = shift;
+  my $SCORETYPES = shift;
+
+  my %nums;
+  foreach my $entry (@{$DATS}) {
+    $nums{$entry->{'nct'}} = 1;
+  }
+  my @HPIS;
+  my $GOTMDM = ($OPTS->get_option(IBEX::OrgOptions::MDM_SCORE()) eq IBEX::OrgOptions::YES());
+  if (%nums) {
+    my @params       = @{$SCORETYPES};
+    my $placeholders = join(',', ('?') x @params);
+    my @num_values   = keys %nums;
+    my $sql          = 'SELECT DISTINCT num FROM nct
+                        WHERE num IN (' . (join ',', ('?') x @num_values) . ") AND
+                        site=? AND doctype IN ($placeholders)";
+    while (my $res = $IDB->select_rows($sql, @num_values, $NCTCS, @params)) {
+      push(@HPIS, $res->{'num'});
+    }
+  }
+
+  my $CMS = 0;
+  if (@HPIS) {
+    my $obj = new IBEX::CHARTSCORE($DATS, \@HPIS, $GOTMDM);
+    $CMS = 5;
+    $CMS = $obj->get_cms("HPI", $CMS);
+    $CMS = $obj->get_cms("ROS", $CMS);
+    $CMS = $obj->get_cms("HIS", $CMS);
+    $CMS = $obj->get_cms("PHY", $CMS);
+    $CMS = $obj->get_cms("MDM", $CMS) if $GOTMDM;
+  }
+
+  if ($CMS ne $patient->get_field('cms')) {
+    $IDB->execute('UPDATE ' . $TABLE . ' SET cms=? WHERE ibex=? AND site=?', $CMS, $IBEX, $SITE);
+  }
+
+  return;
+}
+
+sub update_header_vitals {
+  my (%flowsheet_entry, %flowsheet_attribute_entry);
+
+  foreach my $line (@{ $EMR->get_active_emr_lines(IBEX::EMR::NCT_FLOWSHEET()) }) {
+    my $vital_data = IBEX::EMR::Line->new($line)->data();
+    if ($line->{'section'} eq FS_ATTRIBS) {
+      $flowsheet_attribute_entry{ $line->{'user_time'} } = $vital_data;
+    } elsif ($line->{'section'} eq FS) {
+      $flowsheet_entry{ $line->{'user_time'} } = $vital_data;
+    }
+  }
+
+
+  my ($bp, $pulse, $resp, $temp, $pain, $o2_sat, $bps, $bpd, $o21, $o22,
+      $vitaltime_no_secs, %VS, %patvs, $most_recent_vs, $there_is_data,
+      $map, $end_tidal);
+
+  foreach my $key (sort { $b cmp $a } keys %flowsheet_entry) {
+    my $check_time = substr($key, 0, 12);
+    $vitaltime_no_secs = $check_time
+      if $vitaltime_no_secs < $check_time;
+
+    $bp    = $flowsheet_entry{$key}->[0] if $bp !~ /\S/;
+    $pulse = $flowsheet_entry{$key}->[1] if $pulse !~ /\S/;
+    $resp  = $flowsheet_entry{$key}->[2] if $resp !~ /\S/;
+    $temp  = $flowsheet_entry{$key}->[3] if $temp !~ /\S/;
+    $pain  = $flowsheet_entry{$key}->[4] if $pain !~ /\S/;
+    $o2_sat = $flowsheet_entry{$key}->[5];
+    # Skip 6 (Time has no attrs)
+    $map = $flowsheet_entry{$key}->[7] if $map !~ /\S/;
+    $end_tidal = $flowsheet_entry{$key}->[8] if $end_tidal !~ /\S/;
+
+
+    ($bps, $bpd) = split /\//, $bp if $bps !~ /\S/ && $bpd !~ /\S/;
+
+    unless ($o21 =~ /\S/ || $o22 =~ /\S/) {
+      if ($o2_sat =~ /\son\s/) {
+        ($o21, $o22) = split /\son\s/, $o2_sat;
+
+        # if already have an attribute set don't bother looking for a O2 value
+        # because someone entered an attribute with no value
+      } else {
+        $o21 = $o2_sat;
+        $o22 = $flowsheet_attribute_entry{$key}->[5];
+      }
+    }
+
+    $there_is_data =
+      ($pulse =~ /\S/ || $resp =~ /\S/ || $temp =~ /\S/ ||
+        $pain =~ /\S/ || $bps =~ /\S/ || $bpd =~ /\S/ ||
+        $o21 =~ /\S/ || $o22 =~ /\S/ || $map =~ /\S/ ||
+        $end_tidal =~ /\S/);
+
+    # if already collected the most recent vitals get the rest
+    if ($there_is_data) {
+
+      my %vitals = (IBEX::VITALS::VS_PULSE() => $pulse,
+                    IBEX::VITALS::VS_RESP()  => $resp,
+                    IBEX::VITALS::VS_TEMP()  => $temp,
+                    IBEX::VITALS::VS_PAIN()  => $pain,
+                    IBEX::VITALS::VS_O21()   => $o21,
+                    IBEX::VITALS::VS_DIA()   => $bpd,
+                    IBEX::VITALS::VS_SYS()   => $bps,
+                    IBEX::VITALS::VS_O22()   => $o22,
+                    IBEX::VITALS::VS_MAP()   => $map,
+                    IBEX::VITALS::VS_END_TIDAL() => $end_tidal,
+      );
+      if ($most_recent_vs) {
+        %patvs = %vitals;
+
+        # collect the most recent vitlas from the chart
+      } else {
+        %VS             = %vitals;
+        $most_recent_vs = 1;
+      }
+    }
+
+    if ($pulse =~ /\S/ &&
+        $resp =~ /\S/ &&
+        $temp =~ /\S/ &&
+        $pain =~ /\S/ &&
+        $bps  =~ /\S/ &&
+        $bpd  =~ /\S/ &&
+        ($o21 =~ /\S/ || $o22 =~ /\S/)
+        && $map =~ /\S/
+        && $end_tidal =~ /\S/) {
+      last;
+    }
+  }
+
+  if ($there_is_data || $ERASE) {
+    my %vsflags = IBEX::VITALS::vscompare($patient->get_field('age'), $patient->get_field('ageunits'), \%VS, \%patvs, undef, $ROOT, $ORG->get_field('vscs'));
+
+    my $sql = 'UPDATE pat SET vsuser=?,vsdate=?,' . IBEX::VITALS::VS_SYS() . '=?,' .
+                 IBEX::VITALS::VS_DIA() . '=?,' . IBEX::VITALS::VS_PULSE() . '=?,' .
+                 IBEX::VITALS::VS_RESP() . '=?,' . IBEX::VITALS::VS_TEMP() . '=?,' .
+                 IBEX::VITALS::VS_PAIN() . '=?,' . IBEX::VITALS::VS_O2() . '=?,' .
+                 IBEX::VITALS::VS_MAP() . '=?,' .
+                 IBEX::VITALS::VS_END_TIDAL() . '=?,' .
+                 'vsmaplevel = ?,
+                 vsendtidallevel = ?,
+                 ord11 = ?,
+                 ord12 = ?,
+                 ord13 = ?,
+                 ord14 = ?,
+                 ord15 = ?,
+                 ord23 = ?
+               WHERE ibex = ? AND site = ?';
+
+    $IDB->execute($sql,
+                  $USER,
+                  $vitaltime_no_secs,
+                  $VS{ IBEX::VITALS::VS_SYS() },
+                  $VS{ IBEX::VITALS::VS_DIA() },
+                  $VS{ IBEX::VITALS::VS_PULSE() },
+                  $VS{ IBEX::VITALS::VS_RESP() },
+                  $VS{ IBEX::VITALS::VS_TEMP() },
+                  $VS{ IBEX::VITALS::VS_PAIN() },
+                  $VS{ IBEX::VITALS::VS_O2() },
+                  $VS{ IBEX::VITALS::VS_MAP() },
+                  $VS{ IBEX::VITALS::VS_END_TIDAL() },
+                  $vsflags{ IBEX::VITALS::VS_MAP() },
+                  $vsflags{ IBEX::VITALS::VS_END_TIDAL() },
+                  $vsflags{ IBEX::VITALS::VS_BP() },
+                  $vsflags{ IBEX::VITALS::VS_PULSE() },
+                  $vsflags{ IBEX::VITALS::VS_RESP() },
+                  $vsflags{ IBEX::VITALS::VS_TEMP() },
+                  $vsflags{ IBEX::VITALS::VS_PAIN() },
+                  $vsflags{ IBEX::VITALS::VS_O21() },
+                  $IBEX,
+                  $SITE
+    );
+
+
+  }
+
+  return;
+}
+
+
+# Get the
+sub get_o2_sat_attributes {
+  my %vital_attributes = @_;
+
+  my $o2 = '';
+
+  my @attributes;
+
+  for my $attribute ('O2 Sat', 'O2 Sat_1') {
+    if ($vital_attributes{$attribute} =~ /\S/) {
+      push @attributes, $vital_attributes{$attribute};
+    }
+  }
+
+  if (scalar @attributes) {
+    $o2 = join(', ', @attributes);
+  }
+
+  if ($o2 =~ /\S/) {
+    return ' on ' . $o2;
+  }
+  else {
+    return '';
+  }
+}
+
+# Go through old follow ups for a particular med (most recent first), and
+# find IV site number and stop time information when deleting a follow up
+sub update_medication_information {
+  my ($med_obj, $med_info, $TIMESTAMP) = @_;
+  my @lines = sort { $b->{'user_time'} <=> $a->{'user_time'} } @{ $EMR->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC()) };
+
+  # Follow up entries are linked to the med by their chart_xref value
+  @lines = grep { $_->{'chart_xref'} eq $med_obj->{'losecs'} } @lines;
+
+  # If the user is not deleting the most recent entry, we don't have to do
+  # anything
+  return if ($lines[0]->{'sys_time'} ne $TIMESTAMP);
+
+  my ($iv_site, $stop_date, $stop_sysdate, $stop_usr);
+LINE: foreach my $line (@lines) {
+
+    # We want to ignore the entry that the user just deleted
+    next if $line->{'sys_time'} eq $TIMESTAMP;
+
+    # Parse stop date and IV site from the entry.  Split apart the key/value
+    # pairs and check them in reverse, since we store the last entries we
+    # receive from the input.  (User enters stop time on site 1 and site 4,
+    # we take stop time from site 4)
+    my @data_parts = reverse @{IBEX::EMR::Line->new($line)->data()};
+    foreach (@data_parts) {
+      my ($key, $val) = split(/=/, $_, 2);
+      if ($_->javascript() =~ /\^iv_site(\d)/ && $_->value =~ /\w+/ && !$iv_site) {
+        $iv_site = $1;
+      } elsif ($_->chart_writer =~ /^m/ &&
+               $_->javascript() =~ /^stop_date.+_val$/ &&
+               $_->value =~ /^(\d+)$/ &&
+               !$stop_date) {
+        $stop_date    = $1;
+        $stop_sysdate = $line->{'sys_time'};
+        $stop_usr     = $line->{'user'};
+      }
+      last LINE if ($iv_site && $stop_date);
+    }
+  }
+
+  # Didn't find IV site.  Perhaps it was in the give entry?
+  unless ($iv_site) {
+  LINE: for my $give_entry (@lines) {
+      next unless $give_entry->{'losecs'} eq $med_obj->{'losecs'};
+      my @data_segments = reverse @{IBEX::EMR::Line->new($give_entry)->data()};
+      next unless grep {$_->value() =~ /Documented as given/} @data_segments;
+      foreach (@data_segments) {
+        if ($_->value() =~ /IV SITE #(\d)/) {
+          $iv_site = $1;
+          last LINE;
+        }
+      }
+    }
+  }
+
+  # Set new stop date in med info hash here because it will be returned to
+  # the E/Point calculator and we don't want it to say 'NULL'
+  $med_info->{'stop_user'}    = $stop_usr;
+  $med_info->{'stop_date'}    = $stop_date;
+  $med_info->{'stop_sysdate'} = $stop_sysdate;
+
+  # All values should fail over to NULL/0 if they were not found
+  $iv_site      ||= '0';
+  $stop_usr     ||= '0';
+  $stop_date    ||= '';
+  $stop_sysdate ||= '';
+
+  $med_obj->set_iv_site($iv_site) unless $GOT_I_AND_I;
+  $med_obj->stop($stop_usr, $stop_date, $stop_sysdate);
+
+  return;
+}
+
+# TODO: Spend more time evaluating the logic in this template.  It is very
+# convoluted and seems to repeat the same print actions multiple times, yet
+# somehow manages to never output multiple instances of the same element.
+#
+# Also pull in external JS libraries that contain these functions
+sub output_chart {
+  print <<"EOHTML";
+<script type="text/javascript" src="client05.js"></script>
+<script type="text/javascript">
+  var curView = '$phash{vws}';
+</script>
+EOHTML
+  if (!$SINGLE_LINE) {
+    print <<EOHTML;
+<div align="right" class="fixed_header" id="fixed_header">
+  <table align="left" border="0" style="border-collapse:collapse">
+    <tr>
+      <td valign="top" style="padding-left:4px; padding-right:4px">
+        <img id="acc_all" height=20 width=21 style="cursor:hand" class="icon" src="rmi/images/button_expand_all.gif" onClick="accordian_all()" title="Collapse All">
+      </td>
+      <td valign="top" style="padding-top:3px">
+EOHTML
+
+    unless ($phash{'chart_coding'}) {
+      print
+        '<IBEX:Ibex_Select id="actions" class="menu_light" style="display:none" width="65">',
+        '<IBEX:IBEX_OPTION VALUE="" display="', $phash{preview_label},
+        '"></IBEX:IBEX_OPTION>';
+
+      if ($phash{'do_sign'}) {
+        print '<IBEX:IBEX_OPTION VALUE="GG" display="', $phash{'sign_print_txt'}, '"></IBEX:IBEX_OPTION>',
+              '<IBEX:IBEX_OPTION VALUE="G" display="', $phash{'sign_txt'}, '" PRETEXT=\'<img class=icon SRC="/rmi/images/';
+
+        if ($phash{'signclass'}) {
+          print 'nosign.gif" title="' . $phash{'unsigned_txt'};
+        } else {
+          print 'signed.gif" title="' . $phash{'signed_txt'};
+        }
+
+        print '">\'></IBEX:IBEX_OPTION>';
+      }
+
+      print '<IBEX:IBEX_OPTION VALUE="B" display="', $phash{'print_txt'}, '"></IBEX:IBEX_OPTION>';
+
+      unless ($phash{'archive'}) {
+        print '<IBEX:IBEX_OPTION VALUE="q" display="', $phash{'delete_label'}, '"></IBEX:IBEX_OPTION>',
+              '<IBEX:IBEX_OPTION VALUE="d" display="', $phash{'move_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+
+      print '<IBEX:IBEX_OPTION VALUE="S" display="', $phash{'view_label'}, '"></IBEX:IBEX_OPTION>';
+      if ($phash{'search_chart'}) {
+        print '<IBEX:IBEX_OPTION VALUE="f" display="', $phash{'chart_label'}, '"></IBEX:IBEX_OPTION>';
+      } else {
+        print '<IBEX:IBEX_OPTION VALUE="r" display="', $phash{'search_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+      if ($phash{'scribe_label'}) {
+        print '<IBEX:IBEX_OPTION VALUE="sc" display="', $phash{'scribe_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+      if ($phash{'do_fax'}) {
+        print '<IBEX:IBEX_OPTION VALUE="x" display="', $phash{'fax_txt'}, '"></IBEX:IBEX_OPTION>';
+      }
+      if ($phash{'do_direct'}) {
+        print '<IBEX:IBEX_OPTION VALUE="dm" display="', $phash{'direct_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+
+      if ($phash{'do_interface'}) {
+        print '<IBEX:IBEX_OPTION VALUE="sd" display="', $phash{'queue_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+
+      if ($phash{'do_verify'}) {
+        print '<IBEX:IBEX_OPTION VALUE="V" display="', $phash{'verify_label'}, '"></IBEX:IBEX_OPTION>';
+      }
+
+      print '</IBEX:Ibex_Select>';
+
+      print <<"EOHTML";
+<script type="text/javascript">
+  var f1 = goto_url;
+  var actionsobj = new Ibex_Select('actions');
+  actionsobj.onChange(f1);
+  actionsobj.setDefaultClass('standard');
+  actionsobj.setMouseOverClass('highlighted');
+  actionsobj.setButtonClass('downbutton dark');
+  actionsobj.renderContext_Menu("$phash{'actions_label'}");
+</script>
+EOHTML
+
+      print '</td><td style="padding-right:4px" valign="top">';
+
+	    if ($has_scribe_perm) {
+		    if (my $icon = $phash{'scribe_icon'}) {
+          print make_status_icon($icon);
+	      }
+	    } else {
+	      if ($phash{'do_sign'}) {
+          my $data = {'link'=>'ibex5a.mpex?p='.$phash{'ibex'}.'&w=G'};
+	        if ($phash{'signclass'}) {
+            $data->{'img'} = 'nosign.gif';
+            $data->{'title'} = $phash{'unsigned_txt'};
+          }
+          else {
+            $data->{'img'} = 'signed.gif';
+            $data->{'title'} = $phash{'signed_txt'};
+          }
+          print make_status_icon($data);
+	      }
+	    }
+      if (my $icon = $phash{'care_coord_icon'}) {
+        print make_status_icon($icon);
+      }
+
+      print '</td><td style="padding-right:4px" valign="top">';
+
+      if ($phash{'partial'}) {
+        print '<a class="Partial_view" href="ibex5b.mpex?w=S&p=', $phash{'ibex'}, '&vws=', $phash{'vws'},
+              '" target="right">', $phash{'partial_text'}, '</a>';
+      }
+      if ($phash{'search_chart'}) {
+        print '<input type="text" name="search" id="searcher" style="height:19px;border:1px solid #999999" size="20" placeholder="', $phash{'placeholder'}, '">&nbsp;<span id="search_results" style="font-weight:bold"></span>', "\n";
+      }
+    }
+
+    print <<"EOHTML";
+</td>
+</tr>
+</table>
+<a href="#end"><img class="icon" style="margin-bottom:4px" SRC="/rmi/images/button_bottom_page.gif" width="16" height="16" title="$phash{bottom_text}"></a>
+<span class="frame_collapse" style="cursor:hand" title="$phash{adjust_ratio}" onclick="sizeFrames()" oncontextmenu="sizeFrames(true); return false">
+  <img class="icon" SRC="/rmi/images/frame_collapse.gif">
+</span>
+</DIV>
+EOHTML
+  }
+
+
+  print qq[<div id="fixed_content" style="font-size:$phash{font_size}px">];
+
+  my $section_cnt;
+  foreach (@{ $phash{'sections'} }) {
+    $section_cnt++;
+    print '<a name="', ($DIDMACRO && $MACS{$_->{'num'}} ? $SCROLLTO : $_->{'name'}), '"></a>', "\n" if $_->{'name'};
+    print qq[<div style="padding-left:4px;padding-right:20px" class="SECTION_left" onclick="accordian(getElementById('Imgacc_$section_cnt'),'acc_$section_cnt')">],
+          qq[<img name="Img" id="Imgacc_$section_cnt" class="icon" src="/rmi/images/$_->{'sect_icon'}.gif">&nbsp;];
+
+    # TODO: data_cond and has_data?  Either make them more meaningful or get
+    # rid of one of them.
+    unless ($_->{'chrono'} || $_->{'chart_coding'}) {
+      if ($_->{'data_cond'} || $_->{'has_data'}) {
+        print '<img class="icon" src="/rmi/images/Button_pencil.gif" title="', $_->{'entry_made_label'}, '">';
+      } else {
+        print '<span style="width:16px">&nbsp;</span>', "\n";
+      }
+    }
+
+    if ($_->{'sect_readonly'}) {
+      print '<span class="', $_->{'sect_span_class'}, '">', $_->{'sect_title'}, '</span>';
+
+      if ($_->{'no_data'}) {
+        print '&nbsp;&nbsp;&nbsp;', $_->{'nodata_lbl'};
+
+        if ($_->{'sect_href'}) {
+          print qq[&nbsp;&nbsp;<a class="ibexlist" target="_top" href="$_->{'sect_href'}">$_->{'nodata_lbl_lnk'}</a>];
+        }
+      }
+    } elsif (!$_->{'chart_coding'}) {
+      print '<a onclick="link_fire=true"';
+
+      if ($_->{'write_perm'}) {
+        print ' href="ibex4b.mpex?w=w&p=', $_->{'ibex'}, '&n=', $_->{'num'}, '" target="right"';
+
+      }
+      print ' class="section_', (($_->{'data_cond'} ? 'has' : 'no') . '_data'), '">', $_->{'sect_title'}, '</a>';
+    }
+
+    unless ($_->{'chrono'}) {
+      if ($_->{'past_medical_lookup_text'} && !$_->{'chart_coding'}) {
+        print '&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;',
+              '<a onclick="link_fire=true" href="ibex5a.mpex?p=', $_->{'ibex'}, '&w=h&num=', $_->{'num'}, '" target="right" title="',
+              $_->{'past_medical_lookup_text'}, '"><img class="icon" src="/rmi/images/single.gif"></a>';
+      }
+
+      if ($_->{'sect_date'} && (($_->{'data_cond'} && !$_->{'chart_coding'}) || ($_->{'has_data'} && $_->{'sect_readonly'}))) {
+        print ' <span class="', $_->{'sect_date_class'}, '">', $_->{'sect_date'}, '</span>';
+      }
+    }
+
+    print qq[</div><div class="$_->{'sect_div_class'}" id="acc_$section_cnt">];
+    foreach (@{ $_->{'subsections'} }) {
+      print '<a name="', $_->{'sub_admin_name'}, '"></a>' if ($_->{'sub_admin'});
+      print qq[<div style="padding-left:21px;position:relative;" class="$_->{'sub_div_class'}">];
+
+      if ($_->{'nct_num'} == IBEX::EMR::NCT_ORDERS()) {
+        # Display orders section -> this is generated differently via ChartSection::Order
+        $_->{'sub_data'} = IBEX::Escape::html_unescape($_->{'sub_data'});
+      }
+      if ($_->{'sub_name'} && ($_->{'sub_unsigned'} || $_->{'sub_signed'})) {
+        print '<span class="', ($_->{'sub_unsigned'} ? 'notsigned' : 'signed'), qq[" title="$_->{'entry_title'}">&nbsp;</span>];
+      }
+
+      if ($_->{'follow_up'}) {
+        print '<span class="', $_->{'sub_class'}, '">', $_->{'sub_name'};
+        print '&nbsp;&nbsp;&nbsp;' unless $_->{'inactive'};
+        print '</span>';
+      }
+
+      if ($_->{'sub_form_insts'}) {
+        if ($_->{'inactive'}) {
+          print qq[<span class="$_->{'sub_class'}">$_->{'sub_name'}</span>];
+        }
+        else {
+          if ($_->{'sub_form_trx'}) {
+            print '<a ', 'href="ibex1n.ibx?w=f&f=' . $_->{'ibex'} . $_->{'losecs'} . '" target="right"',
+              qq[ class="$_->{'sub_class'}">];
+          }
+          elsif ($_->{'sub_inst_trx'}) {
+            print '<a ', ($_->{'perm'} ? qq[href="ibex8c.ibx?p=$_->{'ibex'}" target="right"] : ''), qq[ class="$_->{'sub_class'}">];
+          }
+          else {
+            print '<a ', (!$_->{'chrono'} ? 'href="ibex5b.mpex?w=' . ($_->{'sub_form'} ? '0' : '1') . '&p=' . $_->{'ibex'} . '&n=' . $_->{'nct_num'} . '&H=' . $_->{'sub_name'} . '&0=' . IBEX::Escape::url_escape($_->{'header'}) . '"' : ''),
+              ' target="right" class="', $_->{'sub_class'}, '">';
+          }
+          print $_->{'sub_name'}, '</a>';
+        }
+      } elsif ($_->{'imaging'}) {
+        print '<a href="', $_->{'imaging'}, '" target="right" class="', $_->{'sub_class'}, '">', $_->{'sub_name'}, '</a>';
+      } elsif ($_->{'nopart_url'}) {
+        print '<a class="', $_->{'sub_class'}, '" href="ibex5a.mpex?p=', $_->{'ibex'}, '&w=d', $_->{'ts_val'}, '&part=', $_->{'sub_name'}, '&n=', $_->{'nct_num'}, '" target="right">', $_->{'sub_name'}, '</a>';
+      } elsif ($_->{'sub_lnk'}) {
+        if (!$_->{'inactive'}) {
+          print '<a ';
+          unless ($_->{'chrono'} || $_->{'chart_coding'}) {
+            print 'href="ibex4b.mpex?w=w&p=', $_->{'ibex'},
+              $_->{'trn_val'}, '&n=', $_->{'nct_num'},
+              ($_->{'follow_up'} ? '&M=' : '&H='),
+              $_->{'sub_name_enc'}, $_->{'losecs_val'},
+              $_->{'ts_val'}, $_->{'line_val'}, $_->{'ia_val'}, $_->{'se_val'},
+              '" target="right"';
+          }
+          print ' class="', $_->{'sub_class'}, '">';
+
+          if ($_->{'follow_up'}) {
+            print $_->{'follow_up_label'};
+          } else {
+            print $_->{'sub_name'};
+          }
+          print '</a>';
+        }
+      } elsif ($_->{'inactive'}) {
+        print '<span class="', $_->{'sub_class'}, '">', $_->{'sub_name'}, '</span>';
+      } else {
+        if ($_->{'disp_lnk'}) {
+          if ($_->{'no_skip'}) {
+            print '<a href="ibex4b.mpex?w=w&p=', $_->{'ibex'}, '&n=', $_->{'nct_num'}, '&H=', $_->{'sub_name'}, '" target="right" class="', $_->{'sub_class'}, '">', $_->{'sub_name'}, '</a>';
+          }
+        } elsif ($_->{'nopart'} && $_->{'sub_name'}) {
+          print '<span class="', $_->{'sub_class'}, '">', ($_->{'follow_up'} ? $_->{'follow_up_label'} : $_->{'sub_name'}),'</span>';
+        }
+      }
+
+      if ($_->{'sub_date'}) {
+        print ' <span class="date_user">', $_->{'sub_date'}, '</span>';
+      }
+      print '</div>';
+      if ($_->{'sub_data'} && !$_->{'disp_lnk'}) {
+        print
+          '<div style="padding-left:21px;position:relative;"><span ', (
+             $_->{'sub_unsigned'} ? 'class="notsigned"' :
+             $_->{'sub_signed'} ? 'class="signed"' :
+             ''
+          ),
+          ($_->{'entry_title'} ? qq[ title="$_->{'entry_title'}"] : ''),
+          '>&nbsp;</span>',
+          '<div class="', $_->{'data_class'},'" style="padding-left:8px;display:inline-block;">', $_->{'sub_data'}, '</div>';
+        foreach (@{ $_->{'charge_display'} }) {
+          print '<img class="icon" src="/rmi/images/', $_->{'charge_img'}, '.gif">', '<div class="DATA" style="display:inline;padding-left:1px;margin-left:1px">', $_->{'charge_name'}, '</div><br>';
+        }
+        print '</div>';
+      }
+    }
+    print '</div>';
+  }
+  print
+    '<form name="reloadform" method="get" action="ibex4c.mpex#RESULTS">',
+    '<input type="hidden" name="p" value="',   $phash{'ibex'}, '">',
+    '<input type="hidden" name="vws" value="', $phash{'vws'},  '">',
+    '</form>';
+
+  print $page->get_bottom();
+
+  return;
+}

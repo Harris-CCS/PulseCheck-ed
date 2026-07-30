@@ -1,0 +1,248 @@
+############################################################################
+## TEST FIXTURE ATNA_SyslogTransport.t
+## - a black box test fixture for ATNA::SyslogTransport
+############################################################################
+use strict; 
+use warnings;
+use Test::More tests => 6;
+
+use Win32;
+use Win32::OLE;
+
+use IO::Socket qw(inet_ntoa);
+
+use TPED;
+use Aspect;
+use HIE::ObservableBuffer;
+
+use ATNA::Channel;
+$ATNA::Channel::TRACE = 1;
+
+############################################################################
+## PACKAGE main
+############################################################################
+package main;
+
+## -------------------------------------------------------------------------
+## PREPARE TEST DATA
+## -------------------------------------------------------------------------
+my ($socket_class, %socket_params, $socket_method, $syslog_packet);
+
+my $configuration = {
+	'HostName' 					=> Win32::NodeName,
+	'HostAddress'				=> inet_ntoa(scalar gethostbyname(Win32::NodeName)),
+    'ATNARepository'        	=> '127.0.0.1',
+    'ATNACachePath'         	=> '.\t_atna_cache',
+    'ATNATransport'         	=> 'Syslog',    
+    'ATNARepositoryPort'     	=> 4003,
+    'ATNARepositoryProtocol'	=> 'tcp',       # TCP/UDP
+    'ATNAUseTLS'            	=> 0,           # True/False	
+};
+
+my $message;
+
+while (<DATA>) {
+	chomp;
+	last if /^__END__/;
+	$message .= $_ if /\S/;
+}
+
+## hijack IO::Socket::INET and IO::Socket::SSL
+my $socket = new MockType::Socket(\&socket_callback);
+
+my $around_chart = around {
+    my ($context) = @_;
+	($socket_class, %socket_params) = @{$context->{'params'}};
+    $context->return_value($socket);
+} call 'IO::Socket::INET::new' || 'IO::Socket::SSL::new';
+
+my $args = {};
+
+##**************************************************************************
+## TESTS START
+##**************************************************************************
+## -------------------------------------------------------------------------
+## TEST 1 require_ok
+## -------------------------------------------------------------------------
+require_ok("ATNA\\SyslogTransport.pm");
+
+## -------------------------------------------------------------------------
+## TEST 2 instance construction
+## -------------------------------------------------------------------------
+my $transport = ATNA::SyslogTransport->new($configuration);
+ok (defined($transport) && $transport->isa('ATNA::SyslogTransport'),
+	'instance construction');
+
+## -------------------------------------------------------------------------
+## TEST 3 can observe
+## -------------------------------------------------------------------------
+ok ($transport->can('observe'), 'SyslogTransport implements observe method');
+my $buffer = HIE::ObservableBuffer->new('.\t_syslog_cache');
+$buffer->register_observer($transport);
+
+## -------------------------------------------------------------------------
+## TEST 4 send message via UDP
+## -------------------------------------------------------------------------
+$buffer->enqueue($message);
+ok (validate_socket() && validate_atna_packet(), 'UDP testing');
+
+## -------------------------------------------------------------------------
+## TEST 5 send message via TCP
+## -------------------------------------------------------------------------
+$buffer->enqueue($message);
+ok (validate_socket() && validate_atna_packet(), 'TCP testing');
+
+## -------------------------------------------------------------------------
+## TEST 6 send message via TCP/TLS
+## -------------------------------------------------------------------------
+my $temp = $ENV{TEMP} || $ENV{TMP};
+my $cert = "$temp\\cert.pem";
+my $key = "$temp\\key.pem";
+my $cacert = "$temp\\cacert.pem";
+foreach my $path ($cert, $key, $cacert) {
+	if(open my $fh, '>', $path) {
+		close $fh;
+	}
+}
+$buffer->unregister_observer($transport);
+$configuration->{'ATNARepository'}        	= '127.0.0.1';
+$configuration->{'ATNACachePath'}         	= '.\t_atna_cache';
+$configuration->{'ATNARepositoryPort'}     	= 4003;
+$configuration->{'ATNARepositoryProtocol'}	= 'tcp';       # TCP/UDP
+$configuration->{'ATNAUseTLS'}            	= 1;           # True/False
+$configuration->{'ATNATLSCertFile'}			= $cert;
+$configuration->{'ATNATLSCiphers'}			= 'AES128-SHA;NULL-SHA';
+$configuration->{'ATNATLSKeyFile'}			= $key;
+$configuration->{'ATNATLSPassPhrase'}		= 'abcd';
+$configuration->{'ATNATLSCACertFile'}		= $cacert;
+$configuration->{'ATNATLSCACertPath'}		= $temp;
+$transport = ATNA::SyslogTransport->new($configuration);
+$buffer->register_observer($transport);
+
+$buffer->enqueue($message);
+ok (validate_socket() && validate_atna_packet(), 'TCP/TLS testing');
+
+foreach my $path ($cert, $key, $cacert) {
+	if(-f $path) {
+		unlink $path;
+	}
+}
+
+##**************************************************************************
+## TESTS STOP
+##**************************************************************************
+## -------------------------------------------------------------------------
+## SUBROUTINE validate_atna_packet
+## -------------------------------------------------------------------------
+sub validate_atna_packet {
+	## split rfc5424 structure
+	if($socket_class eq 'IO::Socket::INET') {
+		my ($pri_ver, $timestamp, $hostname, $appname, $procid, $msgid,
+			$structured, $atna_message) = split (/ /, $syslog_packet, 8);
+		my ($pri, $version) = $pri_ver =~ /^<(\d+)>(.+)$/;
+		return
+			($pri >= 85) &&
+			($msgid eq 'IHE+RFC-3881');
+	}
+	elsif ($socket_class eq 'IO::Socket::SSL') {
+		my ($length, $syslog_packet) = split (/ /, $syslog_packet, 2);
+		my ($pri_ver, $timestamp, $hostname, $appname, $procid, $msgid,
+			$structured, $atna_message) = split (/ /, $syslog_packet, 8);
+		my ($pri, $version) = $pri_ver =~ /^<(\d+)>(.+)$/;
+		return
+			($length == length($syslog_packet)) &&
+			($pri >= 85) &&
+			($msgid eq 'IHE+RFC-3881');		
+	}
+}
+
+## -------------------------------------------------------------------------
+## SUBROUTINE validate_socket
+## -------------------------------------------------------------------------
+sub validate_socket {
+	if($socket_class eq 'IO::Socket::INET') {
+		if ($configuration->{'ATNAUseTLS'}) {
+			return 0;
+		}
+		return $configuration->{'ATNARepository'} 		eq $socket_params{'PeerAddr'} &&
+			$configuration->{'ATNARepositoryPort'} 		eq $socket_params{'PeerPort'} &&
+			$configuration->{'ATNARepositoryProtocol'} 	eq $socket_params{'Proto'};
+	}
+	elsif ($socket_class eq 'IO::Socket::SSL') {
+		if (not $configuration->{'ATNAUseTLS'}) {
+			return 0;
+		}
+		return $configuration->{'ATNARepository'} 		eq $socket_params{'PeerAddr'} &&
+			$configuration->{'ATNARepositoryPort'} 		eq $socket_params{'PeerPort'} &&
+			$configuration->{'ATNARepositoryProtocol'} 	eq $socket_params{'Proto'} &&
+			$socket_params{SSL_version} 	eq 'TLSv1' &&
+			$socket_params{SSL_use_cert} 	== 1 &&
+			$socket_params{SSL_cert_file} 	eq $configuration->{'ATNATLSCertFile'} &&
+			$socket_params{SSL_key_file} 	eq $configuration->{'ATNATLSKeyFile'} &&
+			$socket_params{SSL_cipher_list} eq $configuration->{'ATNATLSCiphers'} &&
+			$socket_params{SSL_ca_file} 	eq $configuration->{'ATNATLSCACertFile'} &&
+			$socket_params{SSL_ca_path} 	eq $configuration->{'ATNATLSCACertPath'}			
+	}
+	return 0;
+}
+
+## -------------------------------------------------------------------------
+## SUBROUTINE reset_test_data
+## -------------------------------------------------------------------------
+sub reset_test_data {
+	($socket_class, %socket_params, $socket_method, $syslog_packet)
+		= [undef, (), undef, undef];
+}
+
+## -------------------------------------------------------------------------
+## SUBROUTINE socket_callback
+## -------------------------------------------------------------------------
+sub socket_callback {
+	my ($method, @args) = @_;
+	
+	$socket_method = $method;
+	if ($method eq 'syswrite') {
+		($syslog_packet) = @args;
+		return length($syslog_packet);
+	}
+}
+
+############################################################################
+## MOCKTYPE MockType::Socket
+############################################################################
+{
+	package MockType::Socket;
+	
+	sub new {
+		my ($class, $callback) = @_;
+		(ref $callback eq 'CODE')
+			|| die __PACKAGE__.":: constructor needs callback function";
+		return bless({'callback' => $callback} => $class);	
+	}
+	
+	
+	sub syswrite {
+		my ($self, $message) = @_;
+		return $self->{'callback'}->('syswrite', $message);
+	}
+	
+	sub close { 1 }	
+}
+
+__DATA__
+
+<?xml version='1.0' encoding='utf-8'?>
+<AuditMessage>
+    <EventIdentification EventDateTime='2010-10-18T20:36:37Z' EventOutcomeIndicator='' EventActionCode='E'>
+        <EventID code='110100' codeSystemName='DCM' displayName='Application Activity'/>
+        <EventTypeCode code='110120' codeSystemName='DCM' displayName='Application Start'/>
+    </EventIdentification>
+    <AuditSourceIdentification AuditEnterpriseSiteID='ABC Hospital' AuditSourceID='XYZ Department'>
+        <AuditSourceTypeCode code='1'/>
+    </AuditSourceIdentification>
+    <ActiveParticipant UserIsRequestor='false' UserID='TouchPoint@ROSW4D24' NetworkAccessPointTypeCode='2' NetworkAccessPointID='192.168.225.21'>
+        <RoleIDCode code='110150' codeSystemName='DCM' displayName='Application'/>
+    </ActiveParticipant>
+</AuditMessage>
+
+__END__

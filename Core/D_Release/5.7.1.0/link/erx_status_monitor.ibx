@@ -1,0 +1,902 @@
+#
+#  eRx Status Monitor
+#
+#  Retrieve the order status of prescriptions that have not received a status that marks the order
+#  processing is complete.
+#
+#  Users are notified by PulseMail or Email of changes in status that do not mark the prescription
+#  order status as complete.
+#
+#
+#  Methods:
+#    get_notify_info
+#    notify_recipients
+#    email_report
+#    notify_report
+#    process_erx_status
+#    _process_favorite_pharmacies
+#    _process_epcs_audit_log
+#
+
+
+use strict;
+
+use constant VERSION => '5.7.1';
+
+use constant {
+  ERX_PROCESS_ID     => 'erx',
+  ERX_STATUS_MONITOR => 'e-Rx Status Monitor',
+  LOG_FILE           => '%serx.txt',   # e-Rx Status Monitor daily log file name
+  SERVICE_FILENAME   => 'erx_status_monitor',
+
+  PRESCRIBER         => 'usr',
+  DOCTOR             => 'doctor',
+  DR_EXTENDER        => 'drextender',
+  RESIDENT           => 'resident',
+  NURSE              => 'primarynurse',
+  RN_EXTENDER        => 'extender',
+
+  MIN_ORG_COLUMNS    => 'opts,org.site,name,smtpserver,smtpport,mailroot',
+  MIN_SERVICES_COLUMNS => 'erx_notify_email,erx_notify_staff,erx_update',
+  MIN_RX_COLUMNS     => 'site,sysdate,erx_event,ibex,usr,name,order_number,erx_notification_sent',
+
+  NOTIFY_CODE => {
+    'cedf' => 1,
+    'cfdf' => 1,
+    'cun' => 1,
+    'cua' => 1,
+    'edf' => 1,
+    'fdf' => 1,
+    'um'  => 1,
+    'ua'  => 1,
+  },
+
+  SUBMITTED => 'S',
+};
+
+use Win32::TieRegistry( TiedHash => '%reg' );
+use Cwd;
+use Data::Dumper;
+
+# set up the pre-processing configuration
+our ( $process, $local_root );
+BEGIN {
+  my $key = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\';
+  my $exec_loc = $reg{$key.ERX_STATUS_MONITOR.'\\Parameters\\AppParameters'};
+  $exec_loc =~ s/erx_status_monitor.*//;
+  chdir $exec_loc;
+
+  require './process.pm';
+  $process = Process->new( ERX_STATUS_MONITOR, SERVICE_FILENAME, LOG_FILE );
+  $local_root = $process->begin();
+}
+
+#
+# process is shutting down due to an internal failure
+#
+# Only log output or do a stop on the service if properly started
+#
+END {
+  $process->end();
+}
+
+# Packages selected from the local root must be after the BEGIN block of code
+use IBEX::Org;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Mail::Internal;
+use IBEX::Mail::External;
+use IBEX::Time;
+use IBEX::WS::ERx::update_prescription_events;
+use IBEX::WS::ERx::update_rxchange;
+use IBEX::WS::ERx::update_rxfill;
+use IBEX::WS::ERx::update_notification;
+
+my ( %org, %staff_pulsemail, %full_pulsemail );
+
+# create the database handle used by internal code
+my $dbh = $process->sql_connect();
+
+# The signature and mail operations will fail if the $dbh handle is used, they needs the object create by IBEX::DB
+our $ibex_db = $process->ibex_db_check();
+
+#
+# Verify that only 1 instance of the service is executing
+# Attempt to PulseMail notify all appropriate users on an error.
+#
+my @notify_users;
+for my $drs_info ( @{$process->sql_get_list ( 'SELECT num FROM ibex..drs WHERE status=? AND erx_notify=?', 'A', 'Y' )} ) {
+  push @notify_users, $drs_info->{'num'};
+}
+$process->lock( @notify_users );
+
+print "-e $process->{'root'}link/" . sprintf ( LOG_FILE, IBEX::Time::datestamp() ), "\n";
+my $restart = ( -s $process->{'root'} . 'link/' . sprintf ( LOG_FILE, IBEX::Time::datestamp() ) > 200 );
+
+$process->logit( 'Starting ' . ERX_STATUS_MONITOR(),
+       'Version              - ' . VERSION(),
+       "Local execution base - $local_root" );
+
+
+# Get information for all active sites/usersusers
+$process->get_user_info();
+
+# Main loop
+#
+# Do a PMT handshake and check for status changes every 10 seconds.
+# This will gather as many events as possible.
+#
+#
+my $iteration = 60;
+my $epcs_status_day = 0;
+my %epcs_status_checks;
+while (1) {
+  # Update pmt table to show process is running
+  $process->pmt_handshake();
+
+  # get the site/erx_username the epcs status fields force a re-check every day
+  my $check_day = (localtime())[3];
+  unless ( $epcs_status_day eq $check_day ) {
+    $epcs_status_day = $check_day;
+
+    # starts a new logfile when changing day or show the restart in the current logfile
+    $process->logit();
+
+    _process_epcs_audit_log() unless $restart; # only run once a day.
+    $restart = 0;
+
+    _process_favorite_pharmacies();
+
+    # Create groups of no more than 400 user names to check on each status check
+    my $epcs_group; # since we can only requiest status for 400, build groups to not overflow
+    while ( my $res = $ibex_db->select_rows ( 'SELECT DISTINCT site, rcopia_username FROM ibex..drs WHERE rcopia_username > ? ORDER BY site', '') ) {
+      if ( ! exists $epcs_status_checks{$res->{'site'}} ) {
+        $epcs_group = 1;
+      } elsif (  @{$epcs_status_checks{$res->{'site'}}{$epcs_group}} == 399 ) {
+        $epcs_group++;
+      }
+      push @{$epcs_status_checks{$res->{'site'}}{$epcs_group}}, $res->{'rcopia_username'};
+    }
+  }
+
+  # Process notifications for the e-Rx entries that have been submitted
+  # but have not completed every 5 minutes ( 30 iterations ).
+  $iteration++;
+  if ( $iteration > 30 ) {
+    get_notify_info();
+    my $report = process_erx_status();
+    notify_recipients( $report );
+    $iteration = 0;
+  }
+
+  # get the new status for users in a group, one group per iteration.
+  for my $site ( keys %epcs_status_checks ) {
+    my $org = IBEX::Org->new($site);
+    for my $group ( keys %{$epcs_status_checks{$site}} ) {
+      require IBEX::WS::ERx::epcs_get_prescriber_status;
+      my $epcs_status = IBEX::WS::ERx::epcs_get_prescriber_status->new( $ibex_db,
+          { 'org' => $org, 'providers' => $epcs_status_checks{$site}{$group} } );
+      my $result = $epcs_status->send_command('epcs_get_prescriber_status');
+      if ( $result ) {
+        $epcs_status->store( $result );
+        if ( @{$epcs_status->{'errors'}} ) {
+          $process->logit( "Error: EPCS Status Check for site $site", @{$epcs_status->{'errors'}} );
+        }
+      } else {
+        $process->logit( "Error: EPCS Status Check for site $site", 'No response for Status Check request' );
+      }
+      delete $epcs_status_checks{$site}{$group};
+      delete $epcs_status_checks{$site} unless keys %{$epcs_status_checks{$site}};
+      last;
+    }
+    last;
+  }
+
+  sleep 10;
+}
+
+
+##  Method: get_notify_info
+##    Set the global variables used for notification
+##
+##  Inputs: site
+##          user
+##
+##  Outputs: None
+##
+sub get_notify_info {
+  my ( $self, $site, $user ) = @_;
+
+  %org = ();
+  %staff_pulsemail = ();
+  %full_pulsemail = ();
+  for my $info ( @{$process->sql_get_list (
+        'SELECT '.MIN_ORG_COLUMNS().','.MIN_SERVICES_COLUMNS().' FROM ibex..org LEFT JOIN ibex..services ON org.site=services.site WHERE org.status=?', 'A' )} ) {
+    my $org_opts = IBEX::OrgOptions->new( $info->{'opts'} );
+    next unless $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_ORDER() ||
+                $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_BOTH();
+
+    $org{$info->{'site'}} = $info;
+    if ( $info->{'erx_update'} eq 'Y' || ! keys %staff_pulsemail ) {
+      # re-load users for the site
+      $process->get_user_info( 0, $info->{'site'} );
+
+      # set up the info for staff notifications
+      ( $staff_pulsemail{$info->{'site'}}{PRESCRIBER()},
+        $staff_pulsemail{$info->{'site'}}{DOCTOR()},
+        $staff_pulsemail{$info->{'site'}}{DR_EXTENDER()},
+        $staff_pulsemail{$info->{'site'}}{RESIDENT()},
+        $staff_pulsemail{$info->{'site'}}{NURSE()},
+        $staff_pulsemail{$info->{'site'}}{RN_EXTENDER()}
+      ) = split //,  $info->{'erx_notify_staff'};
+
+      # get the user numbers for the full PulseMail recipient
+      for my $drs_info ( @{$process->sql_get_list ( 'SELECT num,erx_notify FROM ibex..drs WHERE site=?', $info->{'site'} )} ) {
+        if ( $drs_info->{'erx_notify'} eq 'Y' ) {
+          $full_pulsemail{$info->{'site'}}{$drs_info->{'num'}} = 1;
+        }
+      }
+      $process->sql_exec( "UPDATE ibex..services SET erx_update=? WHERE site=?", 'N', $info->{'site'} );
+    }
+  }
+}
+
+
+##  Method: notify_recipients
+##    Use the status info to determine which prescriptions have status changes
+##    and notify the appropriate users with the appropriate information.
+##
+##  Inputs: report
+##
+##  Outputs: None
+##
+sub notify_recipients {
+  my $report = shift;
+
+  for my $site ( keys %org ) {
+    if ( $report->{'failure'} ) {
+      $process->logit( "\n" );
+      $process->logit( "Failure notification for site $site", $report->{'failure'} );
+      my $subject = "e-Rx Status Monitor - Failure notification";
+      for my $user ( keys %{$full_pulsemail{$site}} ) {
+        $process->notify_pulsemail( $org{$site}, $user, $subject, $report->{'failure'} );
+      }
+      for my $email ( split /;/, $org{$site}->{'erx_notify_email'} ) {
+        $email =~ s/^\s*//;
+        $email =~ s/\s*$//;
+        $process->notify_email( $org{$site}, $email, $subject, $report->{'failure'} );
+      }
+    }
+    if ( $report->{'full'}->{$site} && ( $full_pulsemail{$site} || $org{$site}->{'erx_notify_email'} ) ){
+      my $subject = "e-Rx Status Notifications for Site $org{$site}->{'name'}";
+      if ( $full_pulsemail{$site} ) {
+        my $msg = notify_report($report->{'full'}->{$site});
+        $process->logit( "\n" );
+        $process->logit( "Full notifications for site $site" );
+        for my $user ( keys %{$full_pulsemail{$site}} ) {
+          $process->notify_pulsemail( $org{$site}, $user, $subject, $msg );
+        }
+      }
+      if ( $org{$site}->{'erx_notify_email'} ) {
+        $process->logit( "\n" );
+        $process->logit( "Sending e-mail notifications for site $site" );
+
+        my $msg = email_report($report->{'full'}->{$site});
+        for my $email ( split /;/, $org{$site}->{'erx_notify_email'} ) {
+          $email =~ s/^\s*//;
+          $email =~ s/\s*$//;
+          $process->notify_email( $org{$site}, $email, $subject, $msg );
+        }
+      }
+    }
+
+    if ( keys %{$report->{'staff'}->{$site}} ) {
+      $process->logit( "\n" );
+      $process->logit( "Staff notifications for site $site" );
+      for my $staff ( keys %{$report->{'staff'}{$site}} ) {
+        my $subject = 'e-Rx Status Notifications for ' . $process->get_user_info($staff)->{'full'};
+        my $msg = notify_report ( $report->{'staff'}{$site}{$staff} );
+        $process->notify_pulsemail ( $org{$site}, $staff, $subject, $msg );
+      }
+    }
+  }
+}
+
+
+##  Method: email_report
+##    Generate the e-mail Notification information based on a a list of patients and
+##    their e-Rx prescriptions
+##
+##  Inputs: patient - A hash of information based on the ibex number with e-Rx prescriptions requiring notifications
+##
+##  Outputs: msg - the text to be sent in an e-mail
+##
+sub email_report {
+  my $patient = shift;
+
+  my $status_count = 0;
+  my $change_count = 0;
+  my $refill_count = 0;
+  my %drug_info;
+  for my $ibex ( sort { lc $patient->{$a}->{'name'} cmp lc $patient->{$b}->{'name'} } keys %{$patient} ) {
+    for my $rx ( @{ $patient->{$ibex}->{'rx'} } ) {
+      unless (ref $drug_info{$rx->{'event_status'}} eq ref []) {
+        $drug_info{$rx->{'event_status'}} = [];
+      }
+      push @{$drug_info{$rx->{'event_status'}}}, $rx;
+      $status_count++ unless ($rx->{'rxchange'} || $rx->{'refill'}); 
+      $change_count++ if $rx->{'rxchange'};
+      $ibex_db->execute('UPDATE ibex..rx SET erx_notification_sent = ? where order_number = ?', 'Y', $rx->{'order_number'}) if $rx->{'rxchange'};
+      $refill_count++ if $rx->{'refill'};
+	  $ibex_db->execute('UPDATE ibex..rcopia_refill SET erx_notification_sent = ? where notification_id = ?', 'Y', $rx->{'notification_id'}) if $rx->{'refill'}; 
+    }
+  }
+  my $msg = $status_count > 0 ? "$status_count e-Prescribed drug" . ($status_count > 1 ? 's were' : ' was') . " not processed.\n" : '';
+  $msg .= $change_count > 0 ? "$change_count e-Prescribed drug" . ($change_count > 1 ? 's have' : ' has') . " a pharmacy change request.\n" : '';
+  $msg .= $refill_count > 0 ? "$refill_count e-Prescribed drug" . ($refill_count > 1 ? 's have' : ' has') . " a pharmacy refill request.\n" : ''; 
+  $msg .= "\n";
+  for my $status ( sort { lc $a cmp lc $b } keys %drug_info ) {
+    my $section; 
+    if ($drug_info{$status}->[0]->{'rxchange'}) {
+    	  $section = 'Change Request: ';
+    } elsif ($drug_info{$status}->[0]->{'refill'}) {
+    	  $section = 'Refill Request: ';
+    } else {
+    	  $section = 'Error: ';
+    } 
+    $msg .= $section . $status . "\n";
+    for my $rx ( sort { lc $a->{'name'} cmp lc $b->{'name'} } @{$drug_info{$status}} ) {
+      my $prescriber = $process->get_user_info($rx->{'usr'});
+      $msg .= "\nSite: " . $org{$rx->{'site'}}->{'name'};
+      $msg .= "\nMedication: $rx->{'name'}";
+      $msg .= "\nPrescriber: $prescriber->{'last'}, $prescriber->{'first'}";
+      $msg .= "\nPrescribed Date/Time: " . ($rx->{'refill'} ? $rx->{'sig_date_written'} : IBEX::Time::date2str($rx->{'sysdate'})) . "\n"; 
+    }
+    $msg .= "\n";
+  }
+  $msg .= "\nLog in to ED PulseCheck for further information.";
+  return $msg;
+}
+
+
+##  Method: notify_report
+##    Generate the PulseMail Notification information based on a a list of patients and
+##    their e-Rx prescriptions
+##
+##  Inputs: patient - A hash of information based on the ibex number with e-Rx prescriptions requiring notifications
+##
+##  Outputs: meg - the text to be sent in a PulseMail
+##
+sub notify_report {
+  my $patient = shift;
+  my $msg;
+
+  for my $ibex ( sort { lc $patient->{$a}->{'name'} cmp lc $patient->{$b}->{'name'} } keys %{$patient} ) {
+    $msg .= "\n" . $patient->{$ibex}->{'name'} . "\n";
+    for my $rx ( @{ $patient->{$ibex}->{'rx'} } ) {
+      my $prescriber = $process->get_user_info($rx->{'usr'});
+      my $section; 
+      if ($rx->{'rxchange'}) {
+    	    $section = 'Change Request: ';
+      } elsif ($rx->{'refill'}) {
+    	    $section = 'Refill Request: ';
+      } else {
+    	    $section = 'Error: ';
+      } 
+
+      $msg .=
+        "\nMedication: $rx->{'name'}\n" .
+        "Prescriber: $prescriber->{'last'}, $prescriber->{'first'}\n" .
+        "Prescribed Date/Time: " . ( $rx->{'refill'} ? $rx->{'sig_date_written'} : IBEX::Time::date2str($rx->{'sysdate'})) . "\n" . 
+        "$section $rx->{'event_status'}\n";
+      $ibex_db->execute('UPDATE ibex..rx SET erx_notification_sent = ? where order_number = ?', 'Y', $rx->{'order_number'}) if $rx->{'rxchange'};
+	  $ibex_db->execute('UPDATE ibex..rcopia_refill SET erx_notification_sent = ? where notification_id = ?', 'Y', $rx->{'notification_id'}) if $rx->{'refill'}; 
+    }
+    $msg .= "\n----------------------\n";
+  }
+  return $msg;
+}
+
+
+##  Method: process_erx_status
+##    Retreive the current status information from Dr. First, store
+##    any new status entries in the database and set up information
+##    for notifications.
+##
+##  Inputs: None
+##
+##  Outputs: report
+##
+sub process_erx_status {
+  my ( %patient_info, %report );
+
+  # get the current status
+  my $erx_update_rxchange = IBEX::WS::ERx::update_rxchange->new(  $ibex_db, { 'org' => IBEX::Org->new(1) } );
+  my $rx_change_result = $erx_update_rxchange->send_command('update_rxchange');
+  if ( keys %{$rx_change_result} ) {
+    $erx_update_rxchange->store( $rx_change_result );
+  } else {
+    $report{'failure'} = 'Unable to retrieve e-Rx Rx Change Request information from Dr. First (rcopia) server';
+  }
+
+  my $erx_update_rxfill = IBEX::WS::ERx::update_rxfill->new(  $ibex_db, { 'org' => IBEX::Org->new(1) } );
+  my $rx_fill_result = $erx_update_rxfill->send_command('update_rxfill');
+  if ( keys %{$rx_fill_result} ) {
+    $erx_update_rxfill->store( $rx_fill_result );
+  } else {
+    $report{'failure'} = 'Unable to retrieve e-Rx Rx Fill information from Dr. First (rcopia) server';
+  }
+  
+  my $erx_update_notification = IBEX::WS::ERx::update_notification->new(  $ibex_db, { 'org' => IBEX::Org->new(1) } );
+  my $rx_refill_result = $erx_update_notification->send_command('update_notification');
+  if ( keys %{$rx_refill_result} ) {
+    $erx_update_notification->store( $rx_refill_result );
+  } else {
+    $report{'failure'} = 'Unable to retrieve e-Rx Rx Refill Request information from Dr. First (rcopia) server';
+  }
+
+  # get the current status
+  my $erx_update_events = IBEX::WS::ERx::update_prescription_events->new(
+    $ibex_db,
+    {
+      'org' => IBEX::Org->new(1),
+      'days' => 2,
+    }
+  );
+  my $events_result = $erx_update_events->send_command('update_prescription_events');
+  if ( keys %{$events_result} ) {
+    $erx_update_events->store( $events_result );
+  } else {
+    $report{'failure'} = 'Unable to retrieve e-Rx event information from Dr. First (rcopia) server';
+  }
+
+  ## lookup prescriptions that have a 'P' status and send out a message for them
+  my %prepared_status_rx;
+  my $sql = 'select '.MIN_RX_COLUMNS().' from rx where erx_status=? and rx.ibex_dt < DATEADD(minute, -10, GETDATE())';
+  while (my $res = $ibex_db->select_rows($sql,'P')) {
+    push @{$prepared_status_rx{$res->{'site'}}}, $res;
+  }
+
+  ## Similar to above but specific to rxchange. Don't want to combine to keep things clear.
+  my %rxchange_rx;
+  my $sql = 'SELECT '.MIN_RX_COLUMNS().',rrb.change_type FROM rx JOIN rcopia_rxchange_base rrb ON rx.erx_notification_id=rrb.rx_notification_id '
+          . 'WHERE rx.ibex_dt < DATEADD(minute, -10, GETDATE()) AND (rx.erx_notification_sent IS NULL OR rx.erx_notification_sent <> ?)';
+  while (my $res = $ibex_db->select_rows($sql, 'Y')) {
+    my %temp_res = %{$res};
+	$temp_res{'rxchange'} = 1;
+    push @{$rxchange_rx{$res->{'site'}}}, \%temp_res;
+  }
+  
+  ## Similar to above but specific to refill.  Main difference is that rxchange txns are tied back to an entry in our rx table, so we would definitely have
+  ## a site, ibex and usr.  But for refills, we are only given a doctor and patient rcopia, which we then attempt to match to a drs num and ibex in our 
+  ## system (in WS\ERx\update_notification.pm).  If we can't find a match, then drs_num (as well as site and ibex) will not be populated.  Skip and mark as processed 
+  ## in that case, because we have no user to notify.
+  ## Aliasing some values so that the %refill_rx objects will have the same property names as %rxchange_rx objects, so that later code can handle each one identically.
+  my %refill_rx;
+  my $sql = 'SELECT site, pat_rcopia, pat_last_name, pat_first_name, pat_middle_name, sig_date_written, status, ibex, drs_num AS usr, sig_source_description AS name, notification_id, erx_notification_sent' 
+          . ' FROM rcopia_refill WHERE erx_notification_sent IS NULL OR erx_notification_sent <> ?'; 
+  while (my $res = $ibex_db->select_rows($sql, 'Y')) {
+    if ($res->{'usr'}){
+      my %temp_res = %{$res};
+	  $temp_res{'refill'} = 1;
+      push @{$refill_rx{$res->{'site'}}}, \%temp_res;
+	} else {
+	  $ibex_db->execute('UPDATE ibex..rcopia_refill SET erx_notification_sent = ? where notification_id = ?', 'Y', $res->{'notification_id'});
+	  next;
+	}
+  } 
+
+  ## now that we have the unsent error entries, convert them to full errors so we don't report on them again
+  $ibex_db->execute('
+    update ibex..rx set erx_status = ?, erx_event = ? where erx_status = ?',
+    'E',
+    'Resubmit for e-Rx processing',
+    'T'
+  );
+
+  # only perform processing if there are drugs that have not received a completion status
+  my @erx_list = $erx_update_events->get_incomplete_erx();
+  next unless @erx_list || keys %prepared_status_rx || keys %rxchange_rx || keys %refill_rx; 
+
+  my %status_info;
+  my @rcopia_list;
+  for my $info ( @erx_list ) {
+    $status_info{$info->{'site'}}->{$info->{'rcopia'}}->{'rx'} = $info;
+    push @rcopia_list, $info->{'rcopia'};
+  }
+  my %event_info;
+  for my $info ( $erx_update_events->get_event_info() ) {
+    push @{ $event_info{$info->{'rcopia'}} }, $info;
+  }
+
+  for my $site ( keys %org ) {
+    # gather info for all the prescriptions in the 'submitted' state
+    if ( @rcopia_list ) {
+      # attach the event information to the prescriptions
+      for my $site ( keys %status_info ) {
+        # process a prescription
+        for my $rcopia ( keys %{$status_info{$site} } ) {
+          # attach the event information to the prescription
+          for my $event ( @{ $event_info{$rcopia} } ) {
+            $status_info{$site}->{$rcopia}->{'event'}->{$event->{'event_date'}} = $event->{'event_code'}
+          }
+        }
+      }
+    }
+
+    my @current_prescriptions;
+    if ( $events_result->{'PrescriptionList'} ) {
+      @current_prescriptions = @{$events_result->{'PrescriptionList'}->{'Prescription'}};
+    }
+    # current_prescriptions contains the DrFirst result xml from update_prescription_events, prepared_status, rxchange_rx and refill_rx are sql result sets
+    for my $erx ( @current_prescriptions, @{$prepared_status_rx{$site}}, @{$rxchange_rx{$site}}, @{$refill_rx{$site}} ) { 
+      my $last_event;
+
+      my $rx;
+      if (exists $erx->{'TransmissionHistory'}) {
+	    # this first block of code is for @current_prescriptions
+        for my $event ( @{$erx->{'TransmissionHistory'}->{'TransmissionEvent'}} ) {
+          # don't notify for events that have already been reported.
+          next if exists $status_info{$site}->{$erx->{'RcopiaID'}}->{'event'}->{$event->{'EventDate'}};
+          $last_event = $event;
+        }
+        # don't notify without getting a new event.
+        next unless $last_event;
+
+        # only provide notification if this is an error completion code
+        next unless exists NOTIFY_CODE()->{lc $last_event->{'EventCode'}};
+
+        $rx = $status_info{$site}->{$erx->{'RcopiaID'}}->{'rx'};
+
+        # attach the pat info and the event date and code to the 'rx' hash
+        $rx->{'event_date'}   = $last_event->{'EventDate'};
+        $rx->{'event_code'}   = $last_event->{'EventCode'};
+        $rx->{'event_status'} = $erx_update_events->get_event_code_description ( $last_event->{'EventCode'} );
+      } elsif ($erx->{'refill'}) {
+	    # this block processes refill_rx
+	    $rx = $erx;
+        $rx->{'event_date'}   = $rx->{'sysdate'}; 
+        $rx->{'event_status'} = $rx->{'refill_status'}; 
+	  } else {
+	    # this block processes current_prescriptions and rxchange_rx
+        $rx = $erx;
+        $rx->{'event_date'}   = $rx->{'sysdate'};
+        # following might not look great, but it works
+        my $change_type       = ($rx->{'rxchange'} && $rx->{'change_type'} =~ /\S/) ? IBEX::WS::ERx::update_rxchange::REQUEST_TYPE_MAP()->{$rx->{'change_type'}} : '';
+        my $event_status      = $rx->{'rxchange'} ? ($change_type ? $change_type : "Unknown ($rx->{'change_type'})") : '';
+        $rx->{'event_status'} = $event_status ? $event_status : $rx->{'erx_event'}; 
+      } 
+
+      # store the Notification Info for the Full Notification and Staff Assignments.
+      my $pat;
+      # use the cached pat info or read the database
+
+      if ( $patient_info{$rx->{'ibex'}} ) {
+        $pat = $patient_info{$rx->{'ibex'}};
+      } elsif ( $rx->{'ibex'} ) {
+	    $pat = $process->get_patient_info( $site, $rx->{'ibex'} );
+        $patient_info{$rx->{'ibex'}} = $pat; 
+      } else { 
+        # refills may not have an ibex.  If not, use patient rcopia as key for the hash and set up $pat->{'name'} from the values sent by Dr First (get_patient_info would  
+		# have done this above if we had an ibex).  
+		$rx->{'ibex'} = 'rcopia' . $rx->{'pat_rcopia'}; # Adding 'rcopia' to the value on the off chance that we receive an rcopia from Dr First that looks like an ibex #.
+		$pat->{'name'} = $rx->{'pat_last_name'} . ', ' . $rx->{'pat_first_name'} . ( $rx->{'pat_middle_name'} ? " $rx->{'pat_middle_name'}" : '' );
+        $patient_info{$rx->{'ibex'}} = $pat; 
+      }
+
+      $report{'full'}->{$site}->{$rx->{'ibex'}}->{'name'} = $pat->{'name'};
+      push @{ $report{'full'}->{$site}->{$rx->{'ibex'}}->{'rx'} }, $rx;
+
+      # The prescriber is the user in the prescription. Don't duplicate notification if in a full report
+      if ( $staff_pulsemail{$site}{PRESCRIBER()} eq 'Y' && ! exists $full_pulsemail{$site}{$rx->{PRESCRIBER()}} ) {
+        $report{'staff'}{$site}{$rx->{PRESCRIBER()}}{$rx->{'ibex'}}{'name'} = $pat->{'name'};
+        push @{ $report{'staff'}->{$site}->{$rx->{PRESCRIBER()}}->{$rx->{'ibex'}}->{'rx'} }, $rx;
+      }
+
+      # Other staff members are taken from the patient information
+      for ( DOCTOR(), DR_EXTENDER(), RESIDENT(), NURSE(), RN_EXTENDER() ) {
+        next if $pat->{$_} == $rx->{PRESCRIBER()}; # don't duplicate notification if the prescriber
+        next if exists $full_pulsemail{$site}{$pat->{$_}}; # Don't duplicate notification if in a full report
+        if ( $pat->{$_} && $staff_pulsemail{$site}{$_} eq 'Y' && ! $full_pulsemail{$site}{$pat->{$_}} ) {
+          $report{'staff'}{$site}{$pat->{$_}}{$rx->{'ibex'}}{'name'} = $pat->{'name'};
+          push @{ $report{'staff'}{$site}{$pat->{$_}}{$rx->{'ibex'}}{'rx'} }, $rx;
+        }
+      }
+    }
+  }
+
+  return \%report;
+}
+
+
+sub _process_favorite_pharmacies {
+  $ibex_db->execute( 'BEGIN TRANSACTION' );
+  $ibex_db->execute( 'DELETE FROM favorite_pharmacies' );
+  my $sql = '
+    SELECT TOP 20 site, pharmacy, COUNT(*) AS usage
+    FROM rx
+    WHERE pharmacy IS NOT NULL
+      AND LEN(pharmacy) > 0
+      AND ibex_dt > DATEADD(day, -90, GETDATE())
+    GROUP BY site, pharmacy
+    ORDER BY site, usage DESC';
+  my %pharmacies;
+  while ( my $res = $ibex_db->select_rows ( $sql ) ) {
+    push @{ $pharmacies{$res->{'site'}} }, $res;
+  }
+  for my $site ( keys %pharmacies ) {
+    foreach my $pharmacy ( @{ $pharmacies{$site} } ) {
+      my $erx = IBEX::WS::ERx->new(
+        $ibex_db,
+        {
+          'org' => IBEX::Org->new($site),
+          'rcopia' => $pharmacy->{'pharmacy'},
+        }
+      );
+      my $response = $erx->send_command('search_pharmacy');
+      if ($response->{'Status'}){
+        my $pharmacy_info = $response->{'PharmacyList'}{'Pharmacy'}[0];
+        $sql = '
+          INSERT INTO favorite_pharmacies(
+            site, id, name, address1, address2, city, state, zip, phone, fax,
+            can_receive_controlled_substance, retail, is_24_hour, mail_order, long_term_care, specialty
+          ) VALUES (
+            ?,    ?,  ?,    ?,        ?,        ?,    ?,     ?,   ?,     ?,
+            ?,                                ?,      ?,          ?,          ?,              ?)';
+        $ibex_db->execute( $sql,
+          $site, $pharmacy->{'pharmacy'},
+          $pharmacy_info->{'Name'}, $pharmacy_info->{'Address1'}, $pharmacy_info->{'Address2'},
+          $pharmacy_info->{'City'}, $pharmacy_info->{'State'}, $pharmacy_info->{'Zip'},
+          $pharmacy_info->{'Phone'}, $pharmacy_info->{'Fax'},
+          $pharmacy_info->{'CanReceiveControlledSubstance'},
+          $pharmacy_info->{'Retail'}, $pharmacy_info->{'Is24Hour'}, $pharmacy_info->{'MailOrder'},
+          $pharmacy_info->{'LongTermCare'}, $pharmacy_info->{'Specialty'}
+        );
+      }
+    }
+  }
+  $ibex_db->execute( 'COMMIT' );
+}
+
+sub _process_epcs_audit_log {
+
+  my $AUDITDATE = IBEX::Time::sql_date(IBEX::Time::subtract_days(1));
+  my $SHORTDATE = substr( IBEX::Time::subtract_days(1), 0, 8 );
+  my %audit_info;
+
+  my $sql = "
+    SELECT
+      L.event_time, L.site, P.epcs_enrollment, P.epcs_status,
+      ( A.last + ', ' +  A.first + ' (' + A.init + ')' ) AS admin,
+      ( P.last + ', ' +  P.first + ' (' + P.init + ')' ) AS provider
+    FROM
+      lac_audit_log L
+      LEFT JOIN drs P on P.num = L.staff_num
+      LEFT JOIN drs A on A.num = L.usr
+    WHERE
+      event_time BETWEEN '$AUDITDATE 00:00:00.000' AND '$AUDITDATE 23:59:59.999'
+    ORDER BY L.event_time";
+  while ( my $res = $ibex_db->select_rows( $sql ) ) {
+     push @{$audit_info{$res->{'site'}}{'lac'}}, $res;
+  }
+
+  $sql = "
+    SELECT f.*, d.last + ', ' + d.first AS docname
+    FROM auth_failures f
+    LEFT JOIN drs d ON d.num = f.usr
+    WHERE f.type='rx'
+    AND date BETWEEN '$AUDITDATE 00:00:00.000' AND '$AUDITDATE 23:59:59.999'
+    ORDER BY f.date";
+  while ( my $res = $ibex_db->select_rows( $sql ) ) {
+    push @{$audit_info{$res->{'site'}}{'auth'}}, $res;
+  }
+
+  $sql = "
+    SELECT l.*, d.last + ', ' + d.first AS docname
+    FROM logg l
+    LEFT JOIN drs d ON d.num = l.usr
+    WHERE l.reason = 'Prescription'
+      AND l.status IN ('B', 'P', 'R', 'Y', 'Z')
+      AND l.logdate BETWEEN '${SHORTDATE}000000' AND '${SHORTDATE}235959'
+    ORDER BY l.logdate";
+  while ( my $res = $ibex_db->select_rows( $sql ) ) {
+    push @{ $audit_info{ $res->{'site'} }{ 'logg' }{ $res->{'status'} } }, $res;
+  }
+
+  $sql = "
+    SELECT site,status,erx_status,dea_schedule
+    FROM rx
+    WHERE sysdate BETWEEN '${SHORTDATE}000000' AND '${SHORTDATE}235959'
+    ORDER BY ibex_dt";
+  while ( my $res = $ibex_db->select_rows( $sql ) ) {
+    $audit_info{$res->{'site'}}{'rx'}{'total'}++;
+    if ( $res->{'status'} eq 'A' ) {
+      $audit_info{$res->{'site'}}{'rx'}{'print'}++ if ! $res->{'erx_status'};
+      $audit_info{$res->{'site'}}{'rx'}{'erx'}++   if $res->{'erx_status'} && ! $res->{'dea_schedule'};
+      $audit_info{$res->{'site'}}{'rx'}{'epcs'}++  if $res->{'erx_status'} && $res->{'dea_schedule'};
+      $audit_info{$res->{'site'}}{'rx'}{'err'}++   if $res->{'erx_status'} eq 'E';
+      $audit_info{$res->{'site'}}{'rx'}{'prep'}++  if $res->{'erx_status'} eq 'P';
+      $audit_info{$res->{'site'}}{'rx'}{'sub'}++   if $res->{'erx_status'} eq 'S';
+      $audit_info{$res->{'site'}}{'rx'}{'auth'}++  if $res->{'erx_status'} eq 'A';
+      $audit_info{$res->{'site'}}{'rx'}{'done'}++  if $res->{'erx_status'} eq 'C';
+      $audit_info{$res->{'site'}}{'rx'}{'fail'}++  if $res->{'erx_status'} eq 'F';
+    }
+    else {
+      $audit_info{$res->{'site'}}{'rx'}{'inactive'}++;
+    }
+  }
+
+  $sql = "
+    SELECT *
+    FROM security_log
+    WHERE event_date BETWEEN '$AUDITDATE 00:00:00.000' AND '$AUDITDATE 23:59:59.999'
+    ORDER BY event_date";
+  while ( my $res = $ibex_db->select_rows( $sql ) ) {
+    push @{$audit_info{$res->{'site'}}{'security'}}, $res;
+  }
+
+  my @sites;
+  while ( my $res = $ibex_db->select_rows( "SELECT site FROM org WHERE status='A'" ) ) {
+     push @sites, $res->{'site'};
+  }
+
+  my %site_report;
+  my $report_title = '------  EPCS Audit Report  ------';
+  my @full_report = ( '', '', $report_title );
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @{$site_report{$site}}, $report_title;
+  }
+
+  push @full_report, '', 'LAC Audit';
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @full_report, 'Site ' . $site;
+    push @{$site_report{$site}}, '', 'LAC Audit';
+    if ( exists $audit_info{$site}{'lac'} ) {
+      for ( @{$audit_info{$site}{'lac'}} ) {
+        my $msg = "-- $_->{'event_time'} -  by $_->{'admin'} for $_->{'provider'}: $_->{'epcs_enrollment'} - Status '$_->{'epcs_status'}";
+        push @full_report, $msg;
+        push @{$site_report{$site}}, $msg;
+      }
+    }
+    else {
+      push @full_report, '-- No LAC activity';
+      push @{$site_report{$site}}, '-- No LAC activity';
+    }
+  }
+
+  push @full_report, '', 'Authentication Failure / Print Audit';
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @full_report, 'Site ' . $site ;
+    push @{$site_report{$site}}, '', 'Authentication Failure Audit';
+    if ( exists $audit_info{$site}{'auth'} ) {
+      for ( @{$audit_info{$site}{'auth'}} ) {
+        my $msg = "-- $_->{'date'} - $_->{'docname'} : action='$_->{'action'}' - signature_override='$_->{'signature_override'}', drug='$_->{'name'}'";
+        push @full_report, $msg;
+        push @{$site_report{$site}}, $msg;
+      }
+    }
+    else {
+      push @full_report, '-- No Authentication Failures';
+      push @{$site_report{$site}}, '-- No Authentication Failures';
+    }
+  }
+
+  my %codes = (
+    'B' => 'Authentication Failure',
+    'P' => 'Password Failure',
+    'R' => 'Biometrics Failure',
+    'Y' => 'Password Authentication',
+    'Z' => 'Biometrics Authentication',
+  );
+  push @full_report, '', 'Authentication Status Report';
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @full_report, 'Site ' . $site ;
+    push @{$site_report{$site}}, '', 'Authentication Status Report';
+    if ( exists $audit_info{$site}{'logg'} ) {
+      my $info = $audit_info{$site}{'logg'};
+      for my $code ( 'Y', 'Z' ) {
+        my $msg = "-- Valid $codes{$code}s (" . ( exists $info->{$code} ? scalar @{$info->{$code}} : '0' ) . ')';
+        push @full_report, $msg;
+        push @{$site_report{$site}}, $msg;
+      }
+      for my $code ( 'B', 'P', 'R' ) {
+        push @full_report, "-- $codes{$code}s";
+        push @{$site_report{$site}}, "--  $codes{$code}s";
+        if ( exists $info->{$code} && @{$info->{$code}} ) {
+          for ( @{$info->{$code}} ) {
+            my $msg = "--   $_->{'logdate'} - $_->{'docname'}";
+            push @full_report, $msg;
+            push @{$site_report{$site}}, $msg;
+          }
+        }
+        else {
+          my $msg = "--   No Failures";
+          push @full_report, $msg;
+          push @{$site_report{$site}}, $msg;
+        }
+      }
+    }
+    else {
+      push @full_report, '-- No Authentication Status entries';
+      push @{$site_report{$site}}, '-- No Authentication Status entries';
+    }
+  }
+
+  push @full_report, '', 'Rx/e-Rx/EPCS Orders Audit';
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @full_report, 'Site ' . $site;
+    push @{$site_report{$site}}, '', 'Rx/e-Rx/EPCS Orders Audit';
+    if ( exists $audit_info{$site}{'rx'} ) {
+      my $sel = $audit_info{$site}{'rx'};
+      my $msg = '-- Total Prescriptions  = ' . ( $sel->{'total'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Total Printed Orders = ' . ( $sel->{'print'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Total e-Rx Orders    = ' . ( $sel->{'erx'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Total EPCS Orders    = ' . ( $sel->{'epcs'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Errored Orders       = ' . ( $sel->{'err'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Prepared Orders      = ' . ( $sel->{'prep'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Submitted Orders     = ' . ( $sel->{'sub'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Need EPCS Auth       = ' . ( $sel->{'Auth'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Completed Orders     = ' . ( $sel->{'done'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+      $msg = '-- Failed Orders        = ' . ( $sel->{'fail'}  || 0 );
+      push @full_report, $msg;
+      push @{$site_report{$site}}, $msg;
+    }
+    else {
+      push @full_report, '-- No Rx/e-Rx/EPCS activity';
+      push @{$site_report{$site}}, '-- No Rx/e-Rx/EPCS activity';
+    }
+  }
+
+  push @full_report, '', 'Unauthorized Edits';
+  for my $site ( sort { int $a <=> int $b } @sites ) {
+    push @full_report, 'Site ' . $site;
+    push @{$site_report{$site}}, '', 'Unauthorized Edits';
+    if ( exists $audit_info{$site}{'security'} ) {
+      for ( @{$audit_info{$site}{'security'}} ) {
+        my $msg = "-- $_->{'event_date'} -  $_->{'event_action'} on $_->{'event_table'} by $_->{'sys_user'} from $_->{'hostname'}\n";
+        if ($_->{'new_value'}) {
+          $msg .= "        FROM:    $_->{'old_value'}\n";
+          $msg .= "        TO:      $_->{'new_value'}";
+        }
+        else {
+          $msg .= "        DELETED: $_->{'old_value'}";
+        }
+        push @full_report, $msg;
+        push @{$site_report{$site}}, $msg;
+      }
+    }
+    else {
+      push @full_report, '-- No unauthorized edits';
+      push @{$site_report{$site}}, '-- No unauthorized edits';
+    }
+  }
+
+  $process->logit( join ( "\n", @full_report, '', $report_title, '') );
+
+  get_notify_info();
+  for my $site ( keys %site_report ) {
+    my $audit_report = join ( "\n", @{$site_report{$site}}, '', $report_title, '' );
+    for my $user ( keys %{$full_pulsemail{$site}} ) {
+      $process->notify_pulsemail( $org{$site}, $user, "Site $site: EPCS Audit Report", $audit_report );
+    }
+  }
+
+}

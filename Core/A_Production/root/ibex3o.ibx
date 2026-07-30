@@ -1,0 +1,129 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Patient::Meds::MedSvc;
+use IBEX::Time;
+use IBEX::Utils;
+
+our ($USER, undef, $IDB, $MP) =  IBEX::AUTH::ibexinit('ibex3o');
+
+# TODO: Put these in a library so that all screens can pull from one spot
+my %TITLE = (
+  'adm' => 'Admission Request Interface',
+  'bil' => 'Billing Interface',
+  'ccd' => 'HIE Interface',
+  'cda' => 'HIE Interface',
+  'chg' => 'Charge Interface',
+  'cln' => 'Clinical Interface',
+  'ecd' => 'E/Code Outbound Billing Interface',
+  'med' => 'Medication Interface',
+  'snd' => 'Order Interface',
+  'tri' => 'Triage Interface',
+  'txt' => 'Text Interface',
+);
+
+my ($interface, $interface_instance, $TPED, $FROMDATE, $THRUDATE, $ADEVENT, $HIE, $TYPE);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if (substr($NAM, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr($NAM, 4));
+  }
+  if ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+  } elsif ($NAM eq 'adevent') {
+    $ADEVENT = $VAL;
+  } elsif ($NAM eq 't') {
+    $interface = $VAL;
+  } elsif ($NAM eq 'tp') {
+    $TPED = 1;
+    $interface = $VAL;
+  } elsif ($NAM eq 'l') {
+    $interface_instance = $VAL;
+  } elsif($NAM eq 'hie') {
+    $HIE = $VAL;
+  }
+}
+
+($ADEVENT, $TYPE) = split(/-/, $ADEVENT) if (substr($interface, 0, 3) eq 'tri');
+print STDERR 'dir:', $params;
+
+my $type = substr($interface, 0, 3);
+
+IBEX::Utils::wlr('K') unless exists $TITLE{$interface};
+$TITLE{$interface} .= ' ' . $interface_instance if $interface_instance;
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+IBEX::Utils::wlr('G') unless (substr($DRS->{'grid'}, 25, 1) eq 'W');
+
+my $ROOT = $MP->org()->get_field('root');
+
+my $queue_dir = $ROOT . 'link' . $IBEX::DIR . $interface . $interface_instance . $IBEX::DIR;
+$queue_dir .= $SITE . $IBEX::DIR if ($interface eq 'adm');
+
+if ($TPED) {
+  # Touchpoint interfaces
+  require "$ROOT${IBEX::DIR}link${IBEX::DIR}pie${IBEX::DIR}modules${IBEX::DIR}session_core.pm";
+
+  my $session_info = PIE::SESSIONINFO->new();
+  my $session_data = $session_info->send_request("$interface_instance|info|all");
+
+  if (exists $session_data->{$interface}) {
+    my $queue = ($session_data->{$interface}->{'pchiequeueroot'}) ? 'pchiequeueroot' : 'sourcequeue';
+    $queue_dir = $session_data->{$interface}->{$queue} . $IBEX::DIR;
+  } else {
+    IBEX::Utils::wlr('K');
+  }
+}
+
+my @MEDIBEX;
+my $SQL = "SELECT ibex,site,acctnum FROM hst WHERE ibex BETWEEN ? AND ? AND site=?";
+while (my $res = $IDB->select_rows($SQL, $FROMDATE, $THRUDATE, $SITE)) {
+  if ($type eq 'med') {
+    push(@MEDIBEX, $res->{'ibex'});
+    next;
+  }
+  my $Q;
+  if ($type eq 'tri') {
+    open $Q, '>', $queue_dir . $TYPE . $res->{'ibex'};
+    close $Q;
+    open $Q, '>', $queue_dir . $ADEVENT . $res->{'ibex'};
+  } elsif ($type eq 'adm') {
+    open $Q, '>', $queue_dir . $ADEVENT . $res->{'ibex'};
+  } else {
+    if ($HIE) {
+      open $Q, '>', $queue_dir . $IBEX::DIR . $res->{'site'} . $IBEX::DIR . $res->{'ibex'};
+    } else {
+      open $Q, '>', $queue_dir . $res->{'ibex'};
+    }
+  }
+  close $Q;
+}
+
+my $timestamp = IBEX::Time::timestamp();
+foreach my $ibx (@MEDIBEX) {
+  my $meds = IBEX::Patient::Meds::MedSvc->new($IDB, $ibx, $SITE, $USER);
+  foreach my $med_obj ($meds->get_orders()) {
+    next unless $med_obj->is_active();
+    open my $Q, '>', $queue_dir . $ibx . $med_obj->{'losecs'} . '_' . $timestamp;
+    print $Q $USER, ':', ($ADEVENT ? $ADEVENT : 'ENTERED');
+    close $Q;
+  }
+}
+
+open my $LOG, '>>',  $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'queuelog.txt';
+print $LOG "$timestamp|$USER|$interface$interface_instance|$FROMDATE|$THRUDATE\n";
+close $LOG;
+
+my $type_param = $TPED ? 'tp' : 't';
+IBEX::Utils::loc("ibex3h.ibx?$type_param=$interface&l=$interface_instance");

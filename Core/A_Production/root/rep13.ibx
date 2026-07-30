@@ -1,0 +1,348 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::Utils;
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::Permission;
+use IBEX::Permission::Admin;
+use IBEX::Time;
+use IBEX::Toolbar::Constants qw(:all);
+use IBEX::Constants qw(:all);
+
+# Permission values
+use constant READ_PERM    => IBEX::Permission::READ_PERM();
+use constant WRITE_PERM   => IBEX::Permission::WRITE_PERM();
+use constant EXCLUDE_PERM => IBEX::Permission::EXCLUDE_PERM();
+
+# Specific permissions we are concerned about
+use constant PERMISSIONS    => IBEX::Permission::PERMISSIONS();
+use constant PASSWORDS      => IBEX::Permission::PASSWORD_ADMIN();
+use constant RECORD_CHANGES => IBEX::Permission::RECORD_CHANGES();
+
+# Permissions categories
+use constant OPERATIONS => IBEX::Permission::Admin::OPERATION_CAT();
+use constant ADMIN      => IBEX::Permission::Admin::ADMIN_CAT();
+use constant REPORTS    => IBEX::Permission::Admin::REPORTS_CAT();
+
+# Permission categories for Staff
+use constant DOCTOR_ACCESS => IBEX::Permission::DOCTORS();
+use constant NURSE_ACCESS  => IBEX::Permission::NURSES();
+use constant ADMIN_ACCESS  => IBEX::Permission::ADMINISTRATORS();
+use constant ASSOC_ACCESS  => IBEX::Permission::ASSOCIATES();
+
+# Input parameters
+use constant {
+  TYPE     => 't',
+  ROLE     => 'r',
+  FUNCTION => 'w',
+  FORCE    => 'f',
+};
+
+our ($USER, undef, $IDB, $mp) = IBEX::AUTH::ibexinit('rep13');
+
+my ($TYPE, $ROLE, $WHAT, $FORCE, $CHANGEVAL, $CHANGEPOS);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq TYPE) {
+    $TYPE = $VAL;
+  } elsif ($NAM eq ROLE) {
+    $ROLE = substr($VAL, 0, 4)
+  } elsif ($NAM eq FUNCTION) {
+    $WHAT = $VAL;
+  } elsif ($NAM eq FORCE) {
+    $FORCE = 'Y';
+  } else {
+    my $subnam = substr($NAM, 0, 1);
+    if (IBEX::Permission::valid_value($subnam)) {
+      $CHANGEVAL = $subnam;
+      $CHANGEPOS = substr($NAM, 1);
+    }
+  }
+}
+
+my $DRS = $mp->drs;
+my $SITE = $mp->site;
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+
+my $usr_grid = $mp->drs->permissions;
+IBEX::Utils::wlr('G') if $usr_grid->is_exclude(PERMISSIONS) and !$usr_grid->is_write(PASSWORDS);
+
+# Verify permission to access Staff info
+my %perms = (
+  ROLE_PHYSC()    => { 'perm' => DOCTOR_ACCESS, 'grid' => 'docgrid', 'name' => 'Doctor' },
+  ROLE_NURSE()    => { 'perm' => NURSE_ACCESS,  'grid' => 'nurgrid', 'name' => 'Nurse' },
+  ROLE_ADMIN()    => { 'perm' => ADMIN_ACCESS,  'grid' => 'admgrid', 'name' => 'Administrator' },
+  ROLE_ASSOC()    => { 'perm' => ASSOC_ACCESS,  'grid' => 'ascgrid', 'name' => 'Associate' },
+);
+
+my $access_perm = $usr_grid->get_perm($perms{$TYPE}->{'perm'});
+
+# If displaying subroles, allow global RWX access and force password changes
+$access_perm = WRITE_PERM if $TYPE eq '*';
+
+# If user is excluded from Staff permission or Permissions, exit with an access violation
+IBEX::Utils::wlr('G') if $access_perm eq EXCLUDE_PERM || $usr_grid->is_exclude(PERMISSIONS);
+
+my $ORG = $mp->org->get_all_fields();
+
+# Initialize datastructure to the roles permissions template and the permissions of all the users
+# that are in that role
+my $STYPE;
+my %tmpl_grid = ('init' => 'Template');
+
+$WHAT = OPERATIONS unless $WHAT eq ADMIN or $WHAT eq REPORTS;
+if ($ROLE =~ /\S/) {
+  # Get grid for subrole.
+  # Subrole name must be pulled from the site specified by org.rolecs!
+  my $res = $IDB->select_row('SELECT name FROM idx WHERE id=? AND type=? AND site=?', $ROLE, '7', $ORG->{'rolecs'});
+  $tmpl_grid{'name'} = $res->{'name'};
+  IBEX::Utils::wlr('K') unless $tmpl_grid{'name'} =~ /\S/;
+
+  # Grid file is always pulled from the current site - we don't want people
+  # making changes to grid files from other sites just because they are sharing
+  # roles from a different site.
+  my $gridfile = $ORG->{'root'} . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'grid' . $ROLE . '.txt';
+  open my $fl, '<', $gridfile;
+  chomp(my $rolegrid = <$fl>);
+  close $fl;
+
+  $tmpl_grid{'grid'} = IBEX::Permission::Admin->new($rolegrid);
+  $tmpl_grid{'num'}  = '*&r=' . $ROLE;
+
+  # In subroles, only show users assigned to major roles that this user has
+  # permission to change
+  $STYPE = join(',', map { "'$_'" } grep { $usr_grid->is_write($perms{$_}->{'perm'}) } keys(%perms));
+} elsif ($perms{$TYPE}) {
+  $STYPE             = "'$TYPE'";
+  $tmpl_grid{'num'}  = $TYPE;
+  $tmpl_grid{'grid'} = IBEX::Permission::Admin->new($ORG->{ $perms{$TYPE}->{'grid'} });
+  $tmpl_grid{'name'} = $perms{$TYPE}->{'name'};
+} else {
+  IBEX::Utils::wlr('K');
+}
+
+my @grids = (\%tmpl_grid);
+
+# If 'force password' selected and user has proper permissions, set force password column in database
+# for all users of the selected type and role
+if ($FORCE eq 'Y' and $usr_grid->is_write(PASSWORDS)) {
+  $IDB->execute("UPDATE drs SET forcepw='Y' WHERE type IN ($STYPE) AND role='$ROLE' AND site=$SITE AND num <> $USER");
+}
+
+# If a particular setting is selected for an 'across the board' change to a permission value, set it for
+# all users of the selected type and role
+if ($CHANGEVAL and $usr_grid->is_write(PERMISSIONS)) {
+  my %grids;
+  my $sql = "SELECT num,grid FROM drs WHERE type IN ($STYPE) AND role='$ROLE' AND site=$SITE AND status='A'";
+  while (my $res = $IDB->select_rows($sql)) {
+    $grids{ $res->{'num'} } = IBEX::Permission::Admin->new($res->{'grid'});
+  }
+  foreach my $auser (keys %grids) {
+    # Do not change the PERMISSIONS value for the current user
+    next if (($CHANGEPOS == PERMISSIONS) && ($auser == $USER));
+    $grids{$auser}->set_perm($CHANGEPOS, $CHANGEVAL);
+    $grids{$auser}->update_user_db($IDB, $USER, $auser);
+  }
+
+  # Audit this transaction
+  my $AUDITDATE = IBEX::Time::timestamp();
+  my $AUDITKEY  = $TYPE;
+  $AUDITKEY .= $ROLE if $TYPE eq '*';
+  my $AUDITINPUT = $CHANGEPOS . '=' . $CHANGEVAL . '|';
+  IBEX::Audit::audit($IDB, $SITE, $AUDITDATE, $USER, $ENV{'REMOTE_ADDR'}, 'rep13', $AUDITKEY, undef, $AUDITINPUT);
+}
+
+# Rebuild toolbars for users, if necessary
+if ($CHANGEVAL) {
+  require 'lib23.ibx';
+
+  foreach (@{IBEX::PREBUILD::get_logged_in_users($IDB, $SITE, $TYPE . $ROLE)}) {
+    IBEX::PREBUILD::delete_user_tb_files($ORG->{'root'}, $SITE, $_->{'num'});
+  }
+  IBEX::PREBUILD::links_all($IDB, $SITE, $TYPE . $ROLE);
+}
+
+my $TTL = ($usr_grid->is_exclude(PERMISSIONS)) ? ' Passwords' : ' Permissions';
+
+$mp->set_all_params({'screen_name' => $tmpl_grid{'name'} . $TTL});
+print $mp->get_display();
+
+print <<JS;
+<SCRIPT>
+function ow(parm) {
+  var urltxt='rep42.ibx?f=rep13&k=' + parm;
+  newWindow=window.open(urltxt,'new','toolbar=0,location=0,status=0,menubar=0,scrollbars=yes,resizable=yes,height=300,width=500,alwaysRaised=yes');
+}
+</SCRIPT>
+JS
+
+print '<CENTER>', "\n";
+
+# Create 'force password change' if user has proper permissions
+if ($usr_grid->is_write(PASSWORDS) &&
+    $access_perm eq WRITE_PERM) {
+  print
+    '<TABLE class="grid"><TR class="data_row0"><FORM ACTION=rep13.ibx METHOD=POST><TD class="grid">',
+    "\n";
+  print '&nbsp;Force all ', $tmpl_grid{'name'};
+  print 's' if $ROLE !~ /\S/;
+  print ' to change password at next login&nbsp;</TD><TD class="grid">', "\n";
+  hid('t', $TYPE);
+  hid('w', $WHAT);
+  hid('r', $ROLE) if $TYPE eq '*';
+  print
+    '<INPUT TYPE=SUBMIT NAME=f VALUE="Force"></TD></TR></FORM></TABLE>',
+    "\n";
+}
+
+my $NBSP = '&nbsp;&nbsp;';
+my $ROLELINK;
+$ROLELINK = '&r=' . $ROLE if $TYPE eq '*';
+
+# Print category links at top of page.  Bold current category.
+my @perm_cat_keys = (OPERATIONS, ADMIN, REPORTS);
+my @perm_cat_vals = qw/ Operation Administration Report /;
+my %SEL;
+@SEL{@perm_cat_keys} = @perm_cat_vals;
+
+foreach (@perm_cat_keys) {
+  if ($WHAT eq $_) {
+    print $NBSP, '<SPAN CLASS="tabbed_link_select">', $SEL{$_}, '</SPAN>', $NBSP, "\n";
+  } else {
+    print $NBSP, '<A class="tabbed_link" HREF=rep13.ibx?t=', $TYPE, '&w=', $_, $ROLELINK, '>', $SEL{$_}, '</A>', $NBSP, "\n";
+  }
+}
+
+# Print link to Change Record if user has permissions
+if ($usr_grid->is_at_least_read(RECORD_CHANGES)) {
+  my $typerole = $TYPE;
+  $typerole .= $ROLE if $TYPE eq '*';
+  my $res = $IDB->select_row("SELECT num FROM aud WHERE site=$SITE AND prog='rep13' AND audkey='$typerole' AND dte>'0'");
+  if ($res->{'num'}) {
+    print ' - ', $NBSP, '<A class="tabbed_link" HREF="javascript:ow(' . "'" . $typerole . "'" . ');">Change Record</A>';
+  }
+}
+print '<BR>', "\n";
+
+# Set up data structure for role links
+my @roles;
+foreach (ROLE_PHYSC, ROLE_NURSE, ROLE_ASSOC) {
+  push(@roles, { 'type' => $_, 'role' => ' ', 'name' => $perms{$_}->{'name'} . 's' });
+}
+
+# Add subroles to data structure
+my $sql = "SELECT name,id as role,'*' as type FROM idx WHERE type='7' AND site=$SITE ORDER BY name";
+while (my $res = $IDB->select_rows($sql)) {
+  push @roles, $res;
+}
+
+# Administrator role is always last in list
+push(@roles, { 'type' => ROLE_ADMIN, 'role' => ' ', 'name' => $perms{ ROLE_ADMIN() }->{'name'} . 's' });
+
+# Print row of role links
+for my $r (@roles) {
+  if ($r->{'type'} eq $TYPE && $r->{'role'} eq ($ROLE || ' ')) {
+    print '<SPAN CLASS="tabbed_link_select">', $r->{'name'}, '</SPAN> ', "\n";
+  } else {
+    print '<A class="tabbed_link" HREF=rep13.ibx?t=', $r->{'type'}, '&w=', $WHAT;
+    print '&r=', $r->{'role'} if $r->{'role'} ne '';
+    print '>', $r->{'name'}, '</A> ';
+  }
+}
+
+# Get all users with the selected role and appropriate type
+$sql = "SELECT num,last,first,init,grid FROM drs WHERE type IN($STYPE) AND role='$ROLE' AND status=? AND site=? ORDER BY init";
+while (my $res = $IDB->select_rows($sql, 'A', $SITE)) {
+  $res->{'grid'} = IBEX::Permission::Admin->new($res->{'grid'});
+  $res->{'name'} = $res->{'last'} . ' ' . $res->{'first'};
+  push @grids, $res;
+}
+
+# Print grid of users and their permissions
+print '<p><TABLE class="grid"><FORM METHOD=POST ACTION=rep13.ibx>', "\n";
+hid('t', $TYPE);
+hid('w', $WHAT);
+hid('r', $ROLE) if $TYPE eq '*';
+
+if ($WHAT eq OPERATIONS or $WHAT eq ADMIN or $WHAT eq REPORTS) {
+  display_role_grid($usr_grid, \@grids, $ORG, $WHAT, $SEL{$WHAT});
+}
+
+print '</FORM></TABLE>', "\n";
+print $mp->bottom();
+
+# Number of columns in table that determines if the permission labels column is
+# printed on the right.  Don't know why it is 18.
+use constant ROW_LABELS_ON_RIGHT_THRESHOLD => 18;
+
+sub display_role_grid {
+  my ($usr_grid, $grids, $org, $cat, $title) = @_;
+  my $user_has_permissions;
+  if ($usr_grid->is_write(PERMISSIONS) && $access_perm eq WRITE_PERM) {
+    $user_has_permissions = 1;
+  }
+
+  # Construct header row.  This will be repeated every 10 rows.
+  my $header = '<TR class="grid_header"><TH>' . $title . '</TH>';
+  $header .= '<TH>Modify</TH>' if $user_has_permissions;
+  for my $grid (@{$grids}) {
+    my $inival =
+      $user_has_permissions ? '<A HREF=ibex17.ibx?n=' . $grid->{'num'} . '>' . $grid->{'init'} . '</A>' :
+                              $grid->{'init'};
+    $header .= '<TH TITLE="' . $grid->{'name'} . '">' . $inival . '</TH>';
+  }
+
+  my $print_labels_on_right = @{$grids} > ROW_LABELS_ON_RIGHT_THRESHOLD;
+  $header .= '<TH>' . $title . '</TH>' if $print_labels_on_right;
+  $header .= '</TR>' . "\n";
+  print $header;
+
+  # Get hash of permissions for the appropriate category
+  my %perms_by_lbl =
+    ($cat eq OPERATIONS) ? IBEX::Permission::Admin::get_operation_perms_by_lbl($org) :
+    ($cat eq ADMIN)      ? IBEX::Permission::Admin::get_administration_perms_by_lbl($org) :
+                           IBEX::Permission::Admin::get_reports_perms_by_lbl($org);
+
+  # Output grid of users and their permissions
+  my $row;
+  for my $perm (sort keys %perms_by_lbl) {
+    $row++;
+    print $header unless $row % 10; # Print header row after every 10 rows
+    print '<TR class="data_row0"><TD class="rowlabel">', $perm, '</TD>';
+
+    # Print permission modify buttons only if user has proper permissions
+    if ($user_has_permissions) {
+      my $perm_number = $perms_by_lbl{$perm};
+      print '<td class="rowlabel" style="text-align:right;">';
+      unless (exists IBEX::Permission::Admin::NO_READ_PERMISSION()->{$perm_number}) {
+        print '<input type="submit" name="', READ_PERM, $perm_number, '" value="',READ_PERM,'">';
+      }
+      print '<input type="submit" name="', WRITE_PERM,   $perm_number, '" value="',WRITE_PERM,'">',
+            '<input type="submit" name="', EXCLUDE_PERM, $perm_number, '" value="',EXCLUDE_PERM,'">',
+            '</td>';
+    }
+
+    # Print out settings for all users for the current permission using the
+    # proper style sheet class
+    for my $grid (@{$grids}) {
+      my $perm_val = $grid->{'grid'}->get_perm($perms_by_lbl{$perm});
+      my $class =
+        ($perm_val eq EXCLUDE_PERM) ? 'exclude_perm' :
+        ($perm_val eq READ_PERM)    ? 'read_perm' :
+                                      'write_perm';
+      print '<TD class="', $class, '">&nbsp;</TD>';
+    }
+    print '<TD class="rowlabel">', $perm, '</TD>' if $print_labels_on_right;
+    print '</TR>', "\n";
+  }
+}
+
+sub hid {
+  print '<INPUT TYPE=HIDDEN NAME="', $_[0], '" VALUE="', $_[1], '">', "\n";
+}

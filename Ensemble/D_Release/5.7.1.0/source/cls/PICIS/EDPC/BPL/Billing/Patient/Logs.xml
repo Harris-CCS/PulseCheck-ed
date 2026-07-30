@@ -1,0 +1,468 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2016.1.1 (Build 108U)" ts="2017-12-07 12:18:23">
+<Class name="PICIS.EDPC.BPL.Billing.Patient.Logs">
+<ClassType>persistent</ClassType>
+<Super>Ens.BusinessProcess,PICIS.EDPC.BPL.Billing.Utilities</Super>
+<TimeChanged>64624,44270.828492</TimeChanged>
+<TimeCreated>63292,29065.049066</TimeCreated>
+
+<Property name="ToEDPCOperation">
+<Description>
+Creates log files i.e. daylog, adtlog, sentlog
+Operation to retrieve information from ED PulseCheck's REST API</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"ToEdpcOpr"</InitialExpression>
+</Property>
+
+<Property name="EmrTextMessageRouter">
+<Description>
+Operation for EMR_TEXT trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutEMRTextMsgRtr"</InitialExpression>
+</Property>
+
+<Property name="FacilityBillingMessageRouter">
+<Description>
+Operation for FACILITY_BILLING trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutFacBilMsgRtr"</InitialExpression>
+</Property>
+
+<Property name="PhysicianBillingMessageRouter">
+<Description>
+Operation for PHYSICIAN_BILLING trigger chart dispatch</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"OutPhyBilMsgRtr"</InitialExpression>
+</Property>
+
+<Property name="SentLogDTL">
+<Description>
+Creates billing Sent log stream</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"PICIS.EDPC.DTL.PatientsToText"</InitialExpression>
+</Property>
+
+<Property name="DayLogDTL">
+<Description>
+Creates daylog or 24hour log stream</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"PICIS.EDPC.DTL.PatientsToText"</InitialExpression>
+</Property>
+
+<Property name="ADTLogDTL">
+<Description>
+Creates ADT log stream</Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"PICIS.EDPC.DTL.ADTHL7ToText"</InitialExpression>
+</Property>
+
+<Property name="DayLogDayRange">
+<Description>
+Daylog day range allows for customization for amount of days when building 24HourLog / DayLog.  By default it is set to 1 day and this is calculated from the start of the batch process.</Description>
+<Type>%String</Type>
+<InitialExpression>"1"</InitialExpression>
+</Property>
+
+<Parameter name="SETTINGS">
+<Type>%String</Type>
+<Default>ToEDPCOperation,EmrTextMessageRouter,FacilityBillingMessageRouter,PhysicianBillingMessageRouter,ADTLogDTL,DayLogDTL,SentLogDTL,DayLogDayRange</Default>
+</Parameter>
+
+<Method name="OnRequest">
+<Description>
+Main request method 
+pRequest.PatientChartXMLIDList - list of GetPatientInfoResponse object ID's
+pRequest.InterfaceId    - Integer value of interface
+pRequest.TriggerType    - String i.e. "EMR_TEXT, FACILITY_BILLING, PHYSICIAN_BILLING"
+pRequest.StartDate      - Sring in %TimeStamp format, batch start date/time
+</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,*pResponse:Ens.Response</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+	
+	try {
+		// Validate parameters and properties
+		if ( ' $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.Request" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request parameter",999,,)
+		}
+		if ( pRequest.TriggerType = "" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request TriggerType property not defined",999,,)
+		}
+		if ( pRequest.InterfaceId = "" ) {		
+			Throw ##class(%Exception.General).%New("Invalid request InterfaceId property not defined",999,,)
+		}
+		
+		// For sent log only, If no list of patients exists to process then exit
+		if ( ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.SentLog" ) && ( ' pRequest.PatientChartXMLIDList.Count() ) ) {
+			Return $$$OK
+		}
+	
+		// Verify patient documents are being sent via FTP or Map drive
+		set tSC = ..ValidateOptionSettings(pRequest)
+		If $$$ISERR(tSC) Throw tSC
+
+		// What type of patient logs are being processed?
+		if ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.ADTLog" ) {
+			set tSC = ..ProcessADTLog(pRequest)
+		} Elseif ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.DayLog" ) {
+			set tSC = ..ProcessDayLog(pRequest)
+		} Elseif ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.SentLog" ) {
+			set tSC = ..ProcessSentLog(pRequest)	
+		}
+		
+		If $$$ISERR(tSC) Throw tSC			
+	}
+	catch errStatus {
+		Set tSC = errStatus.AsStatus()
+	}
+
+	Return tSC
+]]></Implementation>
+</Method>
+
+<Method name="ProcessADTLog">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.ADTLog</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tRequest = ##class(PICIS.EDPC.Messages.GetADTLogRequest).%New()
+	set tRequest.StartDate   = pRequest.StartDate
+	set tRequest.EndDate     = pRequest.EndDate
+	set tRequest.HL7MsgTypes = pRequest.ADTMessageTypes
+		
+	#dim tResponse As PICIS.EDPC.Messages.BillingLog.ADTLog
+		
+	// Send rest call gets list to process
+	set tSC = ..SendRESTCall(tRequest,.tResponse)
+	
+	set tFileNameSuffix = "ADT.HL7"
+
+	If ..OutputFilesBySite(pRequest.InterfaceId) {
+		
+		// Retrieve interface and determine what sites are configured and
+		// loop through each site and create an ADT log for each
+		Set tInterface = ##class(PICIS.Data.Interfaces).%OpenId(pRequest.InterfaceId)
+		For key = 1:1:tInterface.Sites.Count()
+		{
+			Set tSiteID = tInterface.Sites.GetAt(key).Site.%Id()
+			// Retrieve site's messages
+			Set tMessages = tResponse.GetMessagesBySite(tSiteID)
+				
+			If ($IsObject(tMessages)) {
+				// Send Patients
+				Set sc = ..SendLogFiles(pRequest, tMessages, tSiteID, tFileNameSuffix)
+				If $$$ISERR(tSC) return tSC
+			} Else {
+				$$$TRACE("Site "_tInterface.Sites.GetAt(key).Site.%Id()_" has no ADT messages.")
+			}	
+		}
+			
+	} Else {	
+		// Send All Messages (one file for all sites)
+		Set tSC = ..SendLogFiles(pRequest, tResponse.AllMessages, 0, tFileNameSuffix )
+		If $$$ISERR(tSC) return tSC
+	}
+
+	return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="ProcessDayLog">
+<Description>
+Daylog also 24HourLog creates text file for batch/scheduled mode only and 
+only for FTP or MAP drive operations</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.DayLog</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tDayLogPatients = ##class(PICIS.EDPC.Messages.Get24HourLogRequest).%New()
+	
+	// pRequest.StartDate is the beginning date of the the batch request
+	set tDayLogPatients.StartDate = pRequest.StartDate
+	
+	// make sure minimal day value is 1
+	set tDays = $SELECT(..DayLogDayRange>0:..DayLogDayRange,..DayLogDayRange<=0:1)
+	
+	// endate is calculated based on property DayLogDayRange setting
+	set tEndDate = $SYSTEM.SQL.DATEADD("dd",tDays,pRequest.StartDate)
+    set tDayLogPatients.EndDate = $REPLACE(tEndDate,"00:00:00.000","23:59:59.999")
+    
+	set tDayLogPatients.WhichPatients = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("IncludeDayLog",0, pRequest.InterfaceId)
+
+    #dim tResponse As PICIS.EDPC.Messages.BillingLog.TwentyFourLog
+    
+	// Send rest call gets list to process
+	set tSC = ..SendRESTCall(tDayLogPatients,.tResponse)
+	If $$$ISERR(tSC) Return tSC
+	
+	set tFileNameSuffix = "24HRLOG.txt"
+	
+	If ..OutputFilesBySite(pRequest.InterfaceId) {
+		
+		// Retrieve interface and determine what sites are configured and
+		// loop through each site and create a 24hr log for each
+		Set tInterface = ##class(PICIS.Data.Interfaces).%OpenId(pRequest.InterfaceId)
+		
+		For key = 1:1:tInterface.Sites.Count()
+		{
+			Set tSiteID = tInterface.Sites.GetAt(key).Site.%Id()
+
+			// Retrieve site's patients
+			Set tPatients = tResponse.GetPatientsBySite(tSiteID)
+			If ($IsObject(tPatients)) {
+				// Send Patients
+				Set tSC = ..SendLogFiles(pRequest, tPatients, tSiteID, tFileNameSuffix)
+				If $$$ISERR(tSC) Return tSC	
+			} Else {
+				$$$TRACE("Site "_tInterface.Sites.GetAt(key).Site.%Id()_" has no twenty four hour log entries.")
+			}	
+		}
+			
+	} Else {	
+		// Send All Patients (one file for all sites)
+		Set tSC = ..SendLogFiles(pRequest, tResponse.AllPatients, 0, tFileNameSuffix)
+		If $$$ISERR(tSC) Return tSC
+	}
+	
+	return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="ProcessSentLog">
+<Description>
+Create log file of patients that were billed successfully</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.SentLog</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+
+	// create SentLog instance and add all patient info objects
+	set pSentLog = ##class(PICIS.EDPC.Messages.BillingLog.SentLog).%New()
+	
+	For key = 1:1:pRequest.PatientChartXMLIDList.Count() {
+		// PICIS.EDPC.Messages.GetPatientInfoResponse object
+		set tPatientInfo = pRequest.PatientChartXMLIDList.GetAt(key)
+		set tPatientInfo.InterfaceId = pRequest.InterfaceId
+		set tSC = pSentLog.AddPatientInfoResponse(tPatientInfo)
+		If $$$ISERR(tSC) Return tSC	
+	}
+	
+	set tFileNameSuffix = "SENTLOG.txt"
+	
+	// Do we send patients by separate site files?
+	If ..OutputFilesBySite(pRequest.InterfaceId) {	
+		// Retrieve interface and determine what sites are configured and
+		// loop through each site and create a sent log for each
+		Set tInterface = ##class(PICIS.Data.Interfaces).%OpenId(pRequest.InterfaceId)
+		For key = 1:1:tInterface.Sites.Count()
+		{
+			Set tSiteID = tInterface.Sites.GetAt(key).Site.%Id()
+			
+			// Retrieve site's patients
+			Set tPatients = pSentLog.GetPatientsBySite(tSiteID)
+			If ($IsObject(tPatients)) {
+				// Send Patients
+				Set tSC = ..SendLogFiles(pRequest, tPatients, tSiteID, tFileNameSuffix)
+				If $$$ISERR(tSC) Return tSC	
+			} Else {
+				$$$TRACE("Site "_tInterface.Sites.GetAt(key).Site.%Id()_" has no sent log entries.")
+			}	
+		}
+			
+	} Else {	
+		// Send All Patients
+		Set tSC = ..SendLogFiles(pRequest, pSentLog.AllPatients, 0, tFileNameSuffix)
+		If $$$ISERR(tSC) Return tSC
+	}
+	
+	Return tSC
+]]></Implementation>
+</Method>
+
+<Method name="OutputFilesBySite">
+<Description>
+Returns true when global option LogFileName contains the string $$SENDINGFACILITY$$ 
+</Description>
+<FormalSpec>pInterfaceId:%Integer</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	// checks option LogFileName for value SENDINGFACILITY and if populated then separate file names for each site
+	Set filename = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("LogFileName",0,pInterfaceId)
+	
+	If (($DATA(filename) = 0) || (filename = "")) {
+		$$$LOGALERT("Invalid global option setting for 'Log file name (used by ADT, 24hr and sent log)'")
+	}
+	
+	If ($LOCATE(filename, "\$\$SENDINGFACILITY\$\$")) {
+		Return 1
+	}
+	Return 0
+]]></Implementation>
+</Method>
+
+<Method name="SendLogFiles">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,pPatients:PICIS.EDPC.Messages.BillingLog.Patients,pSiteId:%Integer,pSuffix:%String</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Create OutputToFile
+	#dim tOutputToFile as PICIS.EDPC.Messages.OutputToFile
+	Set tSC = ..CreateOutputToFile(pSiteId,.tOutputToFile)
+	If $$$ISERR(tSC) Return tSC
+ 
+	// LogFileName is Global value accross sites, will always be interface id of zero 0
+	set tOutputToFile.Filename = ..CreateLogFilename("LogFileName", pSiteId, pRequest.InterfaceId, pRequest.StartDate, pSuffix, .tSC)
+	If $$$ISERR(tSC) return tSC
+	
+	// Process request through DTL property, transform Patients to stream
+	Set tSC = ..CreateOutputFileStream(pRequest,pPatients,.tStream)
+	If $$$ISERR(tSC) Return tSC
+	
+	Set tOutputToFile.Stream = tStream
+	
+	// Send to message router
+	Return ..DispatchToMessageRouter(pRequest,tOutputToFile)
+]]></Implementation>
+</Method>
+
+<Method name="CreateOutputFileStream">
+<Description>
+Build log file stream via DTL </Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,pMessages:PICIS.EDPC.Messages.BillingLog.Patients,pResponse:%Stream.GlobalBinary</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Set InterfaceId needed for Interface Options lookup
+	Set pMessages.InterfaceId = pRequest.InterfaceId
+	
+	/// Calls associated DTL to creeate Log file stream	
+	Return $CLASSMETHOD(..GetDTLFromRequest(pRequest),"Transform",pMessages,.pResponse)
+]]></Implementation>
+</Method>
+
+<Method name="GetDTLFromRequest">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request</FormalSpec>
+<ReturnType>%String</ReturnType>
+<Implementation><![CDATA[
+	// there are 3 properties of DTL's to process logs Daylog, ADTLog and Sentlog
+	// 
+	if ( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.DayLog") {
+		return ..DayLogDTL
+	} ElseIf( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.ADTLog" ) {
+		return ..ADTLogDTL
+	} ElseIf( $CLASSNAME(pRequest) = "PICIS.EDPC.Messages.Billing.SentLog" ) {
+		return ..SentLogDTL
+	}	
+	
+	return ""
+]]></Implementation>
+</Method>
+
+<Method name="CreateOutputToFile">
+<FormalSpec>pSiteID:%Integer,*pOutputToFile:PICIS.EDPC.Messages.OutputToFile</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	Set pOutputToFile = ##class(PICIS.EDPC.Messages.OutputToFile).%New()
+	Set pOutputToFile.InterfaceID = ..%request.InterfaceId
+	Set pOutputToFile.SiteID = pSiteID
+	
+	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="SendRESTCall">
+<Description>
+Rest call for ADT and DayLog i.e. 24Hour log XML format</Description>
+<FormalSpec>pRequest:Ens.Request,*pResponse:Ens.Response</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return ..SendRequestSync( ..ToEDPCOperation, pRequest, .pResponse)
+]]></Implementation>
+</Method>
+
+<Method name="DispatchToMessageRouter">
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request,pOutputFile:PICIS.EDPC.Messages.OutputToFile</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return ..SendRequestSync( ..GetMessageRouterForTriggerType(pRequest.TriggerType), pOutputFile, .pResponse )
+]]></Implementation>
+</Method>
+
+<Method name="GetMessageRouterForTriggerType">
+<Description>
+Determines which Message router to use for sending chart </Description>
+<FormalSpec>pTriggerType:%String</FormalSpec>
+<ReturnType>%String</ReturnType>
+<Implementation><![CDATA[
+	if (pTriggerType = "EMR_TEXT") {
+		return ..EmrTextMessageRouter
+	}
+	If (pTriggerType = "FACILITY_BILLING") {
+		return ..FacilityBillingMessageRouter
+	}
+	If (pTriggerType = "PHYSICIAN_BILLING") {
+		return ..PhysicianBillingMessageRouter
+	}
+	
+	Return ""
+]]></Implementation>
+</Method>
+
+<Method name="ValidateOptionSettings">
+<Description>
+Validates option settings for the production Operation  
+Documents are only sent over FTP or MAP drive</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.Billing.Request</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Operation for delivery of patient Chart
+	set tTargetOperation = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue("TargetProcess",0,pRequest.InterfaceId)
+	
+	If ( $LOCATE( tTargetOperation, "TCP" ) ) {
+			Set tSC = $$$EnsError("Invalid global option setting for target process must be FTP or MAP operation for trigger type - "_pRequest.TriggerType)
+			return tSC
+	}
+	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="OnResponse">
+<Description>
+Handle a 'Response'</Description>
+<FormalSpec><![CDATA[request:%Library.Persistent,&response:%Library.Persistent,callrequest:%Library.Persistent,callresponse:%Library.Persistent,pCompletionKey:%String]]></FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>LogsDefaultData</DefaultData>
+<Data name="LogsDefaultData">
+<Subscript>"Logs"</Subscript>
+<Value name="1">
+<Value>ToEDPCOperation</Value>
+</Value>
+<Value name="2">
+<Value>EmrTextMessageRouter</Value>
+</Value>
+<Value name="3">
+<Value>FacilityBillingMessageRouter</Value>
+</Value>
+<Value name="4">
+<Value>PhysicianBillingMessageRouter</Value>
+</Value>
+<Value name="5">
+<Value>DayLogDTL</Value>
+</Value>
+<Value name="6">
+<Value>ADTLogDTL</Value>
+</Value>
+<Value name="7">
+<Value>SentLogDTL</Value>
+</Value>
+<Value name="8">
+<Value>DayLogDayRange</Value>
+</Value>
+<Value name="9">
+<Value>MangementPortalSSL</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

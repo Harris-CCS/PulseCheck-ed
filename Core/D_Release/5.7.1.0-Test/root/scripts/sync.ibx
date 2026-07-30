@@ -1,0 +1,622 @@
+use strict;
+
+use CGI;
+use CGI::Cookie;
+use Data::Dumper;
+use Win32::AuthenticateUser;
+
+use constant {
+  DEBUG  => 0, # 0=none, 1=errors, 2=debug
+  DOMAIN => 'Master',
+
+  P4_DEFAULT_USER => 'edpctasks',
+  P4_SERVER       => 'ROSS-PERFORCE',
+  P4_PORT         => '1666',
+
+  UPDATE => 'Update',
+  SYNC   => 'Sync',
+
+  LOG_LIMIT => 10,
+};
+
+use constant ACTIONS => [UPDATE(), SYNC()];
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+my $USER_ID = P4_DEFAULT_USER;
+my $HOSTNAME = get_hostname();
+my $TITLE = $HOSTNAME.' P4 Sync';
+my $SYNC_LOG = $HOSTNAME.'_sync.log';
+my @COOKIES;
+my @ERRORS;
+my $DEBUG = {'data'=>[],'name'=>[]};
+my $P4_PARAMS = {
+  'p' => P4_SERVER().':'.P4_PORT(),
+  'u' => P4_DEFAULT_USER(),
+};
+my @LOG;
+my $LAST_ACTIONS = {};
+
+if ($PARAMS->{'text'}) {
+  print $QUERY->header(
+    -type    => 'text/plain',
+    -expires => 'now',
+  );
+  if ($PARAMS->{'sync'}) {
+    my $workspace = get_workspace();
+    if (my $workspace_info = get_workspace_info($workspace)) {
+      print sync_workspace($workspace_info);
+    }
+  }
+  if (@ERRORS) {
+    print join "\n", @ERRORS;
+  }
+  exit(1);
+}
+
+load_log();
+$USER_ID = get_user_id();
+my $SELECTED_TAB = 'Info';
+my @TABS;
+
+my $STYLES = <<STYLES;
+
+* {
+  -moz-box-sizing: border-box;
+  -webkit-box-sizing: border-box;
+  box-sizing: border-box;
+}
+body {
+  padding:0px;
+  margin:0px;
+  border:0px;
+  height:100%;
+  overflow:hidden;
+}
+#header {
+  position:absolute;
+  left:0px;
+  top:0px;
+  height:65px;
+  width:100%;
+  padding:10px;
+  z-index:5;
+}
+#login_form {
+  float:right;
+}
+#title {
+  display:inline-block;
+  height:30px;
+  font-weight:bold;
+  font-size:24px;
+}
+#content {
+  position:absolute;
+  left:0px;
+  top:0px;
+  height:100%;
+  width:100%;
+  padding-top:65px;
+  overflow:hidden;
+  z-index:4;
+}
+.tab {
+  display:inline-block;
+  height:26px;
+  margin:0px;
+  margin-right:1px;
+  padding:2px;
+  border:1px solid;
+  background-color: #cccccc;
+  cursor:pointer;
+}
+.tab_selected {
+  border-bottom:1px solid #ffffff;
+  background-color: #ffffff;
+  cursor:default;
+}
+.tab_content {
+  height:100%;
+  border:1px solid;
+  overflow:auto;
+}
+.field_display {
+  height:30px;
+  position:relative;
+}
+.field_name {
+  position:absolute;
+  bottom:0px;
+}
+.field_value {
+  position:absolute;
+  bottom:0px;
+  left:100px;
+}
+.field_value_editable {
+  cursor:pointer;
+  text-decoration:underline;
+}
+.field_value_chooser {
+  display:none;
+}
+.more_link {
+  padding-left:10px;
+  cursor:pointer;
+  text-decoration:underline;
+}
+STYLES
+
+my $JAVASCRIPT = '
+$(function() {
+  $(".tab").click(showTab);
+  $(".field_value_editable").click(editField);
+  $(".field_value_undo").click(undoField);
+  $(".more_link").click(moreLogs);
+});
+
+function showTab(e) {
+  var $tab = $(this);
+  if ($tab.hasClass("tab_selected")) {
+    return;
+  }
+  var $hideTab = $(".tab_selected");
+  $hideTab.removeClass("tab_selected");
+  $("#"+$hideTab.attr("id").replace(/tab/,"content")).hide();
+
+  $tab.addClass("tab_selected");
+  $("#"+$tab.attr("id").replace(/tab/,"content")).show();
+}
+
+function editField(e) {
+  var display = $(this);
+  var chooser = display.next();
+  chooser.find("select")
+    .prop("disabled", false);
+  chooser.show();
+  display.hide();
+}
+function undoField(e) {
+  var chooser = $(this).parent();
+  var display = chooser.prev();
+  chooser.find("select")
+    .val(display.text())
+    .prop("disabled", true);
+  chooser.hide();
+  display.show();
+}
+function moreLogs(e) {
+  var $link = $(this);
+  $link.hide();
+  $("#log_"+$link.attr("next")).show();
+}
+';
+
+print
+$QUERY->header(
+  -expires => 'now',
+  -cookie  => \@COOKIES,
+),
+'<!DOCTYPE html>
+<html>
+<head>
+<title>'.$TITLE.'</title>
+<style>'.$STYLES.'</style>
+<script src="../javascript/jquery-1.6.4.min.js"></script>
+<script>'.$JAVASCRIPT.'</script>
+</head>
+<body>';
+
+if (connected()) {
+  my $workspace = get_workspace();
+  my $workspace_info = get_workspace_info($workspace);
+  my $streams = get_streams();
+  my $stream_info;
+  my $sync_needed = sync_needed($workspace);
+
+  my $results;
+  if ($PARAMS->{'sync'} && $workspace_info) {
+    if ($PARAMS->{'Stream'} && $PARAMS->{'Stream'} ne $workspace_info->{'Stream'}) {
+      my $update = switch_stream($workspace,$PARAMS->{'Stream'});
+      $workspace_info = get_workspace_info($workspace);
+      $results .= '<div style="font-weight:bold;">Update: </div><pre>'.$update.'</pre>';
+    }
+    my $sync = sync_workspace($workspace_info);
+    $results .= '<div style="font-weight:bold;">Sync: </div><pre>'.$sync.'</pre>';
+    $sync_needed = sync_needed($workspace);
+    $SELECTED_TAB = 'Results';
+  }
+
+  if ($workspace_info && $workspace_info->{'Stream'}) {
+    $stream_info = get_stream_info($workspace_info->{'Stream'});
+  }
+
+  my $info;
+  $info .= '<form method="POST">' if $USER_ID;
+  $info .= show_field('Workspace', $workspace);
+  $info .= show_field('Stream', $workspace_info->{'Stream'}, $streams);
+  $info .= show_field('Description', $stream_info->{'Description'});
+  $info .= show_field('Sync Status', sync_needed($workspace) ? 'Out of sync' : 'Up to date');
+  $info .= show_field('Last Update', $LAST_ACTIONS->{UPDATE()}->{'message'});
+  $info .= show_field('Last Sync', $LAST_ACTIONS->{SYNC()}->{'message'});
+  $info .= '<br><input type="submit" name="sync" value="Sync"></form>' if $USER_ID;
+  add_tab('Info',$info);
+
+  add_tab('Results',$results);
+}
+else {
+  add_tab('Info','Not connected to Perforce server.');
+}
+
+my $errors = '<ul>';
+foreach my $error (@ERRORS) {
+  $errors .= '<li>'.$error.'</li>';
+}
+$errors .= '</ul>';
+add_tab('Errors',$errors);
+
+my $debug = '<pre>'.Data::Dumper->Dump($DEBUG->{'data'}, $DEBUG->{'name'}).'</pre>';
+add_tab('Debug',$debug);
+
+my $log = "<pre>User ID\t\tDate\t\t\t\tAction\tStream\n</pre>";
+if (@LOG) {
+  for (my $i=$#LOG; $i>=0; $i-=LOG_LIMIT()) {
+    my $next = $i<LOG_LIMIT() ? 0 : $i+1-LOG_LIMIT();
+    $log .= '<span id="log_'.$i.'"';
+    $log .= ' style="display:none;"' if $i != $#LOG;
+    $log .= '><pre>'.join("\n",reverse @LOG[$next..$i]).'</pre>';
+    if ($next) {
+      $log .= '<span class="more_link" next="'.($next-1).'">more</span>';
+    }
+    $log .= "</span>\n";
+  }
+}
+$log .= '</pre>';
+add_tab('Log',$log);
+
+print get_header().get_content().$QUERY->end_html();
+
+sub connected {
+  my $command = 'nslookup '.P4_SERVER().' 2>&1';
+  debug('nslookup_command', $command);
+  my $result = `$command`;
+  chomp $result;
+  debug('nslookup_result', $result);
+  if ($result =~ /\*\*\*.*can't find/) {
+    push @ERRORS, 'Could not connect to '.P4_SERVER();
+    return;
+  }
+  return 1;
+}
+
+sub get_user_id {
+  my $user_id = $QUERY->cookie('user_id');
+  if ($PARAMS->{'logout'}) {
+    $user_id = '';
+    push @COOKIES, CGI::Cookie->new(
+      -name    => 'user_id',
+      -expires => '-1d',
+    );
+  }
+  elsif (!$user_id && $PARAMS->{'login'}) {
+    if ($PARAMS->{'user_id'} && $PARAMS->{'password'}) {
+      if (AuthenticateUser(DOMAIN(), $PARAMS->{'user_id'}, $PARAMS->{'password'})) {
+        $user_id = $PARAMS->{'user_id'};
+        push @COOKIES, CGI::Cookie->new(
+          -name    => 'user_id',
+          -value   => $user_id,
+          -expires => '+1M',
+        );
+      }
+      else {
+        push @ERRORS, 'Login failed!';
+      }
+    }
+  }
+  if ($user_id) {
+    $P4_PARAMS->{'u'} = $user_id;
+  }
+  return $user_id;
+}
+
+sub get_hostname {
+  my $hostname = `hostname`;
+  chomp $hostname;
+  return $hostname;
+}
+
+sub get_page_header {
+  my $header = <<HTML;
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>$TITLE</title>
+    <script src="../javascript/jquery-1.6.4.min.js"></script>
+    $STYLES
+    $JAVASCRIPT
+  </head>
+  <body>
+HTML
+
+  return $JAVASCRIPT.get_header();
+}
+
+sub get_login_form {
+  my $inputs;
+  if ($USER_ID) {
+    $inputs .= $USER_ID.' <input type="submit" name="logout" value="Logout">';
+  }
+  else {
+    $inputs .= '<input type="text" name="user_id"></input> Password: <input type="password" name="password"></input> <input type="submit" name="login" value="Login"></input>';
+  }
+  return '<div id="login_form"><form method="post">User ID: '.$inputs.'</form></div>';
+}
+
+sub add_tab {
+  my $title = shift;
+  my $content = shift;
+
+  push @TABS, {
+    'title'   => $title,
+    'content' => $content,
+  };
+  return;
+}
+
+sub get_tab_menu {
+  my $tabs;
+  foreach my $tab (@TABS) {
+    my $title = $tab->{'title'};
+    my $class = 'tab';
+    $class .= ' tab_selected' if $title eq $SELECTED_TAB;
+    $tabs .= '<span class="'.$class.'" id="'.$title.'_tab">'.$title.'</span>';
+  }
+  return '<div id="tab_menu">'.$tabs.'</div>';
+}
+
+sub get_header {
+  return '<div id="header">'.get_login_form().'<span id="title">'.$TITLE.'</span>'.get_tab_menu().'</div>';
+}
+
+sub get_content {
+  my $contents;
+  foreach my $tab (@TABS) {
+    my $title = $tab->{'title'};
+    my $style = $title eq $SELECTED_TAB ? '' : ' style="display:none;"';
+    $contents .= '<div class="tab_content" id="'.$title.'_content"'.$style.'>'.$tab->{'content'}.'</div>';
+  }
+  return '<div id="content">'.$contents.'</div>';
+}
+
+sub get_workspace {
+  my $workspace;
+  my $workspaces = run_p4_command('clients -E "*_'.$HOSTNAME.'_*"');
+  my @workspaces = split /\n/, $workspaces;
+  if (@workspaces != 1) {
+    debug('workspaces', \@workspaces);
+    push @ERRORS, @workspaces ? 'More than 1 workspace found!' : 'No workspace found!';
+    return;
+  }
+
+  my @workspace = split /\s+/, $workspaces[0];
+  $workspace = $workspace[1];
+  debug('workspace', $workspace);
+  return $workspace;
+}
+
+sub sync_workspace {
+  my $workspace_info = shift;
+
+  my $sync_results;
+  if ($USER_ID) {
+    my $params = {'c'=>$workspace_info->{'Client'}};
+    $params->{'s'} = '' if $USER_ID eq P4_DEFAULT_USER();
+    $sync_results = run_p4_command('sync', $params);
+    log_action(SYNC(), $workspace_info->{'Stream'});
+  }
+  else {
+    push @ERRORS, 'Must be logged in to sync server.';
+  }
+  return $sync_results;
+}
+
+sub run_p4_command {
+  my $p4_command = shift;
+  my $params = shift;
+
+  my $command = 'p4';
+  foreach my $param_hash ($P4_PARAMS, $params) {
+    if (ref $param_hash eq ref {}) {
+      foreach my $flag (keys %{$param_hash}) {
+        $command .= ' -'.$flag.' '.$param_hash->{$flag};
+      }
+    }
+  }
+  $command .= ' '.$p4_command.' 2>&1';
+  debug('p4_command', $command);
+  my $result = `$command`;
+  chomp $result;
+  debug('p4_result', $result);
+  return $result;
+}
+
+sub get_workspace_info {
+  my $workspace_name = shift;
+  my $info = run_p4_command('client -o '.$workspace_name);
+  return parse_info($info);
+}
+
+sub parse_info {
+  my $info = shift;
+
+  my $data = {};
+  my $last_field;
+  foreach my $line (split /\n/, $info) {
+    next if $line =~ /^#/;
+    next if $line !~ /\S/;
+    my $field;
+    my $value;
+    if ($line =~ /^\S/) {
+      ($field, $value) = split /:/, $line, 2;
+      $value =~ s/^\s+//;
+      $last_field = $field if !$value;
+    }
+    else {
+      $field = $last_field;
+      $value = $line;
+      $value =~ s/^\s+//;
+      if ($data->{$field}) {
+        $value = $data->{$field}."\n".$value;
+      }
+    }
+    $data->{$field} = $value;
+  }
+  debug('parse_data', $data);
+  if (!exists $data->{'Update'}) {
+    if ($info =~ /^# A Perforce (\w+)/) {
+      my $type = $1;
+      push @ERRORS, $type.' does not exist: '. $data->{$type};
+    }
+    else {
+      push @ERRORS, $info;
+    }
+    $data = '';
+  }
+  return $data;
+}
+
+sub get_streams {
+  my $streams = run_p4_command('streams //PulseCheck/...');
+  my @streams;
+  foreach my $stream (split /\n/, $streams) {
+    my @stream = split /\s+/, $stream;
+    push @streams, $stream[1];
+  }
+  debug('streams', \@streams);
+  return \@streams;
+}
+
+sub get_stream_info {
+  my $stream = shift;
+  my $info = run_p4_command('stream -o '.$stream);
+  return parse_info($info);
+}
+
+sub switch_stream {
+  my $workspace = shift;
+  my $stream = shift;
+
+  my $workspace_info = get_workspace_info($workspace);
+  if (!$workspace_info) {
+    return 'Workspace does not exist: '.$workspace;
+  }
+  if (!exists $workspace_info->{'Stream'}) {
+    return 'Not a Stream workspace: '.$workspace;
+  }
+  if ($workspace_info->{'Stream'} ne $stream) {
+    my $stream_info = get_stream_info($stream);
+    if (!$stream_info) {
+      return 'Stream does not exist: '.$stream;
+    }
+    my $info = run_p4_command('client -s -S '.$stream.' '.$workspace);
+    if ($info ne 'Client '.$workspace.' switched.') {
+      return $info;
+    }
+  }
+  log_action(UPDATE(), $stream);
+  return 'Workspace '.$workspace.' switched to Stream '.$stream
+}
+
+sub sync_needed {
+  my $workspace = shift;
+
+  my $status = run_p4_command('sync -n', {'c'=>$workspace});
+  return $status ne 'File(s) up-to-date.';
+}
+
+sub show_field {
+  my $name = shift;
+  my $value = shift;
+  my $options = shift;
+
+  my $display;
+  if ($USER_ID && $options) {
+    $display = '<span id="'.$name.'_value_display" class="field_value field_value_editable">'.$value.'</span>';
+    $display .= '<span id="'.$name.'_value_chooser" class="field_value field_value_chooser"><select name="'.$name.'" disabled>'."\n";
+    foreach my $option (@{$options}) {
+      $display .= '<option value="'.$option.'"';
+      $display .= ' selected' if $option eq $value;
+      $display .= '>'.$option.'</option>'."\n";
+    }
+    $display .= '</select><button type="button" class="field_value_undo"><img src="../rmi/images/undo.png" style="vertical-align:middle;"></button></span>';
+  }
+  else {
+    $display = '<span id="'.$name.'_value_display" class="field_value">'.$value.'</span>';
+  }
+
+  return '<div class="field_display" field="'.$name.'"><span class="field_name">'.$name.':</span>'.$display.'</div>'."\n";
+}
+
+sub debug {
+  my $name = shift;
+  my $data = shift;
+
+  push @{$DEBUG->{'name'}}, $name;
+  push @{$DEBUG->{'data'}}, $data;
+}
+
+sub log_action {
+  my $action = shift;
+  my $stream = shift;
+
+  my $date = localtime();
+  if (open my $file, '>>', $SYNC_LOG) {
+    my @line = ($USER_ID,$date,$action,$stream);
+    splice @line,1,0,'' if length $USER_ID < 8;
+    my $line = join("\t", @line);
+    print $file $line."\n";
+    close $file;
+    push @LOG, $line;
+    $LAST_ACTIONS->{$action} = {
+      'user_id' => $USER_ID,
+      'date'    => $date,
+      'action'  => $action,
+      'stream'  => $stream,
+      'message' => $date.' ('.$USER_ID.')',
+    };
+  }
+  else {
+    push @ERRORS, 'Could not write log file: '.$SYNC_LOG;
+  }
+  return;
+}
+
+sub load_log {
+  if (open my $file, $SYNC_LOG) {
+    @LOG = <$file>;
+    close $file;
+    chomp @LOG;
+    my @actions = @{ACTIONS()};
+    foreach my $line (reverse @LOG) {
+      my %line;
+      @line{'user_id','date','action','stream'} = split /\t+/, $line;
+      my @unfound;
+      while (my $action = shift @actions) {
+        if ($line{'action'} eq $action) {
+          $line{'message'} = $line{'date'}.' ('.$line{'user_id'}.')';
+          $LAST_ACTIONS->{$action} = \%line;
+          push @unfound, @actions if @actions;
+          last;
+        }
+        push @unfound, $action;
+      }
+      last if !@unfound;
+      @actions = @unfound;
+    }
+  }
+  else {
+    push @ERRORS, 'Could not read log file: '.$SYNC_LOG;
+  }
+  return;
+}

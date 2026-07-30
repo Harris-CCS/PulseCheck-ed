@@ -1,0 +1,228 @@
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Utils;
+use IBEX::Settings::Site;
+use IBEX::SitePreferences;
+use CGI;
+
+
+
+my ($USER, undef, $DB, $MP) = IBEX::AUTH::ibexinit('complaints');
+
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user;
+IBEX::Utils::wlr('G') if $MP->drs->permissions->is_exclude(IBEX::Permission::CODES());
+
+
+my $org = $MP->org();
+
+
+my $site_settings = IBEX::Settings::Site->new({
+		'site' => $org->get_field('site'),
+		'db' => $DB
+	});
+# Dispatch table of api methods
+
+my %api = (
+	'index' => \&_index,
+	'update_sticky_setting' => \&update_sticky_setting,
+);
+
+my $CGI = new CGI();
+my $parameters = $CGI->Vars();
+
+if (defined $parameters->{'action'} && exists $api{$parameters->{'action'}}) {
+	$api{$parameters->{'action'}}->($parameters);
+} else {
+	_index($parameters);
+}
+
+
+
+sub update_sticky_setting {
+	my $parameters = shift;
+
+	my $status = $parameters->{'sticky_setting'};
+
+	if ($status !~ /^[AI]$/) {
+		_json_response({'error' => 'true'});
+	}
+
+	my $displayOptions = $MP->drs->display_options();
+	
+	$displayOptions->set_option(IBEX::DisplayOptions::RECORD_STATUS_SHOWN(), $status);
+	my $result = $displayOptions->save_options($USER);
+
+	_json_response({'error' => $result});
+}
+
+
+# Index page, default page
+sub _index {
+	my $parameters = shift;
+	require IBEX::CodeSystem;
+
+	my @complaints = _get_all_complaints();
+	my $sticky_setting = substr($MP->drs->get_field('shw'), 8, 1);
+
+
+	my $bootstrapped_data = {
+		'complaints' => \@complaints,
+		'statuses' => _get_statuses(),
+		'codeSystems' => _get_code_systems(),
+		'permissionLevel' => $MP->drs->permissions->is_write(IBEX::Permission::CODES()) ? 'full' : 'readonly',
+		'stickySetting' => $sticky_setting
+	};
+
+
+
+	$MP->single_page_app({
+			'moduleName' => 'admin/complaints'
+		},
+		$bootstrapped_data
+	);
+
+	$MP->set_all_params(
+		'screen_name' => 'Patient Complaints',
+		'doctype' => IBEX::MasterPage::Constants::DOCTYPE_HTML_5()
+	);
+
+	print $MP->get_display();
+
+	print <<"    TEMPLATE";
+		<div id="toast"></div>
+		<div id="main-content"></div>
+    TEMPLATE
+
+    print $MP->get_bottom();
+}
+
+
+# -------------------------------------------------------------
+# Private functions
+# -------------------------------------------------------------
+
+sub _get_all_complaints {
+	my $sql = "SELECT complaints.id, complaints.name, complaints.status, date_add as dateAdd, date_change as dateChange, user_add as userAdd, user_change as userChange,
+					drs.first as drsAddFirst, drs.last as drsAddLast, drs2.first as drsChgFirst, drs2.last as drsChgLast
+				FROM complaints 
+				LEFT join drs ON drs.num = complaints.user_add
+				LEFT JOIN drs AS drs2 ON drs2.num = complaints.user_change
+				WHERE complaints.site = ? 
+				ORDER BY complaints.name";
+
+	my @complaints;
+	while (my $row = $DB->select_rows($sql, $org->get_field('site'))) {
+		$row->{'codes'} = {};
+		push @complaints, $row;
+	}
+
+	for my $complaint (@complaints) {
+		$sql = "SELECT code, code_system FROM complaint_codes
+				WHERE complaint_id = ?";
+
+		while(my $row = $DB->select_rows($sql, $complaint->{'id'})) {
+			$complaint->{'codes'}->{$row->{'code_system'}} = $row;
+		}
+	}
+
+	return @complaints;
+}
+
+
+sub _get_code_system {
+	my $id = shift;
+	my $code;
+	my $desc;
+	if ($id eq 'NACRS') {
+	  $code = 'NACRS Code';
+	  $desc = 'CEDIS Complaint';
+	  $id = $DB->select_row("SELECT id FROM code_systems WHERE name='NACRS'")->{'id'};
+	} else {
+	  $code = 'Code';
+	  $desc = 'Description';
+	}
+	
+	my $codeSystem = IBEX::CodeSystem->new($id);
+
+	return {
+		'id' => $codeSystem->get_id(),
+		'name' => $codeSystem->get_name(),
+		'oid' => $codeSystem->get_oid(),
+		'display' => $codeSystem->get_display(),
+        'code' => $code,
+		'desc' => $desc
+	}
+
+}
+
+
+sub _get_code_systems {
+	my $code_systems = [];
+
+	my $icd_revision = $org->org_options->get_option(IBEX::OrgOptions::ICD_REVISION());
+
+	# Only show the icd9 field if the site setting is set to icd 9 (but we always show icd10)
+	if ($icd_revision eq IBEX::OrgOptions::ICD9() || $icd_revision eq IBEX::OrgOptions::ICD10_TRANSITION()) {
+		push @{$code_systems}, _get_code_system(IBEX::CodeSystem::ICD9_DIAG());
+	}
+
+	# As long as None is not selected, we always show the icd 10 field
+	if ($icd_revision ne IBEX::OrgOptions::ICD_NONE()) {
+		push @{$code_systems}, _get_code_system(IBEX::CodeSystem::ICD10_DIAG());
+	}
+
+	if ($site_settings->get('custom_diagnosis') == 1) {
+		push @{$code_systems}, _get_code_system(IBEX::CodeSystem::CUSTOM_DIAGNOSIS());
+	}
+	
+	if (IBEX::SitePreferences->new($DB, $org->get_field('site'))->{'prefs'}->{IBEX::SitePreferences::ORG_PREFERENCES()}->{'ectas'} eq 'Y') {
+	  push @{$code_systems}, _get_code_system('NACRS');
+	}
+
+	return $code_systems;
+}
+
+
+sub _get_statuses {
+	my $statuses = [
+		{ 'value' => 'A', 'text' => 'Active' },
+		{ 'value' => 'I', 'text' => 'Inactive' },
+	];
+
+	if ($org->org_options->get_option(IBEX::OrgOptions::ADV_ADM_RISK_CHART()) eq 'Y') {
+		push @{$statuses},{ 'value' => 'Z', 'text' => 'High Risk' };
+	}
+	push @{$statuses},
+		{ 'value' => 'B', 'text' => 'Blue' },
+		{ 'value' => 'G', 'text' => 'Green' },
+		{ 'value' => 'K', 'text' => 'Gray' },
+		{ 'value' => 'Q', 'text' => 'Pink' },
+		{ 'value' => 'P', 'text' => 'Purple' },
+		{ 'value' => 'R', 'text' => 'Red' },
+		{ 'value' => 'X', 'text' => 'Black' },
+		{ 'value' => 'Y', 'text' => 'Yellow' },
+		{ 'value' => 'O', 'text' => 'Orange' };
+
+	return $statuses;
+}
+
+
+
+# Output the json response for the ajax request
+sub _json_response {
+	use JSON;
+	my $object = shift;
+
+	my $userAgent = $CGI->user_agent();
+	my $dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_JSON();
+	if ($userAgent =~ m/MSIE [\d]+\.0;/) {
+		$dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_TEXT();
+	}
+
+	print $dataType, "\n", 
+		  IBEX::MasterPage::Constants::HTTP_NO_CACHE(), "\n\n",
+  		  to_json($object);
+  	exit;
+}

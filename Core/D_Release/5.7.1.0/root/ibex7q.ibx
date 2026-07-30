@@ -1,0 +1,267 @@
+use strict;
+ 
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::ClinicalId;
+use IBEX::CodeShare;
+use IBEX::Escape;
+use IBEX::MasterPage;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use JSON;
+
+use constant NL => "\n";
+use constant CARE_COORD_IDX_TYPE => 'CC';
+
+# supersearch constants
+use constant SUPER_SEARCH_WIDTH   => 200;
+use constant SUPER_SEARCH_LIMIT   => 100;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit( 'ibex7q' );
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user;
+my $PERM = $DRS->permissions();
+my $CODESPERM = $PERM->get_perm(IBEX::Permission::CODES());
+my $CODESPERMWRITE = $CODESPERM eq IBEX::Permission::WRITE_PERM;
+IBEX::Utils::wlr('G') if $CODESPERM eq IBEX::Permission::EXCLUDE_PERM;
+my $SITE = $MP->site();
+my $CS_SITE = IBEX::CodeShare->new($IDB, $SITE)->get_cs_site(IBEX::CodeShare::COORDINATION_BOARD());
+
+my ($AJAX, $SEARCH, $NAME, $DEL, $SAVE, $CLINICAL_ID, $DESC, $COLUMN_TITLE_HTML);
+foreach my $param (IBEX::Utils::get_params()) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'search') {
+    $SEARCH = $value;
+  }
+  elsif ($name eq 'ajax') {
+    $AJAX = $value;
+  }
+  elsif ($name eq 'del') {
+    $DEL = $value;
+  }
+  elsif ($name eq 'name') {
+    $NAME = $value;
+  }
+  elsif ($name eq 'save') {
+    $SAVE = $value;
+  }
+  elsif ($name eq 'clinIDSearch') {
+    $CLINICAL_ID = $value;
+  }
+  elsif ($name eq 'description') {
+    $DESC = $value;
+  }
+}
+
+if ($AJAX) {
+  my $type = IBEX::MasterPage::HTTP_CONTENT_JSON();
+  my $content;
+
+  if ($AJAX eq 'search') {
+    my $clinical_id = IBEX::ClinicalId->new();
+    my $results = $clinical_id->search($SEARCH, $CS_SITE);
+    foreach my $result (@{$results}) {
+      $result->{'value'} = $result->{'clinical_id'};
+      $result->{'key'} = $result->{'id'};
+      $result->{'meta'} = $result->{'description'};
+    }
+    $content = to_json($results);
+  }
+  print join "\n", $type, IBEX::MasterPage::HTTP_NO_CACHE(), '', $content;
+  exit();
+}
+elsif ($DEL) {
+  my $sql = "DELETE FROM coordination_board WHERE id=?";
+  $IDB->execute( $sql, $DEL );
+  IBEX::Utils::loc('ibex7q.ibx?name='.IBEX::Escape::url_escape($NAME));
+}
+elsif ($SAVE) {
+  my @vals;
+  if ($CLINICAL_ID !~ /\S/) {
+    $MP->editchecks('Clinical ID must have a value');
+  }
+  if ($DESC !~ /\S/) {
+    $MP->editchecks('Description must have a value');
+  }
+  if ($MP->editchecks()) {
+    print $MP->get_display();
+    exit;
+  }
+  my $sql = "SELECT id FROM coordination_board WHERE name=? AND clinical_id=? AND site=?";
+  push @vals, $NAME, $CLINICAL_ID, $CS_SITE;
+  my $res = $IDB->select_row($sql, @vals);
+  if ($res->{'id'}) {
+    $sql = "UPDATE coordination_board SET description=? WHERE name=? AND clinical_id=? AND site=?";
+    @vals = ($DESC, $NAME, $CLINICAL_ID, $CS_SITE);
+    $IDB->execute( $sql, @vals ); 
+  }
+  else {
+    $sql = "INSERT INTO coordination_board (name,clinical_id,description,site,usr,date) VALUES (?,?,?,?,?,?)";
+    @vals = ($NAME, $CLINICAL_ID, $DESC, $CS_SITE, $IBEX::AUTH::USER, IBEX::Time::timestamp_no_seconds());
+    $IDB->execute( $sql, @vals ); 
+  }
+  IBEX::Utils::loc('ibex7q.ibx?name='.IBEX::Escape::url_escape($NAME));
+}
+
+if ($NAME !~ /\S/) {
+  $COLUMN_TITLE_HTML = get_columns_html();
+}
+
+$MP->body_content(get_html());
+print $MP->get_display().'<center>';
+
+# Generate the HTML
+sub get_html {
+  my $clinicalID_search = IBEX::Autocomplete->new(
+                            'name'              => 'clinIDSearch',
+                            'api_path'          => 'getApiPath',
+                            'search_term'       => 'search',
+                            'width'             => SUPER_SEARCH_WIDTH,
+                            'select_action'     => 'selectClinicalID',
+                            'min_length'        => 1,
+                            'remote_params'     => {},
+                            'presentation_keys' => [{'template' => 'text', 'item' => 'clinical_id'},
+                                                    {'template' => 'description', 'item' => 'description'}],
+                            'presentation_type' => 'autocomplete.list-with-description-bold-template',
+                            'value'             => $CLINICAL_ID,
+  );
+  my $search = $clinicalID_search->render();
+  $COLUMN_TITLE_HTML = get_columns_html() if !$COLUMN_TITLE_HTML;
+  my $escaped_name = IBEX::Escape::url_escape($NAME);
+  my $js = <<JS;
+  <script type="text/javascript">
+  function getApiPath() {
+    return 'ibex7q.ibx?ajax=search';
+  }
+  function updateTable() {
+    var nameVal = document.getElementById('columntitle').value;
+    window.location.href = 'ibex7q.ibx?name=' + encodeURIComponent(nameVal);
+  }
+  function selectClinicalID(event,ui) {
+    \$cnt = 0;
+    \$foundit = 0;
+    \$('#columndata tr').each(function(){
+      \$(this).find('td').each(function(){
+        if (\$foundit == 1) {
+          jQuery("#description").val(\$(this).text());
+          return false;
+        }
+        \$cnt = \$cnt + 1;
+        if (\$cnt % 4 != 1 ) {
+          return true;
+        }
+        if (\$(this).text() == ui.item.label) {
+          \$foundit = 1;
+        }
+      })
+      if (\$foundit == 1) {
+        return false;
+      }
+    })
+    if (\$foundit == 0) {
+      jQuery("#description").val('');
+    }
+    return ui.item.label;
+  }
+  </script>
+JS
+  my $html = <<HTML;
+  <div id="search_table" style="text-align:center;padding-bottom:20px;">
+  <form action="ibex7q.ibx?name=$escaped_name" method="post">
+  <input name="save" type="hidden" value="1">
+  <input name="name" type="hidden" value="$NAME">
+  <table class="grid">
+    <tbody>
+      <tr class="grid_header"><th colspan="2">Coordination Board</th></tr>
+      <tr class="template_row">
+        <td class="rowlabel">Column Title</td>
+        <td class="template" nowrap>
+          $COLUMN_TITLE_HTML
+        </td>
+      </tr>
+      <tr class="template_row">
+        <td class="rowlabel">Clinical ID</td>
+        <td class="template" nowrap>
+          <input type="hidden" id="clinical_key">
+          $search
+        </td>
+      </tr>
+      <tr class="template_row">
+        <td class="rowlabel">Description</td>
+        <td class="template"><input id="description" name="description" maxlength="80" size="40" value="$DESC"></td>
+      </tr>
+    </tbody>
+HTML
+
+  if ($CODESPERMWRITE) {
+    $html .= <<HTML2;
+    <tfoot>
+      <tr class="template_footer">
+        <td class="template_footer" colspan="2"><input name="sav" type="submit" value="Enter"></td>
+      </tr>
+    </tfoot>
+HTML2
+  }
+
+  $html .= <<HTML3;  
+  </table>
+  </form>
+  </div>
+HTML3
+  
+  return $js.$html.get_column_data_html();
+}
+
+sub get_columns_html {
+  my (@vals, @data);
+  my $sql = "SELECT name,id FROM idx WHERE type=? AND site=? AND status=? ORDER BY misc2 ASC";
+  push @vals, CARE_COORD_IDX_TYPE, $CS_SITE, 'A';
+
+  while (my $res = $IDB->select_rows($sql, @vals)) {
+    $NAME = $res->{'name'} if !$NAME;
+    push @data, $res;
+  }
+
+  my $html = '<select id="columntitle" name="columntitle" onchange="updateTable()">'."\n";
+  foreach my $idxs (@data) {
+    $html .= '<option value="'.$idxs->{'name'}.'" '.($NAME eq $idxs->{'name'} ? 'selected' : '').'>'.$idxs->{'name'}.'</option>'."\n";
+  }
+  $html   .= '</select>'."\n";
+  return $html;
+}
+
+sub get_column_data_html {
+  return '' if $NAME !~ /\S/;
+  my (@vals, @data);
+  my $sql = "SELECT * FROM coordination_board WHERE name=? AND site=? ORDER BY clinical_id";
+  push @vals, $NAME, $CS_SITE;
+
+  while (my $res = $IDB->select_rows($sql, @vals)) {
+    push @data, $res;
+  }
+
+  my $html = '<center>'.NL;
+  $html   .= '<table class="grid" id="columndata">'.NL;
+  $html   .= '<tr class="grid_header"><th colspan="4">'.$NAME.'</th></tr>'.NL;
+  foreach my $row ( @data ) {
+    my $escaped_name = IBEX::Escape::url_escape($row->{'name'});
+    $html .= '<tr class="data_row0">'.NL;
+    $html .= '<td class="grid">'.$row->{'clinical_id'}.'</td>'.NL;
+    $html .= '<td class="grid">'.$row->{'description'}.'</td>'.NL;
+    $html .= '<td class="grid">'.($CODESPERMWRITE ? '<a href="ibex7q.ibx?clinIDSearch='.$row->{'clinical_id'}
+            .'&name='.$escaped_name.'&description='.IBEX::Escape::url_escape($row->{'description'}).'">'
+            .'<img class="icon" src="/rmi/images/edit.gif" border="0" alt="Edit"></a>' : '').'</td>'.NL;
+    $html .= '<td class="grid">'.($CODESPERMWRITE ? '<a href="ibex7q.ibx?del='.$row->{'id'}.'&name='.$escaped_name
+            .'"><img class="icon" src="/rmi/images/trash.gif" border="0" alt="Delete"></a>' : '').'</td>'.NL;
+    $html .= '</tr>'.NL;
+  }
+  $html   .= '</tbody>'.NL;
+  $html   .= '</table>'.NL;
+  $html   .= '</center>';
+
+  return $html;
+}

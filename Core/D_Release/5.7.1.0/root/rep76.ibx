@@ -1,0 +1,146 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Utils;
+use IBEX::Escape;
+use IBEX::Report;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::CodeSystem::Searcher;
+use IBEX::Problem::Episode;
+use IBEX::Drs;
+
+use constant HEADER  => [ 'Triage Date', 'Code', 'Code Type', 'Problem Name',
+                          'Preferred Name', 'Status', 'Confirm Status',
+                          'Date Diagnosed', 'Date Resolved', 'Notes', 'Action',
+                          'Action Date', 'User' ];
+
+my( $ibex, $dogrid );
+
+my $params = IBEX::Utils::get_params();
+foreach my $param ( IBEX::Utils::parse_params($params) ) {
+  if ( $param->{'name'} eq 'p' ) {
+    $ibex = $param->{'val'};
+  }
+  elsif ( $param->{'name'} eq 'dogrid' ) {
+    $dogrid = $param->{'val'};
+  }
+}
+
+IBEX::Utils::wlr('K') unless $ibex;
+
+my( $user, undef, $idb, $masterpage ) = IBEX::AUTH::ibexinit('rep76');
+
+my $drs = $masterpage->drs;
+
+IBEX::Utils::wlr('U') if $drs->is_invalid_user();
+
+my $grid = $drs->permissions();
+IBEX::Utils::wlr('G') if $grid->is_exclude( IBEX::Permission::PROBLEM_LIST() );
+
+my $org = $masterpage->org;
+
+my $gridfile = $org->get_field('root') . 'temp' . $IBEX::DIR . $user . 'rep76.grid';
+my $baseurl  = "rep76.ibx?p=$ibex&dogrid=rep76";
+
+my $report = IBEX::Report->new($gridfile);
+
+if ($dogrid) {
+  $report->extract($params);
+}
+else {
+  $report->set_header( HEADER() );
+  $report->set_column_type('Date Diagnosed', IBEX::Report::DATE());
+  $report->set_column_type('Date Resolved', IBEX::Report::DATE());
+  $report->set_column_type('Action Date', IBEX::Report::DATE());
+  $report->set_column_type('Code', IBEX::Report::CHAR());
+
+  my @ibexes = IBEX::Patient->new($ibex)->get_all_visits({'only_previous_visits' => 1, 'only_current_site'=> 1});
+
+  # Define query to get every row in both tables.
+	# Sort the rows based upon the modify date in a descending order
+	my @columns = qw(problem_code problem_code_system problem_name ibex
+                   problem_display status_display onset_date resolution_date
+                   comment modify_date modify_user action confirm_status);
+  my $sql_pl_audit = 'SELECT ' . (join ',', @columns) . ' '
+                   . 'FROM problem_episode '
+                   . 'WHERE ibex in (' . (join ',', ('?') x @ibexes) . ')'
+                   . 'UNION ALL SELECT ' . (join ',', @columns) . ' '
+                   . 'FROM problem_episode_history '
+                   . 'WHERE ibex in (' . (join ',', ('?') x @ibexes) . ')'
+                   . 'ORDER BY modify_date DESC';
+
+  # store all the rows in the pl_audit array.
+  my @pl_audit;
+  while ( my $pl_audit_ref = $idb->select_rows($sql_pl_audit, @ibexes, @ibexes) ) {
+    push @pl_audit, $pl_audit_ref;
+  }
+
+  # Process each row
+  my %users;
+  my $searcher = IBEX::CodeSystem::Searcher->new();
+  foreach my $pl (@pl_audit) {
+    # Rename the action based upon the ACTION_DISPLAYS constant
+    $pl->{'action'} = IBEX::Problem::Episode::ACTION_DISPLAYS()->{ $pl->{'action'} };
+    # Get the code name from the code_systems table, or the name,
+    #  if it isn't mapped in the table
+    my $code_system_display;
+    if ($pl->{'problem_code_system'} =~ /\S/) {
+      $code_system_display = $searcher->find_by_oid($pl->{'problem_code_system'})->get_display() ||
+                             $pl->{'problem_code_system'};
+    }
+    # Default the user to 'System' and overwrite as necessary
+    my $user = 'System';
+    if ( $pl->{'modify_user'} > 0 ) {
+      if ( not exists $users{$pl->{'modify_user'}} ) {
+        my $drs_obj = IBEX::Drs->new($pl->{'modify_user'});
+        my $name = $drs_obj->get_name();
+        $users{$pl->{'modify_user'}} = $name;
+      }
+      $user = $users{$pl->{'modify_user'}};
+    }
+    # Add a row to the report table
+    my $row = $report->add_row(
+                                $pl->{'ibex'},
+                                IBEX::Escape::html_escape( $pl->{'problem_code'} ),
+                                IBEX::Escape::html_escape( $code_system_display ),
+                                IBEX::Escape::html_escape( $pl->{'problem_name'} ),
+                                IBEX::Escape::html_escape( $pl->{'problem_display'} ),
+                                IBEX::Escape::html_escape( $pl->{'status_display'} ),
+                                IBEX::Escape::html_escape( IBEX::Problem::Episode::CONFIRM_DISPLAYS()->{ $pl->{'confirm_status'} } ),
+                                $pl->{'onset_date'},
+                                $pl->{'resolution_date'},
+                                IBEX::Escape::html_escape( $pl->{'comment'} ),
+                                $pl->{'action'},
+                                IBEX::Time::sql_datetime_to_timestamp($pl->{'modify_date'}),
+                                IBEX::Escape::html_escape( $user )
+                              );
+  }
+}
+
+my $row_count = ( $report && $report->row_count() ) ? $report->row_count() : 0;
+
+$masterpage->no_fixed_header(1);
+
+print $masterpage->get_display();
+
+print "<center>\n<!--Output Start-->\n";
+print '<form name=forma action="ibex37.mpex" method="POST">', "\n";
+print '<table class="grid highlightable">',                                "\n";
+
+$report->html_render($baseurl);
+
+print "<!--Output Stop-->\n</table>\n</form>\n";
+
+if ( $row_count && $grid->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() ) ) {
+  IBEX::Report::extract_form( 'rep76.ibx', undef, $org->org_options->get_option( IBEX::OrgOptions::RPT_EXTRACT_FORMAT() ), 'rep76' );
+}
+
+print "</center>\n";
+print $masterpage->get_bottom();

@@ -1,0 +1,1102 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+### enter tasks                                                ###
+##################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Department;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+use Time::Local;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Signatures::AuditEntry;
+BEGIN { require 'lib12.ibx'; }
+
+use constant {
+  # A received order with a specimen collection date is still represented
+  # in the database as status 30 (received), but has ord_info.specdate set.
+  # *31 only means something to this program!*
+  RECEIVED_ORDER_WITH_SPECIMEN => '31',
+};
+
+# Indicator colors assigned to each order status
+use constant STATUS_INDICATORS => {
+  IBEX::OE::CANCELED_ORDER_1()   => 'blank',
+  IBEX::OE::CANCELED_ORDER_2()   => 'blank',
+  IBEX::OE::PENDING_ORDER()      => 'red',
+  IBEX::OE::RECEIVED_ORDER()     => 'blue',
+  RECEIVED_ORDER_WITH_SPECIMEN() => 'orange',
+  IBEX::OE::RESULTED_ORDER()     => 'green',
+  IBEX::OE::SENT_ORDER()         => 'purple',
+};
+
+# order status
+use constant ORDER_STATUS => {
+  IBEX::OE::CANCELED_ORDER_1() => 'Canceled:',
+  IBEX::OE::CANCELED_ORDER_2() => 'Canceled:',
+  IBEX::OE::PENDING_ORDER()    => 'Pending',
+  IBEX::OE::RECEIVED_ORDER()   => 'Received',
+  IBEX::OE::RESULTED_ORDER()   => 'Resulted',
+  IBEX::OE::SENT_ORDER()       => 'Sent',
+};
+
+use constant COPYRIGHT => 'Copyright Picis, Inc.';
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex6e');
+
+my (%cancel, %done, %selected, %reason_for_cancel, $IBEX, $PRINT, $PRINTER, $SEND_DONE);
+
+my @PRS = IBEX::Utils::get_params();
+foreach (@PRS) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  next unless $VAL =~ /\S/;
+  if ( $NAM eq 'c' ) { $cancel{$VAL} = 1; }
+  elsif ( $NAM =~ /^[ds]$/ ) { $done{$VAL} = 1; }
+  elsif ( $NAM eq 'cbx' )       { $selected{$VAL} = 1; }
+  elsif ( $NAM eq 'p' )         { $IBEX           = $VAL; }
+  elsif ( $NAM eq 'print' )     { $PRINT          = $VAL; }
+  elsif ( $NAM eq 'printer' )   { $PRINTER        = $VAL; }
+  elsif ( $NAM eq 'send_done' ) { $SEND_DONE      = $VAL; }
+  elsif ( $NAM =~ /^reason_for_cancel_(\d+)/ ) { $reason_for_cancel{$1} = $VAL; }
+}
+
+# If we somehow did not get any checkbox selections, redirect back
+if (!%cancel && !%done && !%selected) {
+  IBEX::OE::redirect($ENV{'HTTP_REFERER'});
+}
+
+# If Send/Done was pressed, all the "selected" orders should go
+# through "Done" processing.
+%done = %selected if $SEND_DONE;
+
+my $SYSDATE = IBEX::Time::timestamp_no_seconds();
+
+my $drs = $MP->drs()->get_all_fields();
+IBEX::Utils::wlr('U') unless $drs->{'grid'};
+
+my $tasks_perm = IBEX::Permission->new($drs->{'grid'})->get_perm(IBEX::Permission::MY_TASKS);
+# If we're doing anything other than a print, we need write permission
+IBEX::Utils::wlr('G')
+  if $tasks_perm eq IBEX::Permission::EXCLUDE_PERM
+    or ($tasks_perm ne IBEX::Permission::WRITE_PERM && (%done || %cancel) && !$PRINT);
+
+my $SITE = $drs->{'site'};
+
+my $org = $MP->org()->get_all_fields();
+my $have_orders = ($org->{'gotord'} eq 'S' || $org->{'gotrad'} eq 'S');
+my $GOTORDNEW   = substr($org->{'orderentry'}, 1, 1);
+my $GOTORDCODES = substr($org->{'orderentry'}, 2, 1) eq 'Y';
+my $ORDTABLE    = ($GOTORDNEW eq 'Y') ? 'ord_info' : 'ord';
+
+my $ROOT = $org->{'root'};
+my $config = get_config();
+
+my $patient = $MP->pat($IBEX);
+my $PAT = $patient->get_all_fields();
+IBEX::Utils::wlr('K') unless exists($PAT->{'ibex'});
+
+my ($MEDREC, $ACCTNUM, $DEPT, $WARD, $BED) = @{$PAT}{'medrec','acctnum','dept','ward','bed'};
+$MEDREC =~ s/\s+$//;
+$ACCTNUM =~ s/\s+$//;
+
+my (%CUSTOMDEPTS, %doctors, %original_values, $instructions) = ();
+my $sql = 'SELECT id,misc,misc2 FROM idx WHERE site=? AND type=? AND status=?';
+while (my $res = $IDB->select_rows($sql, $org->{'svccs'}, '8', 'A')) {
+  if ($res->{'misc'} =~ /\S/) {
+    $CUSTOMDEPTS{ $res->{'id'} } =  $res->{'misc'} . '|' . $res->{'misc2'};
+  }
+}
+
+my $dept = IBEX::Department::get_dept({'site' => $SITE, 'dept' => $DEPT});
+my $ward = IBEX::Ward::get_ward({'site' => $SITE, 'dept' => $DEPT, 'ward' => $WARD});
+my $DEPTNAME = $dept->{$DEPT}->{'name'};
+my $WARDNAME = $ward->{"$DEPT|$WARD"}->{'name'};
+
+my $order_defaults = IBEX::OE::load_query_info($org->{'svccs'}, $IDB);
+
+my $order_codes = ();
+if ($GOTORDCODES) {
+  $order_codes = IBEX::OE::Codeset->new($org->{'svccs'});
+} else {
+  $order_codes = IBEX::OE::load_order_codes(@{$org}->{'root','svccs'});
+}
+
+my( $TXT, $CANCELIT, $DONE );
+my %order_indicators;
+my @losecs_list = (keys %cancel, keys %done);
+if (@losecs_list) {
+  $sql = 'SELECT name,trxdate,thrudate,status,face,losecs FROM trx WHERE site=? AND ibex=? AND losecs IN(' . join(',',(('?') x @losecs_list)) . ')';
+  while(my $res = $IDB->select_rows($sql, $SITE, $IBEX, @losecs_list)) {
+
+    # Skip the ones that appear in both lists
+    if ($done{$res->{'losecs'}} && $cancel{$res->{'losecs'}}) {
+      next;
+    }
+    next unless $res->{'trxdate'} =~ /\S/;
+
+    my ($TRXDATE, $TRXNAME, $TRXFACE) = @{$res}{'trxdate', 'name', 'face'};
+
+    if ($res->{'status'} eq 'S') {
+      $TXT .= 'Already sent on charge interface: ' . $TRXNAME . '<BR>';
+      next;
+    }
+
+    my $IMN = IBEX::Time::diff_minutes($TRXDATE, $SYSDATE);
+    if ($cancel{$res->{'losecs'}}) {
+      if ($res->{'status'} ne 'A') {
+        $TXT .= 'Already canceled: ' . $TRXNAME . '<BR>';
+        next;
+      }
+      $IDB->execute(
+                     'UPDATE trx SET thrudate=?,mins=?,status=?,usrchg=?,datechg=? WHERE ibex=? AND losecs=?',
+                     $SYSDATE, $IMN, 'I', $USER, $SYSDATE, $IBEX, $res->{'losecs'}
+                   );
+      $CANCELIT = 'D';
+    } else {
+      $IDB->execute(
+                    'UPDATE trx SET thrudate=?,mins=?,usrchg=? WHERE site=? AND ibex=? AND losecs=?',
+                    $SYSDATE, $IMN, $USER, $SITE, $IBEX, $res->{'losecs'}
+                   );
+      $DONE = 1;
+      $order_indicators{$TRXFACE} = 'blue' if $TRXFACE ne 'Q';
+    }
+  }
+}
+
+unless ($have_orders) {
+  if ($DONE) {
+    IBEX::OE::update_order_indicators($IBEX, $drs->{'site'}, \%order_indicators);
+  }
+  my $nurse_orders = get_nurse_order_count($SITE, $IBEX);
+  if ($nurse_orders == 0) {
+    $IDB->execute('UPDATE pat SET ord4=? WHERE ibex=? AND site=?', '', $IBEX, $SITE);
+  }
+
+  my $nurse_orders_done = 1;
+  if ($DONE) {
+    my $sql = 'SELECT thrudate, ibex FROM trx WHERE site=? AND ibex=? AND type=? AND service=? AND face=? AND status=?';
+    while (my $res = $IDB->select_rows($sql, $SITE, $IBEX, 'Q', '230', 'Q', 'A')) {
+      unless ($res->{'thrudate'} =~ /\S/) {
+        $nurse_orders_done = 0;
+        last;
+      }
+    }
+    if ($nurse_orders_done == 1 && $nurse_orders > 0) {
+      $IDB->execute('UPDATE pat SET ord4=? WHERE ibex=? AND site=?', 'D', $IBEX, $SITE);
+    }
+  }
+  if ($CANCELIT eq 'D') {
+    my $nurse_orders = get_nurse_order_count($SITE, $IBEX);
+    if ($nurse_orders < 1) {
+      $IDB->execute('UPDATE pat SET ord4=? WHERE ibex=? AND site=?', '', $IBEX, $SITE);
+    }
+  }
+}
+
+if ( %done && !keys %cancel ) {
+  if ( $MEDREC !~ /\S/ ) {
+    $TXT .= 'No medical record number for this patient.<BR>';
+  }
+  if ( $ACCTNUM !~ /\S/ ) {
+    $TXT .= 'No account number for this patient.<BR>';
+  }
+  if ( $config->{'check_visitnumber'} eq 'Y' && $PAT->{'unit'} !~ /\S/ ) {
+    $TXT .= 'No visit number for this patient.<BR>';
+  }
+}
+
+top($TXT) if $TXT;
+
+our ($dvc_ptype, $patient_name, $bold_print, $normal_print) = ();
+if ($PRINT) {
+  $dvc_ptype = $IDB->select_row( 'SELECT ptype FROM dvc WHERE num=? AND status=?', $PRINTER, 'Y' )->{'ptype'};
+
+  require IBEX::Print;
+  $patient_name = $patient->get_name({'truncate' => 1});
+
+  $bold_print   = chr(27) . '(s1B';
+  $normal_print = chr(27) . '(s0B';
+}
+
+my %send_fields;
+undef %order_indicators;
+my (%processed_orders, $message_count);
+# Reverse parameters because checkbox comes first on the screen, and
+# %send_fields (which comes after) needs to be populated before update_order
+# is called.
+foreach my $pair (reverse @PRS) {
+  my $name  = $pair->{'name'};
+  my $value = $pair->{'val'};
+  $name =~ s/^[\d]+field/field/g;
+
+  # cbx - Single checkbox - print
+  # d - Done clicked for a single order
+  # c - Cancel clicked for a single order
+  # s - Send clicked for a single order
+  if (($name eq 'cbx' || $name =~ /^[dcs]$/) && $value =~ /\S/) {
+    update_order($value) unless $processed_orders{$value}++;
+    %send_fields = ();
+  } else {
+    $send_fields{$name} = $value;
+  }
+}
+
+queue_messages() if $message_count;
+
+# Start differential indicator update for nursing orders
+my $results_file = '';
+if ($ACCTNUM =~ /\S/) {
+  require IBEX::Results;
+  $results_file = IBEX::Results::results_file($ACCTNUM);
+}
+
+my @custom_departments = keys %CUSTOMDEPTS;
+$sql = "SELECT COUNT($ORDTABLE.status) AS ord_status_cnt,
+         $ORDTABLE.status AS ord_status,
+         $ORDTABLE.face
+  FROM $ORDTABLE
+  WHERE $ORDTABLE.ibex=? AND
+        $ORDTABLE.site=? AND
+        $ORDTABLE.status<>?";
+if (@custom_departments) {
+  $sql .= " AND $ORDTABLE.department NOT IN(" . join(',', (('?') x @custom_departments)) . ')';
+}
+$sql .= " GROUP BY $ORDTABLE.face, $ORDTABLE.status";
+
+my %order_counts;
+while (my $res = $IDB->select_rows($sql, $IBEX, $SITE, IBEX::OE::REPEATING_ORDER(), @custom_departments)) {
+  $order_counts{$res->{'face'}}->{$res->{'ord_status'}} = $res->{'ord_status_cnt'};
+  $order_counts{$res->{'face'}}->{'total'} += $res->{'ord_status_cnt'};
+}
+
+foreach my $face (keys(%order_counts)) {
+  $order_indicators{$face} = indicator_color($face, \%order_counts);
+}
+
+if (@custom_departments) {
+  # Process custom department indicators
+  $sql = "SELECT COUNT($ORDTABLE.status) AS ord_status_cnt,
+           $ORDTABLE.status AS ord_status,
+           $ORDTABLE.department
+    FROM $ORDTABLE
+    WHERE $ORDTABLE.ibex=? AND
+          $ORDTABLE.site=? AND 
+          $ORDTABLE.department IN(" . join(',', (('?') x @custom_departments)) . ")
+    GROUP BY $ORDTABLE.department, $ORDTABLE.status";
+  
+  my %custom_counts;
+  while (my $res = $IDB->select_rows($sql, $IBEX, $SITE, @custom_departments)) {
+    $custom_counts{$res->{'department'}}->{$res->{'ord_status'}} = $res->{'ord_status_cnt'};
+    $custom_counts{$res->{'department'}}->{'total'} += $res->{'ord_status_cnt'};
+  }
+  
+  foreach my $dept (keys(%custom_counts)) {
+    $order_indicators{$dept} = indicator_color($dept, \%custom_counts, 1)
+  }
+}
+# End differential indicator update for nursing orders
+IBEX::OE::update_order_indicators($IBEX, $drs->{'site'}, \%order_indicators);
+
+set_task_indicator();
+if ($org->{'gotdemo'} eq 'Y') {
+  require $org->{'root'} . 'link' . $IBEX::DIR . 'oedemo.ibx';
+  oe_demo($IBEX, $SITE, $ROOT, $ACCTNUM);
+}
+top($TXT) if $TXT;
+
+IBEX::OE::redirect($ENV{'HTTP_REFERER'});
+
+sub doctor_from_hospid {
+  my $hospid = shift;
+
+  return _get_doctor($hospid, 'hospid');
+}
+
+sub doctor_from_num {
+  my $num = shift;
+
+  return _get_doctor($num, 'num');
+}
+
+sub dtfl {
+  my ($SQL, $ERT) = @_;
+  IBEX::Utils::dtfl($SQL, $ERT, $ROOT, $SITE);
+}
+
+sub get_config {
+  my $config_file =
+      $org->{'root'} . 'inc'
+    . $IBEX::DIR . '1'
+    . $IBEX::DIR
+    . 'ip.xml';
+  return {} unless -e $config_file;
+  require XML::Simple;
+  my $config_xml = XML::Simple::XMLin(
+    $config_file,
+    KeyAttr => {'face' => 'name', 'set' => 'name'},
+    ForceArray    => ['face'],
+    SuppressEmpty => '',
+ );
+
+  return {'check_visitnumber' =>
+           $config_xml->{'options'}{'ibexsnd'}{'set'}
+           {'check_visitnumber'}{'val'} };
+}
+
+sub get_nurse_order_count {
+  my ($SITE, $IBEX) = @_;
+
+  my $sql = "SELECT COUNT(ibex) as cnt FROM trx
+             WHERE site=? AND ibex=? AND type=? AND FACE=? AND service=? AND
+                   status=? GROUP BY face";
+  my $nurse_orders = $IDB->select_row($sql, $SITE, $IBEX, 'Q', 'Q', '230', 'A')->{'cnt'};
+
+  return $nurse_orders || 0;
+}
+
+
+sub get_query_display_value {
+  my ($type, $value, $mnemonic, $opts) = @_;
+
+  $type = lc $type;
+
+  if ($type eq 'yesno') {
+    my %opts = ('Y' => 'Yes', 'N' => 'No');
+    $value = $opts{ $value } || $value;
+  } elsif ($type eq 'leftright') {
+    my %opts = ('L' => 'Left', 'R' => 'Right');
+    $value = $opts{ $value } || $value;
+  } elsif ($type eq 'code' || $type eq 'other') {
+    my $codes;
+    if ($GOTORDCODES) {
+      $codes = $order_codes->get_values($opts);
+    } else {
+      $codes = $order_codes->{ $opts }
+    }
+    $value = $codes->{ $value }{'name'} || $value;
+  } elsif ($type eq 'time' && $value =~ /\S/) {
+    $value = IBEX::Time::short_date_time($value);
+  } elsif ($type eq 'dateonly' && $value =~ /\S/) {
+    $value = IBEX::Time::short_date($value);
+  } elsif ($type eq 'timeonly' && $value =~ /\S/) {
+    $value = IBEX::Time::short_time(substr($SYSDATE, 0, 8) . $value);
+  } elsif ($type eq 'doctor') {
+    $value = doctor_from_hospid($value);
+  } elsif ($type eq 'instruction') {
+    unless($instructions) {
+      $instructions = IBEX::OE::load_query_instructions($org->{'svccs'}, $IDB, [ keys %original_values ]);
+    }
+    $value = $instructions->{$mnemonic};
+    $value =~ s/\^/\n/g;
+  }
+
+  return $value;
+}
+
+# Method: indicator_color
+#
+# Purpose: Determine new indicator color for an interface icon on the MTB
+#
+# Params:  0: Face/department value
+#          1: Reference to a hash of order counts, keyed off of face/department
+#             and having values that are hash refs of status => count
+#          2: custom flag. Provided when processing custom departments
+#
+# Returns: Indicator color scalar
+sub indicator_color {
+  my ($face, $order_counts, $custom) = @_;
+
+  my $canceled_count = $order_counts->{$face}->{IBEX::OE::CANCELED_ORDER_2()} + $order_counts->{$face}->{IBEX::OE::CANCELED_ORDER_1()};
+
+  # Default indicators to blank
+  my $indicator = STATUS_INDICATORS->{IBEX::OE::CANCELED_ORDER_1()};
+
+  # If all orders of this type have been canceled, either make the indicator
+  # green if a results file exists, or blank otherwise.
+  if ($canceled_count == $order_counts->{$face}->{'total'}) {
+    $indicator = STATUS_INDICATORS->{($results_file ? IBEX::OE::RESULTED_ORDER() : IBEX::OE::CANCELED_ORDER_1())};
+  } elsif ($order_counts->{$face}->{IBEX::OE::PENDING_ORDER()}) {
+    $indicator = STATUS_INDICATORS->{IBEX::OE::PENDING_ORDER()};
+  } elsif ($order_counts->{$face}->{IBEX::OE::RESULTED_ORDER()}) {
+    $indicator = STATUS_INDICATORS->{IBEX::OE::RESULTED_ORDER()};
+  } elsif ($order_counts->{$face}->{IBEX::OE::SENT_ORDER()}) {
+    $indicator = STATUS_INDICATORS->{IBEX::OE::SENT_ORDER()};
+  } elsif ($order_counts->{$face}->{IBEX::OE::RECEIVED_ORDER()}) {
+    # If any received orders have a specdate set, the indicator should
+    # be orange. Otherwise, make it blue.
+    my $sql = "SELECT count(*) AS cnt FROM $ORDTABLE WHERE ibex=? AND site=? AND " .
+              ($custom ? 'department' : 'face') . '=? AND status=? AND LEN(specdate)=?';
+    my $res = $IDB->select_row($sql, $IBEX, $SITE, $face, IBEX::OE::RECEIVED_ORDER(), '12');
+    $indicator = STATUS_INDICATORS->{($res->{'cnt'} ? RECEIVED_ORDER_WITH_SPECIMEN() : IBEX::OE::RECEIVED_ORDER())};
+  }
+
+  $indicator .= '|' . $CUSTOMDEPTS{$face} if $custom;
+
+  return $indicator;
+}
+
+sub insert_queries {
+  my ($order, $losecs, $params) = @_;
+
+  foreach(@{$order->{'queries'}}) {
+    next unless $_->{'query_num'};
+    my %new_query = %{$_};
+    delete $new_query{'num'};
+    $new_query{'losecs'} = $losecs;
+    my $sql = 'INSERT INTO ord_queries (' . join(',', keys %new_query) . ') VALUES (' . join(',', (('?') x values %new_query)) . ')';
+    $params->{'values'} = [values %new_query];
+    sql_execute($sql, $params);
+  }
+}
+
+sub queue_messages {
+  my $queue_file = "${ROOT}link\\snd\\$IBEX";
+  open my $queue, '>', $queue_file;
+  close $queue;
+}
+
+sub set_task_indicator {
+  my $task_count = 0;
+  my $SQL;
+  if ($have_orders) {
+    $SQL = "SELECT COUNT(ibex) AS task_count FROM $ORDTABLE
+           WHERE ibex=? AND site=? AND face <> 'S' AND status = '" . IBEX::OE::PENDING_ORDER() . "'";
+  } else {
+    $SQL = "SELECT COUNT(ibex) AS task_count FROM trx
+           WHERE ibex=? AND site=? AND status <> 'I' AND face IN ('X', 'L', 'R', 'E', 'Q', 'D', 'H', 'C', 'N', 'Z') AND thrudate = ' '";
+  }
+
+  $task_count += $IDB->select_row($SQL, $IBEX, $SITE)->{'task_count'};
+
+  my $ord47 = ($task_count == 0) ? 'N' : 'Y';
+  $IDB->execute('UPDATE pat SET ord47=? WHERE ibex=? AND site=?', $ord47, $IBEX, $SITE);
+}
+
+sub sql_execute {
+  my ($SQL, $params) = @_;
+
+  $IDB->execute($SQL, @{$params->{'values'}});
+  my $error = $IDB->error();
+  if ($error) {
+    if ($params->{'transaction'}) {
+      $IDB->execute('ROLLBACK TRANSACTION');
+    }
+    if ($params->{'messages'}) {
+      queue_messages();
+    }
+    dtfl($SQL, $error->text());
+    IBEX::Utils::wlr('F');
+  }
+}
+
+sub top {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck($drs, $org, 0, \@_);
+}
+
+sub update_order {
+  my $LOSECS = shift;
+
+  my $sql = "
+    SELECT $ORDTABLE.*,ord_queries.mnemonic,ord_queries.description,
+           ord_queries.value,ord_queries.display_value,ord_queries.req,
+           ord_queries.usr,ord_queries.query_ts,ord_queries.query_num,
+           ord_queries.sequence,num,ord_queries.display_on_chart
+    FROM $ORDTABLE
+    LEFT JOIN ord_queries ON
+      ord_queries.status=? AND
+      ord_queries.ibex = $ORDTABLE.ibex AND
+      ord_queries.site = $ORDTABLE.site AND
+      ord_queries.losecs = $ORDTABLE.losecs
+    WHERE $ORDTABLE.ibex=? AND
+          $ORDTABLE.site=? AND
+          $ORDTABLE.losecs=?
+  ";
+
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+  my @order_delete;
+  my @order_print;
+  my @order_modify;
+  my @order_done;
+  my $order;
+  while(my $res = $IDB->select_rows($sql, 'A', $IBEX, $SITE, $LOSECS)) {
+    $order = $res unless defined $order;
+    my $query = {
+      'num'               => $res->{'num'},
+      'ibex'              => $res->{'ibex'},
+      'site'              => $res->{'site'},
+      'losecs'            => $res->{'losecs'},
+      'mnemonic'          => $res->{'mnemonic'},
+      'description'       => $res->{'description'},
+      'value'             => $res->{'value'},
+      'display_value'     => $res->{'display_value'},
+      'req'               => $res->{'req'},
+      'usr'               => $res->{'usr'},
+      'query_ts'          => $res->{'query_ts'},
+      'query_num'         => $res->{'query_num'},
+      'status'            => 'A',
+      'sequence'          => $res->{'sequence'},
+      'display_on_chart'  => $res->{'display_on_chart'},
+    };
+    push(@{$order->{'queries'}}, $query);
+  }
+
+  unless ($order->{'ibex'}) {
+    queue_messages() if $message_count;
+    IBEX::Utils::wlr('K');
+  }
+
+  my ($start_date_time, $comment, $reason, $start_month,
+      $start_day, $start_year, $start_hour, $start_minute);
+
+  %original_values = ();
+  $instructions = undef;
+  foreach my $query (@{$order->{'queries'}}) {
+    $original_values{$query->{'mnemonic'}} = $query->{'value'};
+  }
+
+  my $STATUS     = $order->{'status'};
+  my $NAME       = $order->{'name'};
+  my $EXPIREMINS = $order->{'expiremins'};
+
+  if ($STATUS gt IBEX::OE::PENDING_ORDER() && $done{$order->{'losecs'}}) {
+    $TXT .= 'Already sent: ' . $NAME . '<BR>';
+    return;
+  }
+
+  if ($STATUS ge IBEX::OE::CANCELED_ORDER_1() && $cancel{$order->{'losecs'}}) {
+    $TXT .= 'Already canceled: ' . $NAME . '<BR>';
+    return;
+  }
+  my $ERR = '';
+
+  if ($STATUS eq IBEX::OE::PENDING_ORDER() && $done{$order->{'losecs'}}) {
+
+    my %date_time_fields = (
+      'time'     => {'fields' => ['yy', 'mm', 'dd', 'hh', 'min'], 'length' => 12 },
+      'dateonly' => {'fields' => ['yy', 'mm', 'dd'],              'length' =>  8 },
+      'timeonly' => {'fields' => ['hour', 'minute'],              'length' =>  4 },
+    );
+
+    foreach my $query (@{$order->{'queries'}}) {
+      my $mnemonic = $query->{'mnemonic'};
+      my $fldnm = $order->{'losecs'} . '_' . $mnemonic;
+      my $type = $order_defaults->{$mnemonic}->{'type'};
+
+      next if $type eq 'instruction' || $type eq 'hidden' || $type eq 'email';
+
+      if ($date_time_fields{$type}) {
+        foreach (@{$date_time_fields{$type}->{'fields'}}) {
+          $send_fields{ $fldnm } .= $send_fields{ $fldnm . '|' . $_ };
+        }
+        if (length($send_fields{ $fldnm }) != $date_time_fields{$type}->{'length'}) {
+          $send_fields{ $fldnm } = '';
+        }
+      }
+
+      if ($query->{'req'} eq 'Y' && $send_fields{ $fldnm } !~ /\S/) {
+        $ERR .= $order_defaults->{ $mnemonic }{'name'} . " required for $order->{'name'}<BR>\n";
+      }
+      if (uc $mnemonic eq 'REASON') {
+        $reason = $send_fields{ $fldnm };
+      } elsif (uc $mnemonic eq 'COMMENT') {
+        $comment = $send_fields{ $fldnm };
+      }
+    }
+  }
+
+  if ($ERR) {
+    $TXT .= $ERR;
+    return;
+  }
+
+  my( $query_info, $params, $EXPIRETIME );
+  if ($cancel{$LOSECS}) {
+    $IDB->execute('UPDATE trx SET status=?,datechg=?,usrchg=? WHERE site=? AND ibex=? AND losecs=?', 'I', $SYSDATE, $USER, $SITE, $IBEX, $LOSECS);
+    my $ORDSTATUS;
+    if ($STATUS gt IBEX::OE::PENDING_ORDER()) {
+      $ORDSTATUS = IBEX::OE::CANCELED_ORDER_1();
+      $message_count++;
+    } else {
+      $ORDSTATUS = IBEX::OE::CANCELED_ORDER_2();
+    }
+
+    $order->{'status'} = $ORDSTATUS;
+    $IDB->execute( 'UPDATE ord_info SET cancelreason = ?, status = ? WHERE ibex = ? AND losecs = ?',
+                   $reason_for_cancel{ $LOSECS },
+                   $ORDSTATUS,
+                   $IBEX, $LOSECS );
+
+    write_cancel_order_to_chart($order);
+	
+   my $doc_name = doctor_from_num( $order->{'doctor'} ); 
+   my $user_name = doctor_from_num( $order->{'usrorder'} );	
+   my $data = "Order '$order->{'name'}' Cancelled\n Ordered For: $doc_name\n Entered By: $user_name\n";
+
+  my $order_update = IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'ORDER DELETED',
+  'data'     => IBEX::EMR::Line::DataSegment->new({
+                   'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                   'value' => $data,
+     		}),
+       });
+  push @order_delete, $order_update;
+
+  } elsif ($done{$LOSECS}) {
+    my ($DOFYEAR, $DOFMM, $DOFDD, $DOFHR, $DOFM) = unpack('A4A2A2A2A2', $SYSDATE);
+    my $datetime;
+    eval {
+      $datetime = timelocal(1, $DOFM, $DOFHR, $DOFDD, ($DOFMM - 1), ($DOFYEAR - 1900));
+    };
+    if ($@) {
+      dtfl();
+      $datetime = time();
+    }
+
+    $datetime   = ($EXPIREMINS * 60) + $datetime;
+    $EXPIRETIME = IBEX::Time::timestamp_no_seconds($datetime);
+    $EXPIRETIME = '' unless $EXPIREMINS;
+
+    my @time_fields = qw(mm dd yy hh min);
+    my @lookup_fields = map { 'start' . $LOSECS . $_ } @time_fields;
+    (
+      $start_month, $start_day, $start_year,
+      $start_hour,  $start_minute
+    )
+      = @send_fields{@lookup_fields};
+    $start_month = sprintf('%02d', $start_month);
+    $start_date_time =
+        $start_year
+      . $start_month
+      . $start_day
+      . $start_hour
+      . $start_minute;
+    if ($send_fields{'repeattimes'} !~ /^\d+$/) {
+      $send_fields{'repeattimes'} = 0;
+    }
+    if ($send_fields{'repeatintervals'} !~ /^\d+$/) {
+      $send_fields{'repeatintervals'} = 0;
+    }
+
+    $params = {
+                'values'      => [ $comment, $reason, $SITE, $IBEX, $LOSECS ],
+                'messages'    => $message_count,
+                'transaction' => 0,
+    };
+
+    my $sql = 'UPDATE trx SET riskred=?, riskgreen=? WHERE site=? AND ibex=? AND losecs=?';
+    sql_execute($sql, $params);
+
+    my $sendminutes  = IBEX::Time::diff_minutes($order->{'dteorder'}, $SYSDATE);
+    my $order_status = IBEX::OE::SENT_ORDER();
+    my $dte_done;
+    my $usr_done = 0;
+    if ($order->{'task'} eq 'Z') {
+      $order_status = IBEX::OE::RESULTED_ORDER();
+      $dte_done     = $SYSDATE;
+      $usr_done     = $USER;
+    }
+
+    my %updates = (
+      'status'          => $order_status,
+      'dtesend'         => $SYSDATE,
+      'usrsend'         => $USER,
+      'sendminutes'     => $sendminutes,
+      'dtestart'        => $start_date_time,
+      'dtedone'         => $dte_done,
+      'usrdone'         => $usr_done,
+      'expiretime'      => $EXPIRETIME,
+      'repeattimes'     => $send_fields{'repeattimes'},
+      'repeatintervals' => $send_fields{'repeatintervals'},
+    );
+		
+	my $doc_name = doctor_from_num( $order->{'doctor'} ); 
+    my $user_name = doctor_from_num( $order->{'usrorder'} );	
+    my $query_data = "Order Sent/Done \n Order Name : $NAME\n Ordered For: $doc_name\n Entered By: $user_name \n";  
+	 
+     my $done_order = IBEX::EMR::Line->new({
+          'sys_time' => IBEX::Time::timestamp(),
+          'user'     => $USER,
+          'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+          'section'  => IBEX::EMR::SECT_ADMIN(),
+          'part'     => 'ORDER MODIFIED',
+          'data'     => IBEX::EMR::Line::DataSegment->new({
+                   'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                   'value' => $query_data,
+     		}),
+       });
+    push @order_done,$done_order;
+
+    $IDB->execute('BEGIN TRANSACTION');
+    my $SQL = "UPDATE $ORDTABLE SET " . join(',', map { "$_ = ?" } keys %updates);
+    $SQL .= ' WHERE site=? AND ibex=? AND losecs=?';
+
+    $params->{'values'} = [values %updates, $SITE, $IBEX, $LOSECS];
+    $params->{'transaction'} = 1;
+    sql_execute($SQL, $params);
+    @{$order}{keys %updates} = values %updates;
+
+    # Update ord_queries values that have changed
+    my $timestamp = IBEX::Time::timestamp();
+    foreach my $query (@{$order->{'queries'}}) {
+      $query_info = $order_defaults->{$query->{'mnemonic'}};
+      my $type = $query_info->{'type'};
+      my $send_field_name = $query->{'losecs'} . '_' . $query->{'mnemonic'};
+      my $new_query_value = $send_fields{$send_field_name};
+
+      next if $type eq 'instruction' || $type eq 'hidden' || $type eq 'email';
+
+      if ($query->{'value'} ne $new_query_value) {
+        # Set these values here to avoid doing this again for repeating orders
+        # later on.
+        $query->{'value'} = $new_query_value;
+        $query->{'display_value'} = get_query_display_value($query_info->{'type'}, $query->{'value'}, $query->{'mnemonic'}, $query_info->{'type_options'});
+        $query->{'usr'} = $USER;
+        $query->{'query_ts'} = $timestamp;
+
+        my %new_query = %{$query};
+        delete $new_query{'num'};
+
+        $params->{'values'} = ['I', $query->{'num'}];
+        sql_execute('UPDATE ord_queries SET status=? WHERE num=?', $params);
+
+        if ($new_query{'query_num'}) {
+          my $sql = 'INSERT INTO ord_queries (' . join(',', keys %new_query) . ') VALUES (' . join(',', (('?') x values %new_query)) . ')';
+          $params->{'values'} = [values %new_query];
+          sql_execute($sql, $params);
+		  
+	 my $doc_name = doctor_from_num( $order->{'doctor'} );
+     my $user_name = doctor_from_num( $order->{'usrorder'} ); 	
+	 my $query_data = "Order Name : $NAME\n Ordered For: $doc_name\n Entered By: $user_name\n Field Modified: $query->{'description'}\n New Value: $query->{'value'}";  
+	 
+     my $query_mod = IBEX::EMR::Line->new({
+          'sys_time' => IBEX::Time::timestamp(),
+          'user'     => $USER,
+          'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+          'section'  => IBEX::EMR::SECT_ADMIN(),
+          'part'     => 'ORDER MODIFIED',
+          'data'     => IBEX::EMR::Line::DataSegment->new({
+                   'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                   'value' => $query_data,
+     		}),
+       });
+	   push @order_modify,$query_mod;		  
+        }
+      }
+    }
+
+    $IDB->execute('COMMIT TRANSACTION');
+
+    # Nursing order
+    my $interface_color;
+    if ($order->{'task'} eq 'Z') {
+      $SQL = 'SELECT trxdate FROM trx WHERE site=? AND ibex=? AND losecs=?';
+      my $res = $IDB->select_row($SQL, $SITE, $IBEX, $LOSECS);
+      my $error = $IDB->error();
+      if ($error) {
+        dtfl($SQL, $error->text());
+        queue_messages() if ($message_count);
+        IBEX::Utils::wlr('F');
+      }
+
+      my $MINSPERIOD = IBEX::Time::diff_minutes($res->{'trxdate'}, $SYSDATE);
+
+      $SQL = 'UPDATE trx SET thrudate=?, mins=?, usrchg=? WHERE site=? AND ibex=? AND losecs=?';
+      $params->{'values'} = [$SYSDATE, $MINSPERIOD, $USER, $SITE, $IBEX, $LOSECS];
+      sql_execute($SQL, $params);
+      $interface_color = 'green';
+    } else {
+      $message_count++;
+      $interface_color = 'purple';
+    }
+
+    my $update_code = $order->{'face'};
+    if ($CUSTOMDEPTS{ $order->{'department'} }) {
+      $interface_color .= '|' . $CUSTOMDEPTS{ $order->{'department'} };
+      $update_code = $order->{'department'};
+    }
+    $order_indicators{$update_code} = $interface_color;
+  }
+
+  if ($PRINT) {
+    my @order_lines;
+    ## PCL print
+    if ( $dvc_ptype eq 'C' ) {
+      push @order_lines,
+        'Patient: ' . $patient_name . " - DOB: " .
+        IBEX::Time::date2str( $PAT->{'dob'}, 1 );
+      push @order_lines, "Bed: $DEPTNAME - $WARDNAME - $BED";
+      push @order_lines, 'Med Rec: ' . IBEX::Print::mask_medrec($MEDREC) . " - Acct Num: $ACCTNUM";
+      push @order_lines, '';
+    }
+
+    push @order_lines,
+      $bold_print . $order->{'name'} . '     Status: ' . ORDER_STATUS->{ $order->{'status'} } . $normal_print;
+    push @order_lines, "    Reason for Cancel: $order->{'cancelreason'}" if $order->{'cancelreason'} =~ /\S/;
+    push @order_lines, "    Code: $order->{'alienkey'}";
+    push @order_lines, "    Order Number: $order->{'order_number'}";
+    push @order_lines, "    Ordering Doctor: " . doctor_from_num( $order->{'doctor'} );
+    push @order_lines,
+      "    Entered by: " . doctor_from_num( $order->{'usrorder'} );
+    push @order_lines, "    Order Time: " . IBEX::Time::date2str( $order->{'dteorder'} );
+
+    foreach my $query (
+      sort {
+        $order_defaults->{ $a->{'mnemonic'} }{'priority'} <=> $order_defaults->{ $b->{'mnemonic'} }{'priority'}
+          or lc $order_defaults->{ $a->{'mnemonic'} }{'name'} cmp lc $order_defaults->{ $b->{'mnemonic'} }{'name'}
+      } @{ $order->{'queries'} }
+      ) {
+      next if $query_info->{'type'} eq 'hidden';
+      my $field        = $query->{'losecs'} . '_' . $query->{'mnemonic'};
+      my $query_info   = $order_defaults->{ $query->{'mnemonic'} };
+      my $custom_field = ( $query->{'description'} =~ /\S/ ? $query->{'description'} : $query_info->{'name'} );
+      my $value        = $send_fields{$field} =~ /\S/ ? $send_fields{$field} : $query->{'value'};
+      $value =
+        get_query_display_value( $query_info->{'type'}, $value, $query->{'mnemonic'}, $query_info->{'type_options'} );
+
+      if ( $custom_field =~ /\S/ ) {
+        push @order_lines, "    $custom_field: $value";
+      }
+    }
+
+    my $prepared = '  Prepared: ' . IBEX::Time::datetime_str() . ' by ' . $drs->{'init'};
+
+    my $patient_info = "Name: " . $patient_name .
+                       ' Age: ' . $patient->get_age() .
+                       ' Gender: ' . $patient->get_gender(1) .
+                       " Acct Num: $PAT->{ 'acctnum' }" if ( $PAT->{ 'acctnum' } =~ /\S/ ) .
+                       ' Med Rec: ' . IBEX::Print::mask_medrec($MEDREC);
+
+    my $print_file = "${ROOT}temp\\order$IBEX$LOSECS.txt";
+    open my $print_fh, '>', $print_file;
+
+    if ( $dvc_ptype eq 'C' ) {
+      print $print_fh IBEX::Print::text2pcl( \@order_lines, $patient_info, $prepared, COPYRIGHT, $org->{'name'}, 'Orders' );
+    }
+    else {
+      print $print_fh IBEX::Print::text2ps( \@order_lines, $patient_info, $prepared, $org->{'name'}, 'Orders', $org, $PAT, 2 );
+    }
+
+    close PRINTOUT;
+    close $print_fh;
+
+    IBEX::Print::make_print( $PRINTER, $print_file, $org->{'orderprtcopy'} );
+
+    unlink $print_file;
+	
+   my $doc_name = doctor_from_num( $order->{'doctor'} ); 
+   my $user_name = doctor_from_num( $order->{'usrorder'} );	
+   my $data = "Order '$order->{'name'}' Printed\n Ordered For: $doc_name\n Entered By: $user_name\n";
+   my $order_print = IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'ORDER PRINTED',
+  'data'     => IBEX::EMR::Line::DataSegment->new({
+                   'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                   'value' => $data,
+     		}),
+       });
+	 push @order_print, $order_print;
+  }
+
+  if ($done{$LOSECS} && $send_fields{'repeattimes'}) {
+
+    # Repeat immediately
+    if ($send_fields{'repeatintervals'} == 1) {
+      require IBEX::Transaction;
+
+      # collect repeat orders
+      my $sql = "SELECT pat.primarynurse AS pat_nurse, pat.resident AS pat_resident,
+                        pat.ward AS pat_ward, pat.dept AS pat_dept, pat.bed AS pat_bed,
+                        $ORDTABLE.*
+                 FROM $ORDTABLE, pat
+                 WHERE $ORDTABLE.ibex=? AND losecs=? AND $ORDTABLE.ibex = pat.ibex";
+      my $repeat_order = $IDB->select_row($sql, $IBEX, $LOSECS);
+
+      # insert new orders
+      my $transaction = $IDB->select_row(
+        'SELECT doctor, service, name, qty, tid, alienkey, amt, face, svctype, apc, lvlpts, site, ibex, usr FROM trx WHERE ibex=? AND losecs=? and site=?', $IBEX, $LOSECS, $SITE
+      );
+
+      # begin transaction
+      for my $order_count (1 .. $send_fields{'repeattimes'}) {
+        $IDB->execute('BEGIN TRANSACTION');
+
+        # insert new trx record
+        my $transaction_date = IBEX::Time::timestamp_no_seconds();
+
+        my %patinfo = (
+          'doctor'   => $transaction->{'doctor'},
+          'resident' => $repeat_order->{'pat_resident'},
+          'nurse'    => $repeat_order->{'pat_nurse'},
+          'bed'      => $repeat_order->{'pat_bed'},
+          'ward'     => $repeat_order->{'pat_ward'},
+          'dept'     => $repeat_order->{'pat_dept'},
+        );
+
+        $transaction->{'type'} = 'Q';
+
+        my $losecs = IBEX::Transaction::add_transaction( $IDB, @{$transaction}{'site','ibex','usr'}, \%patinfo, $transaction );
+
+        # insert new order
+        my %new_order = %{ $repeat_order };
+        delete @new_order{'pat_nurse','pat_resident','pat_ward','pat_dept','pat_bed','order_number'};
+        $new_order{'losecs'}   = $losecs;
+        $new_order{'status'}   = IBEX::OE::SENT_ORDER();
+        $new_order{'dtestart'} = $transaction_date;
+        $new_order{'dtesend'}  = $transaction_date;
+        $new_order{'dteagain'} = '';
+        $new_order{'dteend'}   = '';
+        my $insert_columns = join ',', keys %new_order;
+        my @vals           = values %new_order;
+        my $placeholders   = join(',', (('?') x @vals));
+        $sql = "INSERT INTO $ORDTABLE ($insert_columns) VALUES ($placeholders)";
+        $params->{'values'} = \@vals;
+        $params->{'messages'} = 0;
+        sql_execute($sql, $params);
+        insert_queries($order, $losecs, $params);
+
+        $IDB->execute('COMMIT TRANSACTION');
+      }
+    } else {
+      my $end_minutes =
+        $send_fields{'repeattimes'} *
+        $send_fields{'repeatintervals'} +
+        int($send_fields{'repeatintervals'} / 2);
+      my $end_seconds = $end_minutes * 60;
+      my $end_date_time;
+      eval {
+        $end_date_time = timelocal(
+                                    0,
+                                    $start_minute,
+                                    $start_hour,
+                                    $start_day,
+                                    ($start_month - 1),
+                                    ($start_year - 1900)
+                                  );
+      };
+
+      my $again_date_time = $end_date_time;
+      $end_date_time   += $end_seconds;
+      $again_date_time += $send_fields{'repeatintervals'} * 60;
+      $end_date_time    = IBEX::Time::timestamp_no_seconds($end_date_time);
+      $again_date_time  = IBEX::Time::timestamp_no_seconds($again_date_time);
+
+      foreach my $field (keys %send_fields) {
+        if (exists($order->{ $field })) {
+          $order->{ $field } = $send_fields{ $field };
+        }
+      }
+      my $LOSECS2 = $LOSECS;
+      $LOSECS *= -1;
+      my $queries = delete $order->{'queries'};
+      delete @{$order}{'ibex','losecs','losecs2','status','dtesend','usrsend',
+                       'dtestart','expiretime','dteagain','dteend',
+                       'order_number','mnemonic','description','value',
+                       'display_value','req','usr','query_ts','query_num',
+                       'sequence','display_on_chart','num'};
+
+      my @vals = (
+        $IBEX,            $LOSECS,        $LOSECS2,         IBEX::OE::REPEATING_ORDER(),
+        $SYSDATE,         $USER,          $start_date_time, $EXPIRETIME,
+        $again_date_time, $end_date_time, values %{$order},
+      );
+      my $placeholders = join(',', (('?') x @vals));
+
+      my $SQL  = "INSERT INTO $ORDTABLE (ibex,losecs,losecs2,status,dtesend,usrsend,dtestart,expiretime,dteagain,dteend,";
+      $SQL .= (join ',', keys %{ $order }) . ") VALUES ($placeholders)";
+
+      my $params = {'values' => \@vals, 'messages' => 0, 'transaction' => 0 };
+      sql_execute($SQL, $params);
+      $order->{'queries'} = $queries;
+      insert_queries($order, $LOSECS, $params);
+    }
+  }
+  if(scalar @order_delete){
+     $EMR->write_lines(@order_delete);
+   }
+   if(scalar @order_print){
+     $EMR->write_lines(@order_print);
+   }
+   if(scalar @order_modify){
+     $EMR->write_lines(@order_modify);
+   } 
+	if(scalar @order_done){
+	$EMR->write_lines(@order_done);
+	}
+}
+
+sub write_cancel_order_to_chart {
+  my $order = shift;
+  
+
+  my $cancel_user = IBEX::Drs->new($order->{'usrchg'});
+  if ($cancel_user->is_ordering_only()) {
+    # Ordering only user does not need to sign orders
+    return;
+  }
+
+  my $emr = IBEX::EMR->new($order->{'site'}, $IBEX, {'idb' => $IDB, 'for_writing' => 1});
+
+  my $system_time = IBEX::Time::timestamp();
+
+  my $cancel_data = $order->{'name'} . " was cancelled by user $order->{'usr'}.";
+  if ($order->{'cancelreason'} =~ /\S+/) {
+    $cancel_data .= " Cancel reason: $order->{'cancelreason'}";
+  }
+
+
+  my $cancelled_line = IBEX::EMR::Line->new({
+        'sys_time' => $system_time,
+        'user' => $cancel_user->{'num'},
+        'losecs' => $order->{'losecs'},
+        'chart_xref' => $order->{'losecs'},
+        'header' => '',
+        'user_time' => $system_time,
+        'nct' => IBEX::EMR::NCT_HIDDEN_SECTION(),
+        'section' => IBEX::EMR::SECT_ORDERS(),
+        'data' => IBEX::EMR::Line::DataSegment->new({'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                                                     'value' => $cancel_data,
+                                                    }),
+    });
+
+  my $signature_audit = IBEX::Signatures::AuditEntry->new({
+      'db' => $IDB,
+      'ibex' => $IBEX,
+      'user' => $cancel_user->{'num'},
+      'site' => $SITE
+    });
+  $signature_audit->save();
+
+  $emr->write_lines($cancelled_line);
+
+}
+
+sub _get_doctor {
+  my ($id_value, $id_field) = @_;
+
+  return undef if ( $id_field eq 'hospid' and $id_value !~ /\S/ );
+  
+  unless(exists $doctors{$id_field}->{$id_value}) {
+    my $sql = "SELECT num, hospid, last, first FROM drs WHERE site=? AND $id_field=?";
+    my $res = $IDB->select_row($sql, $drs->{'site'}, $id_value);
+    my $name = $res->{'last'} . ', ' . $res->{'first'};
+    $doctors{'num'}->{$res->{'num'}} = $name;
+    $doctors{'hospid'}->{$res->{'hospid'}} = $name if ( $res->{'hospid'} =~ /\S/ );
+  }
+
+  return $doctors{$id_field}->{$id_value};
+}

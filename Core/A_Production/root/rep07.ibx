@@ -1,0 +1,288 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Patient;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib14.ibx';
+require 'lib19.ibx';
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep07' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'extype' ) {
+    $EXTYPE = $VAL;
+  }
+  elsif ( $NAM eq 'hrs1' ) {
+    $HRS1 = $VAL;
+  }
+  elsif ( $NAM eq 'ext' ) {
+    push( @PRS, $VAL );
+  }
+  elsif ( $NAM eq 'extract' ) {
+    $EXT = 1;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+  }
+}
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,timeout,init,autoscroll FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ 'site' };
+$GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'G' ) if ( substr( $GRID, 42, 1 ) !~ /[WR]/ );
+$AUTOSCROLL =
+  ( $DRS->{ 'autoscroll' } eq 'Y' )
+  ? 'onClick="reportLocationEnd()"'
+  : '';
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,site,
+          root,gotrx,gotmeds,scanroot,staymed,staylong,residents,firstnct,
+          reportproxy,altrepdb,penroot,gotmail FROM org WHERE site=$SITE"
+                       );
+$ROOT       = $ORG->{ 'root' };
+$EXTF       = substr( $ORG->{ 'opts' }, 58, 1 );
+$GREETINLOS = substr( $ORG->{ 'opts' }, 147, 1 );
+
+my @ED_MESSAGES;
+push @ED_MESSAGES, 'Not a valid from date'
+  unless IBEX::Time::is_sane_date( $FROMDATE );
+push @ED_MESSAGES, 'Not a valid through date'
+  unless IBEX::Time::is_sane_date( $THRUDATE );
+push @ED_MESSAGES, 'Not a valid date range' if $FROMDATE gt $THRUDATE;
+&err( \@ED_MESSAGES ) if @ED_MESSAGES;
+
+IBEX::HEADER::top( $DRS, $HRS1 . ' Hour Returns', $ORG );
+
+if ( $ORG->{ 'altrepdb' } =~ /\S/ ) {
+  require 'lib25.ibx';
+  &altrepdb( $ORG->{ 'altrepdb' } );
+}
+
+print "$PROXYERROR<CENTER>";
+print IBEX::Time::date2str( $FROMDATE ), ' - ',
+  IBEX::Time::date2str( $THRUDATE ), "\n";
+
+my $sql = "SELECT num,init FROM drs WHERE site=$SITE";
+while ( $res = $IDB->select_rows( $sql ) ) {
+  my $docinit = $res->{ 'init' };
+  $docinit =~ s/\s+$//;
+  $DRR{ $res->{ 'num' } } = $docinit;
+}
+
+$GRIDFILE =
+  $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep07' . $HRS1 . '.grid';
+$BASEURL =
+  "rep07.ibx?dogrid=rep07&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&hrs1=$HRS1";
+
+print
+  '<TABLE class="grid highlightable"><FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>',
+  "\n";
+print "<!--Output Start-->\n";
+
+if ( $DOGRID ) {
+  &lib19qs_extract( $GRIDFILE, $params );
+}
+else {
+  $IBEXGRID = IBEX::GRID->new();
+  my @FLDNAMES =
+    ( "Patient", $gender_system_label, "Age", "Acuity", "Complaint", "Phone",
+      "MD" );
+  push( @FLDNAMES, 'RS' ) if $ORG->{ 'residents' } eq 'Y';
+  push( @FLDNAMES,
+        'RN',        'Medical Record', 'Account', 'Triage',
+        'Diagnosis', 'Disposition Type', 'Disposition',    'LOS',     'ibex' );
+  $IBEXGRID->set_header( \@FLDNAMES );
+
+  my $PRE_QRY = "SELECT medrec
+                 FROM hst
+                 WHERE medrec > ' ' AND site=$SITE
+                   AND ibex BETWEEN '$FROMDATE' AND '$THRUDATE'
+                 GROUP BY medrec HAVING count(medrec) >= 2";
+  while ( $res = $IDB->select_rows( $PRE_QRY ) ) {
+    push( @MEDRECS, $res->{ 'medrec' } );
+  }
+
+  my $MEDRECLIST = 'in (' . join( ',', map { "'$_'" } @MEDRECS ) . ')';
+  my $SQL_QRY =
+    "SELECT ibex,medrec,age,ageunits,gender, gender_system, exitdate,lname,fname,
+                        mname,suffix,resident,doctor,complaint,primarynurse,acuity,
+                        admitday,losmins,acctnum,phone,exittype, exitcode,diagnosis,gtime
+                 FROM hst
+                 WHERE medrec > ' ' AND site=$SITE
+                   AND ibex BETWEEN '$FROMDATE' AND '$THRUDATE'
+                   AND medrec $MEDRECLIST
+                 ORDER BY medrec,ibex";
+  $IBEXGRID->set_sqlquery( $SQL_QRY );
+  $PREV = '';
+  my %visits;
+  while ( $res = $IDB->select_rows( $SQL_QRY ) ) {
+    push @{$visits{$res->{'medrec'}}}, $res;
+  }
+  foreach my $this_medrec (sort keys %visits) {
+    my @ROWS = @{$visits{$this_medrec}};
+    $EXIT_PREV = '';
+    for ( $i = 0; $i < @ROWS; $i++ ) {
+      my $ROW = $ROWS[$i];
+      my $NEXTROW;
+      $NEXTROW = $ROWS[ $i + 1 ] if ( $i != @ROWS );
+      @FLDS = ();
+
+      $MEDREC        = $ROW->{ 'medrec' };
+      $IBEX      = $ROW->{ 'ibex' };
+      $ACCTNUM   = $ROW->{ 'acctnum' };
+      $NAME      = IBEX::HEADER::patname( $ROW );
+      $GENDER_LABEL = IBEX::Patient::get_gender_map($ROW->{ 'gender' }, $ROW->{'gender_system'})->{'label'};
+      $ACUITY    = $ROW->{ 'acuity' };
+      $COMPLAINT = $ROW->{ 'complaint' };
+      $AGE       = $ROW->{ 'age' };
+      if ( $AGE > 0 ) {
+        $AGE .= $ROW->{ 'ageunits' };
+      }
+      else {
+        $AGE = '';
+      }
+      $MD       = $ROW->{ 'doctor' };
+      $RS       = $ROW->{ 'resident' };
+      $RN       = $ROW->{ 'primarynurse' };
+      $ADMITDAY = $ROW->{ 'admitday' };
+      $PHONE    = $ROW->{ 'phone' };
+      $MINS     = $GREETINLOS eq 'Y' ? $ROW->{ 'gtime' } : $ROW->{ 'losmins' };
+      $EXITTYPE = $ROW->{ 'exittype' };
+      $EXIT     = $ROW->{ 'exitdate' };
+      $EXITCODE = $ROW->{ 'exitcode' };
+      $DIAG     = IBEX::Escape::html_escape( $ROW->{ 'diagnosis' } );
+
+      my $previous_visit_delta;
+      $previous_visit_delta = ($EXIT_PREV ne '') ? (IBEX::Time::diff_seconds($EXIT_PREV, $IBEX)/3600) : $HRS1 + 1;
+
+      my $next_visit_delta;
+      $next_visit_delta = (exists $NEXTROW->{'ibex'}) ? (IBEX::Time::diff_seconds($EXIT, $NEXTROW->{'ibex'})/3600) : $HRS1 + 1;
+
+      # If we are on the first viist, we want the $previous_visit_delta comparison to always return false
+      # (so that a close next visit is required); similarly,
+      # if we are on the lasst viist, we want the $next_visit_delta comparison to always return false
+      # (so that a close previous visit is required).
+      # This is achieved by the '$HRS1 + 1' assignments above.
+
+      if ( $previous_visit_delta <= $HRS1 || $next_visit_delta <= $HRS1 ) {
+        fmt();
+      }
+
+      $EXIT_PREV = $EXIT;
+    }
+  }
+}
+&lib19html_render( $GRIDFILE, $BASEURL );
+
+print "<!--Output Stop-->\n";
+if ( $IBEXGRID->row_count() > 0 ) {
+  print '<TR class="grid_footer"><TD class="grid" COLSPAN=';
+  print $ORG->{ 'residents' } eq 'Y' ? '16' : '15';
+  print ' style="text-align:CENTER;">', "\n";
+  print &lib19_dropdown( $GRID, $ORG );
+  print '</TD></FORM></TR>', "\n";
+}
+print "</TABLE>\n";
+
+if ( %ctmd || %ctrn || %ctrs ) {
+  print '<TABLE class="grid"><TR class="grid_header">', "\n";
+  my @provider_cols;
+  push @provider_cols,
+    { 'type' => 'MD', 'display' => count_display( \%ctmd ) }
+    if %ctmd;
+  push @provider_cols,
+    { 'type' => 'RN', 'display' => count_display( \%ctrn ) }
+    if %ctrn;
+  push @provider_cols,
+    { 'type' => 'RS', 'display' => count_display( \%ctrs ) }
+    if %ctrs;
+
+  print "<th>$_->{'type'}</th>" foreach @provider_cols;
+  print '</TR><TR class="data_row0">', "\n";
+  print @{ $_->{ 'display' } } foreach @provider_cols;
+  print "</TR></FORM></TABLE>\n";
+}
+
+print 'Total Cases ', $IBEXGRID->row_count(), "\n";
+if ( $IBEXGRID->row_count() > 0 && substr( $GRID, 62, 1 ) ne 'X' ) {
+  &lib19_form( 'rep07.ibx', undef, $EXTF, 'rep07' . $HRS1 );
+}
+print IBEX::HEADER::bottom();
+
+sub count_display {
+  my $count_list = $_[0];
+
+  my @output;
+  push @output, '<TD class="grid" style="vertical-align: top">';
+  foreach my $user_inits ( sort keys %{ $count_list } ) {
+    push @output, $count_list->{ $user_inits }, ' ', $user_inits,
+      '<br>';
+  }
+  push @output, "</TD>\n";
+  return \@output;
+}
+
+sub err {
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, $_[0] );
+  exit 0;
+}
+
+sub fmt {
+  push @FLDS, $NAME, $GENDER_LABEL, $AGE, $ACUITY,
+    $COMPLAINT, $PHONE;
+  push @FLDS, $DRR{ $MD };
+
+  $ctmd{ $DRR{ $MD } }++ if $MD;
+
+  if ( $ORG->{ 'residents' } eq 'Y' ) {
+    push @FLDS, $DRR{ $RS };
+    $ctrs{ $DRR{ $RS } }++ if $RS;
+  }
+
+  push @FLDS, $DRR{ $RN };
+  $ctrn{ $DRR{ $RN } }++ if $RN;
+
+  push @FLDS, $MEDREC, $ACCTNUM, $IBEX, $DIAG, $EXITTYPE, $EXITCODE,
+    IBEX::Time::minutes_to_los( $MINS ), $IBEX;
+
+  my $new_row = $IBEXGRID->add_row( @FLDS );
+  $new_row->get_cell( 0 )
+    ->set_html_prefix(   '<INPUT TYPE=RADIO NAME="ibex" VALUE="'
+                       . $IBEX . '" '
+                       . $AUTOSCROLL
+                       . '>' );
+  if ( $MINS >= $ORG->{ 'staylong' } ) {
+    $style = "grid_staylong";
+  }
+  elsif ( $MINS >= $ORG->{ 'staymed' } ) {
+    $style = "grid_staymed";
+  }
+  else {
+    $style = "grid_num";
+  }
+  $new_row->get_cell_by_name( "LOS" )->set_html_style( $style );
+}

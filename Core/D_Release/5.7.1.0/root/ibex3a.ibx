@@ -1,0 +1,528 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DataItems;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Utils;
+
+my $params = IBEX::Utils::get_params();
+my $QUERY  = $params;
+$QUERY =~ s/^(t\=[0|1]+)(\&)?(.*)/$3/;
+
+my ($MERGE, $LIST, $FRAME, $AMB);
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'mrg') {
+    $MERGE = $VAL;
+  } elsif ($NAM eq 'lst') {
+    $LIST  = $VAL;
+  } elsif ($NAM eq 'f') {
+    $FRAME = $VAL;
+  } elsif ($NAM eq 'a') {
+    $AMB = $VAL;
+  }
+}
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex3a');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+IBEX::Utils::wlr('U') unless $DRS->{'grid'};
+my $GRID = IBEX::Permission->new($DRS->{'grid'});
+if (($MERGE && !$GRID->is_write(IBEX::Permission::TRIAGE())) ||
+     $GRID->is_exclude(IBEX::Permission::AMBULANCE())) {
+  IBEX::Utils::wlr('G');
+}
+
+my $ORG = $MP->org()->get_all_fields();
+my $OPTS = $ORG->{'opts'};
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::AMBULANCE()});
+my $data_items = $di_obj->get_hash();
+
+my %ttransport;
+my $sql = 'SELECT id,name FROM idx WHERE type=? AND site=? AND status IN(?,?)';
+while (my $res = $IDB->select_rows($sql, '6', $ORG->{'ttrancs'}, 'A', 'D')) {
+  $ttransport{$res->{'id'}} = IBEX::Escape::html_escape($res->{'name'});
+}
+
+our %DRSINFO = ();
+
+$MP->screen_name('Ambulance');
+if (!$FRAME) {
+  if ($LIST) {
+    $MP->set_all_params(
+      'refresh' => {
+        'query' => $QUERY,
+        'site' => $IBEX::AUTH::GLPAGE,
+      }
+    );
+  } else {
+    $MP->calendar(1) unless ($MERGE || (substr($OPTS, 240, 1) eq 'N'));
+  }
+  print $MP->get_display(), '<center>', "\n";
+
+  if ($MERGE) {
+    print
+      "<FORM METHOD=POST ACTION=ibex3b.ibx>\n<INPUT TYPE=HIDDEN NAME=mrg VALUE=Y>\n";
+  }
+
+  my @lnk = ('">Entry', '?lst=1">List');
+  if ($GRID->is_write(IBEX::Permission::TRIAGE())) {
+    push(@lnk, '?mrg=1">Merge');
+  }
+
+  my @mrg;
+  if ($MERGE) {
+    $mrg[2] = '_SELECT';
+  } elsif ($LIST) {
+    $mrg[1] = '_SELECT';
+  } else {
+    $mrg[0] = '_SELECT';
+  }
+  print "<TABLE><TR><TD>";
+  foreach (0 .. ($#lnk)) {
+    print '&nbsp;<A CLASS="tabbed_link', $mrg[$_], '" HREF="ibex3a.ibx', $lnk[$_], '</A>&nbsp;';
+  }
+  print "</TD></TR></TABLE>\n";
+
+  if (!($MERGE || $LIST)) {
+    print
+      '<IFRAME WIDTH=95% HEIGHT= 18% SRC="ibex3a.ibx?f=a" FRAMEBORDER=0></IFRAME>', "\n";
+  }
+} else {
+  $MP->set_all_params(
+    'no_fixed_header' => 1,
+    'refresh' => {
+                  'query' => $QUERY,
+                  'site'  => $IBEX::AUTH::GLPAGE,
+                 }
+  );
+  print $MP->get_display(), '<center>', "\n";
+}
+
+if ($FRAME || $MERGE || $LIST) {
+  # Since a merge does not operate in a frame, the 'form' will encompass the ambulance table and patient table
+  print '<TABLE CLASS="grid">',
+    '<TR CLASS="grid_header">',
+    '<TH ALIGN=LEFT COLSPAN=2>Time</TH>',
+    '<TH ALIGN=LEFT>Service</TH>',
+    '<TH ALIGN=LEFT>Complaint</TH>',
+    '<TH ALIGN=LEFT>Location</TH>', '<TH ALIGN=LEFT>Comment</TH>',
+    ($GRID->is_write(IBEX::Permission::AMBULANCE()) ? "<TH>Action</TH>" : ''),
+    '</TR>', "\n";
+
+  my @grt_data;
+  $sql = "SELECT grt,t,lname,complaint,cmt,ward,bed,ttranscode,usradd FROM grt WHERE site=? AND dept IN (?,?,?) AND type=? ORDER BY lname";
+  while (my $res = $IDB->select_rows($sql, $SITE, $DRS->{'deptview'}, '' ,' ', 'A')) {
+    push(@grt_data, $res);
+  }
+  foreach my $res (@grt_data) {
+    my $BED = $res->{'ward'} . ' ' . $res->{'bed'};
+    $BED =~ s/\s+$//;
+    my $TT = ($res->{'ttranscode'} =~ /\S/ ? "&nbsp;/&nbsp;$ttransport{$res->{'ttranscode'}}" : '');
+    my $left = int((time() - $res->{'t'}) / 60);
+    my $dis = sprintf('%d:%02d', int($left / 60), ($left % 60));
+    my $usr = $res->{'usradd'};
+    my $usr_info = drs_info($usr);
+
+    # Create the HTML to display the radio buttons when there is data for the patient
+    my $merge;
+    my $file = $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $res->{'grt'} . '.amb';
+    if ($MERGE && -s $file) {
+      $merge =
+        '<INPUT STYLE="margin-top:-3px;margin-bottom:-5px" TYPE=RADIO NAME=a VALUE="'
+        . $res->{'grt'} . '"';
+      $merge .= ' CHECKED' if ($MERGE eq $res->{'grt'});
+      $merge .= ">";
+    }
+    my $LNAME = $res->{'lname'} =~ /\S/ ? $res->{'lname'} : '. . .';
+    print
+      '<TR CLASS="data_row0">',
+      '<TD CLASS="grid" style="border-right:none;padding-left:2px">', $merge, '</TD>',
+      '<TD CLASS="grid" style="border-left:none;padding-left:2px">', $dis,
+      (
+        ($usr)
+        ? ('&nbsp;<SPAN TITLE="'
+            . IBEX::Escape::html_escape($usr_info->{'name'}) . '">('
+            . IBEX::Escape::html_escape($usr_info->{'init'})
+            . ')</SPAN>')
+        : ''
+      ),
+      "</TD>\n";
+    my $amb_link = '<A HREF="ibex3a.ibx?a=' . $res->{'grt'} . '"';
+    $amb_link .= ' TARGET=_top' unless($MERGE || $LIST);
+    $amb_link .= '>' . IBEX::Escape::html_escape($LNAME) . '</A>' . $TT;
+    fts($amb_link);
+    fts(IBEX::Escape::html_escape($res->{'complaint'}));
+    fts(IBEX::Escape::html_escape($BED));
+    fts(IBEX::Escape::html_escape($res->{'cmt'}));
+
+    if ($GRID->is_write(IBEX::Permission::AMBULANCE())) {
+      print '<TD CLASS="grid"><A CLASS="action" HREF="ibex3b.ibx?del=',
+        $res->{'grt'}, '" TARGET="_top">Remove</A>';
+    }
+    print '</TR>', "\n";
+  }
+  print "</TABLE>\n<BR>\n";
+}
+
+if ($FRAME) {
+  print $MP->bottom();
+  exit;
+}
+
+if ($MERGE) {
+  require IBEX::Patient;
+  my %INFO;
+  $sql =
+    "SELECT pat.ibex,lname,fname,mname,suffix,gender,age,ageunits,complaint,pat.dept,pat.ward,pat.bed,trx.service
+          FROM pat LEFT JOIN trx on trx.type=? and trx.service=? and pat.ibex=trx.ibex
+          WHERE pat.site=? ORDER BY lname,fname,mname,suffix";
+  while (my $PAT = $IDB->select_rows($sql, 'S', '2', $SITE)) {
+    next if ($PAT->{'service'} == 2);
+    my $patient = IBEX::Patient->new({'ibex' => $PAT});
+
+    my $info =
+      qq[<TD CLASS="grid"><INPUT TYPE=RADIO NAME=p VALUE="$PAT->{ibex}">]
+      . IBEX::Escape::html_escape($patient->get_name())
+      . "</TD>\n";
+    $info .= qq[<TD CLASS="grid">] . $patient->get_gender_age() . "</TD>";
+    $info .= qq[<TD CLASS="grid">] . IBEX::Escape::html_escape($PAT->{'ward'} . ' ' . $PAT->{'bed'}) . "</TD>\n";
+    $info .= qq[<TD CLASS="grid">] . IBEX::Escape::html_escape($PAT->{'complaint'}) . "</TD>\n";
+    push @{$INFO{$PAT->{'dept'}}}, $info;
+  }
+  my %DEPT;
+  if ($ORG->{'maxdepts'} > 1) {
+    require IBEX::Department;
+    %DEPT = %{IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()})};
+  }
+  print '<TABLE CLASS="grid">';
+  my $PATCNT = 0;
+  foreach my $dept (sort keys %INFO) {
+    print
+      '<TR CLASS="grid_header">',
+      '<TH>', IBEX::Escape::html_escape($DEPT{$dept}{'name'}), '</TH>',
+      '<TH>Age</TH><TH>Bed</TH><TH>Complaint</TH>',
+      '</TR>';
+    my $LOOP = 0;
+    foreach my $info (@{$INFO{$dept}}) {
+      print '<TR CLASS="data_row', (++$LOOP % 2), '">', "\n", $info, "</TR>\n";
+      $PATCNT++
+    }
+  }
+  print '</TABLE></TD></TR>';
+  if ($PATCNT) {
+    print
+      '<TR><TD COLSPAN=7 ALIGN=CENTER><INPUT TYPE=SUBMIT VALUE=Merge></TD></FORM></TR>';
+  }
+  print '</TABLE>', $MP->bottom();
+  exit;
+}
+
+if ($GRID->is_write(IBEX::Permission::AMBULANCE()) && !$LIST) {
+  my %CONTROLS = (
+    IBEX::DataItems::AMB_SERVICE() => 'last',
+    IBEX::DataItems::TRIAGE_TRANSPORT() => 'transcode',
+    IBEX::DataItems::COMPLAINT() => 'complain',
+    IBEX::DataItems::COMMENT() => 'comment',
+    IBEX::DataItems::BED() => 'bed'
+  );
+
+  my %CONTROLSNAME = (
+    IBEX::DataItems::AMB_SERVICE() => 'Ambulance Service',
+    IBEX::DataItems::TRIAGE_TRANSPORT() => 'Triage Transport',
+    IBEX::DataItems::COMPLAINT() => 'Complaint',
+    IBEX::DataItems::COMMENT() => 'Comment',
+    IBEX::DataItems::BED() => 'Bed'
+  );
+
+  foreach (keys %CONTROLS) {
+    if ($data_items->{$_} ne 'R') {
+      delete $CONTROLS{$_};
+      delete $CONTROLSNAME{$_};
+    }
+  }
+
+  my ($REQID, $REQNAME);
+  foreach (keys %CONTROLS) {
+    $REQID   .= qq["$CONTROLS{$_}",];
+    $REQNAME .= qq["$CONTROLSNAME{$_}",];
+  }
+
+  if ($REQID =~ /\S/) {
+    chop $REQID;
+    chop $REQNAME;
+    print <<JS
+<CENTER>
+<script type="text/javascript">
+function CheckRequired() {
+  var reqid = new Array ($REQID);
+  var reqname = new Array ($REQNAME);
+  var S = '';
+  var df = document.forms["ibex3a"];
+  for (var sel = 0; sel < reqid.length; sel++) {
+    var ok = true;
+    var dfe = df.elements[reqid[sel]];
+    if (dfe.type == "select-one" || dfe.type == "select-multiple") {
+      if (dfe.selectedIndex == 0) { ok = false; }
+    } else if (dfe.type == "checkbox") {
+      if (dfe.checked == false) { ok = false; }
+    } else {
+      var val='';
+      if (dfe.length > 1) { for (var il = 0; il < dfe.length; il++) { val = val + dfe.item(il).value } } else { val = dfe.value; }
+      if (val == "" || val == " " || val == null || typeof(val) == "undefined") { ok = false; }
+    }
+    if (ok == false) { S = S + "\\n - " + reqname[sel]; }
+  }
+  if (S == '') { return (true); }
+  S = "These field(s) are required: " + S;
+  alert(S);
+  return (false);
+}
+JS
+  } else {
+    print <<JS
+  <CENTER>
+  <script type="text/javascript">
+  function CheckRequired() { return (true); }
+JS
+  }
+  print <<JS;
+function setambsvc() {
+  document.forms["ibex3a"].elements["last"].value =
+    document.forms["ibex3a"].elements["ambsvc"].options[document.forms["ibex3a"].elements["ambsvc"].selectedIndex].value;
+  return(true);
+}
+</script>
+JS
+
+  my ($amb_svc, $amb_complaint, $amb_comment, $amb_ward_bed, $amb_tran_code, $COMPLAINTCOLOR);
+  print
+    '<FORM METHOD=POST ONSUBMIT="return CheckRequired(this);" TARGET="_top" ACTION=ibex3b.ibx NAME="ibex3a">';
+  if ($AMB) {
+    print '<INPUT TYPE=HIDDEN NAME=amb VALUE="', $AMB, '">', "\n";
+    my $res = $IDB->select_row(
+      'SELECT complaintcolor,grt,t,lname,complaint,cmt,
+              dept,ward,bed,ttranscode FROM grt WHERE site=? AND grt=?
+              AND type=?', $SITE, $AMB, 'A'
+    );
+
+    # For ambulance records, lname is actually the ambulance service name
+    $amb_svc     = $res->{'lname'};
+    $amb_complaint  = IBEX::Escape::html_escape($res->{'complaint'});
+    $amb_comment    = IBEX::Escape::html_escape($res->{'cmt'});
+    $amb_ward_bed   = $res->{'ward'} . ' ' . $res->{'bed'};
+    $amb_tran_code  = $res->{'ttranscode'};
+    $COMPLAINTCOLOR = $res->{'complaintcolor'};
+
+    # This hidden tag transmits the currently selected bed to the backend, ibex3b,
+    # which will compare it to the bed selected from the drop down
+    my $curr_bed = IBEX::Escape::html_escape(join('|', @{$res}{'dept','ward','bed'}));
+    print '<INPUT TYPE=HIDDEN NAME=curr_bed VALUE="', $curr_bed, '">';
+  }
+  print '<TABLE CLASS="TEMPLATE">';
+
+  if (new_tableentry('Ambulance Service', IBEX::DataItems::AMB_SERVICE())) {
+    my %ambsvc;
+    $sql = 'SELECT id,name FROM idx WHERE type=? and site=? and status=?';
+    while (my $res = $IDB->select_rows($sql, 'BB', $ORG->{'ambsvccs'}, 'A')) {
+      $ambsvc{$res->{'id'}} = $res->{'name'};
+    }
+
+    print '<SELECT NAME=ambsvc onchange="setambsvc();">', "\n";
+    print '<OPTION VALUE=""> </OPTION>',                  "\n";
+
+    # Sort by display value, not code
+    foreach my $KEY (sort {uc $ambsvc{$a} cmp uc $ambsvc{$b}} keys %ambsvc) {
+      my $val = IBEX::Escape::html_escape($ambsvc{$KEY});
+      print '<OPTION VALUE="', $val, '"';
+      print ' selected' if ($amb_svc eq $ambsvc{$KEY});
+      print '>', $val, '</OPTION>', "\n";
+    }
+
+    print
+      '<OPTION VALUE="--- OTHER ---">--- OTHER ---</OPTION>',
+      '</SELECT>',
+      '<INPUT SIZE=40 MAXLENGTH=40 NAME=last VALUE="', IBEX::Escape::html_escape($amb_svc), '"></TD></TR>';
+  } elsif ($amb_svc) {
+    print '<INPUT TYPE=HIDDEN NAME=last VALUE="', IBEX::Escape::html_escape($amb_svc), '">';
+  }
+
+  if (new_tableentry('Triage Transport', IBEX::DataItems::TRIAGE_TRANSPORT())) {
+    print '<SELECT NAME=transcode>',     "\n";
+    print '<OPTION VALUE=""> </OPTION>', "\n";
+
+    # Sort by display value, not code
+    foreach my $KEY (sort {uc $ttransport{$a} cmp uc $ttransport{$b}} keys %ttransport) {
+      print '<OPTION VALUE="', IBEX::Escape::html_escape($KEY), '"';
+      print ' selected' if ($amb_tran_code eq $KEY);
+      print '>', $ttransport{$KEY}, '</OPTION>';
+    }
+
+    print '</SELECT></TR>', "\n";
+  } elsif ($amb_tran_code) {
+    print '<INPUT TYPE=HIDDEN NAME=transcode VALUE="', IBEX::Escape::html_escape($amb_tran_code), '">';
+  }
+
+  if (new_tableentry('Complaint', IBEX::DataItems::COMPLAINT())) {
+    require 'lib26.ibx';
+    my $tmpl = IBEX::HTML::TEMPLATE::create('lib26_load_search.tmpl');
+    $tmpl->param(
+      IBEX::AJAX::load_auto_search_template(
+        'search_box'               => 'complain',
+        'search_box_width'         => '262px',
+        'hidden_field'             => 'disp',
+        'search_indicator_span'    => 'hourglass',
+        'search_indicator_content' => 'rmi/images/hourglass_ani.gif',
+        'query_url'          => 'ibex1o.mpex?mode=complaint&search=',
+        'search_box_value'   => $amb_complaint,
+        'hidden_field_value' => $COMPLAINTCOLOR,
+        'show_meta'          => 1,
+      )
+    );
+    print $tmpl->output(), "</TD></TR>\n";
+  } elsif ($amb_complaint =~ /\S/) {
+    print '<INPUT TYPE=HIDDEN NAME=complain VALUE="', $amb_complaint,'">', "\n";
+  }
+
+  if (new_tableentry('Comment', IBEX::DataItems::COMMENT())) {
+    print '<INPUT SIZE=60 MAXLENGTH=60 NAME=comment VALUE="', $amb_comment, '"></TD></TR>', "\n";
+  } elsif ($amb_comment =~ /\S/) {
+    print '<INPUT TYPE=HIDDEN NAME=comment VALUE="', $amb_comment, '">', "\n";
+  }
+
+  if (new_tableentry('Bed', IBEX::DataItems::BED())) {
+    print '<SELECT NAME=bed>',          "\n";
+    print '<OPTION VALUE=""></OPTION>', "\n";
+
+    require IBEX::Bed;
+    require IBEX::Department;
+    require IBEX::Ward;
+    my %TSTATUS;
+    my $depts = IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()});
+    my $wards = IBEX::Ward::get_ward({'site' => $SITE});
+    my $beds = IBEX::Bed::get_bed({'site' => $SITE, 'dept' => $DRS->{'deptview'}});
+    my $occupied_beds = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE, 'dept' => $DRS->{'deptview'}});
+
+    ## Make sure to skip beds that have stuff going on
+    my %statuses_to_skip = (
+      IBEX::Bed::ENVIRONMENTAL_SERVICES() => 1,
+      IBEX::Bed::INACTIVE()               => 1,
+      IBEX::Bed::MAINTENANCE()            => 1,
+      IBEX::Bed::RESERVED()               => 1,
+    );
+
+    foreach my $bed (sort { $a cmp $b || lc $beds->{$a}->{'status'} cmp lc $beds->{$b}->{'status'} } keys %{$beds}) {
+      my $res = $beds->{$bed};
+      next if $statuses_to_skip{$res->{'status'}} || $res->{'type'} eq IBEX::Ward::HOLDING_AREA();
+
+      my $dept_ward = join('|', @{$res}{'dept','ward'});
+      next if $wards->{$dept_ward}->{'status'} eq IBEX::Ward::INACTIVE(); # Skip beds in inactive areas
+      next unless exists $depts->{$res->{'dept'}};                        # Skip beds in inactive departments
+
+      if (exists $occupied_beds->{$bed} && @{$occupied_beds->{$bed}} > 1) {
+        $TSTATUS{$res->{'bed'}}++;
+      }
+      next if exists $TSTATUS{$bed};
+
+      my $ward_bed = $res->{'ward'} . ' ' . $res->{'bed'};
+
+      # Skip beds occupied by someone other than this patient
+      if (($res->{'status'} eq IBEX::Bed::AMBULANCE() && $ward_bed ne $amb_ward_bed) ||
+          (exists $occupied_beds->{$bed})) {
+        next;
+      }
+
+      my $selected = ($amb_ward_bed eq $ward_bed) ? 'SELECTED' : '';
+      print '<OPTION VALUE="', $bed, '"', $selected, '>',
+        $res->{'ward'}, ' ', $res->{'bed'},
+        '</OPTION>', "\n";
+    }
+    print '</SELECT>', "\n", '</TD></TR>', "\n";
+  }
+
+  # Do the user defined templates here using the 'Notes' data options
+  $data_items->{IBEX::DataItems::NOTES()} = 'P' if ($data_items->{IBEX::DataItems::NOTES()} eq 'R');
+  if ($data_items->{IBEX::DataItems::NOTES()} ne 'A') {
+    print '<TR CLASS="template_header"><TH COLSPAN=2>Ambulance</TH></TR>';
+    require 'lib48.ibx';
+    my $file = $AMB ? $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $AMB . '.amb' : '';
+    my (@html) = lib48_template_table($IDB, $ORG, 215, $file);
+    print @html;
+  }
+  print
+    '<TR CLASS="template_footer"><TD CLASS="template_footer" COLSPAN=2>',
+    '<INPUT TYPE=SUBMIT VALUE="', ($amb_ward_bed ? 'Change' : 'Enter'),
+    '"></TD></TR></FORM></TABLE>', "\n",
+    '<TABLE><TR><TD><A HREF=ibex3a.ibx>Clear</A></TD></TR></TABLE>';
+}
+
+print $MP->bottom();
+
+sub drs_info {
+  my $num = shift;
+
+  unless(exists $DRSINFO{$num}) {
+    my $res = $IDB->select_row('SELECT num,type,first,last,init FROM drs WHERE site=? AND num=? AND status=?', $SITE, $num, 'A');
+    $DRSINFO{$num} = {
+      'init' => $res->{'init'},
+      'name' => $res->{'last'} . ', ' . $res->{'first'},
+    }
+  }
+
+  return $DRSINFO{$num};
+}
+
+sub fts {
+  my $cell_value  = shift;
+
+  $cell_value = '&nbsp;' unless $cell_value =~ /\S/;
+  print '<TD CLASS="grid">', $cell_value, '</TD>', "\n";
+}
+
+sub get {
+  my ($action, $value) = @_;
+
+  print '<TD><FORM METHOD=GET ACTION=', $action,
+    '.ibx><INPUT TYPE=SUBMIT VALUE="', $value, '"></FORM></TD>', "\n";
+}
+
+sub tableentry {
+  my ($TITLE, $SEL, $data_items) = @_;
+
+  return 0 if (substr($data_items, $SEL, 1) eq 'A');
+  print '<TR CLASS="template_row"><TD CLASS="rowlabel">';
+  if (substr($data_items, $SEL, 1) eq 'R') {
+    print '<SPAN CLASS="required_field">', $TITLE, '</SPAN>';
+  } else {
+    print $TITLE;
+  }
+  print '</TD><TD CLASS="TEMPLATE">';
+
+  return 1;
+}
+
+sub new_tableentry {
+  my ($TITLE, $SEL) = @_;
+
+  return 0 if ($data_items->{$SEL} eq 'A');
+  print '<TR CLASS="template_row"><TD CLASS="rowlabel">';
+  if ($data_items->{$SEL} eq 'R') {
+    print '<SPAN CLASS="required_field">', $TITLE, '</SPAN>';
+  } else {
+    print $TITLE;
+  }
+  print '</TD><TD CLASS="TEMPLATE">';
+
+  return 1;
+}

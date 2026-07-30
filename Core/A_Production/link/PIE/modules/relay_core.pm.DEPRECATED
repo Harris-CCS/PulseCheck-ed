@@ -1,0 +1,647 @@
+package relay_core;
+
+use strict;
+use CGI;
+use POE;
+use File::Path;
+use Win32::File qw/SetAttributes/;
+
+sub new {
+	my $class = shift;
+	my $heap  = shift;
+	my $self = {};
+	bless($self,$class);
+
+	ref $self ? $self : undef;
+}
+
+sub process_message {
+	my ($self, $kernel, $heap, $alias) = (shift,(@_[KERNEL, HEAP],$_[KERNEL]->alias_list($_[SENDER])));
+	my ($type,$parent_alias,undef) = split/\_/,$alias;
+
+	$self->{path}         = $heap->{path};
+	$self->{paths}        = $heap->{paths};
+	$self->{trace}        = $heap->{msgtrace};
+	$self->{config}       = $heap->{config};
+	$self->{fields}       = $heap->{message}->{mapped};
+	$self->{logger}       = $heap->{logger};
+	$self->{message}      = $heap->{message};
+	$self->{override}     = ($heap->{config}->{paths}->{$parent_alias}->{relayoverride}->{val} eq 'YES' ? 1 : 0);
+	$self->{protocol}     = $heap->{config}->{paths}->{$parent_alias}->{relayprotocol}->{val};
+	$self->{maprules}     = $heap->{'map rules'};
+	$self->{aliasrules}   = $heap->{'alias rules'};
+	$self->{relayrules}   = $heap->{'relay rules'};
+	$self->{relayfields}  = $heap->{message}->{relaymap};
+	$self->{'message id'} = $heap->{'message id'};
+
+	## build queuelist
+	##
+	my $source_root = $heap->{config_global}->{sourcequeue}->{name};
+	$self->{source_queue}             = $source_root.'\\\\'.$type.'_'.$parent_alias.'_relay';
+	$heap->{queuelist}->{sourcequeue} = $self->{source_queue};
+
+	## create source queue for router
+	##	
+	unless (-d "$self->{source_queue}") {
+		unless (mkpath($self->{source_queue})) {
+			$heap->{logger}->add_info($heap->{'message id'},'PE_66',$self->{sourcequeue});
+			return 0;
+		}
+	}
+
+	unless($self->build_message($parent_alias)) {
+		$heap->{logger}->add_info($heap->{'message id'},'PE_104',$alias);
+		return 0;
+	}
+
+	if ($self->{'trace'}->{trace_on}) {
+		$self->{'logger'}->add_info($heap->{'message id'},'PM_49',$parent_alias);
+		$self->{'msgtrace'}->{add}->("Message built for: $parent_alias");
+		$self->{'msgtrace'}->{write}->((caller(0))[1..3]);
+	}
+
+	$kernel->post($alias,($self->{protocol} eq 'SOCKET' ? 'relay' : 'route').' message');
+
+	return 1;
+}
+
+sub build_message {
+	my $self     = shift;
+	my $alias    = shift;
+	my $ext      = ($self->{protocol} eq 'SOCKET' ? 'hl7' : 'txt');
+	my $filename = 'TouchPoint_'.$alias.'_'.$self->file_timestamp().'_'.$self->get_file_sequence($ext).'_.'.$ext;
+
+	unless (open FO,">$self->{source_queue}\\\\$filename") {
+		$self->{error} = "unable to create file $filename $!";
+		return 0;
+	}
+
+	my $msg;
+	my $mruleflag = 0;
+
+	for my $segment (keys %{$self->{'maprules'}->{$self->{'path'}}}) {
+		for my $mrule (@{$self->{'maprules'}->{$self->{'path'}}->{$segment}}) {
+			$mruleflag = 1 if (ref $mrule eq 'HASH');
+		}
+	}
+
+	unless($mruleflag) {
+		if ($self->{'trace'}->{trace_on}) {
+			$self->{'msgtrace'}->{add}->("Message built for: $alias");
+			$self->{logger}->add_info($self->{'message id'},'PM_51');
+			$self->{'msgtrace'}->{write}->((caller(0))[1..3]);
+		}
+	}
+
+	if ($self->{override}) { ## send as is
+		## override means do not apply supported fields
+		## simply route the message as is
+		##
+		$msg = $self->{message}->{raw};
+	} else {
+		## these messages are re-constructed from map and relay rules
+		##
+ 		$msg = $self->_reverse_build();
+		$self->{logger}->update_hl7($self->{'message id'},$self->{path},{'raw_message'=>CGI::escape($msg)});
+	  }
+
+	print FO "\x0B".$msg."\x1C\x0D";
+	close FO;
+
+	if ($self->{'trace'}->{trace_on}) {
+		$self->{'trace'}->{add}->("Relay Message\n$msg\n","Relay file name: $filename");
+		$self->{'trace'}->{write}->((caller(0))[1..3]);
+	}
+
+	$self->remove_file("$self->{source_queue}\\\\$filename") unless($msg);
+
+	return (-e "$self->{source_queue}\\\\$filename" && (stat("$self->{source_queue}\\\\$filename"))[7] ? 1 : 0);
+}
+
+sub get_file_sequence {
+	my $self = shift;
+	my $ext  = shift;
+	my $now  = localtime;
+	my $val  = sprintf("%05d",0);
+
+	unless(opendir(DIR,"$self->{source_queue}")) {
+		print STDERR "[$now] Error relay_core failed directory open $!\r\n";
+		return 0;
+	}
+
+	my @files = grep{ /\.$ext$/i}readdir(DIR);
+	closedir DIR;
+
+	if (scalar(@files)) {
+		for my $file (@files) {
+			$file =~ s/\..*$//;
+			my $var = sprintf("%05d",(split/\_/,$file)[-1]);
+			$val = $var if ($var > $val);
+		}
+	} else {
+		$val = sprintf("%05d",1);
+	  }
+
+	return $val;
+}
+
+sub _reverse_build {
+	my $self     = shift;
+	my $traceobj = $self->{msgtrace};
+
+	## MSH delimiters
+	##
+	my $dc = $self->{'message'}->{'delimiters'}->{'component'};
+	my $dr = $self->{'message'}->{'delimiters'}->{'repetition'};
+	my $de = $self->{'message'}->{'delimiters'}->{'escape'};
+	my $ds = $self->{'message'}->{'delimiters'}->{'subcomponent'};
+	my $fs = $self->{'message'}->{'delimiters'}->{'field'};
+
+	my $seq          = sprintf("%04d",0);
+	my $segs         = {};
+	my $mapsegs      = {};
+	my @rawmessage   = split/\x0D/, $self->{'message'}->{'raw'};
+
+	for my $line (@rawmessage) {
+		my @tmp = split/\Q$fs/,$line;
+		$mapsegs->{$tmp[0]}      = '';
+		$segs->{$seq}->{$tmp[0]} = \@tmp;
+		$seq = sprintf("%04d",($seq += 1));
+	}
+
+	$self->{newsegs} = [];
+	my $lastseqval = $seq;
+
+	## Segment checking for missing segments
+	## or alias segments
+	##
+	for my $seq (sort keys %{$segs}) {
+		for my $segment (keys %{$segs->{$seq}}) {
+			my $aliascheck = $self->_alias_check($segment);
+			if ( $aliascheck ne $segment) {
+				my $tmp = $segs->{$seq}->{$segment};
+				delete $segs->{$seq}->{$segment};
+				delete $mapsegs->{$segment};
+				$mapsegs->{$aliascheck} = '';
+				$tmp->[0] = $aliascheck;
+				$segs->{$seq}->{$aliascheck} = $tmp;
+				next;
+			}
+
+			for my $mrule (@{$self->{'maprules'}->{$self->{'path'}}->{$segment}}) {
+				my ($type, $field) = split(/\./, $mrule->{'to'}->{'field'},2);
+				if ($type =~ /^@/) {
+					$type = substr($type,1);
+				}
+				my $relayseg = $self->_get_relay_segment($type,$field);
+
+				## is this relay segment supported in relay mapping
+				## Is it a segment in the current message
+				##
+				unless(exists $mapsegs->{$relayseg}) {
+					## If not create new segment
+					##
+					push(@{$self->{newsegs}},$relayseg);
+					last;
+				}
+			}
+		}
+	}
+
+	## Add all new segments
+	##
+	if (scalar(@{$self->{newsegs}})) {
+		my $seq = $lastseqval;
+		for my $newseg (@{$self->{newsegs}}) {
+			my $seq = sprintf("%04d",($seq += 1));
+			$segs->{$seq}->{$newseg} = [];
+			push(@{$segs->{$seq}->{$newseg}},$newseg);
+			$mapsegs->{$newseg} = '' unless(exists $mapsegs->{$newseg});
+		}
+	}
+
+	$self->{segs} = $segs;
+
+	## This will changed map rule data with relay map rule
+	## type fields for 1 to 1 mappings and multiple to multiple
+	##
+	$self->{segmodified} = {};
+	for my $segment (keys %{$self->{'maprules'}->{$self->{'path'}}} ) {
+		for my $mrule (@{$self->{'maprules'}->{$self->{'path'}}->{$segment}}) {
+			$self->{srcmulti} = 0;
+			my $field   = $mrule->{'from'}->{'field'};
+			my $segtype = $mrule->{'from'}->{'segment'};
+
+			my ($type, $name) = split(/\./, $mrule->{'to'}->{'field'},2);
+
+			$self->{src}->{field} = $name;
+
+			if ($type =~ /^@/) {
+				$type = substr($type,1);
+				$self->{srcmulti} = 1;
+			}
+			$self->{src}->{type} = $type;
+
+			## Matches based on key pairs for rule
+			##
+			for my $rule (@{$self->{'relayrules'}->{$self->{'path'}}->{$segment}} ) {
+				$self->{destmulti} = 0;
+				my ($rtype, $rname) = split(/\./, $rule->{'to'}->{'field'},2);
+				if ($rtype =~ /^@/) {
+					$rtype = substr($rtype,1);
+					$self->{destmulti} = 1;
+				}
+
+				if ($type eq $rtype && $name eq $rname) {
+					$self->{dest}->{seg}   = $rule->{'from'}->{'segment'};
+					$self->{dest}->{type}  = $rtype;
+					$self->{dest}->{field} = $rname;
+					last;
+				}
+			}
+
+			$self->_remap();
+		}
+	}
+
+	## This will changed map rule data with relay map rule
+	## type fields multiple to single and single to multiple
+	##
+	my $multicomplete = {};
+	for my $segment (keys %{$self->{'maprules'}->{$self->{'path'}}} ) {
+		for my $mrule (@{$self->{'maprules'}->{$self->{'path'}}->{$segment}}) {
+			my $process_remap = 0;
+			$self->{destmulti} = 0;
+			my $field     = $mrule->{'from'}->{'field'};
+			my $segtype   = $mrule->{'from'}->{'segment'};
+			my $component = $mrule->{'from'}->{'component'};
+
+			my ($type, $name) = split(/\./, $mrule->{'to'}->{'field'},2);
+
+			if ($type =~ /^@/) {
+				$type = substr($type,1);
+				$self->{destmulti} = 1;
+			}
+
+			$self->{dest}->{seg}   = $segtype;
+			$self->{dest}->{field} = $name;
+			$self->{dest}->{type}  = $type;
+			next if (exists $multicomplete->{$type}->{$name});
+
+			for my $rule (@{$self->{'relayrules'}->{$self->{'path'}}->{$segment}} ) {
+				$self->{srcmulti} = 0;
+				my $rfield   = $rule->{'from'}->{'field'};
+				my $rsegtype = $rule->{'from'}->{'segment'};
+				my $rcomponent = $rule->{'from'}->{'component'};
+				my ($rtype, $rname) = split(/\./, $rule->{'to'}->{'field'},2);
+				if ($rtype =~ /^@/) {
+					$rtype = substr($rtype,1);
+					$self->{srcmulti} = 1;
+				}
+
+				if ($field == $rfield && $component == $rcomponent) {
+					## if key/values match then was handled by previous
+					## remap() above
+					##
+					last if ($type eq $rtype && $name eq $rname);
+					$process_remap = 1;
+					$multicomplete->{$type} = {$name};
+					$self->{src}->{seg}   = $rsegtype;
+					$self->{src}->{type}  = $rtype;
+					$self->{src}->{field} = $rname;
+					last;
+				}
+			}
+
+			$self->_remap() if $process_remap;
+		}
+	}
+
+	## Change new data out with raw message
+	##
+	my $destmulti;
+	$self->{fieldmodified} = {};
+
+	for my $relayseg (keys %{$self->{'relayrules'}->{$self->{'path'}}} ) {
+		next unless(exists $mapsegs->{$relayseg});
+		for my $rule (@{$self->{'relayrules'}->{$self->{'path'}}->{$relayseg}} ) {
+			$self->{multi} = 0;
+			my ($type, $field) = split(/\./, $rule->{'to'}->{'field'},2);
+			if ($type =~ /^@/) {
+				$type = substr($type,1);
+				$self->{multi} = 1;
+			}
+			$self->{seg}      = $relayseg;
+			$self->{comp}     = $rule->{from}->{component};
+			$self->{type}     = $type;
+			$self->{field}    = $field;
+			$self->{fieldnum} = $rule->{from}->{field};
+			$self->{subcomp}  = $rule->{from}->{subcomponent};
+			$self->_change_segfield();
+		}
+	}
+
+	## Build new raw message
+	##
+	my $message;
+	for my $seq (sort keys %$segs) {
+		for my $segment (keys %{$segs->{$seq}}) {
+			for my $item (@{$segs->{$seq}->{$segment}}) {
+				$message .= $item.$fs;
+			}
+			$message .= "\x0D";
+		}
+	}
+
+	return $message;
+}
+
+sub _change_segfield {
+	my $self    = shift;
+	my $segs      = $self->{segs};
+	my $type      = $self->{type};
+	my $multi     = $self->{multi};
+	my $field     = $self->{field};
+	my $subcomp   = $self->{subcomp};
+	my $fieldnum  = $self->{fieldnum};
+	my $rsegment  = $self->{seg};
+	my $component = $self->{comp};
+
+	if ($rsegment eq 'MSH') { ## special handling for MSH segment
+		return if ($fieldnum == 1 && $component == 0);
+		$fieldnum -= 1 if ($fieldnum > 2);
+	}
+
+	my $dc = $self->{'message'}->{'delimiters'}->{'component'};
+	my $ds = $self->{'message'}->{'delimiters'}->{'subcomponent'};
+	my $fs = $self->{'message'}->{'delimiters'}->{'field'};
+
+	my $ctr   = 0;
+	my $match = 0;
+	for my $seq (sort keys %{$segs}) {
+		for my $segment (keys %{$segs->{$seq}}) {
+			if ($segment eq $rsegment) {
+				my $newdata;
+				if ($multi) {
+					$newdata = $self->{message}->{relaymap}->{$type}->[$ctr]->{$field};
+				} else {
+					$newdata = $self->{message}->{relaymap}->{$type}->{$field};
+				  }
+
+				if ($newdata) {
+					my @comparray;
+					if (! $component) {
+						my $tmpdata;
+						if ($subcomp =~ /\d+/) {
+							$tmpdata = ($ds x $subcomp);
+						}	
+						$segs->{$seq}->{$segment}->[$fieldnum] = $newdata.$tmpdata;
+					} elsif ($component > 0) {
+						## is it a sub component?
+						##
+						my $data = $segs->{$seq}->{$segment}->[$fieldnum];
+						my @comparray = split/\Q$dc/,$data;
+						my $tmp_comp = ($component - 1);
+
+						my $substr;
+						if ($subcomp =~ /\d+/) {
+							my $tmp_subcomp = ($subcomp > 0 ? ($subcomp - 1) : $subcomp);
+							my @subcomparray = split/\Q$ds/,$comparray[$tmp_comp];
+							$subcomparray[$tmp_subcomp] = $newdata;
+							for my $item (@subcomparray) {
+								$substr .=  $item.$ds;
+							}
+						}
+						$comparray[$tmp_comp] = $substr || $newdata;
+						$segs->{$seq}->{$segment}->[$fieldnum] = join($dc,@comparray);
+						$segs->{$seq}->{$segment}->[$fieldnum] .= $dc if (scalar(@comparray) == 1);
+					}
+				}
+				unless($multi) {
+					$match = 1;
+					last;
+				}
+				$ctr++;
+			}
+		}
+		last if $match;
+	}
+
+	return;
+}
+
+sub _get_relay_segment {
+	my $self  = shift;
+	my $type  = shift;
+	my $field = shift;
+
+	my $match  = 0;
+	my $retseg = '';
+	for my $relayseg (keys %{$self->{'relayrules'}->{$self->{'path'}}} ) {
+		for my $rule (@{$self->{'relayrules'}->{$self->{'path'}}->{$relayseg}} ) {
+			my ($rtype, $rfield) = split(/\./, $rule->{'to'}->{'field'},2);
+			if ($rtype =~ /^@/) {
+				$rtype = substr($rtype,1);
+			}
+
+			if ($type eq $rtype && $field eq $rfield) {
+				$retseg = $relayseg;
+				$match = 1;
+				last;
+			}
+		}
+		last if $match;
+	}
+
+	return $retseg;
+}
+
+## This will change all mapped data
+## to its equivelent in the relay mapped
+## type fields
+##
+sub _remap {
+	my $self = shift;
+	my $segs = $self->{segs};
+
+	## Source value mapping
+	##
+	my $stype    = $self->{src}->{type};
+	my $sfield   = $self->{src}->{field};
+	my $srcmulti = $self->{srcmulti};
+
+	## Destination value mapping
+	##
+	my $dtype     = $self->{dest}->{type};
+	my $dfield    = $self->{dest}->{field};
+	my $dsegment  = $self->{dest}->{seg}; ## segment that data is mapped to
+	my $destmulti = $self->{destmulti};
+
+	my $newdata;
+	my $multicomplete = {};
+	my $repeater = $self->{'message'}->{'delimiters'}->{'repetition'};
+
+	if (! $srcmulti && exists $self->{message}->{mapped}->{$stype}->{$sfield}) {
+		$newdata = $self->{message}->{mapped}->{$stype}->{$sfield};
+	}
+	if (! $srcmulti && ! $destmulti) { ## one to one most common
+		if (exists $self->{repeaterfield}->{$dtype}->{$dfield}) {
+			$newdata = $repeater.$newdata;
+		} else {
+			$self->{repeaterfield}->{$dtype}->{$dfield} = 1;
+			$self->{message}->{relaymap}->{$dtype}->{$dfield} = '';
+		  }
+		unless(exists $self->{segmodified}->{$dsegment}->{$dfield}) {
+			$self->{message}->{relaymap}->{$dtype}->{$dfield} = '';
+		}
+ 
+		$self->{message}->{relaymap}->{$dtype}->{$dfield} .= $newdata;
+	} else {
+		for my $seq (sort keys %{$segs}) {
+			for my $segment (keys %{$segs->{$seq}}) {
+				next unless $dsegment eq $segment;
+				$self->{segmodified}->{$dsegment}->{$dfield} = 1;
+				if ($srcmulti && $destmulti) { ## multiple to multiple
+					my $lctr  = 0;
+					my $delim = '';
+					unless(exists $self->{segmodified}->{$segment}->{$dfield}) {
+						if ($self->{message}->{relaymap}->{$dtype}->[$lctr]->{$dfield}) {
+							$delim = $repeater;
+						} 
+					}
+
+					for my $src (@{$self->{message}->{mapped}->{$stype}}) {
+						unless(exists $self->{segmodified}->{$segment}->{$dfield}) {
+							$src->{$dfield} = '';
+						}
+						$self->{message}->{relaymap}->{$dtype}->[$lctr]->{$dfield} = 
+						$self->{message}->{mapped}->{$stype}->[$lctr]->{$sfield};
+						$lctr++;
+					}
+				}
+
+				if ($srcmulti && ! $destmulti) { ## repeater many to one
+					my $lctr = 0;
+					next if (exists $multicomplete->{$dtype}->{$dfield});
+					unless(exists $self->{repeaterfield}->{$dtype}->{$dfield}) {
+						$self->{repeaterfield}->{$dtype}->{$dfield} = 1;
+						$self->{message}->{relaymap}->{$dtype}->{$dfield} = '';
+					} 
+					for my $src (@{$self->{message}->{mapped}->{$stype}}) {
+						my $val = $self->{message}->{mapped}->{$stype}->[$lctr]->{$sfield}.$repeater;
+						$self->{message}->{relaymap}->{$dtype}->{$dfield} .= $val;
+						$lctr++;
+					}
+					$multicomplete->{$dtype} = {$dfield};
+					if ($self->{message}->{relaymap}->{$dtype}->{$dfield} =~ /$repeater$/) {
+						chop $self->{message}->{relaymap}->{$dtype}->{$dfield};
+					}
+				}
+
+				if (! $srcmulti && $destmulti) { ## one to multiple
+					my $lctr = 0;
+					next if (exists $multicomplete->{$dtype}->{$dfield});
+					if ( exists $self->{message}->{relaymap}->{$dtype} ) {
+						for my $src (@{$self->{message}->{relaymap}->{$dtype}}) {
+							$self->{message}->{relaymap}->{$dtype}->[$lctr]->{$dfield} = $newdata; 
+							$lctr++;
+						}
+						$multicomplete->{$dtype} = {$dfield};
+					} else {
+						$self->{message}->{relaymap}->{$dtype}->[$lctr]->{$dfield} = $newdata; 
+					  }
+				}
+			}
+		}
+	}
+
+	return;
+}
+
+sub client_update {
+	my $self = shift;
+	my ($kernel,$heap,$event,$alias) = (@_[KERNEL, HEAP, ARG0],$_[KERNEL]->alias_list($_[SENDER]));
+	my ($type,$path,$suffix)  = (split/\_/,$alias)[0..2];
+	my $parent_alias          = $type.'_'.$path.'_'.$suffix;
+
+	my $now       = localtime();
+	my $logger    = $heap->{logger};
+	my $messageid = $heap->{'message id'};
+
+
+	if (! $event) { ## socket updates
+		for my $clialias (keys (%{$heap->{files}})) {
+			for my $file (keys (%{$heap->{files}->{$clialias}})) {
+				my ($code,$other) = split/\^/,$heap->{files}->{$clialias}->{$file}->{ack},2;
+				if ($code =~ /^pm_/i) {
+					$logger->add_info($messageid, $code, $other);
+				}
+				my $filepath = $heap->{queuelist}->{sourcequeue}."\\\\".$file;
+				unless($code =~ /^pe_/i) {
+					if (-e $filepath && ! $self->remove_file($heap,$filepath)) {
+						$heap->{logger}->add_info($heap->{'message id'},'PE_106',$filepath);
+					}
+				}
+			}
+		}
+	} else { ## ftp and map drive updates
+		for my $file (keys (%{$heap->{files}})) {
+			my ($code,$other) = split/\^/,$heap->{files}->{$file}->{ack},2;
+			if ($code =~ /^pm_/i) {
+				$logger->add_info($messageid, $code, $other);
+			}
+			my $filepath = $heap->{queuelist}->{sourcequeue}."\\\\".$file;
+			unless($code =~ /^pe_/i) {
+				if (-e $filepath && ! $self->remove_file($heap,$filepath)) {
+					$heap->{logger}->add_info($heap->{'message id'},'PE_106',$filepath);
+				}
+			}
+		}
+	  }
+
+	$kernel->post($parent_alias,"shutdown session",$parent_alias);
+}
+
+sub _alias_check {
+	my $self    = shift;
+	my $segment = shift;
+	my $retseg  = $segment;
+
+	my $match = 0;
+	foreach my $segment_type (keys %{$self->{'aliasrules'}->{$self->{'path'}}} ) {
+		foreach my $rule (@{$self->{'aliasrules'}->{$self->{'path'}}->{$segment_type}}) {
+			for my $alias (split/\|/,$rule->{from}->{val}) {
+				if ( lc($segment) eq lc($alias) ) {
+					$retseg = $segment_type;
+					$match = 1;
+					last;
+				}
+			}
+		}
+		last if $match;
+	}
+
+	return uc($retseg);
+}
+
+sub remove_file {
+	my $self = shift;
+	my $heap = shift;
+	my $file = shift;
+
+	if (-e $file) {
+		unless(unlink($file)) {
+			my $res = SetAttributes($file,0);
+			return 0 unless(unlink($file));
+		}
+	}
+
+	return 1;
+}
+
+sub file_timestamp {
+	my ($ss,$mn,$hh,$dd,$mm,$yy,undef,undef,undef) = localtime();
+	my $timestamp = sprintf("%04d%02d%02d".'_'."%02d%02d%02d",$yy+1900,$mm+1,$dd,$hh,$mn,$ss);
+}
+
+1;

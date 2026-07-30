@@ -1,0 +1,279 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants;
+use IBEX::PostScript;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+## ignore the ip when authenticating so users don't get penguin errors
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex5n', undef, undef, 1);
+
+use Config;
+
+my $PERL = $Config{ 'perlpath' };
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) { $IBEX    = $VAL; }
+  if ( $NAM eq 't' ) { $FAXTO   = $VAL; @FAXTO = split( /:/, $FAXTO ); }
+  if ( $NAM eq 'f' ) { $FILE    = $VAL; }
+  if ( $NAM eq 'y' ) { $FAXTYPE = $VAL; }
+  if ( $NAM eq 'ff' ) { $FUNC   = $VAL; }
+  if ( $NAM eq 'id' ) { $FAXID  = $VAL; }
+  if ( $NAM eq 's' )  { $STATUS = $VAL; }
+  if ( $NAM eq 'sd' ) { $SDATE  = $VAL; }
+  if ( $NAM eq 'ed' ) { $EDATE  = $VAL; }
+}
+
+print IBEX::MasterPage::Constants::HTTP_CONTENT_HTML(), "\n\n";
+$ERRTXT = '';
+$res = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,timeout,init FROM drs WHERE num=$USER"
+);
+%DRS  = %{ $res };
+$SITE = $DRS{ site };
+$GRID = $DRS{ grid };
+if ( $GRID eq '' ) { &err( "User does not have permissions" ); }
+
+my $ORG = $IDB->select_row(
+  "SELECT opts,root,gotfax,faxroot,mdtplsite FROM org WHERE site=$SITE"
+);
+$ROOT    = $ORG->{ 'root' };
+$FAXROOT = $ORG->{ 'faxroot' };
+
+$FF = chr( 12 );
+my $TRXDAY = ( localtime )[6];
+$SYSDATE = IBEX::Time::timestamp;
+$FONT_OBJ = IBEX::PostScript->new( undef );
+
+if ( $FUNC eq 'vfx' ) {
+  $TRXTYPE     = 'F';
+  $TRXNUM      = 30;
+  $TRXALIENKEY = '';
+  my $faxq = "${ROOT}utils${IBEX::DIR}faxq.ibx";
+  my $faxerr;
+
+  #check to see if there are too many entries in the fax queue
+  system "$PERL -I$ROOT" . $IBEX::DIR . "root $faxq 2>&1>NUL" if -e $faxq;
+
+  my $print_file;
+  {
+    local $/ = undef;
+    open( PRT_OUT, '<', $FILE );
+    $print_file = <PRT_OUT>;
+    close( PRT_OUT );
+  }
+  my $origfaxtype = $FAXTYPE;
+
+  # Keep track of faxes
+  my @FAXES;
+
+  for ( $FX = 0; $FX < @FAXTO; $FX++ ) {
+
+    # As $FAXTYPE can change in this loop, we want to make sure it starts out
+    # as the passed-in value, not the changed one
+    $FAXTYPE = $origfaxtype;
+
+    my $faxfile = $FILE;
+    $faxfile =~ s/\.txt/${FX}\.txt/;
+    $res = $IDB->select_row("SELECT first,last,addr1,fax,hospid FROM fax WHERE num=$FAXTO[$FX] AND fax > ' '");
+    $FAXNAME = $res->{ 'first' } . ' ' . $res->{ 'last' };
+    $FAXNAME = $res->{ 'addr1' } unless $FAXNAME;
+    $TRXNAME = $FAXNAME;
+    $TRXNAME = $FAXNAME if length( $TRXNAME ) > 80;
+    $TRXNAME =~ tr/'//d;
+    $FAXNUM = $res->{ 'fax' };
+    $FAXKEY = $FAXTO[$FX];
+
+    if ( $ORG->{ 'gotfax' } eq 'Y' && length( $FAXNUM ) < 4 ) {
+      $ERRTXT .= "Fax number not valid ($FAXNUM) for $FAXNAME\n";
+      next; # don't even try sending the fax.
+    }
+
+    my $FAXEXE = '"' . $FAXROOT . 'vfx" ';
+    $FAXPATH =
+      $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'faxcover.txt';
+    my $ff = $ORG->{ 'gotfax' } eq 'Y' && $FAXTYPE eq 'ps' ? '' : $FF;
+    my $ps_start;
+
+    open( PRT_OUT, '>', $faxfile );
+    if ( -s $FAXPATH > 0 ) {
+      $ps_start = 700;
+
+      open( FP, $FAXPATH );
+
+      $ps_start = sendfax("To: $FAXNAME          Fax # $FAXNUM\n", $ps_start);
+      $ps_start = &sendfax( "\n", $ps_start );
+      while ( <FP> ) {
+        $ps_start = &sendfax( $_, $ps_start );
+      }
+      close( FP );
+      print PRT_OUT $ff; ##only need to do a form feed if we have the cover page
+    }
+    print PRT_OUT $FONT_OBJ->ps_start()
+      if $ORG->{ 'gotfax' } eq 'Y' && $FAXTYPE eq 'ps';
+    print PRT_OUT "\n\n";
+    print PRT_OUT "\nshowpage\n"
+      if $ORG->{ 'gotfax' } eq 'Y' && $FAXTYPE eq 'ps' && -s $FAXPATH > 0;
+    print PRT_OUT $print_file;
+    close PRT_OUT;
+
+    if ( $ORG->{ 'gotfax' } eq 'Y' ) {
+      $str2 = $IBEX ? "-t tnm=$IBEX" : '';
+
+      my $str1 = "$FAXEXE -n $FAXNUM $str2 -t tco=$FAXKEY -F $FAXTYPE $faxfile";
+      open my $FAX, "$str1 2>&1 |";
+      while ( <$FAX> ) {
+        chomp;
+        if ( $_ =~ /^$FUNC:(.+)/ ) {
+          $faxerr = $1 . "\n";
+        }
+        else {
+          $VFX = $_ . "\n"; # status output for a completed fax
+        }
+      }
+      close $FAX;
+    }
+    elsif ( $ORG->{ 'gotfax' } eq 'E' && $FAXROOT ) {
+      $VFX = '';
+      open PROG, "$FAXROOT $FAXNUM $IBEX $FAXKEY $faxfile |";
+      $VFX = <PROG>;
+      close( PROG );
+    }
+    chomp $VFX;
+    if ( $faxerr || !$VFX || $VFX =~ /\D/ ) {
+      $ERRTXT .= 'Fax not sent to ' . $FAXNAME;
+      $ERRTXT .= "<BR>$faxerr\n" if $faxerr;
+      if ( $VFX ) { $ERRTXT .= "<BR>[$VFX]\n"; }
+      if ( $IBEX ) {
+        $IDB->execute(
+          "INSERT INTO logg(usr,logdate,logday,site,ref,status,ip,faxjob,faxkey)
+                  VALUES($USER,'$SYSDATE',$TRXDAY,$SITE,' ','V','$IBEX','$VFX',$FAXKEY)"
+                     );
+      }
+      next;
+    }
+    if ( $IBEX ) {
+      push (@FAXES, '^s=' . $FAXNAME . ' ' . $FAXNUM);
+      $TRXALIENKEY = $FAXTO[$FX];
+      trx();
+    }
+  }
+  print join('&', @FAXES), "\n";
+}
+elsif ( $FUNC eq 'vfxstat' ) {
+  my $FAXEXE = '"' . $FAXROOT . 'vfxstat"';
+  open( FAXSTAT, "$FAXEXE 2>&1 |" );
+  while ( <FAXSTAT> ) {
+    chomp;
+    if ( $_ =~ /^$FUNC:(.+)/ ) {
+      $ERRTXT .= $1 . "\n";
+    }
+    else {
+      print $_, "\n";
+    }
+  }
+}
+elsif ( $FUNC eq 'vfxsched' ) {
+  if ( !$STATUS ) { $STATUS = "check"; }
+  my $FAXEXE = '"' . $FAXROOT . 'vfxsched" ' . $STATUS;
+  open( FAXSCHED, "$FAXEXE 2>&1 |" );
+  while ( <FAXSCHED> ) {
+    chomp;
+    if ( $_ =~ /^$FUNC:(.+)/ ) {
+      $ERRTXT .= $1 . "\n";
+    }
+    else {
+      print $_, "\n";
+    }
+  }
+}
+elsif ( $FUNC eq 'vfxcancel' ) {
+  my $FAXEXE = '"' . $FAXROOT . 'vfxcancel"';
+  open( FAXCANCL, "$FAXEXE $FAXID 2>&1 |" );
+  while ( <FAXCANCL> ) {
+    chomp;
+    if ( $_ =~ /^$FUNC:(.+)/ ) {
+      $ERRTXT .= $1 . "\n";
+    }
+    else {
+      print $_, "\n";
+    }
+  }
+}
+elsif ( $FUNC eq 'vfxolog' ) {
+
+# The 'chdir()' method is required since the command parameters require the use of double-quotes.
+  if ( !chdir( $FAXROOT ) ) {
+    $ERRTXT = "ERROR changing to faxroot. $FAXROOT<BR>";
+  }
+  else {
+    # The .\\ or ./ separator is required to execute from the local (chdir) directory
+    my $FAXEXE = '.' . $IBEX::DIR . 'vfxolog';
+    my $FAXCMD =
+        $FAXEXE
+      . ' -f seq,npg,nps,sat,tfn,csi,ars,rrs,tnm,tco -t "sat>='
+      . $SDATE
+      . '" -t "sat<='
+      . $EDATE
+      . '" -F pipe -h off |';
+    
+    if (open my $FAXLOG, $FAXCMD) {
+      while ( <$FAXLOG> ) {
+        chomp;
+        if ( $_ =~ /^$FUNC:(.+)/ ) {
+          $ERRTXT .= $1 . "\n";
+        }
+        else {
+          print $_, "\n";
+        }
+      }
+    }
+    else {
+      $ERRTXT = "ERROR REPORTED WHILE EXECUTING '$FAXCMD': $!<BR>\n";
+    }
+  }
+}
+
+print "^e", $ERRTXT, "\n" if $ERRTXT;
+print "The End\n";
+
+sub trx {
+  my %trxhash = (
+                  service  => $TRXNUM,
+                  type     => $TRXTYPE,
+                  name     => $TRXNAME,
+                  alienkey => $TRXALIENKEY
+                );
+
+  IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $MP->pat($IBEX)->get_all_fields(), \%trxhash );
+  return;
+}
+
+sub err {
+  print "^e", @_, "<BR>\n";
+  print "The End\n";
+  exit 0;
+}
+
+sub sendfax {
+  my ( $in, $startval ) = @_;
+  if ( $ORG->{ 'gotfax' } eq 'Y' && $FAXTYPE eq 'ps' ) {
+    chomp $in;
+    print PRT_OUT $FONT_OBJ->ps_font( 12 );
+    print PRT_OUT "40 $startval moveto\n";
+    print PRT_OUT '(', $FONT_OBJ->escape( $in ), ") show\n";
+    $startval -= 12;
+  }
+  else {
+    print PRT_OUT $in;
+  }
+  return $startval;
+}

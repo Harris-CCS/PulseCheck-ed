@@ -1,0 +1,337 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Medication;
+use IBEX::Medication::Actions;
+use IBEX::OrgOptions;
+use IBEX::Utils;
+use lib52;
+
+use constant FAILED => 'Authentication failed.';
+
+use constant {
+  MISSING_PASSWORD => FAILED() . '<br>No password was supplied.',
+  MISSING_BIO      => FAILED() . '<br>No biometrics was supplied.',
+
+  DID_BIO_AUTH  => 'B',
+  DID_PWD_AUTH  => 'P',
+  DID_BOTH_AUTH => 'T',## 'T' is for Two
+};
+
+my ($USER, undef, $idb, $MP) = IBEX::AUTH::ibexinit('ibex7i');
+
+$MP->screen_name('Authentication');
+my $SITE = $MP->site;
+
+my ($validate, $bio_info, $password, $did_bio, $used_pwd_btn);
+
+## Med Svc authentication variables
+my $ibex;
+my $med_losecs;
+my $action = 'order';
+
+foreach my $param (IBEX::Utils::get_params()) {
+  my $name  = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'validate') {
+    $validate = 1;
+  }
+  elsif ($name eq 'bio_info') {
+    $bio_info = $value;
+  }
+  elsif ($name eq 'pwd') {
+    $password = $value;
+  }
+  elsif ($name eq 'did_bio') {
+    $did_bio = $value;
+  }
+  elsif ($name eq 'password_button') {
+    $used_pwd_btn = 1;
+  }
+  ## start Med Svc-specific section
+  elsif ($name eq 'p') {
+    $ibex = $value;
+  }
+  elsif ($name eq 'l') {
+    $med_losecs = $value;
+  }
+  elsif ($name eq 'a') {
+    $action = $value;
+  }
+}
+
+my $DRS = $MP->drs();
+my $ORG = $MP->org();
+
+my $MED_ACTIONS = IBEX::Medication::Actions->new($ORG);
+my $DETAILS = $MED_ACTIONS->get_action_by_name($action,1);
+my $AUTH_MODE = $DETAILS->{'auth'};
+my $ACTION_NAME = $DETAILS->{'description'};
+
+## keep the javascript that will be in the jQuery(document).ready call
+my @doc_ready_js;
+
+my ($failed_msg, $auth_type);
+if ($validate) {
+  if ($password !~ /\S/ && ($used_pwd_btn || ($did_bio && $AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()))) {
+    $failed_msg = MISSING_PASSWORD;
+  }
+  elsif (!$did_bio && $AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()) {
+    $failed_msg = MISSING_BIO;
+  }
+  else {
+    ## If doing password or biometrics, biometrics takes precedence
+    if ($did_bio) {
+      $auth_type = DID_BIO_AUTH;
+      eval {
+        my $biometrics_login = IBEX::LOGIN::BIOMETRICS->new($bio_info, $idb, $SITE);
+        $biometrics_login->login();
+      };
+      if ( $@ ) {
+        $failed_msg = FAILED . '<br>' . $@;
+      }
+    }
+
+    ## Check the password if password is involved (password only, bio and password, or bio or password and not bio)
+    if (!$failed_msg &&
+        ($AUTH_MODE eq IBEX::OrgOptions::PWD_AUTH() || $AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH() ||
+         ($AUTH_MODE eq IBEX::OrgOptions::BIO_OR_PWD_AUTH() && !$did_bio)
+        )
+    ) {
+      $auth_type = $did_bio ? DID_BOTH_AUTH : DID_PWD_AUTH;
+      eval {
+        my $password_login = IBEX::LOGIN->new($SITE, $idb, $ORG->get_all_fields);
+        $password_login->login_num($MP->user, $password);
+      };
+      ## $@ should have the message about failed login attempts
+      if ($@) {
+        $failed_msg = FAILED . '<br>' . $@;
+      }
+    }
+  }
+}
+
+$MP->set_all_params({
+  'no_pulsecheck_header' => 1,
+  'no_fixed_header'      => 1,
+  'javascript'           => {
+    'javascript/med_svc.js' => 'load',
+    'javascript/ibex7i.js' => 'load',
+  },
+});
+
+print $MP->get_display();
+
+if ($failed_msg) {
+  push @doc_ready_js, 'triggerFailure();';
+}
+
+## if doing a Med Svc authentication, log the failure or success
+if ($med_losecs) {
+  if ($failed_msg) {
+    my $limit_failure = IBEX::LOGIN::CRYPT->RETRY_LIMIT_EXCEEDED();
+    if ($failed_msg =~ /$limit_failure/) {
+      push @doc_ready_js, "printMed($med_losecs, '$auth_type');";
+    }
+  }
+  else {
+    require IBEX::Event;
+
+    my $data = {
+      'action' => $action,
+      'ibex'   => $ibex,
+      'losecs' => $med_losecs,
+      'site'   => $SITE,
+      'user'   => $USER,
+      'type'   => 'medsvc'
+    };
+    IBEX::Event::authentication_success($idb, $data);
+  }
+}
+
+if ($validate && !$failed_msg) {
+  push @doc_ready_js, qq[triggerAuthenticate('$auth_type');];
+}
+else {
+  my $action_text = $med_losecs ? get_med_action_text($action, $ibex, $med_losecs) : 'complete order';
+
+  print qq[<span class="strong_info">Authentication required to $action_text.</span><div style="text-align:center" id="authenticationSection">],
+        '<form action="ibex7i.ibx" method="POST" id="loginForm">',
+        '<input type="hidden" name="validate" id="validate" value="1">',
+        '<input type="hidden" name="bio_info" id="bioInfo">',
+        '<input type="hidden" name="did_bio" id="didBio">';
+
+  if ($med_losecs) {
+    print qq[<input type="hidden" name="l" value="$med_losecs">],
+          qq[<input type="hidden" name="p" value="$ibex">],
+          qq[<input type="hidden" name="a" value="$action">];
+  }
+
+  if ($AUTH_MODE ne IBEX::OrgOptions::BIO_AUTH()) {
+    require IBEX::Constants;
+    print 'Password:<br><input name="pwd" id="pwd" type="password" size="15" maxlength="', IBEX::Constants::PASSWORD_MAXLENGTH(), '">';
+    unless ($AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()) {
+      print '&nbsp;<button type="submit" name="password_button" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this);">',
+            '<span class="btn_text">Enter</span></button>';
+    }
+  }
+  print '</form>';
+
+  if ($AUTH_MODE ne IBEX::OrgOptions::PWD_AUTH()) {
+    if ($AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH() || $AUTH_MODE eq IBEX::OrgOptions::BIO_OR_PWD_AUTH()) {
+      my $conjunction = $AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH() ? 'AND' : 'OR';
+      print $conjunction . '<br><br>';
+
+      if ($AUTH_MODE eq IBEX::OrgOptions::BIO_AND_PWD_AUTH()) {
+        print <<JS;
+        <script>
+          jQuery(function() {
+            jQuery('#pwd').keypress(function(event) {
+              if (event.keyCode == 13) {
+                scanBiometrics();
+                return false;
+              }
+            });
+          });
+        </script>
+JS
+      }
+    }
+
+    require IBEX::Biometrics;
+    my $autoscan = 0;
+    $autoscan = 1 if $AUTH_MODE eq IBEX::OrgOptions::BIO_AUTH;
+    my $bio = IBEX::Biometrics->new(
+      'done_function' => 'submitBiometrics',
+      'site'          => $SITE,
+      'user'          => $USER,
+      'autoload'      => 0,
+      'autoscan'      => $autoscan
+    );
+
+    ## if the biometrics object can't display, we want to show the printers
+    ## and then resize the popup by indicating there was some sort of failure
+    if ($med_losecs) {
+      $bio->hidden_js('showMedAuthPrinters();');
+    }
+
+    print $bio->get_display();
+
+    if ($med_losecs && !$failed_msg) {
+      print q[<img class="hand left" title="Fail over to print option" onclick="showMedAuthPrinters()" id="printersArrow" src="/rmi/images/up.gif">];
+    }
+  }
+
+  print qq[<span class="strong_info">$failed_msg</span>];
+
+  if ($med_losecs) {
+    print get_med_printers_form($med_losecs, $ibex, $failed_msg);
+  }
+  print '</div>';
+}
+
+print '<script type="text/javascript">',
+      get_ready_javascript(@doc_ready_js),
+      '</script>',
+      $MP->get_bottom();
+
+sub get_ready_javascript {
+  my @ready_functions = @_;
+
+  push @ready_functions, 'setActionName(\''.$ACTION_NAME.'\')';
+  push @ready_functions, 'updatePrintBtn()';
+
+  my $js = q[jQuery(function() {]
+         . (join ';', @ready_functions)
+         . '});';
+
+  return $js;
+}
+
+sub get_med_action_text {
+  my $action = shift;
+  my $ibex = shift;
+  my $losecs = shift;
+
+  require IBEX::Escape;
+
+	my $med = IBEX::Medication->load_from_patient($idb, $USER, $ibex, $SITE, $losecs);
+  my $med_name = $med->get_name();
+	
+  my $iv_components;
+	if ( $med->is_combo() && $med->get_type() eq IBEX::Medication::TYPE_IV() ) {
+    my @med_components = $med->get_components();
+    if (  $med->get_type() eq 'I' ) {
+			my $base;
+			my @additives;
+			for ( sort { lc $a->{ 'brand' } cmp lc $b->{ 'brand' } } @med_components ) {
+				if ( $_->get_type() eq 'B' ) {
+					$base = $_->get_brand_name();
+				}
+				else {
+					push @additives, $_->get_brand_name();
+				}
+			}
+			$iv_components  = '<br>Components :<br>&nbsp;&nbsp;';
+			$iv_components .= ( join '<br>&nbsp;&nbsp;&nbsp;&nbsp;and<br>&nbsp;&nbsp;', map { IBEX::Escape::html_escape($_) } @additives ) . '<br>&nbsp;&nbsp;&nbsp;&nbsp;- in -<br>&nbsp;&nbsp;' if @additives;
+			$iv_components .= IBEX::Escape::html_escape($base);
+		}
+	}
+
+  return IBEX::Escape::html_escape(lc $ACTION_NAME) . ':<br>&nbsp;&nbsp;' .
+	       IBEX::Escape::html_escape($med_name) .
+				 $iv_components;
+}
+
+sub get_med_printers {
+  my $sql = "SELECT num,descrip FROM dvc WHERE pfunction=? AND status=? AND site=? ORDER by descrip";
+  my @printers;
+  my $user_printer = $DRS->get_field('medprn');
+  while (my $res = $idb->select_rows($sql, 'M', 'Y', $SITE)) {
+    push @printers, {
+      'value' => $res->{'num'},
+      'sel'   => ($user_printer == $res->{'num'}),
+      'name'  => $res->{'descrip'},
+    };
+  }
+  return @printers;
+}
+
+sub get_med_printers_form {
+  my $med_losecs = shift;
+  my $ibex = shift;
+  my $must_display = shift;
+
+  require IBEX::UserPreferences;
+  my $prefs = IBEX::UserPreferences->new($idb, $USER);
+  my $want_mail = $prefs->get(IBEX::UserPreferences::MED_SVC_AUTH_PULSEMAIL());
+  unless ($want_mail =~ /\S/) {
+    $want_mail = 1;
+  }
+  my @form;
+  my $class = $must_display ? '' : 'class="cloaked"';
+  push @form, qq[<div id="medAuthPrinters" $class><br><form action="ibex4q.ibx" method="POST" target="right">],
+              qq[<input type="hidden" name="prnlos$med_losecs">],
+               q[<input type="hidden" name="failed_auth">],
+              qq[<input type="hidden" name="p" value="$ibex">],
+              qq[<input type="checkbox" id="wantMail" ] . ($want_mail ? 'checked' : '') . q[>Mail notification<br>];
+
+  push @form, 'Print to:&nbsp;<select name="mprn" id="authPrinter" onchange="updatePrintBtn();"><option value="">None</option>';
+  my @med_printers = get_med_printers();
+  if (@med_printers) {
+    foreach my $printer (@med_printers) {
+      push @form, qq[<option value="$printer->{'value'}"], $printer->{'sel'} ? ' selected' : '', '>', $printer->{'name'}, '</option>';
+    }
+  }
+  else { ## Use the default printer for the user
+    my $default_printer = $DRS->get_field('prn');
+    my $prn_name = $idb->select_row('select descrip from dvc where num = ?', $default_printer)->{'descrip'};
+    push @form, qq[<option value="$default_printer">$prn_name</option>];
+  }
+  push @form, '</select>';
+
+  push @form, qq[&nbsp;<input type="button" id="prtBtn" onclick="printMed($med_losecs, '$auth_type');" class="btn size_med" style="text-align:left;padding-left:28px" onmousedown="btnMouseDown(this)">];
+  push @form, '</form></div>';
+
+  return @form;
+}

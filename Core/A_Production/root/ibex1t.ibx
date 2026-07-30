@@ -1,0 +1,736 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AlgMed;
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Transaction;
+use IBEX::OrgOptions;
+use IBEX::AlgMed::XML;
+use IBEX::DrugDB;
+
+use constant {
+  ALLERGIES          => IBEX::AlgMed::ALLERGIES(),
+  CURRENT_MEDS       => IBEX::AlgMed::CURRENT_MEDICATIONS(),
+  CURRENT_MEDS_RXL   => IBEX::AlgMed::CURRENT_MEDICATIONS_RXL(),
+  MED_RECONCILIATION => 'R',
+
+  FREE_TEXT          => IBEX::AlgMed::FREE_TEXT(),
+
+  CONFIRMED          => IBEX::AlgMed::CONFIRMED(),
+  REJECTED           => IBEX::AlgMed::REJECTED(),
+
+  ACTIVATE           => IBEX::AlgMed::ACTIVATE(),
+  INACTIVATE         => IBEX::AlgMed::INACTIVATE(),
+  UPDATE             => 'Update',
+};
+
+use constant PERMISSIONS_MAP => {
+  ALLERGIES()          => IBEX::Permission::ALLERGIES(),
+  CURRENT_MEDS()       => IBEX::Permission::CHANGE_PATIENT(),
+  MED_RECONCILIATION() => IBEX::Permission::MED_RECONCILIATION(),
+};
+
+use constant REDIRECT_MAP => {
+  'Allergies'    => 'ibex1s.ibx?aorm='.ALLERGIES().'&p=',
+  'Current Meds' => 'ibex1s.ibx?aorm='.CURRENT_MEDS().'&p=',
+  'Problem List' => 'ibex7e.ibx?p=',
+  'DCI'          => 'ibex93.ibx?p=',
+  'Dispo'        => 'ibex11.ibx?p=',
+};
+
+require 'lib34.ibx';
+
+my ($USER, undef, $IDB, $MasterPage) = IBEX::AUTH::ibexinit('ibex1t');
+
+# Initialize parms requiring values
+my $AORM  = ALLERGIES();
+my $tab = 'l';
+
+my (%reject, $reason, %route_id, %sched_id, %source_id,
+    %reaction_id, %severity_id, $IBEX, $ANUM, %anum, %cmt,
+    %dose, %edit, %unit_id, %taken, %recstat, $REM_QL, %enote, %note,
+    %orec_cb, %rec_cb, %sel, %name, %orecstat, $NEXT, $ONOTE, $NOTE,
+    $ADD_QL, $DODEL, $DOUDEL, $ACTION, $TRIAGE, $S_TYPE,
+    %free_cb_alg, $previous_tab, $AMODE, $MMODE,
+    %ndc, %form_id, %alg_drug_id, %form_string, %alt_name,
+    %is_parent, %parent_id, %parent_name, %provider, %entered_name,
+);
+
+# TODO: Change all of this pipe-delimited read stuff to just pull the
+# information from the database.
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if    (substr($NAM, 0, 4) eq 'main') { IBEX::Utils::loc(substr($NAM, 4)); }
+  elsif ($NAM eq 'inactRsnText')       { $reason = $VAL; }
+  elsif ($NAM eq 'p')                  { $IBEX = $VAL; }
+  elsif ($NAM eq 'anum')               { $ANUM = $VAL; }
+  elsif ($NAM eq 'aorm')               { $AORM = $VAL; }
+  elsif ($NAM eq 'tab')                { $tab = $VAL; }
+  elsif ($NAM eq 'previous_tab')       { $previous_tab = $VAL; }
+  elsif ($NAM eq 'ql')                 { $ADD_QL = 1; }                   # Add selected elements to the Quick List
+  elsif ($NAM eq 'dela')               { $DODEL  = 1; }                   # actions for either Known Allergies or Current Medications
+  elsif ($NAM eq 'undela')             { $DOUDEL = 1; }
+  elsif ($NAM eq 'tr')                 { $TRIAGE = 1; }                   # invoked from the Triage Page
+  elsif ($NAM eq 'ft_note')            { $NOTE   = fix($VAL); }
+  elsif ($NAM eq 'ft_onote')           { $ONOTE  = fix($VAL); }
+  elsif ($NAM eq 'submit')             { ($ACTION,$NEXT) = split '/', $VAL; }
+  elsif (substr($NAM, 0, 4) eq 'rem=') { $REM_QL = substr($NAM, 4, -2); } # The remove (trash can) is a Quick List only action (1 at a time)
+  elsif ($NAM eq 's_type')             { $S_TYPE = $VAL; }
+
+  # The following elements have 2 components to the $NAM; the ID and the selector value
+  my ($ID, $SEL, $DISP) = split /\|/, $NAM;
+  if ($SEL =~ /\S/) {
+    next if $DISP;
+    # Basic drug/class/cat/name selection information
+    if    ($ID eq 'sel')    { $sel{$SEL}    = $VAL; }
+    elsif ($ID eq 'reject') { $reject{$SEL} = $VAL; }
+
+    # Items from the sub selection elements from allergies or meds
+    elsif ($ID eq 'anum')        { $anum{$SEL}        = $VAL; }
+    elsif ($ID eq 'ndc')         { $ndc{$SEL}         = $VAL; }
+    elsif ($ID eq 'form_id')     { $form_id{$SEL}     = $VAL; }
+    elsif ($ID eq 'alg_drug_id') { $alg_drug_id{$SEL} = $VAL; }
+    elsif ($ID eq 'form_str')    { $form_string{$SEL} = $VAL; }
+    elsif ($ID eq 'name')        { $name{$SEL}        = fix($VAL); }
+    elsif ($ID eq 'dose')        { $dose{$SEL}        = fix($VAL); }
+    elsif ($ID eq 'unit')        { $unit_id{$SEL}     = $VAL; }
+    elsif ($ID eq 'route')       { $route_id{$SEL}    = $VAL; }
+    elsif ($ID eq 'sched')       { $sched_id{$SEL}    = $VAL; }
+    elsif ($ID eq 'reaction')    { $reaction_id{$SEL} = $VAL; }
+    elsif ($ID eq 'severity')    { $severity_id{$SEL} = $VAL; }
+    elsif ($ID eq 'source')      { $source_id{$SEL}   = $VAL; }
+    elsif ($ID eq 'taken')       { $taken{$SEL}       = fix($VAL); }
+    elsif ($ID eq 'cmt')         { $cmt{$SEL}         = fix($VAL); }
+    elsif ($ID eq 'alt_name')    { $alt_name{$SEL}    = fix($VAL); }
+    elsif ($ID eq 'is_parent')   { $is_parent{$SEL}   = $VAL; }
+    elsif ($ID eq 'parent_name') { $parent_name{$SEL} = fix($VAL); }
+    elsif ($ID eq 'parent_id')   { $parent_id{$SEL}   = fix($VAL); }
+    elsif ($ID eq 'provider')    { $provider{$SEL}    = $VAL; }
+    elsif ($ID eq 'edit')        { $edit{$SEL} = $VAL; }
+	elsif ($ID eq 'entered_name'){ $entered_name{$SEL} = fix($VAL); }
+    elsif ($ID eq 'recstat') {
+      $recstat{$SEL} = $VAL;
+    } elsif ($ID eq 'orecstat') {
+      $orecstat{$SEL} = $VAL;
+    } elsif ($ID eq 'note') {
+      $note{$SEL} = fix($VAL);
+    } elsif ($ID eq 'enote') {
+      $enote{$SEL} = $VAL;
+    }
+
+    # Freetext elements
+    elsif ($ID eq 'free_cb_alg') {
+      $free_cb_alg{$SEL}++;
+    } elsif ($ID eq 'free_txt_alg') {
+      # For Known Allergies text input options, only store the input if it
+      # contains non-whitespace and the checkbox for the input was checked
+      if ($free_cb_alg{$SEL} && $VAL =~ /\S/) {
+        $sel{ FREE_TEXT() . $SEL } = '||0|0|' . FREE_TEXT . '|' . fix($VAL);
+      }
+    } elsif ($ID eq 'free_cb') {
+      # For Known Allergies & Current Medications standard checkbox options
+      if ($VAL =~ /\S/) {
+        $sel{ FREE_TEXT() . $SEL } = '||0|0|' . FREE_TEXT . '|' . fix($VAL);
+        # For Medication Reconciliation
+        $rec_cb{$SEL} = fix($VAL);
+      }
+    } elsif ($ID eq 'ofree_cb') {
+      $orec_cb{$SEL} = $VAL;
+    }
+  }
+}
+
+my $DRS = $MasterPage->drs();
+my $SITE = $MasterPage->site();
+
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $GRID = $DRS->permissions();
+my $perm = PERMISSIONS_MAP()->{$AORM};
+IBEX::Utils::wlr('K') unless $perm;
+IBEX::Utils::wlr('G') if !$GRID->is_write($perm);
+
+my $ORG = $MasterPage->org();
+my $OPTS = $ORG->org_options();
+
+my $ROOT = $ORG->get_field('root');
+IBEX::Utils::loc("ibex1s.ibx?p=$IBEX") if -e $ROOT . 'temp\rxhold';
+my $org_hash = $ORG->get_all_fields();
+
+my $PAT = $MasterPage->pat($IBEX);
+IBEX::Utils::wlr('K') if !$PAT->ibex();
+my $patient_table = $PAT->archived() ? 'hst' : 'pat';
+if ($PAT->get_field('medrec') =~ /\S/ && $AORM eq ALLERGIES() && $IBEX ne IBEX::AlgMed::most_recent_visit($IDB, $SITE, $PAT->get_field('medrec'))) {
+  IBEX::Utils::wlr('K');
+}
+my $pat_hash = $PAT->get_all_fields();
+
+my $drugdb  = IBEX::DrugDB->new();
+
+my $LOC = (REDIRECT_MAP()->{$NEXT} || 'ibex1s.ibx?aorm='.$AORM.'&p=').$IBEX;
+if ($LOC =~ /^ibex1s.ibx/) {
+  if ($previous_tab && $tab eq 'e') {
+    $tab = $previous_tab;
+  }
+  elsif ($ADD_QL || $REM_QL) {
+    $tab = 'l';
+  }
+  elsif ($NEXT) {
+    $tab = '';
+  }
+  $LOC .= '&tab='.$tab.($TRIAGE ? '&tr=1' : '').($S_TYPE ? "&s_type=$S_TYPE" : '');
+}
+
+# Get the list of Current Medication options that are marked as non-meds
+my %IDX;
+my $sql = "SELECT name FROM idx WHERE site=? AND type=? AND misc2=? AND status=?";
+while (my $res = $IDB->select_rows($sql, $SITE, 'MO', 'Y', 'Y')) {
+  $IDX{$res->{'name'}} = 1;
+}
+
+# Run through entries in numerical order when possible. Non-numeric can be
+# processed randomly.
+my @sel_list = sort { $a <=> $b } keys %sel;
+
+my $SYSDATE = IBEX::Time::timestamp();
+
+if ($AORM eq MED_RECONCILIATION) {
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+
+  # Chart entries for Reconciliation are 2 types;
+  #  1 - Medications in the 'alg' table have a field value that contains the 'alg' table entry 'num'
+  #  2 - Additional Notes that are stored in an entry with no value in the field
+
+  # Process the Medications to be written to the chart
+  my (%newrec, $medrec_needed);
+
+  if (scalar(%sel) > 0) {
+    my $cnt = 0;
+    foreach my $k (@sel_list) {
+      if ($recstat{$k} ne $orecstat{$k} || $enote{$k} eq 'Y') {
+        $IDB->execute("UPDATE alg SET recstat=?, recnotes=? WHERE num=?", $recstat{$k}, $note{$k}, $anum{$k});
+
+        my $info = '';
+        $note{$k} =~ s/\.+$//;
+        $info = "<B>$note{$k}.</B>" if ($note{$k} =~ /\S/);
+        $info .= "\n" if ($info =~ /\S/);
+        $info .= "Patient had been taking: $dose{$k}. " if ($dose{$k} =~ /\S/);
+        $info =~ s/\.\.$/./;
+        $info .= "Last Taken: $taken{$k}." if ($taken{$k} =~ /\S/);
+        $info =~ s/\.+$/\./;
+        $info .= ' ' if ($taken{$k} =~ /\S/ && $cmt{$k}  =~ /\S/);
+        $info .= "$cmt{$k}."  if ($cmt{$k}  =~ /\S/);
+        $info =~ s/\.+$/\./;
+        $info = '(No Reconciliation Information)' if ($info !~ /\S/);
+
+        my $name = $name{$k};
+        if ($alt_name{$k} =~ /\S/) {
+          $name .= " ($alt_name{$k})";
+        }
+        my $recon_name = IBEX::AlgMed::get_reconciliation_name($recstat{$k}, $SITE, $IDB);
+        $name .= ' - ' . $recon_name if ($recon_name =~ /\S/);
+
+        my @data = (
+          IBEX::EMR::Line::DataSegment->new({
+            'type'  => IBEX::EMR::Line::DataSegment::TYPE_META(),
+            'value' => $recstat{$k},
+          }),
+        );
+
+        my $segment = IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+          'value' => $info,
+        });
+        $segment->abnormal(1) unless ($recon_name =~ /\S/);
+        push(@data, $segment);
+
+        $newrec{$anum{$k}} = IBEX::EMR::Line->new({
+          'sys_time'   => $SYSDATE,
+          'user'       => $USER,
+          'table_xref' => $anum{$k},
+          'nct'        => IBEX::EMR::NCT_MED_REC(),
+          'section'    => 'MEDICATION RECONCILIATION',
+          'part'       => $name,
+          'data'       => \@data,
+        });
+      }
+      $cnt++ if ($recstat{$k} !~ /\S/ && $k !~ /^${\FREE_TEXT}/);
+    }
+    $medrec_needed = ($cnt > 0) ? 'Y' : 'N';
+  }
+
+  # Determine whether changes occurred for the Additional Notes
+  my $newnotes = ($NOTE ne $ONOTE);
+
+  # Detect if the checked boxes were not previously checked
+  foreach (keys %rec_cb) {
+    if (exists $orec_cb{$_}) {
+      delete $orec_cb{$_};
+    } else {
+      $newnotes = 1;
+    }
+  }
+
+  # determine if unchecked boxes were prevously checked.
+  $newnotes = 1 if (%orec_cb);
+
+  # Determine which chart entries must be deleted (Don't mark entries that are already inactive)
+  my %inactive_curr_meds;
+  my $entry = 0;
+  my @deletes;
+
+  # In case that a current med is inactivated, because it is not shown on Med Recon page,
+  # the new med reconciliation won't 'change' its previous Med Recon information. Thus,
+  # need to dig it out and inactivate its Med Recon entry if it does exist.
+  my $alg_sql = "select num from alg where ibex = ? AND site = ? AND status = ? AND type = ?";
+  while ( my $res = $IDB->select_rows($alg_sql, $IBEX, $SITE, INACTIVATE, CURRENT_MEDS)) {
+    $inactive_curr_meds{$res->{'num'}} = undef;
+  }
+
+  my $EMR = IBEX::EMR->new($SITE, $IBEX);
+  foreach(@{$EMR->get_active_emr_lines(IBEX::EMR::NCT_MED_REC)}) {
+    if (exists $newrec{$_->{'table_xref'}} || (!$_->{'table_xref'} && $newnotes) || exists $inactive_curr_meds{$_->{'table_xref'}}) {
+      push @deletes, $_->{'line_number'};
+    }
+  }
+
+  if (%newrec || $newnotes || @deletes) {
+    my @chart_writes = @deletes;
+
+    # Chart the medication specific reconciliation information
+    push(@chart_writes, values %newrec);
+
+    # Chart the common reconciliation information
+    if ($newnotes && ($NOTE =~ /\S/ || %rec_cb)) {
+      my @data;
+
+      if ($NOTE =~ /\S/) {
+        $NOTE =~ s/\.+$/\./;
+        push(@data, IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+          'value' => $NOTE,
+        }));
+      }
+      foreach (values %rec_cb) {
+        push(@data, IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX(),
+          'value' => $_,
+        }));
+      }
+
+      push(@chart_writes, IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'nct'      => IBEX::EMR::NCT_MED_REC(),
+        'section'  => 'MEDICATION RECONCILIATION',
+        'part'     => 'Notes from the emergency department',
+        'data'     => \@data,
+      }));
+
+      my $cnt = 0;
+      foreach my $sel (@sel_list) {
+        if ($sel !~ /^${\FREE_TEXT}/) {    # check to see if there are any current meds
+          $cnt++;
+          last;
+        }
+      }
+
+      # If there are no current meds, the med recon status is complete if the user checks the common check boxes or make entries in common notes
+      $medrec_needed = 'N' if ($cnt == 0);
+    }
+
+    $EMR->write_lines(@chart_writes);
+  }
+
+  if ($medrec_needed =~ /\S/) {
+    $IDB->execute("UPDATE $patient_table SET medrecon_needed=? WHERE site=? AND ibex=?", $medrec_needed, $SITE, $IBEX);
+  }
+  IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $org_hash) if $USER;
+
+  IBEX::Transaction::add_transaction(
+    $IDB, $SITE, $IBEX, $USER, $pat_hash,
+    {'type' => 'M', 'service' => '100', 'mins' => 0, 'name' => 'Medication Reconciliation'}
+  );
+
+  IBEX::Utils::loc($LOC);
+}
+
+# Now handle the Allergies/Meds operations
+if ($ADD_QL) {
+  my $rxl_type = ($AORM eq CURRENT_MEDS) ? CURRENT_MEDS_RXL : ALLERGIES;
+  my $sql;
+  foreach my $k (@sel_list) {
+    my ($qclass, $qcat, $qdrug, $qname, $alt_name) = (split /\|/, $sel{$k})[ 2, 3, 4, 5, 6 ];
+    # Don't add free text or unnamed entries to quick list
+    next if $qdrug eq FREE_TEXT || $qname !~ /\S/;
+
+		$qdrug = $alg_drug_id{$k} if $drugdb->allow_alg_drug_id_as_med() && $rxl_type eq CURRENT_MEDS;
+    my $drugdb = IBEX::DrugDB->new($ORG, $IDB);
+    $drugdb->insert_quick_list_data ( {
+      'site'     => $SITE,
+      'usr'      => $USER,
+      'type'     => $rxl_type,
+      'brand'    => $qname,
+      'ndc'      => ($ndc{$k} || ''),
+      'multum'   => ($form_id{$k} || 0),
+      'doseform' => $form_string{$k},
+      'dnum'     => $qdrug || '',
+      'class'    => ($qclass || 0),
+      'cat'      => ($qcat || 0),
+      'reaction' => $reaction_id{$k},
+      'severity' => $severity_id{$k},
+      'source'   => $source_id{$k},
+      'qty'      => ($dose{$k} || ''),
+      'unit'     => ($unit_id{$k} || ''),
+      'route'    => $route_id{$k},
+      'schedule' => $sched_id{$k},
+      'dispense' => '',
+      'drugcat'  => '',
+      'listcat'  => '',
+      'alt_name' => ( $alt_name{$k} =~ /\S/ ? $alt_name{$k} : $alt_name ),
+    } );
+  }
+  IBEX::Utils::loc($LOC);
+} elsif ($REM_QL) {
+  $IDB->execute('DELETE FROM rxl WHERE num=? AND usr=?', $REM_QL, $USER );
+  IBEX::Utils::loc($LOC);
+}
+
+my %nums;
+my $trigger_xml = IBEX::AlgMed::XML->new( db => $IDB);
+if ($ACTION eq UPDATE && ($AORM eq ALLERGIES || $AORM eq CURRENT_MEDS)) {
+
+  foreach my $edt_num (@sel_list) {
+    my ($hie_num, $num, $qclass, $qcat, $qdrug, $qname) = split /\|/, $sel{$edt_num};
+
+    my $params = {
+      'class'    => $qclass,
+      'cat'      => $qcat,
+      'drug'     => $qdrug,
+      'name'     => $qname,
+      'ndc'      => $ndc{$edt_num},
+      'form_id'  => $form_id{$edt_num},
+      'alg_form_id' => $alg_drug_id{$edt_num},
+      'cmt'      => $cmt{$edt_num},
+      'dose'     => $dose{$edt_num},
+      'doseform' => $form_string{$edt_num},
+      'unit'     => $unit_id{$edt_num},
+      'route'    => $route_id{$edt_num},
+      'sched'    => $sched_id{$edt_num},
+      'reaction' => $reaction_id{$edt_num},
+      'severity' => $severity_id{$edt_num},
+      'source'   => $source_id{$edt_num},
+      'taken'    => $taken{$edt_num},
+      'num'      => $anum{$edt_num},
+      'hst_pat'  => $patient_table,
+    };
+
+    IBEX::AlgMed::clear_errors();
+    if (!IBEX::AlgMed::edit_alg_med($AORM, $IBEX, $SITE, $USER, $params, $IDB)) {
+      my $err = IBEX::AlgMed::get_last_error();
+      update_queue_file(\%nums);
+      IBEX::Utils::dtfl($err->{'sql'} . " with " . join(', ', map { "'$_'" } @{$err->{'params'}}), $err->{'error'}, $ROOT, $SITE);
+      IBEX::Utils::wlr('F');
+    } else {
+      $nums{$anum{$edt_num}} = join('|', $anum{$edt_num}, $AORM, 'E', $USER, $SYSDATE, $trigger_xml->generate_xml($anum{$edt_num}, $SITE, IBEX::AlgMed::EDITED()));
+    }
+  }
+}
+# Perform the 'Make active' or 'Make inactive' operation on the selected Allergy/Medication
+elsif ($DODEL || $DOUDEL) {
+  my $new_status = $DOUDEL ? ACTIVATE : INACTIVATE;
+  my %status_info = (
+    'db'         => $IDB,
+    'ibex'       => $IBEX,
+    'site'       => $SITE,
+    'org'        => $org_hash,
+    'type'       => $AORM,
+    'new_status' => $new_status,
+    'user'       => $USER,
+    'reason'     => $reason,
+    'hst_pat'    => $patient_table,
+    'opts'       => $org_hash->{'opts'},
+  );
+  # strip the leading 'p' that is used by javascript when this is a parent drug
+  $ANUM = substr ( $ANUM, 1 ) if substr ( $ANUM, 0, 1 ) eq 'p';
+
+  for my $num ( split /_/, $ANUM ) {
+    $status_info{'num'} = $num;
+    IBEX::AlgMed::activate_inactivate_alg_med(%status_info);
+    IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $org_hash) if $USER;
+    $nums{$num} = join('|', $num, $AORM, $new_status, $USER, $SYSDATE, $trigger_xml->generate_xml($num, $SITE, $new_status));
+  }
+
+  $LOC = "ibex1s.ibx?aorm=$AORM&p=$IBEX" if ($previous_tab eq 'e' || $previous_tab eq 'pv');
+}
+# Confirm or reject entries
+else {
+  my ($hie_table, $hie_conf_check, $PERSON, $ACCTNUM);
+  ###   Process rejected medications   ###
+  foreach my $key (keys %reject) {
+    my ($hie_num, $num, $data_source, $med_alg, $patient, $drug, $dname, $ACCTNUM) = split /\|/, $reject{$key};
+
+    $PERSON    = $patient;
+    $hie_table = $med_alg;
+    my %confirm_NA_info = (
+      'data_source' => $data_source,
+      'type'        => $AORM,
+      'hie_table'   => $med_alg,
+      'patient'     => $patient,
+      'new_status'  => REJECTED,
+      'db'          => $IDB,
+      'site'        => $SITE,
+      'org'         => $org_hash,
+      'user'        => $USER,
+      'ibex'        => $IBEX,
+    );
+    if ( $hie_num ) {
+      $confirm_NA_info{'hie_num'} = $hie_num;
+      IBEX::AlgMed::confirm_NA_alg_med( \%confirm_NA_info );
+      $hie_conf_check = 1;
+    } else {
+      foreach my $sel ( split /\_/, $num ) {
+        $confirm_NA_info{'num'} = $sel;
+        IBEX::AlgMed::confirm_NA_alg_med( \%confirm_NA_info );
+        $nums{$sel} = join('|', $sel, $AORM, REJECTED, $USER, $SYSDATE, $trigger_xml->generate_xml($sel, $SITE, REJECTED));
+      }
+    }
+  }
+
+  foreach my $data_key (@sel_list) {
+    my ($hie_num, $num, $wclass, $wcat, $wdrug, $sname, $alt_name, $data_source, $med_alg, $patient, $ACCTNUM) = split /\|/, $sel{$data_key};
+    $PERSON = $patient;
+
+    my $already_entered_on_patient = 0;
+    # Handling of unconfirmed current meds. These entries already exist on the
+    # patient and just need to have some details updated
+    if ($AORM eq CURRENT_MEDS) {
+      my $source = $IDB->select_row('SELECT ibex,actionstatus FROM alg WHERE num=?', $num);
+      if ($source->{'ibex'} eq $IBEX && $source->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED()) {
+        $already_entered_on_patient = 1;
+      }
+    }
+
+    my $enter_params = {
+      'class'          => $wclass,
+      'cat'            => $wcat,
+      'ndc'            => $ndc{$data_key},
+      'form_id'        => $form_id{$data_key},
+      'drug'           => ($AORM eq CURRENT_MEDS || $wdrug eq 'ft' ? $wdrug : ''),
+      'med_drug_id'    => ($AORM eq CURRENT_MEDS && $drugdb->allow_alg_drug_id_as_med ? $alg_drug_id{$data_key} : ''),
+      'alg_drug_id'    => ($wdrug eq 'ft' ? '' : ($alg_drug_id{$data_key} || $wdrug)),
+      'name'           => $sname,
+			'med_name'       => $sname,
+      'doseform'       => $form_string{$data_key},
+      'write_to_chart' => 1,
+      'cmt'            => $cmt{$data_key},
+      'dose'           => $dose{$data_key},
+      'dose_form_code' => '',
+      'unit'           => $unit_id{$data_key},
+      'route'          => $route_id{$data_key},
+      'sched'          => $sched_id{$data_key},
+      'reaction'       => $reaction_id{$data_key},
+      'severity'       => $severity_id{$data_key},
+      'source'         => $source_id{$data_key},
+      'taken'          => $taken{$data_key},
+      'actionstatus'   => CONFIRMED,
+      'num'            => $num,
+      'on_patient'     => $already_entered_on_patient,
+      'hie_alg'        => $med_alg,
+      'nonmed'         => ($IDX{$sname} ? 'Y' : ''),
+      'hst_pat'        => $patient_table,
+      'alt_name'       => ( $alt_name{$data_key} =~ /\S/ ? $alt_name{$data_key} : $alt_name ),
+      'provider'       => ( $provider{$data_key} || $data_source || 'PC' ),
+	  'entered_name'   => $entered_name{$data_key},
+    };
+
+    my %confirm_params = (
+      'hie_num'     => $hie_num,
+      'num'         => $num,
+      'provider'    => ( $provider{$data_key} || $data_source || 'PC' , ),
+      'type'        => $AORM,
+      'hie_table'   => $med_alg,
+      'patient'     => $patient,
+      'new_status'  => CONFIRMED,
+      'db'          => $IDB,
+      'screen'      => $tab,
+      'user'        => $USER,
+      'ibex'        => $IBEX,
+      'site'        => $SITE,
+      'opts'        => $org_hash->{'opts'},
+    );
+
+    my @add_drugs;
+    if ($AORM eq ALLERGIES && $OPTS->is_ENTERED_COMPONENT( IBEX::OrgOptions::ALG_COMPONENT_ENTRY() )) {
+      # a parent selection from a previous visit or ADT entry will only confirm the components
+      if ( $is_parent{$data_key} ) {
+        for my $anum ( split /_/, $num ) {
+          $confirm_params{'num'} = $anum;
+          IBEX::AlgMed::confirm_NA_alg_med( %confirm_params );
+          $nums{$anum} = join('|', $anum, $AORM, CONFIRMED, $USER, $SYSDATE, $trigger_xml->generate_xml($anum, $SITE, CONFIRMED));
+        }
+        $num = '';
+      } elsif (!$enter_params->{'alg_drug_id'} || $enter_params->{'alg_drug_id'} eq FREE_TEXT) {
+        # process normally if this is not a drug selection
+        @add_drugs = ($enter_params);
+      } else {
+        # enter components with the selected drug as the parent
+        # Check to maks sure the drug can be handled as a parent
+        my $res = $drugdb->get_allergy_parent_info( $enter_params->{'alg_drug_id'} );
+
+        unless ( $res->{'med_drug_id'} ) {
+          # process normally if this code cannot be entered as a parent (it is probably an ingredient)
+          @add_drugs = ( $enter_params );
+
+        } else {
+          for my $res (@{ $drugdb->get_component_info($enter_params->{'alg_drug_id'}) }) {
+            next if $res->{'croot'} eq 'Y';
+            my %drug_info = %{$enter_params};
+            $drug_info{'drug'}        = $enter_params->{'drug'};
+            $drug_info{'parent_name'} = $enter_params->{'name'};
+            $drug_info{'parent_id'}   = $enter_params->{'alg_drug_id'};
+            $drug_info{'name'}        = $drug_info{'med_name'}    = $res->{'name'};
+            $drug_info{'alg_drug_id'} = $drug_info{'med_drug_id'} = $res->{'cdrug'};
+            $drug_info{'num'}         = 0;
+            push @add_drugs, \%drug_info;
+          }
+          $num = '';
+        }
+      }
+    } else {
+      @add_drugs = ( $enter_params );
+    }
+
+    my @entry_params;
+    for my $params (@add_drugs) {
+      IBEX::AlgMed::clear_errors();
+			if ( $wdrug ne FREE_TEXT && $wdrug ) {
+				my $drug_info;
+				if ( $AORM eq CURRENT_MEDS ) {
+					if ( $params->{'drug'} && ! $params->{'alg_drug_id'} ) { # from quick list or e-Rx History
+						$drug_info =$drugdb->get_drug_info_by_drug_id($params->{'drug'})->[0];
+						$params->{'alg_drug_id'} = $drug_info->{'alg_drug_id'};
+        		$params->{'drug'} = undef;
+					}
+					if ( $drugdb->allow_alg_drug_id_as_med() && $params->{'drug'} && ! $params->{'ndc'} ) {
+            # quick list and search actually send in the 'drug' code. gind the real alg_drug_id
+						$drug_info = $drugdb->get_drug_info_by_drug_id($params->{'drug'})->[0];
+						$params->{'name'} = $params->{'med_name'} = $drug_info->{'med_name'};
+						$params->{'alg_drug_id'} = $params->{'med_name_id'} = $drug_info->{'alg_drug_id'};
+						$params->{'drug'} = undef;
+						$params->{'ndc'} = undef;
+					}
+					elsif ( $params->{'ndc'}) {
+						$drug_info = $drugdb->get_drug_info_by_ndc([$params->{'ndc'}], 1)->[0];
+						$params->{'alg_drug_id'} = $drug_info->{'alg_drug_id'};
+					  if ( $params->{'provider'} eq 'e-Rx' && lc $params->{'name'} ne lc $drug_info->{'name'} ) {
+							$params->{'entered_name'} = $params->{'name'}; # something id actually different
+						}
+						$params->{'name'} ||= $drug_info->{'name'}; # make it TallMan
+						$params->{'dose_form'} = $drug_info->{'dose_form'}; # make it TallMan
+						$params->{'strength'} = $drug_info->{'strength'}; # make it TallMan
+						$params->{'drug_route'} = $drug_info->{'route'}; # make it TallMan
+					}
+					$params->{'class'} = $params->{'cat'} = undef;
+				}
+				else { # ALLERGIES
+          $drug_info = $drugdb->get_drug_info_by_alg_drug_id($wdrug)->[0];
+					$params->{'drug'} = '';
+				}
+				$params->{'rxcui'} = $drug_info->{'rxcui'};
+				$params->{'tty'} = $drug_info->{'tty'};
+				$params->{'med_drug_id'} = $drug_info->{'med_drug_id'};
+        $params->{'dose_form_code'} = $drug_info->{'dose_form_id'};
+			}
+      
+      push @entry_params, $params;
+    }
+
+    # the new entry 'num' value will be in the hash data of each @entry_parms data
+    IBEX::AlgMed::enter_alg_info($AORM, $IBEX, $SITE, $USER, \@entry_params, $org_hash, $IDB);
+
+    for my $result ( @entry_params ) {
+      my $new_entry = $result->{'new_entry'};
+      if ($new_entry) {
+        my $user_action = entry_was_edited($data_key) ? IBEX::AlgMed::EDITED() : CONFIRMED;
+        $nums{$new_entry} = join('|', $new_entry, $AORM, CONFIRMED, $USER, $SYSDATE, $trigger_xml->generate_xml($new_entry, $SITE, $user_action));
+      } else {
+        my $err = IBEX::AlgMed::get_last_error();
+        if ($err->{'type'} ne IBEX::AlgMed::DUPLICATE_ALGMED_EXISTS()) {
+          update_queue_file(\%nums);
+          IBEX::Utils::dtfl($err->{'sql'} . " with " . join(', ', map { "'$_'" } @{$err->{'params'}}), $err->{'error'}, $ROOT, $SITE);
+          IBEX::Utils::wlr('F');
+        }
+      }
+    }
+
+    IBEX::AlgMed::confirm_NA_alg_med( %confirm_params ) if $num || $hie_num;
+
+    $hie_table      = $med_alg if $med_alg;
+    $hie_conf_check = 1 if $hie_num;
+  }
+  if ($hie_conf_check) {
+    my $hie_count = $IDB->select_row(
+      "SELECT count(*) AS hie_count from $hie_table WHERE person=? AND actionstatus=? AND site=? AND acctnum=?",
+      $PERSON, IBEX::AlgMed::UNCONFIRMED(), $SITE, $ACCTNUM
+    );
+
+    if ($hie_count->{'hie_count'} == 0) {
+      my $ccd_confirmation = $IDB->select_row("SELECT ccd_confirmation FROM $patient_table WHERE site=? AND ibex=?", $SITE, $IBEX)->{'ccd_confirmation'};
+      $ccd_confirmation =~ tr/M// if $hie_table eq 'hie_meds';    ## if current meds
+      $ccd_confirmation =~ tr/A// if $hie_table eq 'hie_alg';     ## if allergies
+
+      $IDB->execute("UPDATE $patient_table SET ccd_confirmation=? WHERE site=? AND ibex=?", $ccd_confirmation, $SITE, $IBEX);
+    }
+  }
+}
+
+update_queue_file(\%nums);
+
+IBEX::Utils::loc($LOC);
+
+sub fix {
+  my $VAL = shift;
+
+  $VAL =~ s/^\s+//;
+  $VAL =~ s/\s+$//;
+  $VAL =~ tr/\r//d;
+  $VAL =~ s/\n+/<LF>/g;
+
+  return $VAL;
+}
+
+sub update_queue_file {
+  my $nums = shift;
+
+  IBEX::AlgMed::update_queue_file( $org_hash, $IBEX, $nums );
+}
+
+
+sub entry_was_edited {
+  my $key = shift;
+
+  my $orig_vals = $edit{$key};
+
+  return 0 if !$orig_vals;
+
+  my $new_vals;
+  if ($AORM eq CURRENT_MEDS()) {
+    $new_vals = join '|', $dose{$key}, $unit_id{$key}, $route_id{$key}, $sched_id{$key}, $taken{$key}, $cmt{$key};
+  }
+  else {
+    $new_vals = join '|', $reaction_id{$key}, $severity_id{$key}, $source_id{$key}, $cmt{$key};
+  }
+
+  return $new_vals ne $orig_vals;
+}

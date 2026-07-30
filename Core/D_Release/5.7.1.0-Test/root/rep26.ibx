@@ -1,0 +1,272 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Utils;
+
+use Win32::Service;
+
+
+our ( $USER, undef, $IDB, $PAGE ) = IBEX::AUTH::ibexinit( 'rep26' );
+$PAGE->doctype(IBEX::MasterPage::DOCTYPE_HTML_5());
+require 'lib14.ibx';
+use constant RESTART_SERVICE => 'Picis Apache Restart';
+
+IBEX::Utils::wlr('G') unless $PAGE->drs->permissions->is_at_least_read(IBEX::Permission::UPLOADS());
+my $can_write = $PAGE->drs->permissions->is_write(IBEX::Permission::UPLOADS());
+my $RXHOLD;
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'file' )  { $FILE  = $VAL; }
+  elsif ( $NAM eq 'patch' ) { $PATCH = 1; }
+  elsif ( $NAM eq 'mess' )  { $MESS  = $VAL; }
+  elsif ( $NAM eq 'x' && $VAL eq 'x' ) {
+    $XADMIN = 1;    ##  Admin mode set  ##
+  }
+  elsif ( $NAM eq 'expcli' )  { $expcli = 1; }
+  elsif ( $NAM eq 'logfile' ) { $getlog = $VAL; }
+  elsif ( $NAM eq 'rxhold' )  { $RXHOLD = $VAL; }
+}
+
+$res = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,init,timeout FROM drs WHERE num=$USER"
+);
+%DRS  = %{ $res };
+$SITE = $DRS{ 'site' };
+$GRID = $DRS{ 'grid' };
+
+$res = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,root,ibexcorp,refresh,site,gotmail
+      FROM org WHERE site=$SITE" );
+%ORG  = %{ $res };
+$ROOT = $ORG{ 'root' };
+
+if ( $expcli ) {
+  print 'content-disposition: attachment; filename="cli.txt"', "\n\n";
+  my $cliout = *STDOUT;
+  my $sql    = "SELECT * FROM cli";
+  while ( $res = $IDB->select_rows( $sql ) ) {
+    foreach (
+              'id',       'description', 'dtype',
+              'ccminlos', 'xmladdress',  'descxmladdress'
+            )
+    {
+      print $res->{ $_ } . "\t";
+    }
+  }
+
+  exit 0;
+}
+
+if ($RXHOLD) {
+  my $rxhold_file = $ROOT . 'temp' . $IBEX::DIR . 'rxhold';
+  if ($RXHOLD eq 'on') {
+    open my $rxfh, '>', $rxhold_file;
+    my $now = localtime;
+    print $rxfh "$now\n";
+  } elsif ($RXHOLD eq 'off') {
+    unlink $rxhold_file;
+  }
+  exit 0;
+}
+
+$PAGE->javascript({'/res/assets/moment.js', 'load'});
+$PAGE->javascript({'/res/assets/knockout-3.4.0.js', 'load'});
+$PAGE->javascript({'/res/assets/bootstrap.js', 'load'});
+$PAGE->stylesheets('/res/stylesheets/bootstrap.css');
+$PAGE->javascript({'/javascript/drugdb_updater.js', 'load'});
+IBEX::HEADER::top(
+                   \%DRS,
+                   (
+                     $FILE eq 'ibex_patch_log' ? 'Log' : 'Uploads'
+                   ),
+                   \%ORG
+                 );
+print $PAGE->get_display;
+
+if ( length( $MESS ) > 0 ) {
+  my $acknow_template =
+    IBEX::HTML::TEMPLATE::create( 'simple_message.tmpl' );
+  $acknow_template->param( ACKNOW_MESG => 'Download of help files '
+                           . ( $MESS ? 'succeeded' : 'failed' ) );
+  $acknow_template->param( ACKNOW_TXT => 'Acknowledgment' );
+  print $acknow_template->output;
+}
+
+my @log_array;
+if ( $getlog ) {
+  my $showlog_template =
+    IBEX::HTML::TEMPLATE::create( 'show_log.tmpl' );
+  open LOG, $ROOT . $getlog;
+  while ( <LOG> ) {
+    push @log_array, { 'LOG_FILE_NAME' => $_ };
+  }
+  $showlog_template->param( LOG_FILE => \@log_array );
+  print $showlog_template->output;
+  print &IBEX::HEADER::bottom;
+  close LOG;
+  exit;
+}
+
+if ( $FILE eq 'TRV_parts_log' ) {
+  opendir( ROOT, $ROOT ) || die "Could not open directory $ROOT: $!";
+  my $showlog_template =
+    IBEX::HTML::TEMPLATE::create( 'show_log.tmpl' );
+  my @files = grep { /TRVparts\d*\.log$/ } readdir( ROOT );
+  closedir( ROOT );
+  foreach ( @files ) {
+    push @log_array,
+      {
+        'log_file_link' => 'rep26.ibx?logfile=' . $_,
+        'log_file_name' => $_
+      };
+  }
+  $showlog_template->param( LOG_FILE => \@log_array );
+  print $showlog_template->output;
+}
+elsif ( $FILE =~ /\S/ ) {
+  my $versfile =
+      $ROOT
+    . $IBEX::DIR . 'root'
+    . $IBEX::DIR
+    . 'version'
+    . $IBEX::DIR
+    . $FILE;
+  my $showlog_template =
+    IBEX::HTML::TEMPLATE::create( 'show_log.tmpl' );
+  open( FN, $versfile );
+  while ( <FN> ) {
+    push @log_array, { 'log_file_name' => $_ };
+  }
+  $showlog_template->param( LOG_FILE => \@log_array );
+  print $showlog_template->output;
+  close( FN );
+}
+
+###  Main Block  ###
+if ( $FILE !~ /\S/ ) {
+  require IBEX::DrugDB;
+  my $drugdb  = IBEX::DrugDB->new();
+  my $res = $drugdb->get_database_info();
+  my $vendor = $res->{'source_description'} ? "$res->{'source_description'} ($res->{'vendor'})" : $res->{'vendor'};
+  my $version = ( int $res->{'data_version'} ) . " ($res->{'domain_name'})";
+  my $change_date = IBEX::Time::date2str($res->{'change_date'}, 1);
+  $res->{'date_loaded'} =~ tr/0-9//dc;
+  my $loaded_date = IBEX::Time::date2str(substr($res->{'date_loaded'}, 0, 14), 1, 1);
+  my $medispan_drug_db = lc $drugdb->get_basic_info()->{'name'} eq 'medispan' ? 1 : 0;
+
+  my $template = IBEX::HTML::TEMPLATE::create( 'rep26.tmpl' );
+
+# Assign English Language text (localizing feature) for all screen elements                             ###
+  $template->param(
+    UPLOAD_FILE_TXT  => 'File to Upload',
+    UPLOAD_TXT       => 'Upload',
+    LOG_TXT          => 'Logs',
+    PATCH_ROW_TXT    => 'ED PulseCheck Service Packs',
+    TRV_ROW_TXT      => 'TRV Parts Update',
+    CLI_ROW_TXT      => 'CLI Updates',
+    CAN_WRITE        => ($can_write ? '' : 'disabled'),
+    PATCH_BUTTON     => 'Upload',
+    PATCH_LOG_TXT    => 'Log',
+    TRV_BUTTON_TXT   => 'Upload TRV Parts',
+    CLI_BUTTON_TXT   => 'Upload CLI Update',
+    EXPORT_CLI_TXT   => 'Export CLI',
+    TRV_LOG_TXT      => 'TRV Parts Log',
+    ALL_SITES_TXT    => 'Upload parts to all sites.',
+    FORCE_PATCH_TXT1 => 'Force application of service pack,',
+    FORCE_PATCH_TXT2 =>
+      '(be careful; only do this if the versions are the same)',
+    LOGO_TXT        => 'ED PulseCheck Logo',
+    UPLOAD_LOGO_TXT => 'Upload Logo to ED PulseCheck',
+    JS_ERROR_TXT    => 'You must select a file to upload first.',
+    PREVIEW_TXT     => 'Preview current logo',
+    ADMIN           => $XADMIN,
+    RULE_TEXT_1 =>
+      '1. Logos appear in black and white- avoid using logos with colors and multiple shades of gray.',
+    RULE_TEXT_2 =>
+      '2. Logos are square so logos will be stretched to maintain square appearance.',
+    RULE_TEXT_3 =>
+      '3. Size of logo is 432x432- uploading smaller logos may not display well (e.g. jagged edges).',
+    RULE_TEXT_4 =>
+      '4. Several image formats are supported including .bmp, .gif, .jpg, .png, and most .tif files.',
+    RULE_TEXT_5 =>
+      '5. Logos only print on Postscript output (see Admin - Devices)',
+    REL_NOTES1 =>
+      'Version release notes and service packs are available for download from the ',
+    REL_NOTES2 => 'User Community site.',
+    DRUGDB_TXT => 'Drug Database Updater',
+    DRUG_UPDATE_WARN => 'WARNING: Updating will take the drug database offline until complete; Medication Services, Prescriptions, and Current Medications will be temporarily unavailable.',
+    CURRENT => 'Current Drug Database',
+    CURR_VENDOR => $vendor,
+    CURR_VERSION => $version,
+    CREATED => 'Date Created',
+    CURR_CREATED => $change_date,
+    LOADED => 'Date Loaded',
+    CURR_LOADED => $loaded_date,
+    AVAIL_UPDATES => 'Available Updates',
+    RELEASE => 'Release Date',
+    VENDOR => 'Vendor',
+    VERSION => 'Version',
+    FILE => 'File Name',
+    UPDATE => 'Update',
+    HISTORY => 'Update History',
+    INSTALL => 'Install Date',
+    MESSAGES => 'Messages',
+    PERFORMING => 'Performing Pharmacology Database Update',
+    DOWNLOADING => 'Downloading file from server...',
+    COMPLETE => 'Complete',
+	MEDISPAN_DRUG_DB => $medispan_drug_db,
+  );
+  if ( substr( $GRID, 28, 1 ) eq 'W' && substr( $GRID, 19, 1 ) eq 'W' )
+  {
+    $template->param( PATCH_HREF => 'rep26.ibx?file=ibex_patch_log' );
+    my %svc;
+    if ( Win32::Service::GetStatus( '', RESTART_SERVICE, \%svc ) ) {
+      if ( $svc{ 'CurrentState' } == 1 )
+      {    #service exists and is not running
+        Win32::Service::StartService( '', RESTART_SERVICE )
+          ;            #start service
+        sleep( 2 );    #to give time for service to start
+      }
+      $template->param(
+        RESTART_HOST    => $ENV{ 'SERVER_ADDR' },
+        RESTART_PORT    => 50001,
+        RESTART_SECTION => 'Server Restart',
+        RESTART_WARNING =>
+          "You are about to restart the web server. Users may experience a momentary disruption of service. Note: if using ED Pulsecheck via a load balancer, you must run this action on each web server. You are about to restart the web server with an IP address of :"
+      );
+    }
+  }
+  if ( $XADMIN ) {
+    $template->param( PARTS_HREF  => 'rep26.ibx?file=TRV_parts_log',
+                      EXPORT_HREF => 'rep26.ibx?expcli=y' );
+  }
+
+  my $logo =
+    $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'pslogo.ps';
+  if ( -e $logo ) {
+    my $pdf =
+      $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.pdf';
+    require IBEX::Print;
+    my $cmd_line =
+        $ROOT . 'utils'
+      . $IBEX::DIR . 'gs'
+      . $IBEX::DIR . 'bin'
+      . $IBEX::DIR
+      . 'gswin32c'
+      . IBEX::Print::LIB03_GS()
+      . $pdf . ' '
+      . $logo;
+    system( $cmd_line);
+  }
+  print $template->output;
+}
+
+print IBEX::HEADER::bottom();

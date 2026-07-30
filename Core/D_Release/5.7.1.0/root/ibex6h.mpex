@@ -1,0 +1,969 @@
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DB;
+use IBEX::Time;
+use IBEX::Utils;
+
+use SOAP::Transport::HTTP;
+
+use strict;
+
+if ( $ENV{ 'QUERY_STRING' } ) {
+  my %params;
+  foreach ( IBEX::Utils::get_params() ) {
+    $params{ $_->{ 'name' } } = $_->{ 'val' };
+  }
+
+  if ( defined( $params{ 'bedsxml' } ) ) {
+    my ( @status, @types );
+    @status = split( /,/, $params{ 'status' } )
+      if defined( $params{ 'status' } );
+    @types = split( /,/, $params{ 'type' } )
+      if defined( $params{ 'type' } );
+
+    if ( $ENV{ 'HTTP_COOKIE' } ) {
+      print "Content-type:text/html\n\n";
+      my $cookie = join( '', ( ( IBEX::AUTH::cookietype() )[ 0, 1 ] ) );
+      my $beds_xml = WSDL_Serv::get_beds( "", $cookie, \@status, \@types );
+      print $beds_xml;
+    }
+    else {
+      $IBEX::SDK::ret_xml = 1;
+      IBEX::Utils::wlr( 'C' );
+    }
+  }
+  elsif ( defined( $params{ 'pulsecheckxml' } ) ) {
+    my $site = $params{ 'site' };
+    if ( $ENV{ 'HTTP_COOKIE' } ) {
+      my $root = IBEX::Utils::get_root();
+      my $outputfile =
+        $root . 'temp' . $IBEX::DIR . "PulseCheckOutput$site.xml";
+      my $ibex34 = $root . 'ROOT' . $IBEX::DIR . 'ibex34.ibx';
+
+      require 'Config.pm';
+      my $PERL = $Config::Config{ 'perlpath' };
+
+      system "$PERL $ibex34 $site $outputfile";
+      print "Content-type:text/xml\n\n";
+
+      my $XML;
+      open $XML, $outputfile;
+      while ( <$XML> ) {
+        print $_;
+      }
+    }
+    else {
+      $IBEX::SDK::ret_xml = 1;
+      IBEX::Utils::wlr( 'C' );
+    }
+  }
+  elsif ( defined( $params{ 's' } ) ) {
+    my $site_num = $params{ 's' };
+    my $ROOT     = IBEX::Utils::get_root();
+    print "Content-type:text/plain\n\n";
+    my $properties_file =
+        $ROOT . 'inc'
+      . $IBEX::DIR
+      . $site_num
+      . $IBEX::DIR
+      . 'initialConfiguration.properties';
+    my @lines;
+    if ( -e $properties_file ) {
+      if ( open( my $CONFIG, "<$properties_file" ) ) {
+        @lines = grep /^\w/, <$CONFIG>;
+        close( $CONFIG );
+      }
+      print @lines;
+    }
+  }
+  exit( 0 );
+}
+
+SOAP::Transport::HTTP::CGI->dispatch_to( 'WSDL_Serv' )->handle;
+
+package WSDL_Serv;
+use Compress::Zlib;
+use IBEX::Permission;
+
+###############################################################################
+#        I M P O R T A N T   S T U F F   Y O U   S H O U L D   K N O W
+#
+# The POD format for each subroutine used by the web service is:
+#     =pod
+#     =begin WSDL
+#
+#       STUFF (see below)
+#
+#     =end WSDL
+#     =cut
+#     sub sub_name {
+#        .
+#        .
+#        .
+#     }
+#
+# Do not use this POD-style documentation for subroutines that are not used
+# for web services!
+#
+# When specifying input and return parameters, (_IN, _RETURN), the format is:
+#     _PARAM_TYPE param_name [$@](string|...) Comments
+#
+#     For instance, to specify the input parameter 'ARY', which is an array
+#     of strings, use:
+#        _IN ARY @string
+#
+#     To specify the input parameter 'STR', which is just a string, use:
+#        _IN STR $string
+#
+#
+# When returning arrays, return a reference to the array (\@array)
+# When returning scalars, you can simply return the scalar
+#
+###############################################################################
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN messages @string A list of one or more messages to write to the logfile
+  _DOC This subroutine writes messages to the logfile
+
+=end WSDL
+=cut
+
+sub write_to_log {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my @lines        = @{ $_[2] };
+  my ($SITE, $ROOT) = site_root();
+  my $timestamp = substr( IBEX::Time::timestamp(), 0, 8 );
+
+  my $log_file =
+      $ROOT . 'link'
+    . $IBEX::DIR
+    . $timestamp
+    . "_site${SITE}_webservice.txt";
+  if ( open( my $LOG, ">>$log_file" ) ) {
+    foreach ( @lines ) {
+      print $LOG "["
+        . IBEX::Time::date2str( IBEX::Time::timestamp() )
+        . "]\t$current_user\t$_\n";
+    }
+    close( $LOG );
+  }
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _RETURN $hexBinary The serialized object
+  _DOC This subroutine retrieves a serialized object that stores the state of the applet
+
+=end WSDL
+=cut
+
+sub get_saved_state {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my ($SITE, $ROOT) = site_root();
+
+  my $get_file =
+      $ROOT . 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR
+    . $current_user . '.obj';
+  my @lines;
+  if ( open( my $GF, "<$get_file" ) ) {
+    binmode $GF;
+    @lines = <$GF>;
+    close( $GF );
+  }
+  my $ret_str = join( "", @lines );
+  return $ret_str;
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN obj_bytes $hexBinary The serialized object's bytes
+  _DOC This subroutine stores a serialized object that stores the state of the applet
+
+=end WSDL
+=cut
+
+sub save_state {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my $obj_bytes    = $_[2];
+  my ($SITE, $ROOT) = site_root();
+
+  my $set_file =
+      $ROOT . 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR
+    . $current_user . '.obj';
+  if ( open( my $SF, ">$set_file" ) ) {
+    binmode $SF;
+    print $SF $obj_bytes;
+    close( $SF );
+  }
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _RETURN @string An array of action URLs available to the user
+  _DOC This subroutine returns URLs that would be loaded into the Enter: Dropdown on the tracking board
+
+=end WSDL
+=cut
+
+sub get_action_urls {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my ($SITE, $ROOT) = site_root();
+  my @action_URLs;
+  if (open(my $GOMENU, '<', join($IBEX::DIR, $ROOT, 'inc', $SITE, 'gomenu', $current_user) . '.txt')) {
+    local ($/);
+    my @matches = (<$GOMENU> =~ /IBEX_OPTION (\w+="[^"]+" \w+="[^"]+")>/gi);
+    close $GOMENU;
+    # Grab attribute="value" pairs from the matches and determine which attribute
+    # is used for the display name, and which attribute is used for the URL, then
+    # assemble the return values accordingly.
+    my $patient_specific_link = qr/(?:^javascript)|((?:p|ibex|i)=$)/;
+    foreach(@matches) {
+      my ($attr1, $value1, $attr2, $value2) = ($_ =~ /(\w+)="([^"]+)" (\w+)="([^"]+)"/);
+      my $URL;
+      if ($value1 =~ $patient_specific_link) {
+        $URL = qq[$value2="$value1];
+      } elsif ($value2 =~ $patient_specific_link) {
+        $URL = qq[$value1="$value2];
+      }
+      push @action_URLs, $URL . '$$IBEX$$' if $URL;
+    }
+  }
+  return \@action_URLs;
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _RETURN $hexBinary The contents of an image file
+  _DOC This subroutine retrieves the floorplan image (SVG) from the server
+
+=end WSDL
+=cut
+
+sub get_floorplan {
+  return get_svg( $_[0], $_[1], "floorplan.svg", 0 );
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN file $string The name of the file to get (path is not required.)
+  _IN specific $boolean Whether or not this file is site-specific.  (Non site-specific files are always in site 1.)
+  _RETURN $hexBinary The contents of an image file
+  _DOC This subroutine retrieves an image (SVG) from the server
+
+=end WSDL
+=cut
+
+sub get_svg {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my ($SITE, $ROOT) = site_root();
+  $SITE = 1 if ( $_[3] );
+  my $get_file =
+    $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $_[2];
+  my $file_content;
+  my $deflated_content;
+
+  # Try to find the file if it doesn't exist as specified.
+  if ( !( -e $get_file ) ) {
+    $get_file =~ /(\.\w+)$/;
+    my $ext = $1;
+
+    # If it has an extension, change it from svg->svgz, or svgz->svg
+    if ( $ext ) {
+      if ( $ext == ".svg" ) {
+        $get_file .= 'z';
+      }
+      elsif ( $ext =~ /svgz/i ) {
+        $get_file = substr( $get_file, 0, -1 );
+      }
+
+      # If it does not have an extension, add .svgz and see if that file
+      # exists.  If it still can't be found, change it to .svg.
+    }
+    else {
+      $get_file .= ".svgz";
+      $get_file = substr( $get_file, 0, -1 ) if ( !( -e $get_file ) );
+    }
+
+    # If the file can't be found after all of this help, die.
+    if ( !( -e $get_file ) ) {
+      do_die( "Could not retrieve requested file: $get_file!" );
+    }
+  }
+
+  # If we get here, open the file (must be in binary mode) and return
+  # the contents of the file
+  if ( open( my $GF, "<$get_file" ) ) {
+    binmode $GF;
+
+    # Return the contents of the file if already compressed
+    if ( $get_file =~ /z$/i ) {
+      $file_content = join( '', <$GF> );
+
+# Otherwise compress the contents of the file and return the compressed content
+    }
+    else {
+      my ( $deflater, $status ) =
+        deflateInit( -Bufsize => 4096, -Level => Z_BEST_COMPRESSION );
+      do_die( "Could not create deflation stream for SVG: $get_file" )
+        if ( $status != Z_OK );
+      while ( <$GF> ) {
+        ( $deflated_content, $status ) = $deflater->deflate( $_ );
+        do_die( "Deflation failed for SVG: $get_file" )
+          if ( $status != Z_OK );
+        $file_content .= $deflated_content;
+      }
+      ( $deflated_content, $status ) = $deflater->flush();
+      do_die( "Deflated content flush failed for SVG: $get_file" )
+        if ( $status != Z_OK );
+      $file_content .= $deflated_content;
+    }
+    close( $GF );
+  }
+  return $file_content;
+}
+
+=pod
+=begin WSDL
+
+  _RETURN @string An array of columns that use numbers to represent drs info that has a name and/or initials
+  _DOC This subroutine retrieves this columns that have names or initials associated with them
+
+=end WSDL
+=cut
+
+sub get_name_columns {
+  my @name_cols =
+    qw(chargenurse doctor drextender extender facilitycoder firstdoctor primarynurse profeecoder resident regperson rntimerusr triagenurse vsuser);
+  return \@name_cols;
+}
+
+=pod
+=begin WSDL
+  _RETURN @string An array of column names in the pat table
+  _DOC This subroutine returns the list of all column names in the pat table
+=end WSDL
+=cut
+
+sub get_patient_properties {
+  my @column_names;
+  my $DB = IBEX::DB->allocate();
+  my $sql =
+    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'pat'";
+  while ( my $href = $DB->select_rows( $sql ) ) {
+    push( @column_names, lc( $href->{ 'COLUMN_NAME' } ) );
+  }
+  return \@column_names;
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN number $int The number for this person
+  _RETURN $string A parsable string providing the person's last name, first name, and initials.
+  _DOC This subroutine retrieves the last name, first name, and initials of someone from the DRS table
+
+=end WSDL
+=cut
+
+sub get_dr_info {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my $num          = $_[2];
+  my $SITE = $href->{ 'site' };
+  my $h = $DB->select_row(
+      "SELECT init,first,last from drs where num=$num AND site=$SITE" );
+  return
+      "name="
+    . $h->{ 'last' } . ", "
+    . $h->{ 'first' }
+    . "&init="
+    . $h->{ 'init' };
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN status @string An array of 0-n status types to return
+  _IN type @string An array of 0-n bed types to return
+  _RETURN $string XML for all beds of a particular status
+  _DOC This subroutine retrieves an XML-based listing of beds in the system
+
+=end WSDL
+=cut
+
+sub get_beds {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my @status       = @{ $_[2] };
+  my @type         = @{ $_[3] };
+  my $SITE = $href->{ 'site' };
+
+  my (@beds, @depts, %beds_hash, $clause);
+  my $output = qq[<?xml version="1.0" encoding="ISO-8859-1" ?>\n];
+
+  # By default, wards and beds are returned. But provided statuses and types
+  # may remove those entries, so we would not need them. Check that here.
+  my $need_ward = @type ? 0 : 1;
+  my $need_bed =  @type ? 0 : 1;
+  foreach(@type) {
+    if ($_ eq 'A' || $_ eq 'H') {
+      $need_ward = 1;
+    } elsif ($_ eq 'B') {
+      $need_bed = 1;
+    }
+  }
+
+  require IBEX::Department;
+  my $dept_info = IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()});
+  @depts = values %{$dept_info};
+
+  my $ward_info = {};
+  if ($need_ward) {
+    require IBEX::Ward;
+    $ward_info = IBEX::Ward::get_ward({'site' => $SITE, 'status' => \@status, 'type' => \@type});
+  }
+
+  my $bed_info = {};
+  my $occupied_beds_areas = {};
+  if ($need_bed) {
+    require IBEX::Bed;
+
+    # Convert pre-5.4 bed statuses to 5.4+ bed statuses. These will be returned in the XML
+    # under both their old and new statuses for backwards-compatibility.
+    foreach(@status) {
+      if ($_ eq 'H') {
+        $_ = IBEX::Bed::ENVIRONMENTAL_SERVICES();
+      } elsif ($_ eq 'C') {
+        $_ = IBEX::Bed::AMBULANCE();
+      } elsif ($_ eq 'A') {
+        $_ = IBEX::Bed::EMPTY();
+      }
+    }
+    $bed_info = IBEX::Bed::get_bed({'site' => $SITE, 'status' => \@status});
+    $occupied_beds_areas = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE});
+  }
+
+  foreach my $dept (@depts) {
+    my @wards = (grep { $_->{'dept'} eq $dept->{'dept'} } values %{$ward_info});
+    foreach my $ward (@wards) {
+      push(@{$beds_hash{$dept->{'dept'}}->{$ward->{'status'}}}, $ward);
+      my @beds = (grep { $_->{'dept'} eq $dept->{'dept'} && $_->{'ward'} eq $ward->{'ward'} } values %{$bed_info});
+      foreach my $bed (@beds) {
+        $bed->{'type'} = 'B'; # Pre-5.4 bed.type
+
+        my $key = join('|', @{$bed}{'dept','ward','bed'});
+        if (exists $occupied_beds_areas->{$key}) {
+          my @patients = @{$occupied_beds_areas->{$key}};
+          $bed->{'ibex'} = $patients[0];
+
+          # Shared bed
+          $bed->{'status'} = 'T' if (@patients > 1);
+        }
+
+        push(@{$beds_hash{$dept->{'dept'}}->{$bed->{'status'}}}, $bed);
+
+        # Store bed under pre-5.4 status if necessary
+        my $alt_status = $bed->{'status'} eq IBEX::Bed::ENVIRONMENTAL_SERVICES() ? 'H' :
+                         $bed->{'status'} eq IBEX::Bed::AMBULANCE()              ? 'C' :
+                         $bed->{'status'} eq IBEX::Bed::EMPTY()                  ? 'A' : undef;
+        if ($alt_status) {
+          push(@{$beds_hash{$dept->{'dept'}}->{$alt_status}}, $bed);
+        }
+
+      }
+    }
+  }
+
+  $output .= "<departments>\n";
+
+  foreach my $key (sort keys %beds_hash) {
+    if (keys %{$beds_hash{$key}} > 0) {
+      $output .= "   <dept name=\"" . escape_xml( $key ) . "\">\n";
+      foreach my $key_key (sort keys %{$beds_hash{$key}}) {
+        $output .= "      <status name=\"" . escape_xml( $key_key ) . "\">\n";
+        foreach my $href ( @{$beds_hash{$key}->{$key_key}} ) {
+          $output .= "         <data";
+          foreach my $prop ( qw(type id ward bed name ibex) ) {
+            $output .= " $prop=\"" . escape_xml( $href->{ $prop } ) . '"';
+          }
+          $output .= "/>\n";
+        }
+        $output .= "      </status>\n";
+      }
+      $output .= "   </dept>\n";
+    }
+  }
+
+  $output .= "</departments>\n";
+  return $output;
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _RETURN @string The array of beds
+  _DOC This subroutine retrieves an array of all available beds
+
+=end WSDL
+=cut
+
+sub get_available_beds {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my $SITE = $href->{ 'site' };
+
+  require IBEX::Bed;
+
+  my $empty_beds = IBEX::Bed::get_bed({'site' => $SITE, 'status' => IBEX::Bed::EMPTY()});
+  my $occupied_beds = IBEX::Bed::get_occupied_beds_areas({'site' => $SITE});
+  my $wards = IBEX::Ward::get_ward({'site' => $SITE, 'status' => [IBEX::Ward::ACTIVE(), IBEX::Ward::DEFAULT()], 'type' => IBEX::Ward::HOLDING_AREA()});
+
+  my %beds;
+  foreach my $bed (keys %{$empty_beds}) {
+    next if (exists $occupied_beds->{$bed});
+    $beds{$bed} = 1;
+  }
+  foreach my $ward (keys %{$wards}) {
+    $beds{$ward} = 1;
+  }
+
+  return [sort { lc $a cmp lc $b } keys %beds];
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN ids @string An array of 0-n unique ids for items to return
+  _IN dr_info $int 1 or 0 to say whether or not dr info should be retrieved
+  _RETURN @string The array of trackable items
+  _DOC This subroutine retrieves an array of trackable items (patients and equipment that has been setup for passive tracking)
+
+=end WSDL
+=cut
+
+sub get_trackable_items {
+  require IBEX::Patient;
+
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my @ids          = @{ $_[2] };
+  my $get_dr       = $_[3];
+  my ( $clause, %COL, %urgencies );
+  if ( ( $#ids == 0 ) && ( length( $ids[0] ) > 0 ) ) {
+    $clause = "and ibex='$ids[0]' ";
+  }
+  elsif ( $#ids > 0 ) {
+    my $joined_ids = join( "','", @ids );
+    $clause = "and ibex in ('$joined_ids') ";
+  }
+
+  my $SITE = $href->{ 'site' };
+  my $GRID = IBEX::Permission->new( $href->{ 'grid' } );
+  $COL{ 'pat' } = $href->{ 'patcol' };
+  my $ORG     = org();
+  my $OPTS    = $ORG->{ 'opts' };
+  my $GOTRN   = substr( $OPTS, 44, 1 );
+  my $GOTRISK = substr( $OPTS, 45, 1 );
+  $COL{ 'pat' } = 'N'
+    if ( $GRID->get_perm( IBEX::Permission::VIEW_PAT_NAME() ) eq
+         IBEX::Permission::EXCLUDE_PERM() );
+
+  my $sql =
+      "SELECT id,name FROM idx WHERE type='Z' AND site="
+    . $ORG->{ 'urgcs' }
+    . " AND status<>'I'";
+  while ( my $h = $DB->select_rows( $sql ) ) {
+    $urgencies{ $h->{ 'id' } } = $h->{ 'name' };
+  }
+
+  # Columns that hold DRS IDs and need DRS names/initials retrieved
+  my @name_lookups = @{ get_name_columns() };
+  my $names = join( ',', @name_lookups );
+  my %rnums;          # Maps DRS ID to DRS.last, DRS.first, and DRS.init
+  my @patients;       # List of item data strings
+  my @item_hashes;    # List of hashes of item data
+
+  $sql = "SELECT ibex,acctnum,dob,paycode,language,lname,fname,mname,suffix,complaint,ord31,age,ageunits,gender,eun,roomtimer,dispo,rntimerset,deptdate,ord24,dept,ward,bed,ord42,$names FROM pat WHERE site=$SITE $clause";
+  while ( my $PAT = $DB->select_rows( $sql ) ) {
+    my $patient = IBEX::Patient->new({'ibex' => $PAT, 'site' => $ORG});
+    my ( $NAME, $PATRNTIMER, $class, $TCOLOR );
+    if ( $COL{ 'pat' } eq 'I' ) {
+      $NAME =
+          $PAT->{ 'lname' } . ', '
+        . substr( $PAT->{ 'fname' }, 0, 1 ) . '. '
+        . substr( $PAT->{ 'mname' }, 0, 1 ) . '. '
+        . $PAT->{ 'suffix' };
+    }
+    elsif ( $COL{ 'pat' } eq 'S' ) {
+      $NAME =
+          substr( $PAT->{ 'lname' }, 0, 1 ) . ', '
+        . substr( $PAT->{ 'fname' }, 0, 1 ) . '. '
+        . $PAT->{ 'mname' } . ' '
+        . $PAT->{ 'suffix' };
+    }
+    else {
+      $NAME = $patient->get_name();
+    }
+    $PAT->{ 'name' } = $NAME;
+    $PAT->{ 'infoname' } =
+      ( $PAT->{ 'ord31' } eq 'Y' ) ? 'xxx, xxx' : $NAME;
+    $PAT->{ 'age' } = $patient->get_gender_age();
+
+    # Put in the urgency name
+    $PAT->{ 'urgency' } =
+      defined( $urgencies{ $PAT->{ 'eun' } } )
+      ? $urgencies{ $PAT->{ 'eun' } }
+      : "None";
+
+    # Put in the room time value
+    my $roomtime =
+      IBEX::Time::seconds_to_los(
+                        IBEX::Time::diff_seconds(
+                          IBEX::Time::timestamp( $PAT->{ 'roomtimer' } )
+                        )
+      );
+    $roomtime = '0' . $roomtime if ( index( $roomtime, ":" ) == 0 );
+    $PAT->{ 'roomtime' } = $roomtime;
+
+    # Put in the disposition time value
+    my $dispotime =
+      IBEX::Time::seconds_to_los(
+                            IBEX::Time::diff_seconds(
+                              IBEX::Time::timestamp( $PAT->{ 'dispo' } )
+                            )
+      );
+    $dispotime = ' ' if ( $dispotime eq ':00' );
+    $PAT->{ 'dispotime' } = $dispotime;
+
+    # Calculate rntime stuff
+    if ( $PAT->{ 'rntimerset' } > 0 ) {
+      $PAT->{ 'threshold' } = ( $PAT->{ 'rntimerset' } * 60 );
+      $PATRNTIMER = $PAT->{ 'rntimerset' };
+    }
+    else {
+      $PAT->{ 'threshold' } = ( $ORG->{ 'rntimer' } * 60 );
+      $PATRNTIMER = $ORG->{ 'rntimer' };
+    }
+
+    if (    $GOTRISK eq 'Y'
+         && $GOTRN eq 'Y'
+         && $PATRNTIMER > 0
+         && $ORG->{ 'rntimer' } != 0 )
+    {
+      my $rntimer   = $PAT->{ 'rntimer' } || time();
+      my $threshold = $PATRNTIMER * 60;
+      my $left      = $threshold - ( time - $rntimer );
+      if ( $left > ( $threshold * .25 ) ) {
+        $class = "good";
+      }
+      elsif ( $left > ( $threshold * .10 ) ) {
+        $class = "warn";
+      }
+      else {
+        $class = "bad";
+      }
+      $PAT->{ 'rntime_class' } = $class;
+      my $neg = 1 if ( $left < 0 );
+      $left = abs( $left );
+      $PAT->{ 'rntime' } =
+        ( ( $neg ? '-' : '' ) . IBEX::Time::seconds_to_los( $left ) );
+    }
+
+    # Calculate LOS
+    my @los_values = IBEX::Time::length_of_stay( $PAT->{ 'deptdate' } );
+    my $IX         = ( $los_values[3] * 60 );
+    if ( $IX >= $ORG->{ staylong } ) {
+      $TCOLOR = 'staylong';
+    }
+    elsif ( $IX >= $ORG->{ staymed } ) {
+      $TCOLOR = 'staymed';
+    }
+    else {
+      $TCOLOR = 'num';
+    }
+
+    my $LOS = ':' . sprintf( "%02d", $los_values[1] );
+    $LOS = $los_values[0] . $LOS if ( $los_values[0] > 0 );
+    $PAT->{ 'losclass' } = 'timer_started'
+      if ( $PAT->{ 'ord24' } eq 'Y' );
+
+    $PAT->{ 'los' }    = $LOS;
+    $PAT->{ 'tcolor' } = $TCOLOR;
+
+    $PAT->{ 'bedID' } = $PAT->{ 'dept' } . '|' . $PAT->{ 'ward' };
+    $PAT->{ 'bedID' } .= '|' . $PAT->{ 'bed' } if ( $PAT->{ 'bed' } );
+    $PAT->{ 'urgency_code' } =
+      $PAT->{ 'ord42' } ? $PAT->{ 'ord42' } : 'N';
+    $PAT->{ 'gender_code' } = ( $PAT->{ 'gender' } eq 'F' ) ? 'F' : 'M';
+    $PAT->{ 'icon' } =
+      $PAT->{ 'gender_code' } . '_' . $PAT->{ 'urgency_code' };
+
+    $PAT->{ 'type' } = 'P';    # To the Aerial View, type P = Patient
+
+    # Set mypatient field for "My Patients" filter match
+    if (
+         (
+              $PAT->{ 'doctor' } == $current_user
+           || $PAT->{ 'resident' } == $current_user
+           || $PAT->{ 'drextender' } == $current_user
+           || $PAT->{ 'primarynurse' } == $current_user
+           || $PAT->{ 'extender' } == $current_user
+         )
+       )
+    {
+      $PAT->{ 'mypatient' } = 1;
+    }
+    push( @item_hashes, $PAT );
+  }
+
+  # Retrieve drs table names and initials if necessary
+  if ( $get_dr ) {
+    my %lookup_nums;
+
+    # Create hash entries for numbers that can be associated with names
+    foreach my $item_hash ( @item_hashes ) {
+
+      # Store the numbers for this patient, along with the column name that the number is used in
+      foreach my $col ( @name_lookups ) {
+        if ( defined( $item_hash->{ $col } )
+             && ( $item_hash->{ $col } != 0 ) )
+        {
+          $lookup_nums{ $item_hash->{ $col } }++;
+        }
+      }
+    }
+
+    # Retrieve the last name, first name, number, and initials for each
+    # of the stored numbers
+    if ( keys( %lookup_nums ) ) {
+      my $num_clause = join( ",", keys( %lookup_nums ) );
+      my $sql =
+        "SELECT num,init,first,last from drs where num in ($num_clause) AND site=$SITE";
+      while ( my $h = $DB->select_rows( $sql ) ) {
+        $rnums{ $h->{ 'num' } } = $h;
+      }
+    }
+
+    # Go through each of the numbers for this patient and create the
+    # [col_name]_name entry and [col_name]_init entry in the PAT hash
+    foreach my $item_hash ( @item_hashes ) {
+      foreach my $cur_type ( @name_lookups ) {
+        if ( $cur_type ne '' ) {
+          my $cur_num = $item_hash->{ $cur_type };
+          $item_hash->{ $cur_type . '_name' } =
+              $rnums{ $cur_num }->{ 'last' } . ", "
+            . $rnums{ $cur_num }->{ 'first' }
+            if $rnums{ $cur_num }->{ 'last' };
+          $item_hash->{ $cur_type . '_init' } =
+            $rnums{ $cur_num }->{ 'init' };
+        }
+        $item_hash->{ $cur_type } = ''
+          if ( $item_hash->{ $cur_type } eq '0' );
+      }
+    }
+  }
+
+  # Retrieve equipment that is used in passive tracking
+  $sql = "SELECT id AS ibex,misc,name FROM idx WHERE type='Q' AND status='E' and site=$SITE";
+  while ( my $h = $DB->select_rows( $sql ) ) {
+    $h->{ 'type' } = 'E'; # To the Aerial View, type E = Equipment
+    $h->{ 'icon' } = 'E'; # Icon E = Equipment icon from site-utils.jar.
+         # This may become more advanced in the future if
+         # different equipment representations are added.
+    my ( $dept, $ward, $bed ) =
+      split( /\|/, substr( $h->{ 'misc' }, 1 ) );
+    $h->{ 'dept' }     = $dept;
+    $h->{ 'ward' }     = $ward;
+    $h->{ 'bed' }      = $bed;
+    $h->{ 'bedID' }    = substr( $h->{ 'misc' }, 1 );
+    $h->{ 'infoname' } = $h->{ 'name' };
+    push( @item_hashes, $h );
+  }
+
+  foreach my $item_hash ( @item_hashes ) {
+    my $data_string;
+    foreach ( keys( %{ $item_hash } ) ) {
+      $item_hash->{ $_ } =~ s/^\s+//;
+      $item_hash->{ $_ } =~ s/\s+$//;
+      $item_hash->{ $_ } =~ s/\&/\%26/g;
+      $item_hash->{ $_ } =~ s/=/\%3D/g;
+      if ( length( $item_hash->{ $_ } ) > 0 ) {
+        $data_string .= lc( $_ ) . "=" . $item_hash->{ $_ } . "&";
+      }
+    }
+    $data_string =
+      substr( $data_string, 0, length( $data_string ) - 1 );
+    push( @patients, $data_string );
+  }
+  return \@patients;
+}
+
+=pod
+=begin WSDL
+
+  _IN cookie $string The user's cookie
+  _IN pat $string The patient's IBEX number
+  _IN bed $string The bed that the patient will be assigned to
+  _IN share $string (Y/N) for whether or not the bed should be shared
+  _IN holdbed $string (Y/N) for whether or not the bed should be held
+  _DOC This subroutine assigns a patient to a bed
+
+=end WSDL
+=cut
+
+sub assign_pat_to_bed {
+  my ($current_user, $DB, $href) = authenticate( $_[1] );
+  my $ibex         = $_[2];
+  my $bed          = $_[3];
+  my $share        = $_[4] || 'N';
+  my $holdbed      = $_[5] || 'N';
+  my $return       = 'N';
+
+  my $SITE = $href->{ 'site' };
+  my $GRID = IBEX::Permission->new($href->{'grid'});
+  if (!$GRID->is_write(IBEX::Permission::TRANSFER())) {
+    do_die( 'Incorrect transfer permissions', 'Z' );
+  }
+
+  my $SITEORG = org();
+
+  my ( $NEWDEPT, $NEWWARD, $NEWBED ) = split( /\|/, $bed );
+
+  do_die( 'Please select a patient' ) if ( $ibex !~ /\S/ );
+  $return = 'Y' if ( $NEWDEPT eq '**RTB**' );
+  do_die( 'Please select a bed for transfer' ) if ( $NEWDEPT !~ /\S/ );
+
+  my $deptname;
+  if ( $SITEORG->{ 'maxdepts' } > 1 and $return ne 'Y' ) {
+    require IBEX::Department;
+    my $dept_info = IBEX::Department::get_dept({'site' => $SITE, 'dept' => $NEWDEPT});
+    $deptname = $dept_info->{$NEWDEPT}->{'name'};
+    do_die("This dept is not available: $NEWDEPT") if $deptname !~ /\S/;
+  }
+
+  my $pat = $DB->select_row('SELECT * FROM pat WHERE site=? AND ibex=?', $SITE, $ibex);
+
+  my %trfr = (
+    'dept'     => $NEWDEPT,
+    'ward'     => $NEWWARD,
+    'bed'      => $NEWBED,
+    'site'     => $SITE,
+    'ibex'     => $ibex,
+    'org'      => $SITEORG,
+    'hold_bed' => $holdbed,
+    'share'    => $share,
+    'return'   => $return,
+    'user'     => $current_user,
+  );
+
+  # Transfer patient
+  require IBEX::Bed;
+  my @errors = IBEX::Bed::transfer_patient(\%trfr);
+  do_die($errors[-1], 'Z') if (@errors);
+
+  # Write transfer to chart
+  require IBEX::EMR;
+  $trfr{'newdept'} = $NEWDEPT;
+  $trfr{'newward'} = $NEWWARD;
+  $trfr{'newbed'}  = $NEWBED;
+  $trfr{'olddept'} = $pat->{'dept'};
+  $trfr{'oldward'} = $pat->{'ward'};
+  $trfr{'oldbed'}  = $pat->{'bed'};
+  my $EMR = IBEX::EMR->new($SITE, $ibex, {'for_writing' => 1});
+  $EMR->write_lines(IBEX::Bed::transfer_event(\%trfr));
+
+  return 1;
+}
+
+# Do the authentication stuff for a user based on a cookie value that
+# is passed in
+#
+# Returns an array with user number, database handle, and user information hashref
+#
+# This subroutine is not called by outside services
+sub authenticate {
+  my $cookie_val = $_[0];
+  $ENV{'HTTP_COOKIE'} = IBEX::AUTH::get_cookie_name() . "=$cookie_val";
+  my ($USER, undef, $DB) = IBEX::AUTH::ibexinit('index_java', undef, 1, 1, { 'use_dbi' => 1 });
+  if ($USER) {
+    return ($USER, $DB, $IBEX::AUTH::MasterPage->drs()->get_all_fields());
+  } else {
+    do_exception( 'C' );
+  }
+}
+
+# This subroutine returns error messages from ibex00 and makes ibex00 perform
+# all of its usual functions without breaking the Java client.  Then the
+# message's HTML is formatted and removed, and the server dies.
+#
+# This subroutine is not called by outside services
+sub do_exception {
+  my $err_code = shift;
+  $0 =~ /(\w+)\.(?:ibx|mpex)/;
+  my $ref_file = $1;
+  $ENV{ 'QUERY_STRING' } = "r=$ref_file&t=$err_code&wsdl=1";
+  require 'ibex00.ibx';
+  bye( $err_code );
+}
+
+# This subroutine prints out an XML-ish format error to be handled by
+# the client.
+#
+# This subroutine is not called by outside services
+sub do_die {
+  my $error_msg  = shift;
+  my $error_type = shift;
+  my ( $package, $filename, $line ) = caller;
+
+  $error_type = 'Z' unless $error_type =~ /^[A-Z]$/;
+  die qq(<ibexml><error type="$error_type" msg="$error_msg" package="$package" filename="$filename" line="$line"/></ibexml>);
+}
+
+# Translate certain characters in XML into other characters
+#
+# This subroutine is not called by outside services
+sub escape_xml {
+  my $in_xml = shift;
+  my $ESC    = chr( 27 );
+  $in_xml =~ s/$ESC//g;
+  return $in_xml if ( $in_xml =~ /\&([a-z]){2,3}\;/ );
+
+  $in_xml =~ s/\&/&amp;/g;
+  $in_xml =~ s/\</&lt;/g;
+  $in_xml =~ s/\>/&gt;/g;
+  return $in_xml;
+}
+
+# Get org table information
+#
+# This subroutine is not called by outside services
+sub org {
+  return $IBEX::AUTH::MasterPage->org()->get_all_fields();
+}
+
+# Get site and root
+#
+# This subroutine is not called by outside services
+sub site_root {
+  my $ORG = org();
+  return @{$ORG}{'site','root'};
+}

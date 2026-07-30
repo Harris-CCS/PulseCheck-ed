@@ -1,0 +1,789 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CustomIndicators;
+use IBEX::DataItems;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::PatientIndicators;
+use IBEX::Permission;
+use IBEX::SitePreferences;
+use IBEX::SuperSearch;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+
+use lib54;
+
+use constant {
+  COMMENT_TEXT   => 'Comment',
+  COMPLAINT_TEXT => 'Complaint',
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex2c' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my ( $IBEX, $CALL_IN, $GREET, $MERGE, $EDIT );
+my $HDR_LABEL = 'Greet';
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'ci' ) {
+    $CALL_IN   = 'Y';
+    $HDR_LABEL = 'Call In';
+  }
+  elsif ( $NAM eq 'g' ) {
+    $GREET = $VAL;
+  }
+  elsif ( $NAM eq 'mrg' ) {
+    $MERGE     = $VAL;
+    $HDR_LABEL = 'Merge';
+  }
+  elsif ( $NAM eq 'b' ) {
+    $EDIT = $VAL;
+  }
+}
+
+my $chart_id;
+my $file_ext;
+
+###   Check for Call In invocation  ###
+if ( $CALL_IN ) {
+  $file_ext = 'call';
+  $chart_id = 219;
+}
+else {
+  $chart_id = 214;
+  $file_ext = 'grt';
+}
+
+my $DRS  = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+IBEX::Utils::wlr( 'U' ) if ( $DRS->{'grid'} eq '' );
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $GRID         = IBEX::Permission->new( $DRS->{'grid'} );
+my $triage_perm  = $GRID->get_perm( IBEX::Permission::TRIAGE() );
+my $archive_perm = $GRID->get_perm( IBEX::Permission::CHART_ARCHIVE() );
+my $greet_perm   = $GRID->get_perm( IBEX::Permission::GREET() );
+my $callin_perm  = $GRID->get_perm( IBEX::Permission::CALL_IN() );
+
+my $permission_level;
+if ( $CALL_IN ) {
+  IBEX::Utils::wlr( 'G' ) if $callin_perm eq IBEX::Permission::EXCLUDE_PERM();
+  $permission_level = ( $callin_perm eq IBEX::Permission::WRITE_PERM() ) ? 1 : 0;
+}
+elsif ( $greet_perm eq IBEX::Permission::WRITE_PERM() ) {
+  $permission_level = 1;
+}
+
+## if we can't merge and don't have permission to greet and call in, we shouldn't be here
+## if we are greeting (which is not merging and not doing call in), wlr if we don't have greet perm
+IBEX::Utils::wlr( 'G' )
+  if (    $MERGE
+       && $triage_perm ne IBEX::Permission::WRITE_PERM()
+       && $greet_perm  ne IBEX::Permission::WRITE_PERM()
+       && $callin_perm ne IBEX::Permission::WRITE_PERM() )
+  || (    !$MERGE
+       && !$CALL_IN
+       && $greet_perm eq IBEX::Permission::EXCLUDE_PERM() );
+
+my $ORG = $MP->org()->get_all_fields();
+#my $data_items_scalar = $ORG->{'data_items'};    # Passed to template for javascript
+my $OPT = IBEX::OrgOptions->new( $ORG->{'opts'} );
+
+my $CUSTOM_INSURANCE_ID_LABEL = $ORG->{'custom_insurance_id_label'};
+my $CANADIAN = $CUSTOM_INSURANCE_ID_LABEL && $OPT->is_YES(IBEX::OrgOptions::CANADIAN());
+
+my $page = $CALL_IN ? IBEX::DataItems::CALL_IN() : IBEX::DataItems::GREET();
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>$page});
+my $data_items = $di_obj->get_hash();
+my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+my $ci_vals = $ci_obj->get_all_active_ci();
+
+$MP->set_all_params(
+  'screen_name' => $HDR_LABEL,
+  'calendar'    => 1,
+  'javascript'  => {
+    'javascript/data_validation.js' => 'load',
+    'javascript/super_search.js'    => 'load',
+  },
+);
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex2c.tmpl' );
+
+my %grt_hash;
+my %lang_hash = (
+  'required_text'      => 'Required:',
+  'names_text'         => 'First name, Last name',
+  'kg_or_lb_err_text'  => 'Enter weight in either kg or lb',
+  'height_err_text'    => 'Enter height in either cm or ft/in',
+  'height_lt_12_text'  => 'In height, the number of inches should be less than 12',
+  'callin_entry_text'  => 'Call In Entry',
+  'greet_entry_text'   => 'Greet Entry',
+  'entry_text'         => 'Entry',
+  'merge_text'         => 'Merge',
+  'los_text'           => 'LOS',
+  'pat_text'           => 'Patient',
+  'gender_dob_text'    => "$GENDER_SYSTEM_LABEL/DOB",
+  'location_text'      => 'Location',
+  'action_text'        => 'Action',
+  'patient_text'       => 'Patient',
+  'lname_text'         => 'Last Name',
+  'fname_text'         => 'First Name',
+  'kg_weight_text'     => 'KG Weight',
+  'or_text'            => 'OR',
+  'lb_weight_text'     => 'LB Weight',
+  'weight_conv_text'   => 'Pounds will be converted to Kilograms',
+  'estimated_text'     => 'Estimated Weight',
+  'cm_height_text'     => 'Centimeter Height/Length',
+  'feet_text'          => 'feet',
+  'inches_text'        => 'inches',
+  'height_conv_text'   => 'feet/inches will be converted to Centimeters',
+  'family_text'        => 'Family',
+  'greet_text'         => ( $CALL_IN ) ? 'Call In' : 'Greet',
+  'time_text'          => 'Time',
+  'callin_text'        => 'Call In Patient',
+  'pat_callin_text'    => 'Patient is a Call In',
+  'change_text'        => 'Change',
+  'enter_text'         => 'Enter',
+  'clear_text'         => 'Clear',
+  'archive_text'       => 'Archive',
+  'reset_text'         => 'Reset Timer',
+  'greeted_txt'        => 'Greet',
+  'call_in_txt'        => 'Call In',
+  'suffix_txt'         => 'Suffix'
+);
+
+$grt_hash{'call_in_flag'} = $CALL_IN;
+$grt_hash{'merge'}        = $MERGE;
+$grt_hash{'perm'} = ( $triage_perm eq IBEX::Permission::WRITE_PERM() );
+$grt_hash{'permission_level'} = $permission_level;
+$grt_hash{'merge_perm'} =
+     $greet_perm  eq IBEX::Permission::WRITE_PERM()
+  || $callin_perm eq IBEX::Permission::WRITE_PERM();
+
+
+# Only display the dept with ward or holding area for selection
+my $depts = IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()});
+my $wards = IBEX::Ward::get_ward({'site' => $SITE, 'status' => [IBEX::Ward::ACTIVE(), IBEX::Ward::DEFAULT()], 'type' => [IBEX::Ward::AREA(), IBEX::Ward::HOLDING_AREA()]});
+
+my %dept_info;
+foreach my $dept_ward (keys %{$wards}) {
+  my $info  = $wards->{$dept_ward};
+  if (exists $depts->{$info->{'dept'}}) {
+     my $dept_name = $depts->{$info->{'dept'}}->{'name'};
+     my $ward_name = $info->{'name'};
+     $dept_name =~ s/\s+$//;
+     $ward_name =~ s/\s+$//;
+
+     $dept_info{$info->{'dept'}}->{'name'} = $dept_name;
+     $dept_info{$info->{'dept'}}->{'wards'}->{$info->{'ward'}} = $ward_name;
+  }
+}
+
+###   Get all Greeted patients unless Call In screen invoked   ###
+$grt_hash{'grt'} = read_grt_table('') unless $CALL_IN;
+
+###   Get all Call-In patients   ###
+$grt_hash{'call_in'} = read_grt_table('C');
+$grt_hash{'greet_link_perm'} =
+  (    ( $greet_perm eq IBEX::Permission::WRITE_PERM() )
+    && ( $OPT->get_option(IBEX::OrgOptions::GREETER_PAGE_SORT()) ne IBEX::OrgOptions::NO() ) );
+$grt_hash{'call_in_link_perm'} =
+  (    ( $callin_perm eq IBEX::Permission::WRITE_PERM() )
+    && ( $OPT->get_option(IBEX::OrgOptions::CALL_IN_SORT()) ne IBEX::OrgOptions::NO() ) );
+
+
+if ($MERGE) {
+  require IBEX::Patient;
+  my @pat;
+  my $PREV = '';
+
+  my $SQL = "SELECT ibex,lname,fname,mname,suffix,gender,gender_system,age,
+                   ageunits,complaint,dept,ward,bed,custom_insurance_id FROM pat
+                   WHERE site=$SITE ORDER BY dept,lname,fname,mname,suffix";
+  while (my $PAT = $IDB->select_rows($SQL)) {
+    my $patient = IBEX::Patient->new( { 'ibex' => $PAT } );
+    $PAT->{'age_text'}       = 'Age';
+    $PAT->{'bed_text'}       = 'Bed';
+    $PAT->{'ward'}           = $PAT->{'ward'} . ' ' . $PAT->{'bed'};
+    $PAT->{'name'}           = $patient->get_name();
+    $PAT->{'complaint_text'} = COMPLAINT_TEXT;
+    $PAT->{'age'}            = $patient->get_gender_age();
+    $PAT->{'dept_name'}      = $dept_info{$PAT->{'dept'}}->{'name'};
+    $PAT->{'dept_cond'}      = ( $PAT->{'dept'} ne $PREV );
+    $PAT->{'custom_insurance_id_text'} = $CUSTOM_INSURANCE_ID_LABEL;
+
+    push @pat, $PAT;
+    $PREV = $PAT->{'dept'};
+  }
+
+  $lang_hash{'comment_text'}   = COMMENT_TEXT;
+  $lang_hash{'complaint_text'} = COMPLAINT_TEXT;
+
+  $grt_hash{'pat_data'}        = \@pat;
+  $grt_hash{'merge_link'}      = '_select';
+  end();
+}
+
+# Greet patient info entry
+$grt_hash{'fn'} = ( $OPT->get_option( IBEX::OrgOptions::DOB_TYPING() ) eq IBEX::OrgOptions::PICK_LIST() ) ? 'dx' : 'tx';
+
+my $GRT;
+if ( $GREET ) {
+  $grt_hash{'greet'} = $GREET;
+  # Not included in select list since not used: grt_id,site,notes,bed,transcode,ignoretime,usradd,deptward,complainticd
+  $GRT = $IDB->select_row('SELECT grt,t,gender,admitcode,lname,fname,mname,dob,complaint,paycode,zip,language,race,ssn,'
+                               . 'height,wtamt,wtdec,phone,type,cmt,dept,ward,medrec,cip,cit,admdoc,attdoc,refdoc,'
+                               . 'admfollow,attfollow,reffollow,complaintcolor,acctnum,suffix,ethnicity,bmi,custom_insurance_id '
+                               . 'FROM grt WHERE site=? AND grt=?',$SITE,$GREET);
+  $grt_hash{'t'} = $GRT->{'t'} if $GRT->{'t'};
+  $grt_hash{'bmi'} = ($GRT->{'bmi'} == 0) ? '' : sprintf("%.2f", $GRT->{'bmi'});
+}
+
+if ( length( $IBEX ) == 14 ) {
+  $GRT = IBEX::Patient->new({'ibex' => $IBEX,
+                             'site' => $SITE,
+                            })->get_all_fields();
+}
+
+$grt_hash{'fname'}  = IBEX::Escape::html_escape($GRT->{'fname'});
+$grt_hash{'lname'}  = IBEX::Escape::html_escape($GRT->{'lname'});
+$grt_hash{'suffix'} = IBEX::Escape::html_escape($GRT->{'suffix'});
+
+if (
+     $OPT->get_option( IBEX::OrgOptions::FULL_MIDDLE_NAMES() ) eq IBEX::OrgOptions::YES() &&
+     ( ( not $GRT->{'mname'} ) ||
+       ( length( $GRT->{'mname'} ) > 1 ) )
+  ) {
+  $grt_hash{'mname'}            = IBEX::Escape::html_escape(substr( $GRT->{'mname'}, 0, 20 ));
+  $grt_hash{'middle_txt'}       = 'Middle Name';
+  $grt_hash{'middle_name_flag'} = 1;
+}
+else {
+  $grt_hash{'mname'} = IBEX::Escape::html_escape(substr( $GRT->{'mname'}, 0, 1 ));
+  $grt_hash{'middle_txt'} = 'Initial';
+}
+
+$grt_hash{'cip'} = $GRT->{'cip'};
+$grt_hash{'cit'} = $GRT->{'cit'};
+
+my $CX; ###   Counter of entry fields being displayed. Used to index for new line   ###
+
+###   Display Gender Dropdown   ###
+if ( $data_items->{IBEX::DataItems::GENDER()} ne 'A' ) {
+  $lang_hash{'gender_text'} = $GENDER_SYSTEM_LABEL;
+  $grt_hash{'gender_req'} = ( $data_items->{IBEX::DataItems::GENDER()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'gender_data'} = IBEX::Patient::build_gender_dropdown_options($gender_system, $GRT->{'gender'});
+  $CX++;
+}
+
+###   Display Language Dropdown   ###
+if ( $data_items->{IBEX::DataItems::LANGUAGE()} ne 'A' ) {
+  $lang_hash{'language_text'} = 'Preferred Language';
+  $grt_hash{'lang_req'} = ( $data_items->{IBEX::DataItems::LANGUAGE()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'lang_data'} = sel( 'language', 'L', 'langcs' );
+}
+
+###   Display Race Dropdown   ###
+if ( $data_items->{IBEX::DataItems::RACE()} ne 'A' ) {
+  $lang_hash{'race_text'} = 'Race';
+  $grt_hash{'race_req'}   = ( $data_items->{IBEX::DataItems::RACE()} eq 'R' ) ? ' ' : 'not';
+
+  brs('race');
+
+  my %race_hash;
+  my $sql = "SELECT name,id FROM idx WHERE type=? AND site=? AND status <> ?";
+  while (my $res = $IDB->select_rows($sql, 'R', $ORG->{'racecs'}, 'I')) {
+    $race_hash{$res->{'id'}} = {
+      'display' => $res->{'name'},
+      'value'   => $res->{'id'},
+    };
+  }
+  my @selected_races = split /,/, $GRT->{'race'};
+
+  $MP->add_bootstrapped_data({
+    'selectedRaces' => [@race_hash{@selected_races}],
+  });
+
+  $CX++;
+}
+
+###   Display Ethnicity Dropdown   ###
+if ( $data_items->{IBEX::DataItems::ETHNICITY()} ne 'A' ) {
+  $lang_hash{'ethnicity_text'} = 'Ethnicity';
+  $grt_hash{'ethnicity_req'} = ( $data_items->{IBEX::DataItems::ETHNICITY()} eq 'R' ) ? ' ' : 'not';
+  my @list;
+  my $sql = 'SELECT name,id FROM idx WHERE type=? AND site=? AND status <> ? ORDER BY status,name';
+  while (my $res = $IDB->select_rows($sql, 'EC', $ORG->{'ethnicitycs'}, 'I')) {
+  	push @list, {
+  		'text'  => $res->{'name'},
+  		'value' => $res->{'id'},
+  	};
+  }
+  my @grt_ethnicities = split /,/, $GRT->{'ethnicity'};
+  $grt_hash{'ethnicity_data'} = multi_dropdown(\@list, 'ethnicity', \@grt_ethnicities);
+  brs( 'ethnicity' );
+}
+
+###   Display Zipcode Entry   ###
+if ( $data_items->{IBEX::DataItems::ZIP()} ne 'A' ) {
+  $lang_hash{'zip_text'} = IBEX::Escape::html_escape($ORG->{'ziplabel'});
+  $lang_hash{'zip_text_js'} = IBEX::Escape::js_escape($ORG->{'ziplabel'});
+  $grt_hash{'zip_req'} = ( $data_items->{IBEX::DataItems::ZIP()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'zip_sel'} = $GRT->{'zip'};
+  brs( 'zip' );
+}
+
+###   Display SSN Entry   ###
+if ( $data_items->{IBEX::DataItems::SSN()} ne 'A' ) {
+  $lang_hash{'ssn_text'} = IBEX::Escape::html_escape($ORG->{'ssnlabel'});
+  $lang_hash{'ssn_text_js'} = IBEX::Escape::js_escape($ORG->{'ssnlabel'});
+  $grt_hash{'ssn_req'} = ( $data_items->{IBEX::DataItems::SSN()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'ssn_sel'} = $GRT->{'ssn'};
+  brs( 'ssn' );
+}
+
+###   Display Phone Number Entry   ###
+if ( $data_items->{IBEX::DataItems::PHONE()} ne 'A' ) {
+  $lang_hash{'phone_text'} = 'Phone';
+  $grt_hash{'phone_req'} = ( $data_items->{IBEX::DataItems::PHONE()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'phone_sel'} = $GRT->{'phone'};
+  $CX++;
+}
+
+### Display the Custom Indicator fields ###
+### Future change to use IBEX::Codes->_build_custom_codes
+my (@cust_array_out, $cnt);
+my $res = IBEX::PatientIndicators::get_customindicators('ibex'=>$GREET,'site'=>$SITE,'db'=>$IDB,'triaged'=>'N');
+foreach my $ind (sort {$ci_vals->{$a}->{'position'} <=> $ci_vals->{$b}->{'position'}} keys %{$ci_vals}) {
+  next if $data_items->{'ci_'.$ind} eq 'A';
+  $lang_hash{'ci_text'} = 'Indicators';
+  my %cust_hash;
+  $cust_hash{ 'cust_req' }    = ( $data_items->{'ci_'.$ind} eq 'R' ) ? ' ' : 'not';
+  $cust_hash{ 'cust_break' }  = ( ++$cnt % 3 ) ? 0 : 1;
+  $lang_hash{ 'ci_'.$ind }          = IBEX::Escape::html_escape($ci_vals->{$ind}->{'description'});
+  $lang_hash{ 'ci_'.$ind . '_js' }  = IBEX::Escape::js_escape($ci_vals->{$ind}->{'description'});
+  $cust_hash{ 'custom_txt' }  = IBEX::Escape::html_escape($ci_vals->{$ind}->{'description'});
+  $cust_hash{ 'custom_name' } = 'ci_' . $ind;
+  my $data = $ci_obj->get_template_data($ind);
+  my @opts;
+  foreach my $row ( @{$data} ) {
+    next if $row->{'status'} ne 'A';
+    push @opts,
+      {
+       'name' => IBEX::Escape::html_escape($row->{'description'}),
+       'id'  => IBEX::Escape::html_escape($row->{'code'}),
+       'selected'  => ($row->{'code'} eq $res->{$ind}->{'code'} ? ' selected' : '')
+      };
+    $cust_hash{ 'cust_loop_in' } = \@opts;
+  }
+  push @cust_array_out, \%cust_hash;
+}
+$grt_hash{'cust_loop_out'} = \@cust_array_out;
+
+###   Display Patient Weight   ###
+if ( $data_items->{IBEX::DataItems::WEIGHT()} ne 'A' ) {
+  $lang_hash{'weight_text'} = $lang_hash{'required_weight_text'} = 'Weight';
+  $lang_hash{'weight_txt_kg'} = 'Enter numeric value for weight measured in kg';
+  $lang_hash{'weight_txt_lb'} = 'Enter numeric value for weight measured in lb';
+  $grt_hash{'pedage'} = $ORG->{'pedage'};
+  if ( $GRT->{'wtamt'} < 0 ) {
+    $GRT->{'wtest'} = 'Y';
+    $GRT->{'wtamt'} = -$GRT->{'wtamt'};
+  }
+  else {
+    $GRT->{'wtest'} = 'N';
+  }
+  $GRT->{'wtamt'} ||= '';
+  $GRT->{'wtdec'} ||= '';
+  $grt_hash{'wt_req'} = 'not';
+  if ($data_items->{IBEX::DataItems::WEIGHT()} eq 'R') {
+    $grt_hash{'wt_req'} = ' ';
+  } elsif ($data_items->{IBEX::DataItems::WEIGHT()} eq 'C') {
+    $lang_hash{'required_weight_text'} .= ' (for pediatric patients)';
+    $data_items->{'default_weight'} = $data_items->{IBEX::DataItems::WEIGHT()};
+    $data_items->{IBEX::DataItems::WEIGHT()} = 'P';
+    require 'lib20.ibx';
+    if (IBEX::Age::daysold($ORG->{'pedage'}) > IBEX::Age::daysold(IBEX::Age::dob($GRT->{'dob'}))) {
+      $data_items->{IBEX::DataItems::WEIGHT()} = 'R';
+      $grt_hash{'wt_req'} = ' ';
+    }
+  }
+  $grt_hash{'wt_sel'}     = $GRT->{'wtamt'};
+  $grt_hash{'wt_sel_dec'} = $GRT->{'wtdec'};
+  $grt_hash{'wt_est'} = ( $GRT->{'wtest'} eq 'Y' ) ? 'checked' : ' ';
+}
+
+###   Display Patient Height   ###
+if ( $data_items->{IBEX::DataItems::HEIGHT()} ne 'A' ) {
+  $lang_hash{'height_text'} = 'Height/Length';
+  $lang_hash{'height_txt_cm'} =
+    "Enter numeric value for height measured in cm";
+  $lang_hash{'height_txt_ftin'} =
+    "Enter numeric value for height measured in ft/in";
+  $grt_hash{'ht_req'} = ( $data_items->{IBEX::DataItems::HEIGHT()} eq 'R' ) ? ' ' : 'not';
+  ( $grt_hash{'ht_sel'}, $grt_hash{'ht_dec'} ) = ( $GRT->{'height'} > 0 ? split ( /\./, $GRT->{'height'} ) : ( '', '' ) );
+}
+
+if ( $OPT->get_option(IBEX::OrgOptions::DISPLAY_BMI()) eq IBEX::OrgOptions::YES()
+    && $data_items->{IBEX::DataItems::HEIGHT()} ne 'A'
+    && $data_items->{IBEX::DataItems::WEIGHT()} ne 'A') {
+  $lang_hash{'bmi_text'} = 'BMI';
+  $lang_hash{'bmi_val'}  = $grt_hash{'bmi'} if $grt_hash{'bmi'};
+}
+
+$lang_hash{'kg_pound_flag'} = $OPT->is_KG_POUND(IBEX::OrgOptions::DISPLAY_WEIGHT());
+
+###   Display Patient Date of Birth   ###
+if ( $data_items->{IBEX::DataItems::DOB()} ne 'A' ) {
+  $lang_hash{'dob_text'} = 'Date of Birth';
+  $grt_hash{'dob_req'} = ( $data_items->{IBEX::DataItems::DOB()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'birthday_object'} =
+    IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'   => 'dob',
+      'datetime' => $GRT->{'dob'},
+      'max'      => IBEX::Time::timestamp(),
+      'type' => ( $OPT->get_option( IBEX::OrgOptions::DOB_TYPING() ) eq IBEX::OrgOptions::PICK_LIST() ) ? 'S' : 'F',
+      'end_year' => ( localtime )[5] + 1900,
+      'finish_func' => 'checkWeightRequired',
+    });
+}
+
+###   Display Source, Payment, Medrec, and Account Number entry fields   ###
+if ( $data_items->{IBEX::DataItems::SOURCE()} ne 'A' ||
+     $data_items->{IBEX::DataItems::PAYMENT()} ne 'A' ||
+     $data_items->{IBEX::DataItems::MEDREC()}  ne 'A' ||
+     $data_items->{IBEX::DataItems::ACCT_NUMBER()} ne 'A' ||
+     ($CANADIAN && $data_items->{IBEX::DataItems::CUST_INSURANCE_ID()} ne 'A') ) {
+
+  $lang_hash{'admission_text'} = 'Admission';
+
+  if ($data_items->{IBEX::DataItems::SOURCE()} ne 'A' ) {
+    $lang_hash{'source_text'} = 'Source';
+    $grt_hash{'src_req'}      = ( $data_items->{IBEX::DataItems::SOURCE()} eq 'R' ) ? ' ' : 'not';
+    $grt_hash{'src_data'}     = sel( 'admitcode', 'A', 'admitcs' );
+  }
+
+  if ( $data_items->{IBEX::DataItems::PAYMENT()} ne 'A' ) {
+    $lang_hash{'payment_text'} = 'Payment';
+    $grt_hash{'pmt_req'}       = ( $data_items->{IBEX::DataItems::PAYMENT()} eq 'R' ) ? ' ' : 'not';
+    $grt_hash{'pmt_data'}      = sel( 'paycode', 'F', 'paycs' );
+  }
+
+  if ( $data_items->{IBEX::DataItems::MEDREC()} ne 'A' ) {
+    $lang_hash{'medrec_text'} = 'Medical Record';
+    $grt_hash{'medrec_req'}   = ( $data_items->{IBEX::DataItems::MEDREC()} eq 'R' ) ? ' ' : 'not';
+    $grt_hash{'medrec_val'}   = $GRT->{'medrec'};
+  }
+
+  if ( $data_items->{IBEX::DataItems::ACCT_NUMBER()} ne 'A' ) {
+    $lang_hash{'acctnum_text'} = 'Account Number';
+    $grt_hash{'acctnum_req'}   = ( $data_items->{IBEX::DataItems::ACCT_NUMBER()} eq 'R' ) ? ' ' : 'not';
+    $grt_hash{'acctnum_val'}   = $GRT->{'acctnum'};
+  }
+
+  ###   Display Insurance Information Entry   ###
+  if ( $CANADIAN && $data_items->{IBEX::DataItems::CUST_INSURANCE_ID()} ne 'A' ) {
+    $lang_hash{'custom_insurance_id_text'} = $CUSTOM_INSURANCE_ID_LABEL;
+    $grt_hash{'custom_insurance_id_req'} = ( $data_items->{IBEX::DataItems::CUST_INSURANCE_ID()} eq 'R' ) ? ' ' : 'not';
+    $grt_hash{'custom_insurance_id_val'} = IBEX::Escape::html_escape($GRT->{'custom_insurance_id'});
+  }
+
+}
+
+###   Display PCD fields for Admit Doc, Attend Doc, and Referring Doc   ###
+if ( $data_items->{IBEX::DataItems::ADMDOC()} ne 'A' || $data_items->{IBEX::DataItems::ATTDOC()} ne 'A' || $data_items->{IBEX::DataItems::REFDOC()} ne 'A' ) {
+  $lang_hash{'primary_care_text'} = 'Primary Care';
+  my @pcp_docs;
+  foreach my $pcp_type (qw(adm att ref)) {
+    my $key = $pcp_type . 'doc';
+    next if $data_items->{$key} eq 'A';  ### REWRITE ###
+
+    my $pcp_searcher = IBEX::SuperSearch->new({
+      'name'               => $key,
+      'size'               => 20,
+      'maxlength'          => 30,
+      'value'              => IBEX::Escape::html_escape($GRT->{$key}),
+      'hidden'             => {'hidden_' .$pcp_type . '_follow' => 'num'},
+      'display_additional' => {'address' => {}},
+      'search_url'         => 'ibex1o.mpex?mode=fax',
+      'results_class'      => 'pcp_search',
+    });
+
+    my $label = $ORG->{$key};
+    push @pcp_docs, {
+      'pcp_label' => IBEX::Escape::html_escape($label),
+      'pcp_type'  => $pcp_type,
+      'pcp_input' => $pcp_searcher->get_display(),
+      'pcp_follow' => $GRT->{$pcp_type . 'follow'},
+      'pcp_class' => ($data_items->{$key} eq 'R' ? 'required_field' : ''), ### REWRITE ###
+    };
+    $grt_hash{$pcp_type . '_text'} = $label;
+    $grt_hash{$pcp_type . '_text_js'} = IBEX::Escape::js_escape($label);
+  }
+  $grt_hash{'pcp_docs'} = \@pcp_docs;
+}
+
+if ( $ORG->{'maxdepts'} > 1 ) {
+  $lang_hash{'dept_ward_text'} = 'Department-Ward';
+  my $current_deptward = $GRT->{'dept'} . '|' . $GRT->{'ward'};
+  foreach my $dept (sort { lc $dept_info{$a}->{'name'} cmp lc $dept_info{$b}->{'name'} } keys %dept_info) {
+    my $dept_name = $dept_info{$dept}->{'name'};
+    my $wards = $dept_info{$dept}->{'wards'};
+    foreach my $ward (sort { lc $wards->{$a} cmp lc $wards->{$b} } keys %{$wards}) {
+      my $deptward = $dept . '|' . $ward;
+      my $display = $dept_name . ' - ' . $wards->{$ward};
+
+      push @{$grt_hash{'dept'}}, {
+        'id'       => IBEX::Escape::html_escape($deptward),
+        'selected' => ($deptward eq $current_deptward ? ' selected' : ''),
+        'display'  => IBEX::Escape::html_escape($display),
+      };
+    }
+  }
+}
+
+###   Display Complaint Entry   ###
+if ( $data_items->{IBEX::DataItems::COMPLAINT()} ne 'A' ) {
+  $lang_hash{'complaint_text'} = COMPLAINT_TEXT;
+  $grt_hash{'comp_req'} = ( $data_items->{IBEX::DataItems::COMPLAINT()} eq 'R' ) ? ' ' : 'not';
+  $tmpl->param({
+    'complaint' => $GRT->{'complaint'}
+  });
+}
+
+###   Display Comments Entry   ###
+if ( $data_items->{IBEX::DataItems::COMMENT()} ne 'A' ) {
+  $lang_hash{'comment_text'} = COMMENT_TEXT;
+  $grt_hash{'cmt_req'} = ( $data_items->{IBEX::DataItems::COMMENT()} eq 'R' ) ? ' ' : 'not';
+  $grt_hash{'cmt_sel'} = IBEX::Escape::html_escape($GRT->{'cmt'});
+}
+
+###   Display Notes Entry   ###
+if ( $data_items->{IBEX::DataItems::NOTES()} ne 'A' ) {
+  require 'lib48.ibx';
+  my $file =
+    ( $GREET =~ /\S/ ) ? $ORG->{'root'} . 'temp' . $IBEX::DIR . $SITE . '-' . $GREET . '.' . $file_ext : '';
+
+  # TODO: This needs to handle special characters properly.
+  $grt_hash{'notes_data'} = my $notes = join('', lib48_template_table( $IDB, $ORG, $chart_id, $file ));
+}
+
+
+if ( ($greet_perm eq IBEX::Permission::WRITE_PERM()) || ($callin_perm eq IBEX::Permission::WRITE_PERM()) ) {
+  $grt_hash{'greet'} = 1;
+
+  if ( $GRT->{'grt'} ) {
+    $grt_hash{'grt_val'} = $GRT->{'grt'};
+
+    if ( $GRT->{'type'} eq 'C' && $CALL_IN ne 'Y' ) {
+      $lang_hash{'change_text'} = 'Arrived';
+    }
+  }
+
+  $grt_hash{'grt_arch'} = ( $archive_perm ne IBEX::Permission::EXCLUDE_PERM() );
+  $grt_hash{'grt_rst'}  = ( $GRT->{'cip'} ne 'Y' && $GRT->{'grt'} );
+}
+
+if ( $CALL_IN ) {
+  $grt_hash{'call_in_link'} = '_select';
+} else {
+  $grt_hash{'greet_link'} = '_select';
+}
+
+$grt_hash{'data_items_obj'} = join(
+  ',',
+  map {
+        "'"
+      . $_
+      . "':'$data_items->{$_}'"
+    } keys ( %{$data_items} )
+);
+
+$grt_hash{'data_items_txt'} = join(
+  ',',
+  map {
+        "'"
+      . 'ci_' . $_
+      . "':'".IBEX::Escape::js_escape($ci_vals->{$_}->{'description'})."'"
+    } keys ( %{$ci_vals} )
+);
+
+end();
+
+sub tmr {
+  my $epoch_time = shift;
+
+  my ( $dis, $left, $hr, $min );
+  $left = int( time() - $epoch_time ) / 60;
+  if ( $left > 60 ) {
+    $hr = $left / 60;
+    $min = sprintf( "%02d", int( substr( $hr, index( $hr, '.' ) ) * 60 ) );
+    $dis = int( $hr ) . ':' . $min;
+  } else {
+    $left = sprintf( "%02d", int( $left ) );
+    $dis = '0:' . $left;
+  }
+
+  return $dis;
+}
+
+sub sel {
+  my ($id, $type, $site_col) = @_;
+
+  my @flds;
+  my $site = $ORG->{$site_col};
+  my $SQL = 'SELECT name,id,status FROM idx WHERE type=? AND site=? AND status IN (?,?) ORDER BY name';
+  while ( my $res = $IDB->select_rows( $SQL, $type, $site, 'A', 'D'  ) ) {
+    $res->{'selected'} =
+      ($GRT->{$id} eq $res->{'id'} || (!$GRT->{'grt'} && $res->{'status'} eq 'D')) ? ' selected' : '';
+
+    push(@flds,
+      '<option value="' . IBEX::Escape::html_escape($res->{'id'}) . '"' . $res->{'selected'} . '>' .
+      IBEX::Escape::html_escape($res->{'name'}) .
+      '</option>'
+    );
+  }
+
+  return join('', @flds);
+}
+
+sub multi_dropdown {
+  my ($list, $list_name, $list_vals) = @_;
+
+  require IBEX::MultiSelect;
+  my $multi_select = IBEX::MultiSelect->new({
+      'id'         => $list_name,
+      'select_all' => IBEX::MultiSelect::NONE(),
+      'options'    => $list,
+      'selected'   => $list_vals,
+      'style'      => 'background-color: white',
+      'data_entry' => 1,
+    });
+
+  my $render_element = $multi_select->get_display();
+  $render_element->set_style('width'=>'15%');
+  $render_element->set_attribs({'tabindex'=>0});
+
+  return $render_element->get_html();
+}
+
+sub opt {
+  my ($id, $name, $match) = @_;
+
+  return {
+    'id'       => $id,
+    'name'     => $name,
+    'selected' => ($id eq $match ? ' selected' : ''),
+  };
+}
+
+sub brs {
+  my $typ = shift;
+
+  if ( ++$CX > 2 ) {
+    $grt_hash{$typ . '_new_row'} = 1;
+    $CX = 0;
+  }
+
+  return;
+}
+
+###   Routine to read entries in the grt table for a passed in   ###
+###   type value and returns an array reference                  ###
+sub read_grt_table {
+  my $grt_type = shift;
+
+  my $ordby = 'lname,fname';
+  if (($grt_type eq 'C' && $OPT->get_option(IBEX::OrgOptions::CALL_IN_SORT()) eq IBEX::OrgOptions::SORT_BY_DATE()) ||
+      ($OPT->get_option(IBEX::OrgOptions::GREETER_PAGE_SORT()) eq IBEX::OrgOptions::SORT_BY_DATE())) {
+    $ordby = 't';
+  }
+
+  my (@results, %users);
+  my $greet_read_write_perm = ( $greet_perm eq IBEX::Permission::WRITE_PERM() );
+  my $call_in_read_write_perm =
+    (    ( $CALL_IN || $MERGE )
+      && ( $callin_perm eq IBEX::Permission::WRITE_PERM() ) ) ? 1 : 0;
+
+  my $SQL = "SELECT grt,lname,fname,gender,dob,cip,dept,ward,complaint,cmt,t,ignoretime,cit,usradd as usr
+             FROM grt WHERE site=? AND type=? ORDER BY $ordby";
+  while ( my $res = $IDB->select_rows( $SQL, $SITE, $grt_type ) ) {
+    my ( $phone, $mouseover ) =
+      ( $res->{'cit'} ) ? ( 'phoneg', 'Call In Patient has arrived' )
+      : (
+        ( $res->{'cip'} eq 'Y' ) ? ( 'phone', 'Patient is a Call In' )
+        : ( '', '' )
+      );
+
+    my $dob = IBEX::Time::date2str( $res->{'dob'}, 1 );
+    my $gender = IBEX::Patient::get_gender($res->{IBEX::Patient::GENDER()}, $gender_system);
+    my $gender_dob = "$gender $dob";
+
+    $users{$res->{'usr'}} = 1;
+    $res->{'ph'}       = $phone;
+    $res->{'ph_mo'}    = $mouseover;
+    $res->{'tmr'}      = tmr( $res->{'t'} );
+    $res->{'igtime'}   = ( $res->{'ignoretime'} eq 'Y' );
+    $res->{'dob'}      = $gender_dob;
+    $res->{'merge'}    = $MERGE;
+    $res->{'no_timing_text'} = 'This record will retain no timing information';
+    $res->{'remove_text'}  = 'Remove';
+    $res->{'greet_perm'}   = $greet_read_write_perm;
+    $res->{'call_in_perm'} = $call_in_read_write_perm;
+    $res->{'call_in_flag'} = $CALL_IN;
+    $res->{'arrived_txt'}  = 'Arrived';
+
+    my $dept = $dept_info{$res->{'dept'}};
+    $res->{'location'} = $dept->{'name'};
+    if ($dept->{'wards'}->{$res->{'ward'}} =~ /\S/) {
+      $res->{'location'} .= ' - ' . $dept->{'wards'}->{$res->{'ward'}};
+    }
+    $_ = IBEX::Escape::html_escape($_) foreach(values %{$res});
+
+    push @results, $res;
+  }
+
+  # Put in user names/initials for users present in results
+  my @nums = keys %users;
+  $SQL = 'SELECT num,type,first,last,init FROM drs WHERE site=? AND status=? AND num IN(' . join(',',(('?') x @nums)) . ')';
+  my %DR;
+  while (my $res = $IDB->select_rows($SQL, $SITE, 'A', @nums)) {
+    $DR{$res->{'num'}} = {
+      'init' => IBEX::Escape::html_escape($res->{'init'}),
+      'name' => IBEX::Escape::html_escape($res->{'last'} . ', ' . $res->{'first'}),
+    };
+  }
+  foreach(@results) {
+    next unless $_->{'usr'};
+    $_->{'usr_tit'}  = $DR{$_->{'usr'}}->{'name'};
+    $_->{'usr_init'} = $DR{$_->{'usr'}}->{'init'};
+  }
+
+  return \@results;
+}
+
+sub end {
+  $tmpl->param( %grt_hash );
+  $tmpl->param( %lang_hash );
+  print $MP->get_display(), $tmpl->output, $MP->bottom();
+  exit 0;
+}

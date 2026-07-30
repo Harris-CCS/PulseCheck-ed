@@ -1,0 +1,34 @@
+USE ibex;
+GO
+
+IF EXISTS(SELECT * FROM sys.procedures WHERE name = 'pc_fdb_get_drug_info_by_rcopia_id') DROP PROCEDURE pc_fdb_get_drug_info_by_rcopia_id;
+GO
+
+CREATE PROCEDURE dbo.pc_fdb_get_drug_info_by_rcopia_id
+  @rcopia_id           VARCHAR(MAX)    = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  
+  SELECT DISTINCT
+    rh.*,
+    fdb_brand_name.brand_name as md_brand,
+    RMIID1_MED.GCN_SEQNO AS form_id,
+    RMIDFD1_DOSE_FORM.MED_DOSAGE_FORM_DESC AS md_dose,
+    fdb_ndc_info.strength AS md_strength,
+    RROUTED3_ROUTE_DESC.GCRT_DESC AS md_route
+  FROM ibex..rcopia_drug_history AS rh
+  LEFT JOIN fdb..RMINDC1_NDC_MEDID ON RMINDC1_NDC_MEDID.NDC = rh.source_ndc OR RMINDC1_NDC_MEDID.NDC = rh.drug_ndc
+  LEFT JOIN ibex..fdb_ndc_info ON fdb_ndc_info.ndc = rh.source_ndc
+  LEFT JOIN ibex..fdb_brand_name ON fdb_brand_name.MEDID = RMINDC1_NDC_MEDID.MEDID
+  LEFT JOIN fdb..RNDC14_NDC_MSTR ON RNDC14_NDC_MSTR.NDC = RMINDC1_NDC_MEDID.NDC
+  LEFT JOIN fdb..RMIID1_MED ON RMIID1_MED.MEDID = RMINDC1_NDC_MEDID.MEDID
+  LEFT JOIN fdb..RGCNSEQ4_GCNSEQNO_MSTR ON RGCNSEQ4_GCNSEQNO_MSTR.GCN_SEQNO = RMIID1_MED.GCN_SEQNO
+  LEFT JOIN fdb..RMIDFID1_ROUTED_DOSE_FORM_MED ON RMIDFID1_ROUTED_DOSE_FORM_MED.ROUTED_DOSAGE_FORM_MED_ID = RMIID1_MED.ROUTED_DOSAGE_FORM_MED_ID
+  LEFT JOIN fdb..RMIDFD1_DOSE_FORM ON RMIDFD1_DOSE_FORM.MED_DOSAGE_FORM_ID = RMIDFID1_ROUTED_DOSE_FORM_MED.MED_DOSAGE_FORM_ID
+  LEFT JOIN fdb..RROUTED3_ROUTE_DESC ON RGCNSEQ4_GCNSEQNO_MSTR.GCRT = RROUTED3_ROUTE_DESC.GCRT
+  WHERE rh.patient_rcopia IN (SELECT * FROM split(@rcopia_id, ','))
+  ORDER BY rh.fill_date DESC
+
+  RETURN;
+END;

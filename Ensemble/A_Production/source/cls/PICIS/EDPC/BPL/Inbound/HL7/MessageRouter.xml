@@ -1,0 +1,378 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2015.2 (Build 664_3_15892U)" ts="2016-10-20 11:09:31">
+<Class name="PICIS.EDPC.BPL.Inbound.HL7.MessageRouter">
+<ClassType>persistent</ClassType>
+<Super>Ens.BusinessProcess,HS.Util.Trace.Operations</Super>
+<TimeChanged>64211,40171.473415</TimeChanged>
+<TimeCreated>63292,29133.226105</TimeCreated>
+
+<Method name="OnRequest">
+<FormalSpec>pRequest:EnsLib.HL7.Message,*pResponse:Ens.Response</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	#dim tSC As %Status
+	
+	// four (4) defined values from source HL7 used for identifying Interface and site
+	Set tSendingApplication = pRequest.GetValueAt("MSH:SendingApplication")
+	Set tSendingFacility    = pRequest.GetValueAt("MSH:SendingFacility")
+	Set tMessageType        = pRequest.GetValueAt("MSH:MessageType.MessageType")
+	Set tTriggerEvent       = pRequest.GetValueAt("MSH:MessageType.TriggerEvent")
+	
+	if ( tMessageType = "" ) {
+		// 2.5.1 Schema changed from MessageType to MessageCode
+		Set tMessageType = pRequest.GetValueAt("MSH:MessageType.MessageCode")
+	}
+	
+	// Is this message VDoc entry routing such as a site sending ORM as a ORR
+ 	if ( ..IsMessageVDocFilter(tMessageType,tTriggerEvent,tSendingApplication,tSendingFacility) ) {
+		if ( ..DispatchFilterdVDocRequest(pRequest,tMessageType,tTriggerEvent,tSendingApplication,tSendingFacility,.tSC) ) {
+			$$$TRACE("Filtered VDoc message(s) successfully dispatched")
+			if ( $$$ISERR(tSC) ) {
+				$$$TRACE("ERRORS: Some VDoc filter message(s) failed dispatch due to invalid settings")
+			}
+			return tSC
+		}
+	}
+	
+	Set tResultSet=##class(%ResultSet).%New("PICIS.EDPC.BPL.Inbound.HL7.MessageRouter:GetInboundHL7Target")
+    Set tSC = tResultSet.Execute(tMessageType,tTriggerEvent,tSendingApplication)
+    If $$$ISERR(tSC) Return tSC
+    
+	// Local vars used for populating message type properties 
+	set tCtr = 0
+    Set tSiteId = ""
+    set tSC = $$$OK
+    #dim tHL7 As PICIS.EDPC.Messages.Inbound.HL7.Message
+    
+    // Iterate through all matching non-VDoc entries and dispatch
+    while tResultSet.%Next() {
+	    set tCtr = ( tCtr + 1 )
+
+    	// Validate required entries    
+		set tSC = ..ValidateResults(tResultSet)
+		if ($$$ISERR(tSC)) Quit
+		
+		// Set SiteId value
+		set tSC = ..GetSiteId(tResultSet.InterfaceId,tSendingFacility,.tSiteId)
+		if ($$$ISERR(tSC)) Quit
+		
+		// Create full class package paths 
+		set tCustomDTLFullPath   = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".Custom."_tResultSet.CustomSchema_"."_tResultSet.CustomDTL
+		set tStandardDTLFullPath = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".Standard."_tResultSet.StandardDTL
+		set tHL7ToXMLDTLFullPath = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".XML."_tResultSet.HL7ToXMLDTL
+		
+		set tSC = ..CreateMessageRequest(pRequest, tSiteId, tResultSet.InterfaceId, tCustomDTLFullPath, tStandardDTLFullPath, tHL7ToXMLDTLFullPath, tMessageType, tTriggerEvent, tResultSet.Action,.tHL7) 
+		if ($$$ISERR(tSC)) Quit
+	    
+		// Verify target and current router do not match to avoid circular processing i.e. endless loop
+		if ( $$$EnsJobLocal("ConfigName") = tResultSet.Target ) {
+			set tError = "ERROR: Message NOT Dispatched - Target BP router matches source BP router, check your BP component ( "_$$$EnsJobLocal("ConfigName")_" ) settings and/or interface options"
+			$$$LOGERROR(tError)
+			return $$$ERROR($$$GeneralError, tError)
+		} else {
+			$$$TRACE("Routing to Target BP: "_tResultSet.Target)
+			set tSC = ..SendRequestAsync(tResultSet.Target,tHL7)
+		}
+    }
+    
+    if ( ' tCtr ) {
+	   return $$$ERROR($$$GeneralError, "ERROR: No matching entries for MessageType: "_tMessageType_" - TriggerEvent: "_tTriggerEvent_" - SendingApplication: "_tSendingApplication)
+    }
+    
+    return tSC
+]]></Implementation>
+</Method>
+
+<Method name="CreateMessageRequest">
+<Description>
+Creates the message request "PICIS.EDPC.Messages.Inbound.HL7.Message" being dispatched to BP </Description>
+<FormalSpec>pRequest:EnsLib.HL7.Message,pSiteId:%Integer,pInterfaceId:%Integer,pDTLTransformCustom:%String,pDTLTransformStandard:%String,pHL7ToXMLDTLFullPath:%String,pMessageType:%String,pMessageTypeCode:%String,pAction:%String,*pResponse:PICIS.EDPC.Messages.Inbound.HL7.Message</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+	
+	// Cast/Convert to new PICIS.EDPC.Messages.Inbound.HL7.Message
+	Set pResponse = ##class(PICIS.EDPC.Messages.Inbound.HL7.Message).ImportFromString(pRequest.OutputToString())
+	
+	// Populate PICIS.EDPC.Messages.Inbound.HL7.Message Properties
+	Set pResponse.SiteID      = pSiteId
+	Set pResponse.InterfaceID = pInterfaceId
+	set pResponse.CustomDTL   = pDTLTransformCustom
+	set pResponse.StandardDTL = pDTLTransformStandard
+	set pResponse.HL7ToXMLDTL = pHL7ToXMLDTLFullPath
+	set pResponse.MessageType = pMessageType
+	set pResponse.EventType   = pMessageTypeCode
+	set pResponse.Action      = pAction	
+	
+	Set tSC = pResponse.PokeDocType(pRequest.DocType)
+	
+	return tSC
+]]></Implementation>
+</Method>
+
+<Method name="DispatchFilterdVDocRequest">
+<Description>
+This method will create message type and dispatch </Description>
+<FormalSpec>pRequest:EnsLib.HL7.Message,pMessageType:%String,pTriggerEvent:%String,pSendingApplication:%String,pSendingFacility:%String,*pTSC:%Status</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	Set tResultSet=##class(%ResultSet).%New("PICIS.EDPC.BPL.Inbound.HL7.MessageRouter:GetInboundVDocFilterHL7Target")
+    Set pTSC = tResultSet.Execute(pMessageType,pTriggerEvent,pSendingApplication)
+    If $$$ISERR(pTSC) Return gTSC
+    
+    set tSiteId = 0
+    set gTSC = 0
+
+    while ( tResultSet.%Next() ) { 
+	    // Validate required entries    
+		set pTSC = ..ValidateResults(tResultSet)
+		if ($$$ISERR(pTSC)) quit
+
+		// Set SiteId value
+		set pTSC = ..GetSiteId(tResultSet.InterfaceId,pSendingFacility,.tSiteId)
+		if ($$$ISERR(pTSC)) quit
+		
+		set tVdocPath      = $P(tResultSet.VDocFieldAndValue,"=",1)
+		set tVdocPathValue = $P(tResultSet.VDocFieldAndValue,"=",2)
+		
+		// Get the VDoc value from source HL7 message
+	    Set tSourceHL7VdocValue = pRequest.GetValueAt(tVdocPath)
+	    
+	    if ( tSourceHL7VdocValue = tVdocPathValue ) {
+			#dim tHL7 As PICIS.EDPC.Messages.Inbound.HL7.Message
+			
+			// Create full class package paths 
+			set tCustomDTLFullPath   = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".Custom."_tResultSet.CustomSchema_"."_tResultSet.CustomDTL
+			set tStandardDTLFullPath = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".Standard."_tResultSet.StandardDTL
+			set tHL7ToXMLDTLFullPath = "PICIS.EDPC.DTL.Inbound.HL7.Transforms."_tResultSet.MessageType_".XML."_tResultSet.HL7ToXMLDTL
+			
+			set pTSC = ..CreateMessageRequest(pRequest, tSiteId, tResultSet.InterfaceId, tCustomDTLFullPath, tStandardDTLFullPath, tHL7ToXMLDTLFullPath, pMessageType, pTriggerEvent, tResultSet.Action,.tHL7) 
+			if ($$$ISERR(pTSC)) quit
+
+			$$$TRACE("VDoc filter message identified for entry ( "_tVdocPath_") and value ( "_tVdocPathValue_" )")
+			
+			// Verify target and current router do not match to avoid circular processing i.e. endless loop
+			if ( $$$EnsJobLocal("ConfigName") = tResultSet.Target ) {
+				set tError = "ERROR: Message NOT Dispatched - Target BP router matches source BP router, check your BP component ( "_$$$EnsJobLocal("ConfigName")_" ) settings and/or interface options"
+				$$$LOGERROR(tError)
+				return $$$ERROR($$$GeneralError, tError)
+			} else {
+				if ( $$$ISOK( ..SendRequestAsync(tResultSet.Target,tHL7) ) ) {
+					set gTSC = 1
+				}
+			}
+	    } else {
+		 	$$$TRACE("VDoc filter entry value ( "_tVdocPathValue_" ) does NOT match HL7 source value ( "_tSourceHL7VdocValue_" ) for HL7 tools router entry ID ( "_tResultSet.ID_" )" )   
+	    }
+    }
+    
+    return gTSC
+]]></Implementation>
+</Method>
+
+<Method name="GetSiteId">
+<Description>
+Returns the numeric site id value, zero(0) is undefinded</Description>
+<FormalSpec>pInterfaceId:%Integer,pSendingFacility:%String,*pSiteId:%Integer</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Initialize returns
+	set tSC = $$$OK
+	set pSiteId  = 0
+	set tSiteCnt = 0
+	
+	// Are there duplicate sites configured for same MSH:4 Value from source HL7 message
+	set tResponse = ..CheckDuplicateSites(pInterfaceId,pSendingFacility,.tSiteCnt)
+	
+	// Open interface object to get the interface name
+	set tInterface = ##class(PICIS.Data.Interfaces).%OpenId(pInterfaceId)
+
+	if ( ' tResponse ) {
+		set tSC = ..FetchSiteId(pInterfaceId,pSendingFacility,.pSiteId) 
+	} else {
+		if ( ' tSiteCnt ) {
+			Set tSC = $$$ERROR($$$GeneralError, "ERROR: No Interface ( "_tInterface.Name_" ) Site options match Sending Facility HL7 MSH:4 value: ( "_pSendingFacility_" )")
+		} else {
+			Set tSC = $$$ERROR($$$GeneralError, "ERROR: Duplicate Site options for interface ( "_tInterface.Name_" ) configured for Sending Facility HL7 MSH:4 option value matching: ( "_pSendingFacility_" )")
+		}
+	}
+	
+	return tSC
+]]></Implementation>
+</Method>
+
+<Method name="IsMessageVDocFilter">
+<Description>
+run check to see if message has VDoc filter entry</Description>
+<FormalSpec>pMessageType:%String,pTriggerEvent:%String,pSendingApplication:%String,pSendingFacility:%String</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	set tCount = 0
+	
+	&sql(select count(*) into :tCount from PICIS_Data_Interfaces.HL7Router 
+	       WHERE MessageType = :pMessageType
+	       AND TriggerEvent = :pTriggerEvent
+	       AND SendingApplication = :pSendingApplication
+	       AND Status = 'A'
+	       AND VDocFieldAndValue IS NOT NULL)
+	
+	// Throw a warning in if more than one message has same VDoc filter status
+	if ( tCount > 1 ) {
+		$$$TRACE("More than one VDoc entry found for message type ( "_pMessageType_" )")
+	} elseif ( tCount = 1 ) {
+		$$$TRACE("VDoc entry found for MessageType: "_pMessageType_" - TriggerEvent: "_pTriggerEvent_" - SendingApplicaation: "_pSendingApplication)
+	} else {
+		$$$TRACE("NO VDoc entry found for MessageType: "_pMessageType_" - TriggerEvent: "_pTriggerEvent_" - SendingApplicaation: "_pSendingApplication)
+	}
+		       
+	return tCount
+]]></Implementation>
+</Method>
+
+<Method name="CheckDuplicateSites">
+<Description>
+This method will check to see if more than one site is configured with the Sending Facility identifier code</Description>
+<FormalSpec>pInterfaceId:%Integer,pSendingFacility:%String,*pCount:%Integer</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	set tInterfaceTypeId = 0
+	set tOptionId = 0
+
+	&sql(select InterfaceType into :tInterfaceTypeId from PICIS_Data.Interfaces where ID = :pInterfaceId )
+	
+	if ( tInterfaceTypeId ) {
+		&sql(select ID into :tOptionId from PICIS_Data.InterfaceOptions 
+		WHERE InterfaceType = :tInterfaceTypeId
+		AND Name = 'SendingFacility')
+	}
+
+	set tCount = 0
+	
+	&sql(select count(*) into :tCount from PICIS_Data.InterfaceConfiguration
+		WHERE InterfaceOptionsId = :tOptionId
+		AND Value = :pSendingFacility)
+		
+	set pCount = tCount
+	
+	if ( tCount = 1 ) {
+		// means NO not a duplicate
+		return 0
+	} elseif (  (tCount > 1) || (tCount = 0) ) {
+		// either multiples detected or no matches
+		return 1
+	}
+]]></Implementation>
+</Method>
+
+<Method name="OnResponse">
+<FormalSpec><![CDATA[request:%Library.Persistent,&response:%Library.Persistent,callrequest:%Library.Persistent,callresponse:%Library.Persistent,pCompletionKey:%String]]></FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[	Return $$$OK
+]]></Implementation>
+</Method>
+
+<Method name="ValidateResults">
+<FormalSpec>pRequest:%ResultSet</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Validate required entries    
+	if ( pRequest.Target = "" ) {
+		return $$$ERROR($$$GeneralError, "ERROR: No target found for MessageType = "_pRequest.MessageType_" and SendingApplication = "_pRequest.SendingApplication)
+	}
+	    
+	if ( pRequest.InterfaceId = "" ) {   
+		return $$$ERROR($$$GeneralError, "ERROR: No Interface ID found for MessageType = "_pRequest.MessageType_" and SendingApplication = "_pRequest.SendingApplication)
+	}
+	
+	return $$$OK
+]]></Implementation>
+</Method>
+
+<Query name="GetInboundHL7Target">
+<Description>
+Query to return results for target BPL for processing</Description>
+<Type>%SQLQuery</Type>
+<FormalSpec>pMessageType:%String,pTriggerEvent:%String,pSendingApplication:%String</FormalSpec>
+<SqlQuery>	SELECT Action, CustomSchema, CustomDTL, StandardDTL, HL7ToXMLDTL, InterfaceId, MessageType, Target FROM PICIS_Data_Interfaces.HL7Router 
+	       WHERE MessageType = :pMessageType
+	       AND TriggerEvent = :pTriggerEvent
+	       AND SendingApplication = :pSendingApplication
+	       AND Status = 'A'
+	       AND VDocFieldAndValue is NULL</SqlQuery>
+</Query>
+
+<Query name="GetInboundVDocFilterHL7Target">
+<Description>
+Query for VDoc filtered or specific entry</Description>
+<Type>%SQLQuery</Type>
+<FormalSpec>pMessageType:%String,pTriggerEvent:%String,pSendingApplication:%String</FormalSpec>
+<SqlQuery>	SELECT ID, Action, CustomSchema, CustomDTL, StandardDTL, HL7ToXMLDTL, InterfaceId, MessageType, VDocFieldAndValue, Target FROM PICIS_Data_Interfaces.HL7Router 
+	       WHERE MessageType = :pMessageType
+	       AND TriggerEvent = :pTriggerEvent
+	       AND SendingApplication = :pSendingApplication
+	       AND Status = 'A'
+	       AND VDocFieldAndValue IS NOT NULL</SqlQuery>
+</Query>
+
+<Method name="FetchSiteId">
+<Description>
+Query and return Site ID value for interface</Description>
+<FormalSpec>pInterfaceId:%Integer,pSendingFacility:%String,*pSiteId:%Integer</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tInterfaceTypeId = 0
+	set tOptionId = 0
+	set pSiteId = 0
+	
+	&sql(select InterfaceType into :tInterfaceTypeId from PICIS_Data.Interfaces where ID = :pInterfaceId )
+	
+	if ( tInterfaceTypeId ) {
+		&sql(select ID into :tOptionId from PICIS_Data.InterfaceOptions 
+		WHERE InterfaceType = :tInterfaceTypeId
+		AND Name = 'SendingFacility')
+	}
+	
+	if ( tOptionId ) {
+		&sql(SELECT Site into :pSiteId FROM PICIS_Data.InterfaceConfiguration 
+			WHERE InterfaceOptionsId = :tOptionId
+			AND Value = :pSendingFacility)
+	}
+	
+	if ( ' pSiteId ) {
+		return $$$ERROR($$$GeneralError, "ERROR: No Site ID found for interface id - "_pInterfaceId_" with source SendingFacility MSH:4 matching - "_pSendingFacility)
+	}
+	
+	return $$$OK
+]]></Implementation>
+</Method>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>MessageRouterDefaultData</DefaultData>
+<Data name="MessageRouterDefaultData">
+<Subscript>"MessageRouter"</Subscript>
+<Value name="1">
+<Value>%RequestHeader</Value>
+</Value>
+<Value name="2">
+<Value>IOLogEntry</Value>
+</Value>
+<Value name="3">
+<Value>NoFailWhileDisconnected</Value>
+</Value>
+<Value name="4">
+<Value>DeferResponse</Value>
+</Value>
+<Value name="5">
+<Value>%AlertStartTime</Value>
+</Value>
+<Value name="6">
+<Value>RetryCount</Value>
+</Value>
+<Value name="7">
+<Value>ArchiveIO</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

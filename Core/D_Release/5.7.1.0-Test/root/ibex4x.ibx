@@ -1,0 +1,318 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Medication::Actions;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::WS::DDS;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex4x');
+
+require 'lib07.ibx';
+
+my ($IBEX, $ACTION, $losecs, $BCDRUG, $TRUSTED_SIG, $SHOW);
+my %notify_checked;
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($NAM eq 'a') {
+    $ACTION = $VAL;
+  } elsif ($NAM eq 'l') {
+    $losecs = $VAL;
+  } elsif ($NAM eq 'bcdrug')  {
+    $BCDRUG = $VAL;
+  } elsif ($NAM eq 'trusted_signature') {
+    $TRUSTED_SIG = 1;
+  } elsif ($NAM eq 'nty' && $VAL !~ /\D/) {
+    $notify_checked{$VAL} = 1;
+  } elsif ($NAM eq 'show') {
+    $SHOW = 1;
+  }
+}
+
+if ($TRUSTED_SIG) {
+  require 'lib39.ibx';
+  $USER = ibex_stub::verify_trusted_signature($params);
+}
+IBEX::Utils::wlr('C') unless $USER;
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+$IBEX = $DRS->get_field('ibex') unless $IBEX;
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') unless $GRID->is_at_least_read(IBEX::Permission::MEDICATION_SVC());
+
+my $ORG = $MP->org();
+IBEX::Utils::wlr('G') if $ORG->get_field('gotmeds') ne 'Y';
+my $ROOT = $ORG->get_field('root');
+
+if ($ORG->get_field('nct') ne 'Y' || $ORG->get_field('firstnct') !~ /\S/ || $IBEX lt $ORG->get_field('firstnct')) {
+  $MP->editchecks(['Version 3 new charts required']);
+  print $MP->get_display();
+  exit;
+}
+
+my $PAT = $MP->pat($IBEX);
+my $MED_ACTIONS = IBEX::Medication::Actions->new($ORG);
+my $DETAILS = $MED_ACTIONS->get_action_by_name($ACTION, 1);
+
+$losecs = (split /#/, $losecs)[0] || $losecs;
+if ($losecs && ($DETAILS->{'custom'} || $DETAILS->{'template'})) {
+  require IBEX::MasterPage::Constants;
+  print IBEX::MasterPage::Constants::HTTP_CONTENT_JSON(), "\n", IBEX::MasterPage::Constants::HTTP_NO_CACHE(),"\n\n";
+  
+  my $med_orders = med_orders({
+    'idb' => $IDB,
+    'pat' => $PAT,
+    'drs' => $DRS,
+    'org' => $ORG,
+    'losecs' => $losecs,
+    'action' => $ACTION,
+    'notify' => \%notify_checked,
+    'bcdrug' => $BCDRUG,
+    'med_actions' => $MED_ACTIONS,
+  });
+  
+  my $data;
+  my $msg;
+  require IBEX::Medication;
+  my $med_obj = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE,$losecs);
+  if ($med_obj->is_deleted() && $losecs eq $med_obj->{'losecs'}) {
+    $msg  = "Cannot $DETAILS->{'description'} an order that was already deleted";
+    $data = 1;
+  } else {
+    foreach my $med (@{$med_orders->{'med_data'}}) {
+      if ($losecs eq $med->{'losecs'}) {
+        if ($DETAILS->{'custom'}) {
+        } elsif ($ACTION eq 'give') {
+          if ($med_obj->is_given()) {
+            $msg = "Cannot give the same medication more than once";
+          } elsif ($med_obj->is_cancelled()) {
+            $msg = "Cannot give a medication that was already canceled";
+          }
+        } elsif ($ACTION =~ /^((?:un)?)hold$/) {
+          my $hold = !$1;
+          my $description = $hold ? 'hold' : 'cancel hold of';
+          if ($med_obj->is_given()) {
+            $msg = "Cannot $description an order that was already given";
+          } elsif ($med_obj->is_cancelled()) {
+            $msg = "Cannot $description an order that was already canceled";
+          } elsif ($hold && $med_obj->is_on_hold()) {
+            $msg = 'Cannot hold an order that was already held'
+          } elsif (!$hold && !$med_obj->is_on_hold()) {
+            $msg = 'Cannot cancel hold of an order that was not on hold';
+          }
+        } elsif ($ACTION eq 'cancel') {
+          if ($med_obj->is_cancelled()) {
+            $msg = 'Cannot cancel an order that was already canceled';
+          } elsif ($med_obj->is_given()) {
+            $msg = 'Medication cannot be canceled because it has already been documented as given';
+          }
+        } elsif ($ACTION =~ /^discontinue((?:d)?)$/) {
+          my $discontinue = !$1;
+          if ($med_obj->is_cancelled()) {
+            $msg = 'Cannot discontinue an order that was already canceled';
+          } elsif ($med_obj->is_discontinued()) {
+            $msg = 'Cannot discontinue an order that was already discontinued';
+          } elsif ($discontinue && $med_obj->is_on_discontinue()) {
+            $msg = 'Cannot discontinue an order more than once';
+          }
+        }
+        $data = $med;
+        last;
+      }
+    }
+  }
+  if ($data) {
+    my %results = (
+      'info' => med_display($data, $MED_ACTIONS),
+      'form' => $data->{'form'},
+      'losecs' => $losecs,
+      'action' => $ACTION,
+      'pat' => $IBEX,
+    );
+    $results{'msg'} = $msg if $msg;
+    
+    require JSON;
+    print JSON::objToJson(\%results);
+  }
+  exit;
+}
+
+# Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'MEDICATION SERVICE ACCESSED',
+  'data'     => [],
+}));
+
+my $medord_data = med_orders({
+  'idb' => $IDB,
+  'pat' => $PAT,
+  'drs' => $DRS,
+  'org' => $ORG,
+  'losecs' => $losecs,
+  'action' => $ACTION,
+  'notify' => \%notify_checked,
+  'bcdrug' => $BCDRUG,
+  'med_actions' => $MED_ACTIONS,
+});
+
+my %param_hash;
+if (@{$medord_data->{'med_data'}} > 0) {
+  $param_hash{'orders_placed'} = 1;
+  open my $PF, '<', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.mpt';
+  my $FP = <$PF>;
+  close $PF;
+  my ( $PA, $PG, $PO ) = split( /\|/, $FP );
+  $param_hash{ 'giv' }       = 1 if ( $PG );
+  $param_hash{ 'giv_label' } = 'Given';
+  $param_hash{ 'ord' }       = 1 if ( $PO );
+  $param_hash{ 'ord_label' } = 'Ordered';
+  my $sql = "SELECT num,descrip FROM dvc WHERE pfunction=? AND status=? AND site=? ORDER by descrip";
+  $param_hash{'prt_data'} = [];
+  while (my $res = $IDB->select_rows($sql, 'M', 'Y', $SITE)) {
+    push(@{$param_hash{'prt_data'}}, {'val' => $res->{'num'}, 'sel' => ($DRS->get_field('medprn') == $res->{'num'}), 'name' => $res->{'descrip'}});
+  }
+}
+
+my @header_content = (
+  '<IBEX:Ibex_Select id="prtOpts" width=10 class="_lighter" style="display:none">',
+  '<IBEX:ibex_option value="pball" display="All"></IBEX:ibex_option>',
+  '<IBEX:ibex_option value="pbnone" display="None"></IBEX:ibex_option>',
+  '<IBEX:ibex_option value="pbord" display="Ordered"></IBEX:ibex_option>',
+  '<IBEX:ibex_option value="pbgiv" display="Given"></IBEX:ibex_option>',
+  '</IBEX:Ibex_Select>',
+  '<style type="text/css">',
+  '.Print_normal  { background-image:url(\'rmi/images/btn_mid_Print1.gif\'); }',
+  '.Print_pressed { background-image:url(\'rmi/images/btn_mid_Print2.gif\'); }',
+  '</style>',
+);
+push(@header_content, '<form action="ibex4q.ibx" method="post" target="right">', "\n");
+if ($param_hash{'orders_placed'}) {
+  push(@header_content, '<table width="100%" cellspacing="0" style="margin-bottom:5px"><th style="border-width:0px;font-size:13px">Medication Orders</th></table>');
+  if (@{$param_hash{'prt_data'}}) {
+    my $giv_state = ($param_hash{'giv'} ? 'checked' : '');
+    my $ord_state = ($param_hash{'ord'} ? 'checked' : '');
+    push(@header_content,
+      '<span id="prtBox" style="padding-top:0px;margin-left:2px;cursor:pointer;border:1px solid black;background-color:#e5e5e5" onclick="manipulateDD(\'prtOpts\',true,true,this,\'standard\',\'highlighted\',prtRow)">',
+      '<input id="prtCbx" type="checkbox" title="Select All" onclick="checkOrders(this, event);"><img src="rmi/images/arrow_expanded_results.gif" width="13" height="6" style="margin-top:-8px"/>',
+      '</span>',
+      '<input type="hidden" name="p" value="', $IBEX, '">',
+      '<input type="hidden" name="a" value="print">', "\n",
+      '<input type="checkbox" style="display:none" id="pbgiv" name="pbgiv" ', $giv_state, ' defstate="', $giv_state, '">',
+      '<input type="checkbox" style="display:none" id="pbord" name="pbord" ', $ord_state, ' defstate="', $ord_state, '">',
+    );
+    if (@{$param_hash{'prt_data'}} > 1) {
+      push(@header_content, 'Print to:&nbsp;<select name="mprn" id="mprn"><option value="">Select...</option>');
+      foreach (@{$param_hash{'prt_data'}}) {
+        push(@header_content, '<option value="', $_->{'val'}, '"', ($_->{'sel'}) ? ' selected' : '', '>', $_->{'name'}, "</option>\n");
+      }
+      push(@header_content, '</select>');
+    } else {
+      foreach (@{$param_hash{'prt_data'}}) {
+        push(@header_content, '<input type="hidden" name="mprn" id="mprn" value="', $_->{'val'}, '">');
+      }
+    }
+    
+    my $print_label;
+    if ($param_hash{'giv'} && $param_hash{'ord'}) {
+      $print_label = ' All';
+    } elsif ($param_hash{'giv'}) {
+      $print_label = ' Given';
+    } elsif ($param_hash{'ord'}) {
+      $print_label = ' Ordered';
+    } else {
+      $print_label = ' All';
+    }
+    push(@header_content, '&nbsp;<input type="button" id="prtBtn" onclick="submitPrint(document.getElementById(\'mprn\'))" class="btn size_med Print_normal" style="text-align:left;padding-left:28px" title="Print" onmousedown="btnMouseDown(this)" value="',$print_label,'">');
+  }
+  
+  ## Check if the user has any failed, non-overridden authentications for the patient
+  my $sql = 'SELECT count(*) AS failures FROM auth_failures WHERE ibex = ? AND usr = ? AND signature_override IS NULL AND type=?';
+  if ($IDB->select_row($sql, $IBEX, $USER, 'medsvc')->{'failures'}) {
+    push @header_content,
+      '<span class="nowrap unabletocheck" style="display:inline-block;background-repeat:no-repeat;padding-left:19px;margin-left:10px;">',
+      qq[<a class="standard_link" target="_parent" href="rep81.ibx?p=$IBEX&person=$USER&authreptype=medsvc">Manage Failed Authentications</a>],
+      '</span>';
+  }
+  
+  push @header_content, '<div style="border-bottom:1px solid black;width:100%;line-height:6px"></div>';
+}
+
+my $args = {
+  'screen_name'            => 'Medication Services',
+  'javascript'             => [ 'javascript/interactions.js', 'javascript/med_svc.js', 'client05.js', 'javascript/popup_iframe.js' ],
+  'namespace'              => 'IBEX=""',
+  'onload'                 => ($SHOW ? "document.getElementById('fixed_content').scrollTop = document.getElementById('div_$losecs').offsetTop;" : ''),
+  'stylesheets'            => [ 'stylesheet/MedSvc.css' ],
+  'no_pulsecheck_header'   => 1,
+  'header_content'         => \@header_content,
+  'calendar'               => 1,
+};
+$MP->set_all_params($args);
+
+my $OPTS = $ORG->org_options();
+if ($OPTS->is_YES(IBEX::OrgOptions::MED_SVC_CONFIRM_ALERT())) {
+  require JSON;
+  require IBEX::Medication::Rights;
+  
+  my $cs = $ORG->code_share();
+  my $med_rights_site = $cs->get_cs_site(IBEX::CodeShare::MED_RIGHTS());
+  my $med_rights = IBEX::Medication::Rights->new($med_rights_site);
+  my $rights = $med_rights->get_active();
+  $MP->execute_js('var med_rights = '.JSON::to_json($rights));
+}
+
+print $MP->get_display();
+
+print qq[<div id="med_displays">];
+if ($medord_data->{'barcode_data'}->{'barcode'}) {
+  if ($medord_data->{'barcode_data'}->{'barcode_nomatch'}) {
+    print '<div class="strong_info">',
+      $medord_data->{'barcode_data'}->{'nomatch_info'}, '</div>';
+  }
+  
+  unless ($medord_data->{'barcode_data'}->{'barcode_match'}) {
+    print '<script type="text/javascript">top.left.drug_message("',
+      $medord_data->{'barcode_data'}->{'tag_style'}, '","',
+      $medord_data->{'barcode_data'}->{'tag_msg'},   '");</script>';
+  }
+  
+  if ($medord_data->{'barcode_data'}->{'all_meds'}) {
+    print '<a href="ibex4x.ibx?p=', $IBEX,
+      '" class="link">', $medord_data->{'barcode_data'}->{'all_meds'},
+      '</a>';
+  }
+}
+
+foreach my $med (@{$medord_data->{'med_data'}}) {
+  if ($med->{'pat_losecs'} && !$SHOW) {
+    print '<form action="ibex4q.ibx" method="post" target="',
+      (($med->{'give_med'}) ? "_top" : "right"), '">', "\n",
+      '<input type="hidden" name="l" value="', $med->{'losecs'}, '">',
+      '<input type="hidden" name="p" value="', $med->{'pat_num'},
+      '">';
+  }
+  print '<div id="div_', $med->{'losecs'}, '">', med_display($med, $MED_ACTIONS), '</div><br>';
+  print '</form>' if ($med->{'pat_losecs'} && !$SHOW);
+}
+print '</div>',
+  IBEX::WS::DDS::dds_parameters({'db' => $IDB, 'org' => $ORG->get_all_fields(), 'basic' => 1}),
+  $MP->bottom();

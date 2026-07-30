@@ -1,0 +1,681 @@
+# Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved.
+#IBEX::UPLOAD module to upload various codes
+
+use strict;
+use IBEX::HTML::TEMPLATE;
+
+sub display_upload {
+  my ( $type ) = @_;
+  my ( $prog, $desc );
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'lib45_upload.tmpl' );
+  if ( $type eq 'user' ) {
+    $prog = 'ibex3i.ibx';
+    $desc = 'User IDs';
+  }
+  $tmpl->param( 'program' => $prog,
+                'desc'    => $desc, );
+  return $tmpl->output();
+}
+
+package IBEX::UPLOAD;
+
+use constant UPLOAD_OPEN_ERR    => 1;
+use constant UPLOAD_FILE_EMPTY  => 2;
+use constant TEMP_FILE_OPEN_ERR => 3;
+
+#$g = new IBEX::UPLOAD(uploadfile,config_hash,root);
+# uploadfile = file to upload
+# config_hash = configuration of all codes that need to be uploaded
+#   All codes have the following key value pairs.
+#   default     => default value if not required and nothing supplied
+#  	transform   => Regular expressions to tranform the codes
+# 	validate    => Regular expressions to validate the codes being uploaded
+# 	order       => by default is -1. changes when the user selects the mapping in the preview
+# 	required    => If yes, the code is required for the upload
+# 	maxlength   => maximum length of the code
+# 	minlength   => minimum length of the code
+# 	displayname => Name that is displayed in the preview
+#   or          => if this column belongs to a set of columns where at least one must exist
+#                  all columns that belong to this set must have the same value given in this parameter
+#   and         => if this column belongs to a set of columns where all must exist
+#                  all columns that belong to this set must have the same value given in this parameter
+#   unique      => Content in the field cannot be repeated in other rows
+#                  'yes' checks for duplicates in the field (backward compatability)
+#                  Anything else is used as a key to check for duplicates in multiple fields.
+# root = place where temporary files are created
+
+sub new {
+  my ( $invocant, $upfile, $config, $root ) = @_;
+  my $class = ref( $invocant ) || $invocant;
+  my $self = bless {}, $class;
+  $self->{ 'config' } = $config;
+  $self->{ 'upfile' } = $upfile;
+  $self->{ 'root' }   = $root;
+  $self->{ 'err' }    = [];
+  $self;
+}
+
+# print $g->preview(lines)
+#lines = Number of lines to show during preview. Defaults to 20 when nothing is specified.
+# preview displays chosen number of lines of data from the upload file with the ability to map each column of data
+# to a db column.
+
+sub preview {
+  my ( $self, $lmt ) = @_;
+  $lmt ||= 20;
+  my $rcnt;
+  delete $self->{ 'config' }->{ 'skip' };
+  my $cnt = scalar( keys( %{ $self->{ 'config' } } ) );
+
+  my $lib45_FL;
+  unless ( open $lib45_FL, $self->{ 'upfile' } ) {
+    $self->{ 'ERROR' } = UPLOAD_OPEN_ERR;
+    return $self->showerr( $self->{ 'ERROR' } );
+  }
+
+  # Check to see if the file is empty or not.
+  my @upload_input;
+  while ( <$lib45_FL> ) {
+    next if /^\s*$/;
+    chomp;
+    push @upload_input, $_;
+    $rcnt++ if /\w+/;
+  }
+  close $lib45_FL;
+  
+  unless ( $rcnt ) {
+    $self->{ 'ERROR' } = UPLOAD_FILE_EMPTY;
+    return $self->showerr( $self->{ 'ERROR' } );
+  }
+
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'lib45_preview.tmpl' );
+  $tmpl->param( req_codes => 'The following codes are required:' );
+  $tmpl->param( mapp_codes => 'The following codes are mapped more than once:' );
+  $tmpl->param( upload_label => 'Upload' );
+  $tmpl->param( upload_codes => 'Following codes will be uploaded' );
+  $tmpl->param( total_txt    => 'Total rows' );
+  ## Displays  a message at the top when the total number of rows to upload exceeds the specified limit
+  if ( $rcnt > $lmt ) {
+    $tmpl->param(
+                  'lmt'            => $lmt,
+                  'rcnt'           => $rcnt,
+                  'rows_displayed' => 'Rows displayed',
+                );
+  }
+  my @column_labels = split /\t/, $upload_input[0];
+  # The dropdown contains all the display names of the codes that the user can choose from to map to the db column
+  my @grid_headers;
+  $cnt = scalar @column_labels if @column_labels > $cnt;
+  my $row1_mapping = 1;
+  for ( 0 .. $cnt - 1 ) {
+    my $selected;
+    my @header_options;
+    for my $key (
+      sort {
+        $self->{ 'config' }->{ $a }->{ 'displayname' } cmp $self->{ 'config' }->{ $b }->{ 'displayname' }
+      } keys %{ $self->{ 'config' } }
+      )
+    {
+      my $select = $column_labels[$_] eq $key || $column_labels[$_] eq $self->{ 'config' }->{ $key }->{ 'displayname' };
+      $selected = 1 if $select;
+      push @header_options,
+        {
+        value        => $key,
+        selected     => ( $select ? ' SELECTED' : '' ),
+        display_name => $self->{ 'config' }->{ $key }->{ 'displayname' }
+        };
+    }
+    push @header_options,
+      {
+      value        => 'skip',
+      selected     => ( $selected ? '' : ' SELECTED' ),
+      display_name => 'skip ...'
+      };
+    push @grid_headers, {
+      header_options => \@header_options,
+      skip_label     => 'skip'
+    };
+    $row1_mapping = 0 unless $selected; # 1 or more columns are not auto-mapped.
+  }
+  $tmpl->param( grid_headers => \@grid_headers );
+
+  # Displays the codes from the upload file for the user to preview and map the codes
+  my $ct = 0;
+  my $num_of_cols = keys %{ $self->{ 'config' } };
+  my @grid_body;
+  shift @upload_input if $row1_mapping;
+  for ( @upload_input ) {
+    my $cnt1 = tr/\t/\t/;
+    my @grid_data;
+    my @data = split /\t/, $_, $cnt1 + 1;
+
+    # Make sure we fill all the cells for this row
+    if ( $cnt1 < $num_of_cols ) {
+      push @data, '&nbsp;' for 1 .. $num_of_cols - $cnt1 - 1;
+    }
+    for ( @data ) {
+      s/\s+$//;
+      my $data = $_ ? $_ : '&nbsp;';
+      push @grid_data, { cell_val => $data };
+    }
+    push @grid_body, { grid_data => \@grid_data };
+    $ct++;
+    last if $ct >= $lmt;  ## Display only the specified number of lines in preview.
+  }
+  $tmpl->param( grid_body         => \@grid_body );
+  $tmpl->param( display_row_count => $ct );
+
+  # checkRequired - Function to check and display an alert if a required code is not mapped
+  # isReady - Function to check and display an alert if the same code is mapped more than once
+
+  # Checking the required codes against all the codes mapped, to identify if any of the required codes are missing
+  my @cr_js;
+  foreach my $key ( keys %{ $self->{ 'config' } } ) {
+    my @skip_js;
+    if ( $self->{ 'config' }->{ $key }->{ 'required' } eq 'yes' ) {
+      for my $i ( 0 .. $cnt - 1 ) {
+        push @skip_js,
+          {
+            obj => $key,
+            display_name => $self->{ 'config' }->{ $key }->{ 'displayname' },
+          };
+      }
+      push @cr_js,
+        {
+          skip_js => \@skip_js,
+          req     => $key,
+          display_name => $self->{ 'config' }->{ $key }->{ 'displayname' },
+        };
+    }
+  }
+  $tmpl->param( cr_js => \@cr_js );
+
+# Checking one mapped code aginst the others to see if a code is mapped multiple times.
+  my @multi_map_js;
+  for my $i ( 1 .. $cnt - 1 ) {
+    my @all_checks;
+    for my $j ( $i + 1 .. $cnt ) {
+      push @all_checks, { 'index' => $j };
+    }
+    push @multi_map_js,
+      {
+        all_checks => \@all_checks,
+        cur_index  => $i
+      };
+  }
+  $tmpl->param( multi_map_js => \@multi_map_js );
+
+  return $tmpl->output();
+}
+
+#$g->upload(mapping_hash)
+#mapping_hash = shows the order of the codes the user selected during preview
+#  order number => displayname
+# Bofore the upload, the codes chosen by the user are transformed and validated.
+
+sub upload {
+  my ( $self, $mapp ) = @_;
+  my %vald;
+  my %errvald;
+  my @hdr;
+  my $uploadfile = $self->{ 'root' } . 'temp' . $IBEX::DIR . 'lib45_upload.txt';
+  unlink( $self->{ 'tempfile' } );
+  $self->{ 'tempfile' } = $uploadfile;
+
+  unless ( open $self->{ 'tempuphandle' }, '+>', $self->{ 'tempfile' } )
+  {
+    # file is open for reading and writing
+    $self->{ 'ERROR' } = TEMP_FILE_OPEN_ERR;
+    return $self->showerr( $self->{ 'ERROR' } );
+  }
+
+  # The order is updated in the config hash based on the order that the user has chosen to map the columns.
+  # creates a hdr array that holds the mapped codes.
+  my ( %or, %and );
+  for my $k ( sort { $a <=> $b } keys %{ $mapp } ) {
+    my $col = $self->{ 'config' }->{ $mapp->{ $k } };
+    $col->{ 'order' } = $k;
+    my $hdr = ( $col->{ 'displayname' } gt "" ) ? $col->{ 'displayname' } : $mapp->{ $k };
+    push @hdr, $hdr;
+
+    # Construct 'or' and 'and' hashes
+    if ( exists $col->{ 'or' } ) {
+      push @{ $or{ $col->{ 'or' } } }, $mapp->{ $k };
+    }
+    if ( exists $col->{ 'and' } ) {
+      push @{ $and{ $col->{ 'and' } } }, $mapp->{ $k };
+    }
+  }
+
+  ## This part of the code does the error checking if java scripting is turned off on the web browser.
+  #############################
+
+  # Put a note in the temporary file if a required code is not mapped.
+  my %hdr;
+  my @req;
+  $hdr{ $_ }++ for @hdr;
+  for ( keys %{ $self->{ 'config' } } ) {
+    if ( $self->{ 'config' }->{ $_ }->{ 'required' } eq 'yes' ) {
+      my $dname = $self->{ 'config' }->{ $_ }->{ 'displayname' } || $_;
+      unless ( exists $hdr{ $dname } ) {
+        push @req, $dname;
+      }
+    }
+  }
+
+  if ( @req ) {
+    print { $self->{ 'tempuphandle' } } "Required: ", join( ",", @req ), "\n";
+  }
+
+  # Put a note in the temporary file if a code is mapped more than once.
+  my @mapp;
+  for ( keys %hdr ) {
+    if ( $hdr{ $_ } > 1 and $_ ne "skip" ) {
+      push @mapp, $_;
+    }
+  }
+  if ( @mapp ) {
+    print { $self->{ 'tempuphandle' } } "Multiple Mapping: ",
+      join( ",", @mapp ), "\n";
+  }
+
+  # Put a note in the temporary field if a code has duplicate values.
+  my %unique;
+  my %dups;
+  my $row;
+  my @upload_info;
+  my $lib45_FL;
+  unless ( open $lib45_FL, $self->{ 'upfile' } ) {
+    $self->{ 'ERROR' } = UPLOAD_OPEN_ERR;
+    return $self->showerr( $self->{ 'ERROR' } );
+  }
+
+  while ( defined( $row = $self->_getrow( $lib45_FL ) ) ) {
+    push @{$self->{'upload_info'}}, $row;
+    my ( $fld, $lnum ) = @{ $row };    # dereferencing the array
+    my $cnt1 = ( $fld =~ tr/\t/\t/ );
+    my @fld = split /\t/, $fld, $cnt1 + 1;
+    unshift @fld, 'bogus';  # Order indexing starts at 1 - put a bogus entry in at 0
+    delete $self->{ 'config' }->{ skip };
+    for my $key (
+      sort {
+        $self->{ 'config' }->{ $a }->{ 'order' } <=> $self->{ 'config' }->{ $b }->{ 'order' }
+      } keys %{ $self->{ 'config' } }
+      )
+    {
+      my $col = $self->{ 'config' }->{ $key };
+      next unless $fld[$col->{'order'}];
+      if ( $col->{ 'order' } != -1 ) {
+        if ( $col->{ 'unique' } &&  $fld[$col->{'order'}] =~ /\S/ ) {
+          my $id = $col->{ 'unique' } eq 'yes' ? $key : $col->{ 'unique' };
+          my $cnt = 0;
+          $cnt = grep( lc $fld[$col->{'order'}] eq lc $_, @{$unique{$id}{$key}} );
+          if ( $cnt == 0 ) {
+            push @{$unique{$id}{$key}}, $fld[ $col->{ 'order' } ];
+          }
+          else {
+            $dups{ $fld } = $key;
+          }
+        }
+      }
+    }
+  }
+  close $lib45_FL;
+
+  ################################
+
+  # Do the code transformation, validation and upload only if the mapping is done properly by the user.
+  if ( !@req and !@mapp ) {
+    my $row;
+    my $rowcnt = 0;
+    for my $row ( @{$self->{'upload_info'}} ) {
+      my ( $fld, $lnum ) = @{ $row };    # dereferencing the array
+      my $cnt1 = ( $fld =~ tr/\t/\t/ );
+      my @fld = split /\t/, $fld, $cnt1 + 1;
+      unshift @fld, 'bogus';  # Order indexing starts at 1 - put a bogus entry in at 0
+      delete $self->{ 'config' }->{ skip };
+      my @codes;
+      my $err;
+      my $dup;
+
+      # Once the mapping is done, the data is transformed and validated before the upload.
+      # returns an error if the validation fails.
+      my ( %r_or, %r_and );
+      for my $key (
+        sort {
+          $self->{ 'config' }->{ $a }->{ 'order' } <=> $self->{ 'config' }->{ $b }->{ 'order' }
+        } keys %{ $self->{ 'config' } }
+        )
+      {
+        my $col = $self->{ 'config' }->{ $key };
+        if ( $col->{ 'order' } != -1 ) {
+          my $trans = $self->transform( $fld[ $col->{ 'order' } ], $col->{ 'transform' } );
+          my ( $vald, $valderr ) = $self->validate( $trans, $col->{ 'validate' } );
+          if ( $valderr == 1 ) {
+            $errvald{ $lnum }{ $key } = 'err' . $vald;
+            $err = 1;
+            push @codes, $key;
+          }
+          else {
+            $errvald{ $lnum }{ $key } = $vald;
+            $vald{ $lnum }{ $key }    = $vald;
+            push @{ $r_or{ $col->{ 'or' } } }, [ $key, $vald ]   if exists $col->{ 'or' };
+            push @{ $r_and{ $col->{ 'and' } } }, [ $key, $vald ] if exists $col->{ 'and' };
+          }
+          if ( keys %dups ) {
+            foreach ( keys %dups ) {
+              if ( $fld eq $_ ) {
+                $dup = 1;
+                push @codes, $key if ( $key eq $dups{ $_ } );
+                $errvald{ $lnum }{ $key } =( $key eq $dups{ $_ } ) ? 'err' . $vald : $vald;
+              }
+            }
+          }
+        }
+      }
+
+      # Test 'or'ed columns
+      if ( keys %r_or ) {
+        for my $key ( keys %r_or ) {
+          my %cols;
+          for my $arr ( @{ $r_or{ $key } } ) {
+            $cols{ $arr->[0] } = $arr->[1];
+          }
+
+          # if no value is present then error
+          unless ( grep { length $_; } values %cols ) {
+            $err = 1;
+            push @codes, keys %cols;
+            while ( my ( $k, $v ) = each %cols ) {
+              $errvald{ $lnum }{ $k } = 'err_or_' . $v;
+            }
+          }
+        }
+      }
+
+      # Test 'and'ed columns
+      if ( keys %r_and ) {
+        for my $key ( keys %r_and ) {
+          my %cols;
+          for my $arr ( @{ $r_and{ $key } } ) {
+            $cols{ $arr->[0] } = $arr->[1];
+          }
+          my $i;
+          for ( values %cols ) {
+            $i++ if length;
+          }
+
+          # if not all values present then error
+          if ( $i != keys %cols ) {
+            $err = 1;
+            push @codes, keys %cols;
+            while ( my ( $k, $v ) = each %cols ) {
+              $errvald{ $lnum }{ $k } = 'err_and_' . $v;
+            }
+          }
+        }
+      }
+
+      # A temporary upload file is created to hold the data with the mapping the user has chosen.
+      if ( $rowcnt == 0 ) {
+        print { $self->{ 'tempuphandle' } } join( "\t", @hdr ), "\n";
+      }
+
+      # If the data validated returns an error, an 'I' record along with the row is inserted into the temporary file.
+      if ( $err || $dup ) {
+        my $errstr;
+        my @errvald;
+        for my $k ( sort { $a <=> $b } keys %{ $mapp } ) {
+          push @errvald, $errvald{ $lnum }{ $mapp->{ $k } };
+        }
+        $errstr = join( "\t", @errvald );
+        my $errcodes = join( ",", @codes );
+        my $code = ( $dup ) ? 'D' : 'I';
+        print { $self->{ 'tempuphandle' } }
+          "$lnum\t$code ($errcodes)\t$errstr\n";
+        delete $vald{ $lnum };
+      }
+
+      # If the data validated is fine, then a 'V' record along with the row is inserted into the temporary file.
+      else {
+        my $valdstr;
+        my @vald;
+        for my $k ( sort { $a <=> $b } keys %{ $mapp } ) {
+          push @vald, $vald{ $lnum }{ $mapp->{ $k } };
+        }
+        $valdstr = join "\t", @vald;
+        print { $self->{ 'tempuphandle' } } "$lnum\tV\t$valdstr\n";
+      }
+      $rowcnt++;
+    }
+  }
+  seek $self->{ 'tempuphandle' }, 0, 0;
+}
+
+#$g->_getrow(handle)
+#handle = file handle to the upload file.
+# This is an Internal routine to get one row at a time from the upload file.
+
+sub _getrow {
+  my ( $self, $handle ) = @_;
+  while ( <$handle> ) {
+    chomp;
+    next if /^\s*$/;
+    if ( $. == 1 ) {
+      # Only process the first row if any column value is not a dropdown selection
+      # This avoids an Sql error on the row when all supplied fields are dropdown
+      # selections even when optional columns are not in the data.
+      my $row1_mapping = 1;
+      my @column_labels = split /\t/, $_;
+      my $cnt = scalar( keys( %{ $self->{ 'config' } } ) );
+      for ( 0 .. $cnt - 1 ) {
+        next unless $column_labels[$_];
+        my $selected;
+        for my $key ( keys %{ $self->{ 'config' } } ) {
+          $selected = 1 if $column_labels[$_] eq $key || $column_labels[$_] eq $self->{'config'}->{$key}->{'displayname'};
+        }
+        $row1_mapping = 0 unless $selected; # 1 or more columns are not auto-mapped.
+      }
+      next if $row1_mapping;
+    }    
+	  return [ $_, $. ]; # return the content of the line and the line number within the file
+	}
+  return undef;
+}
+
+#$g->getnextrow()
+# This returns a row that has been validated and transformed from the temporaty file.
+
+sub getnextrow {
+    my $self = shift;
+    while ( my $row = $self->_getrow( $self->{'tempuphandle'} ) ) {
+        return (undef) unless $row;
+        my( $fld, $lnum ) = @{$row};
+
+        # If the mapping is not done right, then return an undef. This won't let any inserts to happen in the db.
+        if (    $fld =~ /^Required(.+)/ or $fld =~ /^Multiple(.+)/ or $fld =~ /^Duplicate(.+)/ ) {
+            return undef;
+        }
+
+        my @fld = split /\t/, $fld;
+        $self->{'row'} = $fld;
+        my %vald;
+        if ( $fld[1] eq 'V' ) {
+            for my $key ( sort { $self->{'config'}->{$a}->{'order'} <=> $self->{'config'}->{$b}->{'order'} } keys %{ $self->{'config'} } ) {
+                if ( $self->{'config'}->{$key}->{'order'} == -1 ) {
+                    $vald{$key} = "";
+                }
+                else {
+                    # Order indexes start at 1
+                    $vald{$key} = $fld[ $self->{'config'}->{$key}->{'order'} + 1 ];
+                    $vald{$key} =~ s/^\s+//;
+                    $vald{$key} =~ s/\s+$//;
+                    $vald{$key} = $self->{'config'}->{$key}->{'default'} || '' unless defined $vald{$key};
+                }
+            }
+            return \%vald;
+        }
+    }
+}
+
+#$g->transform(field,transform_array)
+#field = field from the upload file that needs to be transformed
+#transform_array = list of transformations that need to be applied to the field.
+
+sub transform {
+  my ( $self, $field, $transarr ) = @_;
+  $field =~ s/\s+$//;
+  for ( @{ $transarr } ) {
+    eval( '$field =~ ' . $_ );
+  }
+  return ( $field );
+}
+
+#$g->validate(field,validate_array
+#field = field from the upload file that needs to be validated
+#validate_array = list of validations that need to be performed on the field.
+
+sub validate {
+  my ( $self, $field, $valdarr ) = @_;
+  $field =~ s/\s+$//;
+  my $err;
+  for ( @{ $valdarr } ) {
+    $err = 1 unless ( eval( '$field =~ ' . $_ ) );
+  }
+  return ( $field, $err );
+}
+
+#$g->adderr(error_text)
+#error_text = error message during the failure of an insert into the database table.
+# During the upload, if a failure occurs in the db insert, the corresponding error message is added to the array.
+
+sub adderr {
+  my ( $self, $err ) = @_;
+  my $cnt = ( $self->{ 'row' } =~ tr/\t/\t/ );
+  my @row =
+    split( /\t/, $self->{ 'row' }, $cnt + 1 )
+    ;    ## this will grab the trailing null fields
+  $row[1] = $err;
+  my $row = join( "\t", @row );
+  push( @{ $self->{ 'err' } }, $row );
+}
+
+# print $g->showerr()
+# Displays the error log in HTML.
+# The error log consists of all errors that occurred during the upload process.
+
+sub showerr {
+  my ( $self, $openerr ) = @_;
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'lib45_showerr.tmpl' );
+
+  if ( $openerr ) {
+    my $errmsg;
+    if ( $openerr == UPLOAD_OPEN_ERR ) {
+      $errmsg = 'Unable to open the upload file.';
+    }
+    elsif ( $openerr == UPLOAD_FILE_EMPTY ) {
+      $errmsg = 'The specified upload file is empty.';
+    }
+    elsif ( $openerr == TEMP_FILE_OPEN_ERR ) {
+      $errmsg =
+        'An error occurred during the upload process. Please contact customer support.';
+    }
+    $tmpl->param( errmsg => $errmsg );
+    return $tmpl->output();
+  }
+  my $lib45_TL;
+  unless ( open( $lib45_TL, "$self->{'tempfile'}" ) ) {
+    $tmpl->param( errmsg =>
+      'An error occurred during the upload process. Please contact customer support.'
+    );
+    return $tmpl->output();
+  }
+  my ( $rcnt, $total_errs );
+  while ( <$lib45_TL> ) {
+    $rcnt++
+      if ( split /\t/ )[1] =~
+      /^I /;    ## count of all records that failed validation.
+    $rcnt++
+      if ( split /\t/ )[1] =~
+      /^D /;    ## count of all records that have duplicate codes.
+  }
+  $total_errs = $rcnt + @{ $self->{ 'err' } };
+  $tmpl->param( totalerr       => $total_errs );
+  $tmpl->param( totalerr_cond  => 1 ) if ( $total_errs > 0 );
+  $tmpl->param( failed_entries => 'Failed entries' );
+  $tmpl->param( line_number    => 'Line Number' );
+  $tmpl->param( error_label    => 'Error' );
+  seek $lib45_TL, 0, 0;
+  my $err;
+
+  my ( @mapping_errs, @err_summary );
+  my $count = 0;
+  while ( defined( my $row = $self->_getrow( $lib45_TL ) ) ) {
+
+  # Check to see if the required codes are mapped and none of the codes are mapped multiple times
+    if ( $row->[0] =~ /^Required:\s(.+)$/ ) {
+      push @mapping_errs,
+        { mapping_err => "$1 is required for the upload." };
+    }
+    elsif ( $row->[0] =~ /^Multiple\sMapping:\s(.+)$/ ) {
+      push @mapping_errs, { mapping_err => "$1 mapped twice." };
+    }
+    elsif ( $count == 0 ) {
+
+      #
+      #  Process header row
+      my @err_hdrs;
+      for ( split /\t/, $row->[0] ) {
+        push @err_hdrs, { header => uc $_ };
+      }
+      $tmpl->param( err_hdrs => \@err_hdrs );
+    }
+
+    # If the mapping is done right, only then show the validation and db errors.
+    unless ( @mapping_errs ) {
+      my $cnt1 = ( $row->[0] =~ tr/\t/\t/ );
+      my @errrow = split( /\t/, $row->[0], $cnt1 + 1 );
+      if ( $errrow[1] ne 'V' ) {
+        $errrow[1] = "Invalid code"   if ( $errrow[1] =~ /^I / );
+        $errrow[1] = "Duplicate code" if ( $errrow[1] =~ /^D / );
+        push @{ $self->{ 'err' } }, join "\t", @errrow
+          if (    $errrow[1] eq 'Invalid code'
+               || $errrow[1] eq 'Duplicate code' );
+      }
+    }
+    $count++;
+  }
+
+  if ( @mapping_errs ) {
+    $tmpl->param( mapping_errs => \@mapping_errs );
+  }
+
+  # Displays all the db insert failures
+  else {
+    if ( @{ $self->{ 'err' } } ) {
+      for ( sort { $a <=> $b } @{ $self->{ 'err' } } ) {
+        my $cnt2 = tr/\t/\t/;
+        my @err = split( /\t/, $_, $cnt2 + 1 )
+          ;    # this will grab the trailing null fields
+        my @summary_row;
+        for my $row ( @err ) {
+          my %h;
+          if ( $row =~ /^err/ ) {
+            $h{ 'error' } = 1;
+            $row =~ s/^err//;
+          }
+          $row =~ s/^\s+//;
+          $row =~ s/\s+$//;
+          $h{ 'val' } = $row if $row;
+          push @summary_row, \%h;
+        }
+        push @err_summary, { summary_row => \@summary_row };
+      }
+    }
+  }
+  $tmpl->param( err_summary => \@err_summary );
+  close $lib45_TL;
+  return $tmpl->output();
+}
+
+1;

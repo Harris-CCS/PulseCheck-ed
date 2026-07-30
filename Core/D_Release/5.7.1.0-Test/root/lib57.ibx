@@ -1,0 +1,939 @@
+# Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved.
+
+use strict;
+## Package: IBEX::LYNXCODES
+##
+## Purpose: Create an object to display lynx data fields in the visit level
+##            calculator and auto selecting the values based on what is chosen
+##            for the patient.
+##
+## Methods: get_codes              - This is a static method that returns a list of Lynx codes with their id, description and order.
+##          new                    - Creates a new IBEX::LYNXCODES object.
+##          get_arrivalcode        - gets the lynx code for the triage transport code that is chosen for the current patient.
+##          get_dispositioncode    - gets the lynx code for the disposition code that is chosen for the current patient.
+##          get_servicecode        - gets the lynx code for the order/process/critical care codes that are chosen for the current patient.
+##          get_rnassess           - gets the lynx codes and assessment count for the #of RN assessments done on the current patient.
+
+package IBEX::LYNXCODES;
+use IBEX::DB;
+
+use constant ARRIVAL_TYPE  => '6';
+use constant DISPO_TYPE    => 'E';
+use constant ORDER_TYPE    => 'O';
+use constant PROCESS_TYPE  => 'P';
+use constant CRITICAL_TYPE => 'C';
+use constant RNASSESS_TYPE => 'A';
+use constant LYNXPREFIX    => 'L'; ##the Lynx codes are stored in idx as L + the idx.type for the various codes (e.g. idx.type 6 is arrival, and idx.type L6 is Lynx arrival)
+use constant RNASSESS_MIN => 1000;
+use constant RNASSESS_MAX => 2000;
+
+## Static method
+## Method: get_codes - gets the Lynx codes by grouping them based on their type
+##
+## Params: idx type
+##
+## Return: A list of Lynx codes with their id, description and order.
+sub get_codes {
+  my $pcode = shift;
+  my $lcode = LYNXPREFIX . $pcode;
+  my ( @codes, $prev_id, $prev_desc, $prev_ord );
+  my $db = IBEX::DB->allocate();
+  my $sql = 'SELECT id, name, misc FROM idx WHERE type=? AND site=? ORDER BY id';
+  while ( my $res = $db->select_rows( $sql, $lcode, 1 ) ) {
+    my $id   = $res->{ id };
+    my $desc = $res->{ name };
+    my $ord  = $res->{ misc };
+    if ( $prev_id && $prev_id ne $id ) {
+      push @codes,
+        {
+          code_val   => $prev_id,
+          code_desc  => $prev_desc,
+          code_order => $prev_ord
+        };
+    }
+    elsif ( $prev_id eq $id ) {
+
+# If the lynx codes has the same id, their descriptions are joined with a '/'
+      $desc = $prev_desc . "/" . $desc;
+    }
+    $prev_id   = $id;
+    $prev_desc = $desc;
+    $prev_ord  = $ord;
+  }
+  push @codes,
+    {
+      code_val   => $prev_id,
+      code_desc  => $prev_desc,
+      code_order => $prev_ord
+    };
+  return @codes;
+}
+
+## Method: new - Creates a new IBEX::LYNXCODES object.
+##
+## Params: 0 - ibex number of the current patient
+##         1 - current site
+##
+## Return: new IBEX::LYNXCODES object
+sub new {
+  my ( $invocant, $ibexnum, $patsite ) = @_;
+  if ( !$patsite || $patsite =~ /\D/ ) { return ( 0 ); }
+  if ( !$ibexnum || $ibexnum =~ /\D/ || length( $ibexnum ) != 14 ) {
+    return ( 0 );
+  }
+  my $self = bless {}, ref( $invocant ) || $invocant;
+  my $db = IBEX::DB->allocate();
+  $self->{ 'db' } = $db;
+  my $pat =
+    $self->{ 'db' }->select_row(
+     "SELECT ibex,site FROM pat WHERE ibex='$ibexnum' AND site=$patsite"
+    );
+  $self->{ 'patdata' } =
+    $self->{ 'db' }->select_row(
+    "SELECT ttranscode,exitcode FROM pat WHERE ibex='$ibexnum' AND site=$patsite"
+    );
+  if ( $pat->{ 'ibex' } eq '' ) {
+    my $pat =
+      $self->{ 'db' }->select_row(
+      "SELECT ibex,site FROM hst WHERE ibex='$ibexnum' AND site=$patsite"
+      );
+    if ( $pat->{ 'ibex' } eq '' ) { return 0; }
+    $self->{ 'patdata' } =
+      $self->{ 'db' }->select_row(
+      "SELECT ttranscode,exitcode FROM hst WHERE ibex='$ibexnum' AND site=$patsite"
+      );
+  }
+  $self->{ 'ibexnum' } = $ibexnum;
+  $self->{ 'patsite' } = $patsite;
+  $self->{ 'sitedata' } =
+    $self->{ 'db' }->select_row(
+           "SELECT exitcs,ttrancs,svccs,nctcs FROM org WHERE site=$patsite" );
+  my @codes;
+  my $sql =
+    "SELECT alienkey FROM trx WHERE ibex='$ibexnum' AND site=$patsite AND type='Q' AND status <> 'I' AND cr not in ('Y','R')";
+  while ( my $res = $self->{ 'db' }->select_rows( $sql ) ) {
+    push @codes, $res->{ 'alienkey' };
+  }
+  $self->{ 'service_codes' } = \@codes;
+
+  return $self;
+}
+
+## Method: get_arrivalcode - gets the lynx code for the triage transport code that is chosen for the current patient.
+##
+## Params: None
+##
+## Return: Corresponding Lynx code that is chosen for the current patient.
+sub get_arrivalcode {
+  my $self = shift;
+  my $res =
+    $self->{ 'db' }->select_row( "SELECT misc2 FROM idx WHERE type='"
+    . ARRIVAL_TYPE
+    . "' AND site=$self->{'sitedata'}->{'ttrancs'} AND id='$self->{'patdata'}->{'ttranscode'}'"
+    );
+  return $res->{ misc2 };
+}
+
+## Method: get_dispositioncode - gets the lynx code for the disposition code that is chosen for the current patient.
+##
+## Params: None
+##
+## Return: Corresponding Lynx code that is chosen for the current patient.
+sub get_dispositioncode {
+  my $self = shift;
+  my $res =
+    $self->{ 'db' }->select_row( "SELECT misc2 FROM idx WHERE type='"
+    . DISPO_TYPE
+    . "' AND site=$self->{'sitedata'}->{'exitcs'} AND id='$self->{'patdata'}->{'exitcode'}'"
+    );
+  return $res->{ misc2 };
+}
+
+## Method: get_servicecode - gets the lynx code for the order/process/critical care codes that are chosen for the current patient.
+##
+## Params: None
+##
+## Return: Corresponding Lynx code(s) that is chosen for the current patient.
+sub get_servicecode {
+  my $self = shift;
+  my @codes;
+  my $codesin =
+    join( ',', map { "'$_'" } @{ $self->{ 'service_codes' } } );
+  my $sql =
+    "SELECT Lynx_Category FROM svc WHERE code in ($codesin) AND site=$self->{'sitedata'}->{'svccs'}";
+  while ( my $res = $self->{ 'db' }->select_rows( $sql ) ) {
+    push @codes, $res->{ 'Lynx_Category' };
+  }
+  return @codes;
+}
+
+## Method: get_rnassess - gets the lynx codes for the #of RN assessments done on the current patient.
+##
+## Params: None
+##
+## Return: Corresponding Lynx code and the #of assessments done for the current patient.
+sub get_rnassess {
+  my $self = shift;
+  my ( $code, %rnassess );
+  my $rnassess_cnt = 0;
+
+  require IBEX::EMR;
+
+  my $emr = IBEX::EMR->new( $self->{ 'patsite' }, $self->{ 'ibexnum' }, {'idb' => $self->{ 'db' }} );
+  foreach my $chartline ( @{$emr->get_active_emr_lines()} ) {
+    # The RN assessments in the nct table come in between 1000 and 2000
+    next if $chartline->{ 'nct' } < RNASSESS_MIN || $chartline->{ 'nct' } > RNASSESS_MAX;
+    push @{ $rnassess{ $chartline->{ 'user' } }
+        { substr( $chartline->{ 'user_time' }, 0, 12 ) } },
+      { 'num' => $chartline->{ 'nct' }, 'part' => $chartline->{ 'part' } };
+  }
+
+  # RN assessment count is calculated based on the number of assessments done by a
+  # user at a certain time.
+  foreach my $usr ( keys %rnassess ) {
+    foreach my $tm ( keys %{ $rnassess{ $usr } } ) {
+      foreach ( @{ $rnassess{ $usr }{ $tm } } ) {
+        my $part_name = $_->{ 'part' };
+        my $part_num  = $_->{ 'num' };
+        my $res = $self->{ 'db' }->select_row(
+                    "SELECT lynxnote FROM nct WHERE num=$part_num AND hname='$part_name' AND site=$self->{'sitedata'}->{'nctcs'}"
+                  );
+
+        # Only those assessments are counted whose lynxnote is set to 'Y'
+        if ( $res->{ 'lynxnote' } eq 'Y' ) {
+          $rnassess_cnt++;
+          last;
+        }
+      }
+    }
+  }
+
+  my $sql =
+      "SELECT id,misc2 FROM idx WHERE type='"
+    . LYNXPREFIX
+    . RNASSESS_TYPE
+    . "' AND site=1";
+  while ( my $res = $self->{ 'db' }->select_rows( $sql ) ) {
+    my ( $min_range, $max_range ) = split( /\|/, $res->{ 'misc2' } );
+
+# Once the RN assessment count is calculated, it is compared with the min and
+# max values of the lynx codes to determine the matching lynx code.
+    if ( $rnassess_cnt >= $min_range && $rnassess_cnt <= $max_range ) {
+      $code = $res->{ 'id' };
+      $self->{'db'}->finish();
+      last;
+    }
+  }
+  return ( $code, $rnassess_cnt );
+}
+
+1;
+
+## Package: IBEX::Coding
+##
+## Purpose: Create an object to set display values for visit and/or MD levels, storing or
+##            setting a level for a patient, and calculating the visit level when a site
+##            does not have Lynx
+##
+## Methods: new                    - Creates a new IBEX::Coding object.
+##          set_patient            - set a new patient to get the suggested levels, current levels, and if the levels are sent
+##          get_patient            - get the current patient
+##          get_level_pts          - get the level points for certain types
+##          get_sorted_rn_levels   - sets values for a template display of the MD/RN levels
+##          get_sorted_md_levels   - sets values for a template display of the MD levels
+##          get_tiptext            - returns html escaped tiptext contining the different levels and types
+##          set_suggested_level    - sets the suggested level for a patient to a new value
+##          store_diff_level       - stores the chosen RN level for the patient in the trx table if it's different than the suggested
+##          get_visitsvc           - returns the visitsvc number for the site (code sharing taken into account)
+##          visit_lvl_sent         - returns whether or not the visit level has been sent for the current patient
+##          _cbd_epoint            - calculates/returns the ED Level when using CBD points or E/Point
+##          _highest_level         - calculates/returns the ED Level when using Highest Interventional Level (ACEP-like)
+##
+package IBEX::Coding;
+use IBEX::DB;
+use IBEX::Escape;
+use IBEX::Transaction;
+use IBEX::Time;
+use IBEX::OrgOptions;
+
+use constant {
+  ##timeout cpt code (the cpt code isn't actually stored, but we want to specifically choose timeout when it occurs)
+  TIMEOUT_CPT => 't-out',
+
+  ##Define the prefix for MD levels
+  MD_LEVEL_PREFIX => 'G',
+
+  ##Define the different types of MD level codes
+  SERVICE_TYPE => 'S',
+  CPT_TYPE     => 'C',
+  ICD_TYPE     => 'I',
+
+  ##Define the different trx types
+  TRX_CHARGE_TYPE => 'Q',
+  TRX_CHART_TYPE  => 'I',
+  TRX_AUDIT_TYPE  => 'V',
+
+  ##Define credit values
+  CREDIT_REVERSE => 'R',
+  CREDIT_YES     => 'Y',
+
+  ##Define the trx.service values
+  ADDITIONAL_DIAGNOSIS => 200,
+  FINAL_DIAGNOSIS      => 201,
+  ADMITTING_DIAGNOSIS  => 203,
+
+  SERVICE_CHARGE     => 210,
+  CUSTOM_NURSE_ORDER => 230,
+
+  PROFEE_ICD   => 300,
+  PROFEE_FINAL => 301,
+
+  RN_LEVEL_SUGGESTION => 400,
+
+  ##Define the display values for the various trx.service types
+  ICD9    => 'icd',
+  SERVICE => 'svc',
+  PROFEE  => 'pro',
+  NURSE   => 'nurse',
+
+  ##Define the different statuses
+  STATUS_ACTIVE   => 'A',
+  STATUS_INACTIVE => 'I',
+  STATUS_HIDDEN   => 'H',
+  STATUS_SENT     => 'S',
+
+  # Message displayed for override reason when a calculated level
+  # was overridden but a reason for override was not required
+  REASON_NOT_SPECIFIED => 'Reason for override not specified',
+
+};
+
+##put the services and display values together!
+use constant SERVCE_DISPLAY => {
+                                 ADDITIONAL_DIAGNOSIS() => ICD9,
+                                 FINAL_DIAGNOSIS()      => ICD9,
+                                 ADMITTING_DIAGNOSIS()  => ICD9,
+                                 SERVICE_CHARGE()       => SERVICE,
+                                 CUSTOM_NURSE_ORDER()   => NURSE,
+                                 PROFEE_ICD()           => PROFEE,
+                                 PROFEE_FINAL()         => PROFEE
+                               };
+
+## Method: new - Creates a new IBEX::Coding object.
+##
+## Params: 0 - current site
+##         1 - (optional) ibex number of the current patient
+##
+## Return: Nothing if site was not passed, or a new IBEX::Coding object
+sub new {
+  my $class = shift;
+  my $site  = shift;
+  my $ibex  = shift;
+
+  return unless $site;
+
+  my $DB   = IBEX::DB->allocate();
+  my $self = {};
+
+  $class = ref( $class ) || $class;
+  bless $self, $class;
+
+  my $org = $DB->select_row( 'SELECT mdvisitsvc, visitsvc, gotord, gotrad, flowpt, site, svccs, lorcs, sitelic, opts FROM org WHERE site = ?', $site );
+  $self->{'svccs'} = $org->{'svccs'};
+
+  $self->{'org_opts'} = IBEX::OrgOptions->new($org->{'opts'});
+
+  my ( %mdlevels, @svccodes, @cde_nums );
+  if ( $org->{ 'mdvisitsvc' } ) {
+    push( @cde_nums, $org->{ 'mdvisitsvc' } );
+
+    ##Select the different codes for the MD level.  These are either services, cpts, or ICD codes.
+    my $sql =
+      "SELECT type,code,name FROM grp WHERE num=$org->{'mdvisitsvc'} AND site=$self->{'svccs'} and type IN ('"
+      . ICD_TYPE . "','"
+      . CPT_TYPE . "','"
+      . SERVICE_TYPE . "')";
+    while ( my $grp = $DB->select_rows( $sql ) ) {
+      if ( $grp->{ 'type' } eq SERVICE_TYPE ) {
+        push @svccodes, $grp->{ 'code' };
+      }
+      else {
+        $mdlevels{ MD_LEVEL_PREFIX . "$grp->{'type'}$grp->{'code'}" }
+          { 'name' } = $grp->{ 'name' };
+      }
+    }
+
+    ##For the MD levels that are services, we need to get the name and code from svc
+    if ( @svccodes ) {
+      my $codesin = join ',', map { "'$_'" } @svccodes;
+      my $sql =
+        "SELECT code,name FROM svc WHERE site=$self->{'svccs'} AND status='"
+        . STATUS_ACTIVE
+        . "' and code in ($codesin)";
+      while ( my $svc = $DB->select_rows( $sql ) ) {
+        $mdlevels{ MD_LEVEL_PREFIX . SERVICE_TYPE . $svc->{ 'code' } }
+          { 'name' } = $svc->{ 'name' };
+      }
+    }
+  }
+
+  my ( %rnlevels, %visitname );
+  if ( $org->{ 'visitsvc' } ) {
+    push( @cde_nums, $org->{ 'visitsvc' } );
+
+    ##visit levels can only be services
+    my $sql = 'SELECT s.code, s.name, s.lvlmin, s.status, s.cpt, sl.id FROM svc s
+               LEFT JOIN svc_level sl ON s.code = sl.code AND s.site = sl.site
+               WHERE s.site = ? AND s.status in(?, ?) AND s.code <> ? AND s.svctype = ?';
+    while ( my $svc = $DB->select_rows( $sql, $self->{'svccs'}, STATUS_ACTIVE, STATUS_HIDDEN, '', $org->{'visitsvc'} ) ) {
+      $rnlevels{ SERVICE_TYPE . $svc->{ 'code' } } = $svc;
+    }
+    $self->{ 'timeoutcpt' } = TIMEOUT_CPT;
+  }
+
+  if ( @cde_nums ) {
+    my $sql =
+        "SELECT num,name from cde WHERE num IN ('"
+      . join( "','", @cde_nums )
+      . "') AND status='"
+      . STATUS_ACTIVE
+      . "' AND site=$self->{'svccs'}";
+    while ( my $cde = $DB->select_rows( $sql ) ) {
+      $visitname{ $cde->{ 'num' } } = $cde->{ 'name' };
+    }
+  }
+
+  $self->{ 'db' }          = $DB;
+  $self->{ 'site' }        = $org->{ 'site' };
+  $self->{ 'sitelic' }     = $org->{ 'sitelic' };
+  $self->{ 'rnlevels' }    = \%rnlevels;
+  $self->{ 'mdlevels' }    = \%mdlevels;
+  $self->{ 'visitsvc' }    = $org->{ 'visitsvc' };
+  $self->{ 'mdvisitsvc' }  = $org->{ 'mdvisitsvc' };
+  $self->{ 'visitname' }   = $visitname{ $org->{ 'visitsvc' } };
+  $self->{ 'mdvisitname' } = $visitname{ $org->{ 'mdvisitsvc' } };
+  $self->{ 'haveorders' }  = $org->{ 'gotord' } eq 'S' || $org->{ 'gotrad' } eq 'S';    ##specifically, have core OE
+  $self->{ 'flowpt' }  = $org->{ 'flowpt' };
+  $self->{ 'gotlynx' } = $self->{'org_opts'}->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+  $self->{ 'lorcs' }   = $org->{ 'lorcs' };
+
+  $self->set_patient( $ibex ) if $ibex;
+
+  return $self;
+}
+
+## Method: set_patient - set a new patient to get the suggested levels, current levels, and if the levels are sent
+##
+## Params: 0 patient's ibex number
+##
+## Return: Nothing
+##
+## Note: Being separate from new allows all of the site configuration to be called once and this routine called mutiple times,
+##       eliminating overhead .
+sub set_patient {
+  my $self = shift;
+  my $ibex = shift;
+
+  return if $ibex =~ /\D/ || length($ibex) != 14;
+
+  $self->{'patient'} = ();              ##just in case this is called multiple times, we don't want old info
+  $self->{'patient'}{'ibex'} = $ibex;
+
+  my %trx;
+  my $sql = "SELECT sysdate, alienkey, status, svctype, qty, lvlpts, service, name, amt, thrudate, type, losecs, riskgreen, riskred
+             FROM trx WHERE site = ? AND ibex = ? AND status <> ?";
+  while ( my $trx_ref = $self->{'db'}->select_rows( $sql, $self->{'site'}, $ibex, STATUS_INACTIVE ) ) {
+    $trx{ $trx_ref->{'losecs'} } = $trx_ref;
+  }
+
+  # Pull information from lynx_pat to display override rationale for previous level, if present
+  my $last_override = $self->{'db'}->select_row(
+                                                 "SELECT TOP 1 drs.last + ', ' + drs.first as drsname, pick_level,
+                                                               losecs, trxdate, override_description
+                                                  FROM lynx_pat,drs
+                                                  WHERE drs.site = ? AND drs.num = lynx_pat.usr AND lynx_pat.site = ? AND lynx_pat.ibex = ?
+                                                  ORDER BY trxdate DESC, losecs DESC", $self->{'site'}, $self->{'site'}, $self->{'patient'}{'ibex'}
+                                               );
+  my %trx_entries;
+  foreach my $trx (sort { $trx{$b}->{'sysdate'} cmp $trx{$a}->{'sysdate'} } keys %trx ) {
+    if ( $self->{'mdvisitsvc'} && !exists $self->{'patient'}->{'mdprevisit'}) {
+      my $matched_level;
+
+      # Match against entries with the appropriate svctype
+      if ( $trx{$trx}->{'svctype'} == $self->{'mdvisitsvc'} ) {
+        $matched_level = 1;
+      }    # Or match against entries with a different svctype but the same name and alienkey
+      elsif ( $trx{$trx}->{'type'} eq TRX_CHARGE_TYPE && $trx{$trx}->{'service'} eq SERVICE_CHARGE ) {
+        my $key = MD_LEVEL_PREFIX . SERVICE_TYPE . $trx{$trx}->{'alienkey'};
+        if ( exists $self->{'mdlevels'}->{$key} && $self->{'mdlevels'}->{$key}->{'name'} eq $trx{$trx}->{'name'} ) {
+          $matched_level = 1;
+        }
+      }
+
+      if ($matched_level) {
+        $self->{'patient'}{'mdprevisit'} = $trx{$trx}->{'alienkey'};
+        if ( $trx{$trx}->{'status'} eq STATUS_SENT ) {
+          $self->{'patient'}{'mdvisitsent'} = 1;
+        }
+      }
+    }
+
+    if ( $self->{'visitsvc'} ) {
+      if ( $trx{$trx}->{'svctype'} == $self->{'visitsvc'} ) {
+        if ( $trx{$trx}->{'type'} eq TRX_CHARGE_TYPE ) {
+          $self->{'patient'}{'previsit'} = $trx{$trx}->{'alienkey'};
+          if ( $trx{$trx}->{'status'} eq STATUS_SENT ) {
+            $self->{'patient'}{'visitsent'} = 1;
+          }
+        }    # Audit type used to match up override rationale with previously-chosen level
+        elsif ( $trx{$trx}->{'type'} eq TRX_AUDIT_TYPE && $last_override->{'losecs'} eq $trx{$trx}->{'losecs'} ) {
+          $self->{'patient'}{'previsit_override'} = 1;
+          $self->{'patient'}{'previsit_info'}     = $last_override;
+        }
+      }
+
+      next
+        if $trx{$trx}->{'type'} eq TRX_CHARGE_TYPE &&
+          ( ( !$self->{'haveorders'} && !$trx{$trx}->{'thrudate'} && $trx{$trx}->{'face'} =~ /\S/ && $trx{$trx}->{'face'} ne SERVICE_TYPE ) ||
+            ( $trx{$trx}->{'cr'} eq CREDIT_YES || $trx{$trx}->{'cr'} eq CREDIT_REVERSE ) );
+
+      $trx_entries{$trx} = $trx{$trx};
+    }
+  }
+
+  if ( $self->{'visitsvc'} ) {
+    my %methods = ( IBEX::OrgOptions::POINT_ADDITION()               => \&_cbd_epoint,
+                    IBEX::OrgOptions::HIGHEST_INTERVENTIONAL_LEVEL() => \&_highest_level );
+
+    my @subs;
+    if ( $self->{'org_opts'}->get_option( IBEX::OrgOptions::EM_LEVEL_CALC_ALL() ) eq IBEX::OrgOptions::YES() ) {
+      @subs = keys %methods;
+    }
+    else {
+      push @subs, $self->{'org_opts'}->get_option( IBEX::OrgOptions::EM_LEVEL_CALC() );
+    }
+
+    my %suggested;
+    foreach my $method (@subs) {
+      $suggested{ $method } = $methods{ $method }( $self, \%trx_entries );
+    }
+
+    $self->{'tiptext'} = \%suggested;
+
+    if ( !$self->{'gotlynx'} ) {
+      $self->{'patient'}{'lvlsuggest'} = $suggested{ $self->{'org_opts'}->get_option( IBEX::OrgOptions::EM_LEVEL_CALC() ) };
+      ##because we can change the lvlsuggest, we want to keep the total that Picis calculates
+      $self->{'patient'}{'picislvl'} = $self->{'patient'}{'lvlsuggest'};
+    }
+  }
+}
+
+## Method: get_patient - get the current patient
+##
+## Params: none
+##
+## Return: reference to the patient hash
+sub get_patient {
+  my $self = shift;
+  return $self->{ 'patient' };
+}
+
+## Method: get_level_pts - get the level points for certain types
+##
+## Params: 0 - (optional) the type whose points you want to get
+##
+## Return: if no types are sent in, then the current level points for the patient are returned,
+##            otherwise a hash reference with the types passed in mapping to the points
+sub get_level_pts {
+  my $self  = shift;
+  my @types = @_;
+
+  return unless $self->{ 'patient' };
+
+  if ( @types ) {
+    my %typepoints = map { $_ => $self->{ 'patient' }{ 'pts' }{ $_ } } @types;
+    return \%typepoints;
+  }
+  else {
+    return $self->{ 'patient' }{ 'lvlpts' };
+  }
+}
+
+## Method: get_sorted_rn_levels - sets values for a template display of the RN levels
+##
+## Params: 0 - a flag indicating if the levels are required
+##
+## Return: a hash reference with the parameters for the lib57_levels template set
+sub get_sorted_rn_levels {
+  my $self = shift;
+  my $req  = shift;
+
+  my %rethash;
+  my @svc_lvl_array;
+  $rethash{'write_hidden_fields'} = 'Y';
+  $rethash{'svc_charge_name'} = $self->{'visitname'};
+  $rethash{'svc_level_value'} = $self->{'patient'}{'visitsent'} ? $self->{'visitname'} = "$self->{'visitname'} is already sent." :
+    $self->{'visitname'};
+  $rethash{'svc_level_name'}    = 'rnvis';
+  $rethash{'display_rn_levels'} = 1;
+  $rethash{'rnlvl_select'}      = $self->{'patient'}{'lvlsuggest'};
+  $rethash{'gotlynx'}           = $self->{'gotlynx'};
+  $rethash{'tiptext'}           = $self->get_tiptext();
+
+  foreach ( sort { lc( $self->{'rnlevels'}{$a}{'name'} ) cmp lc( $self->{'rnlevels'}{$b}{'name'} ) } keys %{ $self->{'rnlevels'} } ) {
+    $rethash{'visitsent'} = $self->{'patient'}{'visitsent'};
+
+    ##'S' is added to the beginning of the code to indicate an svc for calculations, but the level is stored without the prefix
+    my $sel_class = substr( $_, 1 ) eq $self->{'patient'}{'previsit'} ? '*' : '';
+
+    # If this level is the previously-chosen level, and this patient's last
+    # chosen level came from a level override, change the single asterisks
+    # to double asterisks and make the level override reason tip text
+    my $sel_title;
+    if ( $sel_class eq '*' && $self->{'patient'}{'previsit_override'} && $self->{'patient'}{'previsit_info'}->{'pick_level'} eq substr( $_, 1 ) ) {
+      $sel_class = '**';
+      $sel_title = "Level override reason: "
+        .
+        (
+          $self->{'patient'}{'previsit_info'}->{'override_description'} =~ /\S/ ? $self->{'patient'}{'previsit_info'}->{'override_description'} :
+            REASON_NOT_SPECIFIED
+        ) .
+        "\n" . "(" . IBEX::Time::date2str( $self->{'patient'}{'previsit_info'}->{'trxdate'} ) . ' ' .
+        $self->{'patient'}{'previsit_info'}->{'drsname'} . ")";
+    }
+
+    my $sel_level = $_ eq $self->{'patient'}{'lvlsuggest'} ? 'cms_level_select' : 'template';
+    my $hiddenstatus = $self->{'rnlevels'}{$_}{'status'} eq 'H';
+
+    push @svc_lvl_array,
+      {
+        svc_charge_name => $self->{'visitname'},
+        svc_lvl_val     => $_,
+        svc_id          => $self->{'rnlevels'}{$_}{'name'},
+        no_rn_radio     => $self->{'patient'}{'visitsent'} || $self->{'gotlynx'},
+        sel_level       => $sel_level,
+        sel_class       => $sel_class,
+        sel_title       => IBEX::Escape::html_escape($sel_title),
+        lvl_hidden      => $hiddenstatus,
+        cpt_value       => $hiddenstatus ? $self->{'timeoutcpt'} : $self->{'rnlevels'}{$_}{'cpt'},
+        svc_lvl_sent    => $self->{'patient'}{'visitsent'}
+      };
+  }
+
+  $rethash{'service_loop'}  = \@svc_lvl_array;
+  $rethash{'svc_level_req'} = $req;
+
+  return \%rethash;
+}
+
+## Method: get_sorted_md_levels - sets values for a template display of the MD levels
+##
+## Params: 0 - a flag indicating if the MD level is required
+##
+## Return: a hash reference with the parameters for the lib57_levels template set
+sub get_sorted_md_levels {
+  my $self = shift;
+  my $req  = shift;
+
+  my %rethash;
+  my @mdvisit_array;
+  $rethash{ 'write_hidden_fields' } = 'Y';
+  $rethash{ 'mdsvc_level_value' } =
+      $self->{ 'patient' }{ 'mdvisitsent' }
+    ? $self->{ 'mdvisitname' } =
+    "$self->{'mdvisitname'} is already sent."
+    : $self->{ 'mdvisitname' };
+  $rethash{ 'mdsvc_level_name' }  = 'mdvis';
+  $rethash{ 'display_md_levels' } = 1;
+  $rethash{ 'mdlvl_select' }   = $self->{ 'patient' }{ 'mdlvlsuggest' };
+  $rethash{ 'mdsvc_lvl_sent' } = $self->{ 'patient' }{ 'mdvisitsent' };
+
+  for (
+    sort {
+      $self->{ 'mdlevels' }{ $a }{ 'name' }
+        cmp $self->{ 'mdlevels' }{ $b }{ 'name' }
+    } keys %{ $self->{ 'mdlevels' } }
+    )
+  {
+    my $mdsel_class =
+      ( substr( $_, 2 ) eq $self->{ 'patient' }{ 'mdprevisit' } )
+      ? '*'
+      : ''
+      ; ##'GS' is added to the beginning of the code to indicate a med level svc for calculations, but the level is stored without the prefix
+    push @mdvisit_array,
+      {
+        mdsvc_charge_name => $self->{'mdvisitname'},
+        mdsvc_lvl_val     => $_,
+        mdsvc_id          => $self->{'mdlevels'}->{$_}{'name'},
+        no_md_radio       => ($self->{'patient'}->{'mdvisitsent'} || $self->hide_md_level_buttons),
+        mdsel_level       => 'template',
+        mdsel_class       => $mdsel_class
+      };
+  }
+  $rethash{ 'mdservice_loop' } = \@mdvisit_array;
+
+  $rethash{ 'mdsvc_level_req' } = $req;    ##MD Level required
+
+  return \%rethash;
+}
+
+## Method: get_tiptext - returns html escaped tiptext containing the different levels and types
+##
+## Params: N/A
+##
+## Return: returns string that html escaped tiptext containing the different levels and types
+##         or if the option EM_LEVEL_CALC_ALL is set to no then undef is returned
+sub get_tiptext {
+  my $self = shift;
+
+  return unless $self->{'org_opts'}->get_option( IBEX::OrgOptions::EM_LEVEL_CALC_ALL() ) eq IBEX::OrgOptions::YES();
+
+  my $select_sql = 'SELECT DISTINCT misc2, misc FROM idx WHERE type = ? AND site = ?';
+  my %levels = ( IBEX::OrgOptions::POINT_ADDITION() => 'Point-based' );
+  while ( my $res = $self->{'db'}->select_rows( $select_sql, 'LV', 1 ) ) {
+    $levels{ $res->{'misc2'} } = $res->{'misc'};
+  }
+
+  my @tiptext;
+  foreach my $type ( keys %{ $self->{'tiptext'} } ) {
+    my $level_text;
+    if ( $self->{'tiptext'}->{$type} ) {
+      $level_text = $self->{'rnlevels'}{ $self->{'tiptext'}->{$type} }->{'name'};
+    }
+    else {
+      $level_text = 'No Level Suggested';
+    }
+
+    push @tiptext, "$levels{ $type }: $level_text";
+  }
+
+  my $tiptext = join "\n", ("Facility Level Model", sort {$a cmp $b} @tiptext);
+
+  return IBEX::Escape::html_escape($tiptext);
+}
+
+## Method: hide_md_level_buttons
+##
+## Purpose: Specifically choose not to display the radio buttons for the MD Level
+##
+## Params: 0 - a boolean indicating the radio buttons should not display
+##
+## Returns: The current setting indicating if the buttons should display
+##
+## Note: If the MD level has already been sent, the buttons will not display,
+##       regardless of this setting.
+sub hide_md_level_buttons {
+  my $self = shift;
+  my $dont_show_buttons = shift;
+  
+  if (defined $dont_show_buttons) {
+    $self->{'hide_md_level_buttons'} = $dont_show_buttons;
+  }
+  
+  return $self->{'hide_md_level_buttons'};
+}
+
+## Method: set_suggested_level - sets the suggested level for a patient to a new value
+##
+## Params: 0 - the new suggested level.
+##
+## Return: nothing
+sub set_suggested_level {
+  my $self     = shift;
+  my $newlevel = shift;
+
+  $self->{ 'patient' }{ 'lvlsuggest' } = $newlevel
+    if $self->{ 'patient' };
+}
+
+## Method: store_diff_level - stores the chosen RN level for the patient in the trx table if it's different than the suggested
+##
+## Params: 0 - the new RN level
+##         1 - the current user
+##         2 - patient hash reference so the doctors can be entered into trx
+##
+## Return: losecs value from the trx insert
+##
+## Note: This currently only does RN levels.  MD levels can be inserted regularly, as each one can be different, when
+##        RN levels all behave the same
+sub store_diff_level {
+  my $self     = shift;
+  my $newlevel = shift;
+  my $user     = shift;
+  my $patient  = shift;
+
+  my $lvlsugg = $self->{ 'patient' }{ 'lvlsuggest' };
+  return
+    if !$self->{ 'patient' }
+      || SERVICE_TYPE
+      . $newlevel eq $lvlsugg
+  ; ##if this is called to store the different level than suggested, but the levels are actually the same, return
+  my %trx = (
+           'service'  => RN_LEVEL_SUGGESTION,
+           'type'     => TRX_AUDIT_TYPE,
+           'name'     => $self->{ 'rnlevels' }{ $newlevel }{ 'name' },
+           'alienkey' => $newlevel,
+           'svctype'  => $self->{ 'visitsvc' },
+           'riskred' => $self->{ 'rnlevels' }{ $newlevel }{ 'lvlmin' } >
+             $self->{ 'rnlevels' }{ $lvlsugg }{ 'lvlmin' }
+           ? 'higher than'
+           : 'lower than',
+           'riskgreen' => $self->{ 'rnlevels' }{ $lvlsugg }{ 'name' }
+  );
+
+  IBEX::Transaction::add_transaction( $self->{ 'db' },
+                                      $self->{ 'site' },
+                                      $self->{ 'patient' }{ 'ibex' },
+                                      $user, $patient, \%trx );
+}
+
+## Method: get_visitsvc - returns the visitsvc number for the site (code sharing taken into account)
+##
+## Params: None
+##
+## Return: the visitsvc
+sub get_visitsvc {
+  my $self = shift;
+  return $self->{ 'visitsvc' };
+}
+
+## Method: visit_lvl_sent - returns whether or not the visit level has been sent for the current patient
+##
+## Params: None
+##
+## Return: if the visit level has already been sent
+sub visit_lvl_sent {
+  my $self = shift;
+  return $self->{ 'patient' }{ 'visitsent' };
+}
+
+## Method: _cbd_epoint - Calculates the CDB points or E/Point level
+##
+## Params: 0 - reference to the object
+##         1 - hash reference to values in the trx table
+##
+## Return: suggested level
+sub _cbd_epoint {
+  my( $self, $trx_entries ) = @_;
+
+  my( %diags, $fd );
+  foreach my $trx ( keys %{$trx_entries} ) {
+    my $codeval;
+    if ( $trx_entries->{$trx}->{'type'} eq TRX_CHART_TYPE ) {
+      $codeval = 'chart';
+    }
+    elsif ( $trx_entries->{$trx}->{'type'} eq TRX_CHARGE_TYPE ) {
+      if ( SERVCE_DISPLAY->{ $trx_entries->{$trx}->{'service'} } eq ICD9 ) {
+        my $temp = lc $trx_entries->{$trx}->{'alienkey'} . ' ' . $trx_entries->{$trx}->{'name'};
+        if ( $trx_entries->{$trx}->{'service'} == FINAL_DIAGNOSIS ) {
+          $fd = $temp;
+        }
+        elsif ( $trx_entries->{$trx}->{'service'} == ADMITTING_DIAGNOSIS ) {
+          next if exists $diags{$temp} || $temp eq lc $fd;
+          $diags{$temp} = 1;
+        }
+        elsif ( $trx_entries->{$trx}->{'service'} == ADDITIONAL_DIAGNOSIS ) {
+          next if exists $diags{$temp};
+          $diags{$temp} = 1;
+        }
+      }
+      $codeval = SERVCE_DISPLAY->{ $trx_entries->{$trx}->{'service'} };
+    }
+
+    my $pts = $trx_entries->{$trx}->{'lvlpts'} * ( $trx_entries->{$trx}->{'qty'} < 1 ? 1 : $trx_entries->{$trx}->{'qty'} );
+
+    $self->{'patient'}{'pts'}{$codeval} += $pts if $codeval;
+    $self->{'patient'}{'lvlpts'} += $pts;
+  }
+
+  ##Finally, flowsheet points should be added to the patient's lvlpts
+  my $suggested_level;
+  if ( $self->{'visitsvc'} ) {
+    require IBEX::EMR;
+
+    my $emr = IBEX::EMR->new( $self->{'site'}, $self->{'patient'}{'ibex'}, {'idb' => $self->{ 'db' }} );
+    foreach my $chartline ( @{$emr->get_active_emr_lines(IBEX::EMR::NCT_FLOWSHEET())} ) {
+      next if ( $chartline->{'section'} eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB() );
+
+      $self->{'patient'}{'lvlpts'}      += $self->{'flowpt'};
+      $self->{'patient'}{'pts'}{'flow'} += $self->{'flowpt'};
+    }
+
+    foreach my $lvl ( sort { $self->{'rnlevels'}{$a}{'lvlmin'} <=> $self->{'rnlevels'}{$b}{'lvlmin'} } keys %{ $self->{'rnlevels'} } ) {
+      next unless $self->{'rnlevels'}{$lvl}{'lvlmin'};
+
+      ##exit if the rest have a minimum higher than the patient's points
+      last if $self->{'patient'}{'lvlpts'} < $self->{'rnlevels'}{$lvl}{'lvlmin'};
+
+      $suggested_level = $lvl;    ##if we aren't less than the lvlmin, we're equal to or greater than it, so set the level
+    }
+  }
+
+  return $suggested_level;
+}
+
+## Method: _highest_level - Calculates the level based on the ACEP guidelines
+##
+## Params: 0 - reference to the object
+##         1 - hash reference to values in the trx table
+##
+## Return: suggested level
+sub _highest_level {
+  my( $self, $trx_entries ) = @_;
+
+  my $select_sql = 'SELECT id, misc3 FROM idx WHERE type = ? AND site = ?';
+  my %levels;
+  while ( my $res = $self->{'db'}->select_rows( $select_sql, 'LV', 1 ) ) {
+    $levels{ $res->{'id'} } = $res->{'misc3'};
+  }
+
+  my %level_value;
+  foreach my $trx ( keys %{$trx_entries} ) {
+    next unless $trx_entries->{$trx}->{'alienkey'} =~ /\S/;
+
+    if ( $trx_entries->{$trx}->{'riskgreen'} eq IBEX::OrgOptions::HIGHEST_INTERVENTIONAL_LEVEL() && $trx_entries->{$trx}->{'riskred'} =~ /\S/ ) {
+      ## if the level is higher due to a change of the service or if the service is assigned to Triage Only or Critical Care collect the information
+      if ( $level_value{ $trx_entries->{$trx}->{'alienkey'} } lt $trx_entries->{$trx}->{'riskred'} ||
+           $trx_entries->{$trx}->{'riskred'} eq 'HTR' || $trx_entries->{$trx}->{'riskred'} eq 'HCC' ) {
+        $level_value{ $trx_entries->{$trx}->{'alienkey'} } = $trx_entries->{$trx}->{'riskred'};
+      }
+    }
+  }
+
+  if ( $self->{'org_opts'}->get_option( IBEX::OrgOptions::EM_LEVEL_CALC_ALL() ) eq IBEX::OrgOptions::YES() ) {
+    my %codes;
+    foreach my $trx ( keys %{$trx_entries} ) {
+      next unless $trx_entries->{$trx}->{'alienkey'} =~ /\S/;
+
+      if ( !exists $level_value{ $trx_entries->{$trx}->{'alienkey'} } ) {
+        $codes{ $trx_entries->{$trx}->{'alienkey'} } = $trx;
+      }
+    }
+
+    my $placeholders = '?,' x keys %codes;
+    $placeholders =~ s/,$//;
+    my $sql = "SELECT code, id FROM svc_level WHERE site = ? AND misc2 = ? AND code IN($placeholders)";
+
+    while ( my $ref = $self->{'db'}->select_rows( $sql, $self->{'svccs'}, IBEX::OrgOptions::HIGHEST_INTERVENTIONAL_LEVEL(), ( keys %codes ) ) ) {
+      $level_value{ $ref->{'code'} } = $ref->{'id'} if !exists $level_value{ $ref->{'code'} };
+    }
+  }
+
+  my $highest_level;
+  foreach my $code ( keys %level_value ) {
+    if ( $levels{$highest_level} <= $levels{ $level_value{$code} } ) {
+      $highest_level = $level_value{$code};
+    }
+  }
+
+  my $suggested_level;
+  foreach my $lvl ( keys %{ $self->{'rnlevels'} } ) {
+    if ( $self->{'rnlevels'}{$lvl}{'id'} eq $highest_level && exists $levels{ $self->{'rnlevels'}{$lvl}{'id'} } ) {
+      $suggested_level = $lvl;
+    }
+  }
+
+  return $suggested_level;
+}
+
+1;

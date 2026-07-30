@@ -1,0 +1,201 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::HTML::TEMPLATE;
+use IBEX::CodeSystem;
+
+require 'lib34.ibx';
+
+use constant DIAG_CODE_TYPES => {
+  IBEX::OrgOptions::ICD9()             => [IBEX::CodeSystem::ICD9_DIAG()],
+  IBEX::OrgOptions::ICD10()            => [IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG()],
+  IBEX::OrgOptions::ICD10_TRANSITION() => [IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG()],
+  IBEX::OrgOptions::ICD_NONE()         => [0],
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex4d');
+
+my ( $IBEX, $GNUM );
+my $INPUT = {};
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'p' || $NAM eq 'ibex' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'dgrp' ) {
+    $GNUM = $VAL;
+  }
+  else {
+    $INPUT->{$NAM} = $VAL;
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $PERM = $DRS->permissions();
+IBEX::Utils::wlr('G') unless $PERM->is_at_least_read( IBEX::Permission::FINAL_DIAGNOSIS() );
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $OPTS = $ORG->org_options();
+my $PAT = $MP->pat($IBEX);
+my $table = $PAT->get_table();
+my @CODE_TYPE = @{DIAG_CODE_TYPES()->{$OPTS->get_option(IBEX::OrgOptions::ICD_REVISION())}};
+my $write_perm = $PERM->is_write( IBEX::Permission::FINAL_DIAGNOSIS() );
+
+
+
+$MP->set_all_params({
+    'screen_name' => 'Final Diagnosis',
+    'javascript'  => [ {'javascript/final_diagnosis.js' => 'load' } ],
+  });
+
+my $FD = IBEX::FinalDiagnosis->new('pat' => $PAT, 'org' => $ORG, 'drs' => $DRS);
+
+## if we got input more than the ibex number, we want to save something
+my $should_save_existing = scalar keys %{$INPUT} > 1;
+if ($write_perm) {
+  my $diagnoses = $FD->process_params($INPUT);
+  if (@{$diagnoses}) {
+    $should_save_existing = 0;
+    if ($diagnoses->[0]->{'type'} eq IBEX::FinalDiagnosis::REMOVE()) {
+      $FD->remove_diagnosis($diagnoses->[0]);
+    }
+    else {
+      $FD->save_diagnoses($diagnoses);
+    }
+    IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG->get_all_fields()) if ($USER);
+  }
+}
+
+my $diagnoses = $FD->get_diagnoses({'losecs' => 1, 'code' => 1});
+
+## If the user just submitted the page, make sure the diagnoses are written to the chart and problems are made,
+## because they may have been entered on Chart Coding, which does not create entries.
+if ($should_save_existing) {
+  if ($write_perm) {
+    $FD->write_fd_to_chart($diagnoses);
+  }
+
+  ## if we don't have a problem for the diagnoses yet, add them
+  if ($PERM->is_write(IBEX::Permission::PROBLEM_LIST()) && $OPTS->is_YES(IBEX::OrgOptions::PROBLEM_LIST())) {
+    my $sql = 'select ibex from problem_episode where ibex = ? and problem_name = ?';
+    foreach my $diagnosis (@{$diagnoses}) {
+      unless ($IDB->select_row($sql, $IBEX, $diagnosis->{'description'})->{'ibex'}) {
+        my %episode = %{$diagnosis};## do this to change the code
+        $episode{'code'} = $diagnosis->{'code'}->{'code'};
+        $episode{'code_system'} = $diagnosis->{'code'}->{'type'};
+        $FD->save_episode(\%episode);
+      }
+    }
+  }
+}
+
+my $primary_diagnosis;
+$primary_diagnosis = shift @{$diagnoses} if (@{$diagnoses} && $diagnoses->[0]->{'type'} eq IBEX::FinalDiagnosis::PRIMARY_DIAGNOSIS());
+
+my $REMOVE_ID = $FD->get_element_id(IBEX::FinalDiagnosis::REMOVE());
+my $PRIMARY_ID = $FD->get_element_id(IBEX::FinalDiagnosis::PRIMARY(), IBEX::FinalDiagnosis::SELECT());
+my $LINK = 'ibex4d.ibx?p=' . $IBEX;
+
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex4d.tmpl');
+$tmpl->param(
+  'ibex'            => $IBEX,
+  'primary_display' => $primary_diagnosis ? IBEX::Escape::html_escape($primary_diagnosis->{'code'}->{'code'} . ' ' . $primary_diagnosis->{'description'}) : '',
+  'primary_title'   => 'Primary Diagnosis',
+  'primary_hover'   => IBEX::Escape::html_escape($primary_diagnosis->{'code'}->{'type'}),
+);
+
+my @additional;
+foreach my $diagnosis (@{$diagnoses}) {
+  my $additional = {
+    'primary_display' => IBEX::Escape::html_escape($diagnosis->{'code'}->{'code'} . ' ' . $diagnosis->{'description'}),
+    'primary_hover'   => IBEX::Escape::html_escape($diagnosis->{'code'}->{'type'}),
+  };
+  if ($write_perm) {
+    my $code_system = $diagnosis->{'code'}->{'type'} ? ' '.IBEX::Escape::html_escape($diagnosis->{'code'}->{'type'}) : '';
+    $additional->{'primary_link'}   = $LINK.'&'.$PRIMARY_ID.'='.$diagnosis->{'losecs'};
+    $additional->{'primary_hover'}  = 'Click here to make this'.$code_system.' the primary diagnosis';
+    $additional->{'remove_link'}    = $LINK . '&' . $REMOVE_ID . '=' . $diagnosis->{'losecs'};
+    $additional->{'remove_hover'}   = 'Click here to remove diagnosis';
+    $additional->{'remove_display'} = 'Remove';
+  }
+  push @additional, $additional;
+}
+if (@additional) {
+  $tmpl->param(
+    'additional'       => \@additional,
+    'additional_title' => 'Additional Diagnoses',
+  );
+}
+
+if ($write_perm) {
+  $tmpl->param(
+    'remove_link'       => $LINK . '&' . $REMOVE_ID . '=' . $primary_diagnosis->{'losecs'},
+    'remove_display'    => 'Remove',
+    'remove_id'         => $REMOVE_ID,
+    'remove_hover'      => 'Click here to remove diagnosis',
+    'entry_title'       => 'Enter Diagnosis',
+    'entry_fields'      => $FD->get_all_search_html(),
+    'entry_label'       => 'Enter',
+    'show_groups'       => 1,
+  );
+  my $svccs = $ORG->get_field('svccs');
+
+  my $dx_clause = ((@CODE_TYPE > 1) ? 'IN (' . join(',', (('?') x @CODE_TYPE)) . ')' : '=?');
+  if ( $GNUM =~ /\S/ ) {
+    # Open a diagnosis group
+    my $primary_id = $FD->get_element_id(IBEX::FinalDiagnosis::PRIMARY());
+    my $additional_id = $FD->get_element_id(IBEX::FinalDiagnosis::ADDITIONAL());
+    my @group;
+    my $sql = 'SELECT grp.name,grp.code,code_systems.oid FROM grp LEFT JOIN code_systems ON code_systems.id=grp.svctype WHERE grp.num=? AND grp.site=? AND grp.type=? AND code_systems.id ' . $dx_clause . ' ORDER BY grp.name';
+    while ( my $res = $IDB->select_rows( $sql, $GNUM, $svccs, 'I', @CODE_TYPE ) ) {
+      push @group, {
+        'primary_link'     => $LINK . '&' . $primary_id . '=' . IBEX::Escape::url_escape( $res->{'name'} ) . '&' . $primary_id . '_code=' . IBEX::Escape::url_escape( $res->{'code'} ) . '&' . $primary_id . '_code_system=' . IBEX::Escape::url_escape( $res->{'oid'} ),
+        'primary_hover'    => 'Click here to add this as your primary diagnosis',
+        'primary_label'    => IBEX::Escape::html_escape( $res->{'code'} . '_' . $res->{'name'} ),
+        'additional_link'  => $LINK . '&' . $additional_id . '=' . IBEX::Escape::url_escape( $res->{'name'} ) . '&' . $additional_id . '_code=' . IBEX::Escape::url_escape( $res->{'code'} ) . '&' . $additional_id . '_code_system=' . IBEX::Escape::url_escape( $res->{'oid'} ),
+        'additional_hover' => 'Click here to add this as an additional diagnosis',
+        'additional_label' => 'Additional',
+      };
+    }
+    $tmpl->param(
+      'group_data' => \@group,
+      'none_title' => 'None',
+      'none_link'  => $LINK,
+    );
+  }
+  else {
+    # Show diagnosis groups
+    my @group_nums;
+    my $sql = 'SELECT num FROM cde WHERE altcode=? AND type=? AND site=? AND status=?';
+    while ( my $res = $IDB->select_rows( $sql, 'D', 'T', $svccs, 'A' ) ) {
+      push @group_nums, $res->{'num'};
+    }
+
+    my @groups;
+    $sql = 'SELECT DISTINCT cde.name,cde.num FROM cde LEFT JOIN grp ON cde.num=grp.num WHERE grptype IN (' . join(',', (('?') x @group_nums)) . ') AND cde.site=? AND cde.status=? AND svctype ' . $dx_clause . ' ORDER BY cde.name';
+    while ( my $res = $IDB->select_rows( $sql, @group_nums, $svccs, 'A', @CODE_TYPE ) ) {
+      push @groups, {
+        'group_hover' => 'Click here to see a list of diagnoses in this category',
+        'group_link'  => $LINK . '&dgrp=' . $res->{'num'},
+        'group_name'  => IBEX::Escape::html_escape($res->{'name'}),
+      };
+    }
+    $tmpl->param( 'groups' => \@groups );
+  }
+}
+
+$MP->body_content($tmpl->output());
+print $MP->get_display();

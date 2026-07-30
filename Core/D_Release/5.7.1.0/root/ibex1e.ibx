@@ -1,0 +1,1097 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Drug::Search;
+use IBEX::Escape;
+use IBEX::Indication::Actions;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Permission;
+use IBEX::OrgOptions;
+use IBEX::DisplayOptions;
+use IBEX::CodeSystem;
+use IBEX::Settings::Site;
+
+
+use constant CODES          => IBEX::Permission::CODES();
+use constant RECORD_CHANGES => IBEX::Permission::RECORD_CHANGES();
+use constant DIAGNOSTIC_CODES => [
+    IBEX::CodeSystem::ICD9_DIAG(),
+    IBEX::CodeSystem::ICD10_DIAG(),
+    IBEX::CodeSystem::ICD10_CA_DIAG(),
+    IBEX::CodeSystem::CUSTOM_DIAGNOSIS(),
+];
+
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex1e');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $NUM = 0;
+my $ACT = 'Add';
+my (%INP, $ALTENTER, $ALTCODE, $GP, $ALTNAME, $WINDOW, $RXSEARCH, $BRAND,
+     $DCAT, $AJAX, $DX_TYPE
+  );
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAME = $_->{'name'};
+  my $VALUE = $_->{'val'};
+
+  if ($NAME eq 'active')   {
+    act(IBEX::DisplayOptions::ACTIVE_ONLY());
+  }
+  elsif ($NAME eq 'inactive') {
+    act(IBEX::DisplayOptions::ACTIVE_AND_INACTIVE());
+  }
+  elsif ($NAME eq 'x' && $VALUE eq 'x') {
+    $ALTENTER = $VALUE;
+  }
+  elsif ($NAME eq 'n') {
+    $NUM = $VALUE;
+  }
+  elsif ($NAME eq 'ac') {
+    $ALTCODE = $VALUE;
+  }
+  elsif ($NAME eq 'gp') {
+    $GP = $VALUE;
+  }
+  elsif ($NAME eq 'nm') {
+    $ALTNAME = $VALUE;
+  }
+  elsif ($NAME eq 'w') {
+    $WINDOW = 'Y';
+  }
+  elsif ($NAME eq 'qstr') {
+    $VALUE = 1;
+  }
+  elsif ($NAME eq 'svcsch') {
+    $VALUE = 1;
+  }
+
+  # The following is used for the keyboard search utility
+  elsif ($NAME eq 'rxsearch') {
+    $RXSEARCH = $VALUE;
+  }
+  elsif ($NAME eq 'brand') { (
+    $BRAND, $DCAT) = split(/\|/, $VALUE);
+  }
+  elsif ($NAME eq 'ajax') {
+    $AJAX = $VALUE;
+  }
+  elsif ($NAME eq 'dx_type') {
+    $DX_TYPE = $VALUE;
+  }
+
+  $INP{ $NAME } = $VALUE;
+}
+
+my $SITE = $MP->drs->get_field('site');
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user;
+my $user_grid = IBEX::Permission->new($MP->drs->get_field('grid'));
+my $ORG = $MP->org();
+
+my $site_settings = IBEX::Settings::Site->new({
+  'site' =>  $SITE,
+  'db' => $IDB,
+});
+
+$INP{'svctp'} =~ tr/0-9//dc;
+
+my $LOC = 'ibex1e.ibx?w=w&gp=1&qstr=1&n=' . $NUM;
+if (!$INP{'qstr'}) {
+  if ($INP{'cptck'}) {
+    $LOC .= '&cpt=' . $INP{'cpt'} . '&cptck=' . $INP{'cptck'} . '&cptname='
+          . $INP{'cptname'} . '&cptnameck=' . $INP{'cptnameck'};
+    IBEX::Utils::loc($LOC);
+  }
+  elsif ($INP{'icdck'}) {
+    $LOC .= '&icd=' . $INP{'icd'} . '&icdck=' . $INP{'icdck'} . '&icdname='
+          . $INP{'icdname'} . '&icdnameck=' . $INP{'icdnameck'} . '&dx_type='
+          . $DX_TYPE;
+    IBEX::Utils::loc($LOC);
+  }
+  elsif ($INP{'svcsch'} == 1) {
+    $LOC .= '&svcsch=1&svcst=' . $INP{'svcst'} . '&svcl=' . $INP{'svcl'};
+    IBEX::Utils::loc($LOC);
+  }
+}
+
+IBEX::Utils::wlr('K') if ($GP != 1 && $NUM =~ /\D/);
+IBEX::Utils::wlr('G') unless $user_grid->is_at_least_read(CODES);
+
+if ($GP == 1 && !$NUM) {
+  if ($ALTNAME =~ /.*?(?:\^Q[XCS])(\d+)/i) {
+    $ALTCODE = $1;
+  }
+  elsif ($ALTCODE =~ /.*?(?:\^Q[XSC])(\d+)/i) {
+    $ALTCODE = $1;
+  }
+  else {
+    $ALTCODE = '';
+  }
+
+  $ALTNAME = tr/^//d;
+  $ALTNAME = s/%20/-/g;
+  $ALTNAME = tr/ /-/;
+}
+
+my $SVCCS         = $ORG->get_field('svccs');
+my $sql_limit     = $ORG->get_field('sqllimit');
+my $limit         = $sql_limit;
+$limit            =~ tr/0-9//dc;
+my $root          = $ORG->get_field('root');
+my $icd_rev       = $ORG->org_options->get_option(IBEX::OrgOptions::ICD_REVISION());
+my $opt_icd10     = ($icd_rev eq IBEX::OrgOptions::ICD10());
+
+# Get the code system names
+my %dx_code_disp;
+foreach my $code_id (@{DIAGNOSTIC_CODES()}) {
+  my $obj = IBEX::CodeSystem->new($code_id);
+  $dx_code_disp{$code_id} = $obj->get_display();
+}
+# Make the title for custom diagnosis correct
+$dx_code_disp{IBEX::CodeSystem::CUSTOM_DIAGNOSIS()} = $site_settings->get('custom_diagnosis_title');
+
+# Blow away cache files for ibex5o
+my $sql = 'SELECT id FROM idx WHERE site=? AND type=? AND status=?';
+while (my $res = $IDB->select_rows($sql, $SITE, 'Y', 'A')) {
+  my $file = $res->{'id'};
+  unlink "$root/temp/ibex5o_$file.html" if -e "$root/temp/ibex5o_$file.html";
+}
+
+### service types
+my %SVCTPS;
+if ($INP{'svcmn'} == 1) {
+  my $sql = 'SELECT num,status,name FROM cde WHERE type=? AND site=? AND status=?';
+  while (my $res = $IDB->select_rows($sql, 'S', $SVCCS, 'A')) {
+    $SVCTPS{ $res->{'name'} } = $res->{'num'};
+  }
+}
+
+### services for a service type
+if ($INP{'svctp'} =~ /\S/) {
+  my $res = $IDB->select_row('SELECT name FROM cde WHERE num=? AND type=? AND site=?', $INP{'svctp'}, 'S', $SVCCS);
+  IBEX::Utils::wlr('K') unless $res->{'name'};
+}
+
+### choose chart group type by altcode - disabled grptype pending uniqueness of altcode
+if ($GP == 1 && !$NUM && $ALTCODE =~ /\S/) {
+  $NUM = $IDB->select_row('SELECT num FROM cde WHERE type=? AND site=? AND altcode=? AND status=?','G', $SVCCS, $ALTCODE, 'A')->{'num'};
+}
+
+my (%CDE, $colorcode);
+if ($NUM) {
+  my $res = $IDB->select_row('SELECT cde.*, qcm.QCPR_procedure_code, qcm.QCPR_product_code FROM cde LEFT JOIN QCPR_combo_med qcm on qcm.cde_num = cde.num WHERE num=? AND site=?', $NUM, $SITE);
+  %CDE = %{ $res };
+  IBEX::Utils::wlr('K') if ($CDE{'num'} !~ /\S/ || $CDE{'type'} ne 'G');
+  $ALTCODE = $CDE{'altcode'};
+  $ACT     = 'Change';
+  my $typname = $IDB->select_row('SELECT name FROM cde where num=? AND site=?', $CDE{'grptype'}, $SITE);
+  if ($typname->{'name'} =~ /Clinical Pathway/ || $typname->{'name'} =~ /^Medication/){
+     $colorcode =1;
+  }
+}
+
+my $PARENT_TYPE;
+if ($CDE{'grptype'}) {
+  $PARENT_TYPE = $IDB->select_row('SELECT * FROM cde WHERE num=? AND site=?', $CDE{'grptype'}, $SITE)->{'altcode'};
+}
+
+my @status_list = (
+  {
+    'id'   => 'A',
+    'name' => 'Active',
+    'sel'  => ($CDE{'status'} eq 'A')
+  },
+  {
+    'id'   => 'I',
+    'name' => 'Inactive',
+    'sel'  => ($CDE{'status'} eq 'I')
+  },
+);
+
+my @color_list = (
+  {},
+ 	{
+    'id'   => 'Aqua',
+    'name' => 'Aqua',
+    'sel'  => ($CDE{'color'} eq 'Aqua')
+  },
+	{
+    'id'   => 'Black',
+    'name' => 'Black',
+    'sel'  => ($CDE{'color'} eq 'Black')
+  },
+	{
+    'id'   => 'Blue',
+    'name' => 'Blue',
+    'sel'  => ($CDE{'color'} eq 'Blue')
+  },
+  {
+    'id'   => 'Fuchsia',
+    'name' => 'Fuchsia',
+    'sel'  => ($CDE{'color'} eq 'Fuchsia')
+  },
+  {
+    'id'   => 'Gray',
+    'name' => 'Gray',
+    'sel'  => ($CDE{'color'} eq 'Gray')
+  },
+  {
+    'id'   => 'Green',
+    'name' => 'Green',
+    'sel'  => ($CDE{'color'} eq 'Green')
+  },
+  {
+    'id'   => 'Lime',
+    'name' => 'Lime',
+    'sel'  => ($CDE{'color'} eq 'Lime')
+  },
+  {
+    'id'   => 'Maroon',
+    'name' => 'Maroon',
+    'sel'  => ($CDE{'color'} eq 'Maroon')
+  },
+  {
+    'id'   => 'Navy',
+    'name' => 'Navy',
+    'sel'  => ($CDE{'color'} eq 'Navy')
+  },
+  {
+    'id'   => 'Olive',
+    'name' => 'Olive',
+    'sel'  => ($CDE{'color'} eq 'Olive')
+  },
+  {
+    'id'   => 'Orange',
+    'name' => 'Orange',
+    'sel'  => ($CDE{'color'} eq 'Orange')
+  },
+  {
+    'id'   => 'Purple',
+    'name' => 'Purple',
+    'sel'  => ($CDE{'color'} eq 'Purple')
+  },
+  {
+    'id'   => 'Red',
+    'name' => 'Red',
+    'sel'  => ($CDE{'color'} eq 'Red')
+  },
+  {
+    'id'   => 'Silver',
+    'name' => 'Silver',
+    'sel'  => ($CDE{'color'} eq 'Silver')
+  },
+  {
+    'id'   => 'Teal',
+    'name' => 'Teal',
+    'sel'  => ($CDE{'color'} eq 'Teal')
+  },
+  {
+    'id'   => 'White',
+    'name' => 'White',
+    'sel'  => ($CDE{'color'} eq 'White')
+  },
+  {
+    'id'   => 'Yellow',
+    'name' => 'Yellow',
+    'sel'  => ($CDE{'color'} eq 'Yellow')
+  },
+);
+
+my (@grptype_list, %GRPTPS1, @grpcde_list, @combo_med_groups);
+$sql = 'SELECT num,name,site,altcode FROM cde WHERE status=? AND type=? AND site IN(?, ?) ORDER BY name';
+while (my $res = $IDB->select_rows($sql, 'A', 'T', $SVCCS, $SITE)) {
+  $GRPTPS1{ $res->{'num'} } = $res->{'name'};
+  $res->{'sel'} = 1 if ($CDE{'grptype'} == $res->{'num'});
+  $res->{'name'} = IBEX::Escape::html_escape($res->{'name'});
+  push @grpcde_list , $res if ($res->{'altcode'} eq'M' || $res->{'altcode'} eq 'C');
+  push @combo_med_groups, $res if $res->{'altcode'} eq 'X';
+  push @grptype_list, $res if ($res->{'site'} == $SITE);
+}
+
+my $AUDIT_VIEW;
+if ($NUM && $user_grid->is_at_least_read(RECORD_CHANGES)) {
+  $AUDIT_VIEW = $IDB->select_row('SELECT num FROM aud WHERE site=? AND prog=? AND audkey=? AND dte>?', $SITE, 'ibex99', $SITE, '0')->{'num'};
+}
+
+my %USERNAME;
+$sql = "SELECT num,last,first FROM drs WHERE num IN (?, ?)";
+while (my $res = $IDB->select_rows($sql, $CDE{'usradd'}, $CDE{'usrchg'})) {
+  $USERNAME{ $res->{'num'} } = $res->{'first'} . ' ' . $res->{'last'}
+}
+
+$MP->screen_name('Groups');
+$MP->focus('name') if ($ACT eq 'Add');
+
+$MP->javascript('javascript/admin/groups.js' => 'load');
+print $MP->get_display;
+
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex1e.tmpl');
+
+my $selected_drug_db = $ORG->org_options->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR());
+
+$tmpl->param(
+  'site'               => $SITE,
+
+  'group_num'          => $NUM,
+
+  'group_not_found'    => !$NUM && $GP == 1 ? 'Group not found' : undef,
+
+
+  'charge_by_doc'      => $GP,
+  'combo_med'          => ($PARENT_TYPE eq 'X'),
+
+  'drugdb'             => $selected_drug_db,
+
+  'name_label'         => 'Name',
+  'group_name'         => $CDE{'name'},
+  'group_name_html'    => IBEX::Escape::html_escape($CDE{'name'}),
+  'group_name_js_html' => IBEX::Escape::js_html_escape($CDE{'name'}),
+
+  'type_label'         => 'Type',
+  'type_name'          => IBEX::Escape::html_escape($GRPTPS1{ $CDE{'grptype'} }),
+  'grptype_list'       => \@grptype_list,
+  'grpcde_list'        => \@grpcde_list,
+
+  'alt_enter'          => $ALTENTER,
+  'alt_label'          => 'Alt',
+  'alt_code'           => IBEX::Escape::html_escape($ALTCODE),
+
+  'combo_med_groups'   => \@combo_med_groups,
+
+  'qcpr'               => $ORG->org_options->is_MEDISPAN(IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  'product_code_label' => 'Product Code',
+  'procedure_code_label' => 'Procedure Code',
+  'qcpr_product_code'  => $CDE{'QCPR_product_code'},
+  'qcpr_procedure_code' => $CDE{'QCPR_procedure_code'},
+
+  'status_label'       => 'Status',
+  'status_name'        => (($CDE{'status'} eq 'A') ? 'Active' : ($CDE{'status'} eq 'I') ? 'Inactive' : $CDE{'status'}),
+  'status_list'        => \@status_list,
+  'color_label'        => 'Color',
+  'color_name'         => $CDE{'color'},
+  'color_list'         => \@color_list,
+  'color_code'         => $colorcode,
+  'audit_view'         => $AUDIT_VIEW,
+  'by_label'           => 'by',
+  'start_label'        => 'Record<BR>Started',
+  'start_user'         => IBEX::Escape::html_escape($USERNAME{ $CDE{'usradd'} } || $CDE{'usradd'}),
+  'start_date'         => IBEX::Time::date2str($CDE{'dateadd'}),
+  'change_label'       => 'Record<BR>Changed',
+  'change_user'        => IBEX::Escape::html_escape($USERNAME{ $CDE{'usrchg'} } || $CDE{'usrchg'}),
+  'change_date'        => IBEX::Time::date2str($CDE{'datechg'}),
+
+  'type_change'        => $user_grid->is_write(CODES),
+  'act_button'         => $ACT,
+  'change_button'      => ($user_grid->is_write(CODES) && $GP != 1),
+  'rep_button'         => (($ACT eq 'Add') ? 'Repeat' : ''),
+
+  'sql_limit'          => $sql_limit,
+
+  'search_label'       => 'Search',
+  'med_label'          => ' - Medication',
+  'infusion_label'     => ' - IV Infusion',
+  'additive_label'     => ' - Custom Additive',
+);
+
+my $cs = $ORG->code_share();
+my $med_indication_site = $cs->get_cs_site(IBEX::CodeShare::MED_INDICATION());
+
+### begin display/add/edit codes for known group
+if ($NUM) {
+
+  my @ROUTE;
+  my $sql = 'SELECT id,name FROM idx WHERE site=? AND type=? AND status=? ORDER BY misc2,name';
+  while (my $res = $IDB->select_rows($sql, $ORG->get_field('medroutecs'), 'AC', 'A')) {
+    $res->{'name'} = IBEX::Escape::html_escape($res->{'name'});
+    push @ROUTE, $res;
+  }
+
+  my @UNIT;
+  while (my $res = $IDB->select_rows($sql, $ORG->get_field('medunitcs'), 'BE', 'A')) {
+    $res->{'name'} = IBEX::Escape::html_escape($res->{'name'});
+    push @UNIT, $res;
+  }
+
+  my @SCHED;
+  while (my $res = $IDB->select_rows($sql, $ORG->get_field('medschdcs'), 'BS', 'A')) {
+    $res->{'name'} = IBEX::Escape::html_escape($res->{'name'});
+    push @SCHED, $res;
+  }
+
+  my @IND;
+  $sql = 'SELECT code, description FROM medication_indication WHERE site=? and status=? ORDER BY position, description';
+  while ( my $res = $IDB->select_rows( $sql, $med_indication_site, 'A' ) ) {
+    $res->{'name'} = IBEX::Escape::html_escape($res->{'description'});
+    push @IND, $res;
+  }
+
+  my %GRPNAM;
+  $sql = 'SELECT num,name FROM cde WHERE type=? AND site=? AND status=?';
+  while (my $res = $IDB->select_rows($sql, 'S', $SVCCS, 'A')) {
+    $GRPNAM{ $res->{'num'} } = $res->{'name'};
+  }
+
+  my %change_links = (
+    'combo_med' => {
+      'group_num' => $NUM,
+      'action_id' => 'combock',
+      'charge_by_doc' => $GP,
+      'label' => 'Combo Med',
+    },
+    'svc' => {
+      'group_num' => $NUM,
+      'action_id' => 'svcmn',
+      'charge_by_doc' => $GP,
+      'label' => 'SVC',
+    },
+    'cpt' => {
+      'group_num' => $NUM,
+      'action_id' => 'cptmn',
+      'charge_by_doc' => $GP,
+      'label' => 'CPT',
+    },
+    'icd9' => {
+      'group_num' => $NUM,
+      'action_id' => 'icdmn',
+      'charge_by_doc' => $GP,
+      'label' => $dx_code_disp{IBEX::CodeSystem::ICD9_DIAG()},
+      'extra_param' => 'dx_type',
+      'extra_val' => 'N',
+    },
+    'icd10' => {
+      'group_num' => $NUM,
+      'action_id' => 'icdmn',
+      'charge_by_doc' => $GP,
+      'label' => $dx_code_disp{IBEX::CodeSystem::ICD10_DIAG()},
+      'extra_param' => 'dx_type',
+      'extra_val' => 'T',
+    },
+    'icd_custom' => {
+      'group_num' => $NUM,
+      'action_id' => 'icdmn',
+      'charge_by_doc' => $GP,
+      'label' => $site_settings->get('custom_diagnosis_title'),
+      'extra_param' => 'dx_type',
+      'extra_val' => 'C',
+    },
+    'med' => {
+      'group_num' => $NUM,
+      'action_id' => 'medmn',
+      'charge_by_doc' => $GP,
+      'label' => 'Medication',
+    },
+    'iv_base' => {
+      'group_num' => $NUM,
+      'action_id' => 'basemn',
+      'charge_by_doc' => $GP,
+      'label' => 'IV Infusion',
+    },
+    'iv_add' => {
+      'group_num' => $NUM,
+      'action_id' => 'addmn',
+      'charge_by_doc' => $GP,
+      'label' => 'Custom Additive',
+    },
+    'iv_order' => {
+      'group_num' => $NUM,
+      'action_id' => 'ivck',
+      'charge_by_doc' => $GP,
+      'label' => 'IV Order',
+    }
+  );
+
+  my %GRP_INFO;
+  my ($sel_types, @sel_vals, @change_links);
+  my ($iv_search, $iv_base_found);
+  if ($PARENT_TYPE eq 'X') {
+    $sel_types = '?';
+    push @sel_vals, 'M';
+    push @change_links, $change_links{'med'};
+  }
+  elsif ($PARENT_TYPE eq 'F' || $PARENT_TYPE eq 'I') {
+    $sel_types = '?,?';
+    push @sel_vals, 'B', 'A';
+		if ($PARENT_TYPE eq 'I') {
+			$iv_search = 1;
+		}
+		else {
+			push @change_links, $change_links{'iv_base'}, $change_links{'iv_add'};
+		}
+  }
+  else {
+    $sel_types = '?,?,?,?,?,?';
+    push @sel_vals, 'I','S','C','M','X','V';
+    push @change_links, $change_links{'svc'}, $change_links{'cpt'};
+    if (!$opt_icd10) {
+      push @change_links, $change_links{'icd9'};
+    }
+    push @change_links, $change_links{'icd10'};
+    if ($ORG->org_options->is_YES(IBEX::OrgOptions::CANADIAN()) && $site_settings->get('custom_diagnosis') == 1) {
+      push @change_links, $change_links{'icd_custom'};
+    }
+    push @change_links, $change_links{'med'}, $change_links{'combo_med'};
+    if ($selected_drug_db eq IBEX::OrgOptions::MEDISPAN()) {
+      push @change_links, $change_links{'iv_order'};
+    }
+  }
+  my @ndc_list;
+  $sql = "
+    SELECT grp.*,c2.altcode,code_systems.display,code_systems.id AS 'code_system'
+      FROM grp
+      LEFT JOIN code_systems ON code_systems.id=grp.svctype
+      LEFT JOIN cde c1 ON c1.num = grp.num
+			LEFT JOIN cde c2 ON c2.num = c1.grptype
+    WHERE grp.num=? AND grp.site=? AND grp.type in ($sel_types) ORDER BY grp.type DESC,svctype,grp.name";
+  while (my $res = $IDB->select_rows($sql, $NUM, $SITE, @sel_vals)) {
+		$iv_base_found = 1 if $PARENT_TYPE eq 'I' && $res->{'type'} eq 'B';
+		next unless $res->{'type'}; # no actual data, only the grptype value was returned
+    # skip all ICD-9 codes when in ICD-10 mode
+    next if $res->{'type'} eq 'I' && $icd_rev eq IBEX::OrgOptions::ICD10() && $res->{'code_system'} == IBEX::CodeSystem::ICD9_DIAG();
+    push @{ $GRP_INFO{ $res->{'type'} } }, $res;
+    push @ndc_list, $res->{'code'} if ($res->{'type'} eq 'M');
+  }
+
+  my $med_ind_obj = IBEX::Indication::Actions->new($ORG);
+  my $med_ind_list = $med_ind_obj->get_medication_indication_list();
+
+  my %TBLTITLE = ('C' => 'CPT', 'S' => 'SVC', 'I' => 'ICD', 'M' => 'MED', 'B' => 'IV Infusion', 'A' => 'Custom Additive', 'V' => 'IV Order');
+
+  require IBEX::Formulary;
+  my $formulary = IBEX::Formulary->new($ORG->get_field('frmcs'), $IDB);
+
+  my @type_info;
+  foreach my $type ('S', 'C', 'I', 'M', 'B', 'A', 'V') {
+    my %svc_type;
+    if ($type eq 'M') {
+      foreach my $sel (@{ $GRP_INFO{'X'} }) {    # Combo medications
+        $sel->{'type_M'} = 1;
+        push @{$svc_type{$sel->{'svctype'}}}, $sel;
+      }
+    }
+    foreach my $sel (@{ $GRP_INFO{ $type } }) {
+      $sel->{'type_' . $type} = 1;
+      if ($type eq 'M') {
+        $sel->{'svctype'} = $TBLTITLE{$type};
+      }
+      push @{$svc_type{$sel->{'svctype'}}}, $sel;
+    }
+
+    my @svc_info;
+    foreach my $types (sort keys %svc_type) {
+      my $SVCTYPE;
+      my $x = 0;
+      my @svc_item;
+
+			my $altcode;
+      foreach my $sel (@{$svc_type{$types}}) {
+			  $altcode                             = $sel->{'altcode'};
+        $SVCTYPE                             = $sel->{'svctype'};
+        $sel->{'type_' . $type}              = 1;
+        $sel->{'altcode_' . $sel->{'altcode'}} = 1;
+        $sel->{'sel_type_' . $sel->{'type'}} = 1;
+		    $sel->{'sel_type'} 					         = 1;
+        $sel->{'combo_med'}                  = ($PARENT_TYPE eq 'X');
+		    $sel->{'delete_title'}				       = 'Click to delete from group';
+        $sel->{'type_change'}                = $user_grid->is_write(CODES);
+    		$sel->{'default_selected'}           = ($sel->{'defaulted'} eq 'Y');
+    		$sel->{'group_num'}                  = $sel->{'num'};
+    		$sel->{'grp_id'}                     = $sel->{'id'};
+    		$sel->{'svc_section'}                = $sel->{'svctype'};
+    		$sel->{'default_column'}             = 'Default';
+
+
+        if ($type eq 'M' || $type eq 'B' || $type eq 'A' || $type eq 'V') {
+          ## We want the bases and additives to display the same as the meds.
+          $sel->{'type_M'} = 1;
+          $sel->{'show_notes'} = $type eq 'M' || $type eq 'V';
+
+          if ($sel->{'type'} eq 'M' || $sel->{'type'} eq 'X' || $sel->{'type'} eq 'B' || $sel->{'type'} eq 'V') {
+            require IBEX::Medication;
+            my $med = IBEX::Medication->load_from_group($IDB, $USER, '1', $SITE, $sel->{'id'});
+            my @components = $med->get_components();
+
+            if ($med->is_drug()) {
+              ## obsoleted drugs with have a negative in front of the NDC or DDID
+              if (substr($sel->{'code'}, 0, 1) ne '-') {
+                $sel->{'name'} = IBEX::Escape::html_escape($med->get_full_name('no_dose'));
+                $sel->{'name'} .= $formulary->get_icon_formulary($components[0]->get_packaging_id());
+                $sel->{'name'} .= "\n";
+              }
+              else {
+                $sel->{'obsolete'} = 'Medication cannot be ordered';
+              }
+            }
+
+            my $TTL;
+            if ($med->is_combo()) {
+              $sel->{'name'} = IBEX::Escape::html_escape($med->get_name());
+
+              # display the combo-med components in a mouseover
+              foreach my $comp (@components) {
+                if (!$comp->{'component_code'} || substr($sel->{'component_code'}, 0, 1) eq '-') {
+                  $TTL .= 'Obsolete Medication - ' . IBEX::Escape::html_escape($comp->{'group_name'}) . "\n";
+                  $sel->{'obsolete'} = 'A component cannot be ordered';
+                }
+                else {
+                  $TTL .= IBEX::Escape::html_escape($comp->get_full_name('no_dose')) . ' ' .
+                          $formulary->get_text_formulary($comp->get_packaging_id()) . "\n";
+                  if (exists $med_ind_list->{$comp->{'drug_category_id'}}) {
+                    $sel->{'med_ind'} = 1;
+                  }
+                }
+              }
+              chomp $TTL;
+            }
+            elsif ($sel->{'type'} eq 'M' && exists $med_ind_list->{$components[0]->{'drug_category_id'}}) {
+              $sel->{'med_ind'} = 1;
+            }
+
+            $sel->{'ttl'} = $TTL;
+          }
+
+          my @route;
+          foreach (@ROUTE) {
+            my %opt = %{ $_ };
+            $opt{'sel'} = 1 if $opt{'id'} eq $sel->{'route'};
+            push @route, \%opt;
+          }
+
+          $sel->{'route_options'} = \@route;
+
+          my @unit;
+          foreach (@UNIT) {
+            my %opt = %{ $_ };
+            $opt{'sel'} = 1 if $opt{'id'} eq $sel->{'unit'};
+            push @unit, \%opt;
+          }
+
+          $sel->{'unit_options'} = \@unit;
+
+					my @sched;
+					foreach (@SCHED) {
+						my %opt = %{ $_ };
+						$opt{'sel'} = 1 if $opt{'id'} eq $sel->{'schedule'};
+						push @sched, \%opt;
+					}
+
+					$sel->{'sched_options'} = \@sched;
+
+          my @indication;
+          foreach ( @IND ) {
+            my %opt = %{ $_ };
+            $opt{'sel'} = 1 if $opt{'code'} eq $sel->{'indication'};
+            push @indication, \%opt;
+          }
+
+          $sel->{'ind_options'} = \@indication;
+        }
+        else {
+          $sel->{'left'} = 1 if !$x;
+          $x = !$x;
+        }
+        push @svc_item, $sel;
+      }
+
+      my @sorted_svc_item = sort { lc($a->{'name'}) cmp lc($b->{'name'}) } (@svc_item);
+
+      if ($type ne 'M' && $x) {
+        push @sorted_svc_item, undef;
+      }
+
+      my $id_suffix = $type eq 'M' ? 'meds'
+                    : $type eq 'C' ? 'cpts'
+                    : $type eq 'B' ? 'base'
+                    : $type eq 'A' ? 'additive'
+                    : $type eq 'V' ? 'iv_order'
+                    : $type eq 'I' ? 'icd_' . $SVCTYPE
+                    :                'svc_' . $SVCTYPE;
+      my $label_text = $type eq 'B' ? 'IV Infusion'
+                     : $type eq 'A' ? 'Custom Additive'
+                     : $type eq 'V' ? 'IV Order'
+                     : 'Med';
+      push @svc_info, {
+        'type_' . $type        => 1,
+        'group_num'            => $NUM,
+        'svc_name'             => IBEX::Escape::html_escape($GRPNAM{$SVCTYPE} || $dx_code_disp{$SVCTYPE} || $SVCTYPE || $TBLTITLE{$type}),
+        'svc_item'             => \@sorted_svc_item,
+        'default_label'        => 'Default Checked Orders',
+        'change_details_label' => "Change $label_text Details",
+        'type_change'          => $user_grid->is_write(CODES),
+        'id_suffix'            => $id_suffix,
+        'change_med'           => $user_grid->is_write(CODES) && ($type eq 'M' || $type eq 'V' || ( $altcode ne 'F' && ( $type eq 'B' || $type eq 'A' ) ) ),
+      };
+    }
+
+    push @type_info, {
+      'type_' . $type => 1,
+      'type'          => $type,
+      'svc_info'      => \@svc_info
+    };
+  }
+  $tmpl->param('type_info' => \@type_info, 'change_links' => \@change_links);
+
+  # Display the 'menu' selections to select the elements to be added
+
+  if ($INP{'svcmn'}) {
+    use locale;
+    my @svcmn;
+    my %svcmn_sel;
+    my $cnt = 1;
+    foreach (sort keys %SVCTPS) {
+      $svcmn_sel{'group_num'}   = $NUM;
+      $svcmn_sel{'num_' . $cnt }  = $SVCTPS{ $_ };
+      $svcmn_sel{'name_' . $cnt } = $_;
+      $cnt++;
+
+      if ($cnt == 4) {
+        my %tmp    = %svcmn_sel;
+        push @svcmn, \%tmp;
+        %svcmn_sel = ();
+        $cnt        = 1;
+      }
+    }
+
+    push @svcmn, \%svcmn_sel if (%svcmn_sel);
+    $tmpl->param(
+                  'svcmn'          => \@svcmn,
+                  'list_click'     => 'Click for the list of services',
+                  'starts_label'   => 'Starts With',
+                  'contains_label' => 'Contains'
+               );
+  }
+
+  my $TYP;
+  if ($INP{'cptmn'} || $INP{'icdmn'} == 1) {
+    $TYP = $INP{'cptmn'} ? 'CPT' : 'ICD';
+    $tmpl->param(
+                  'cptmn_icdmn'    => get_code_system_label($TYP, \%dx_code_disp, $DX_TYPE),
+                  'cpt_icd'        => lc $TYP,
+                  'dx_type'        => $DX_TYPE,
+                  'code_label'     => 'Code',
+                  'desc_label'     => 'Description',
+                  'find_label'     => 'Find',
+                  'starting_label' => 'Starting',
+                  'ending_label'   => 'Ending',
+                  'anywhere_label' => 'Anywhere',
+                  'enter_label'    => 'Search',
+                  'clear_label'    => 'Clear'
+               );
+  }
+
+
+  # Custom diagnosis
+  if ($DX_TYPE eq 'C') {
+    $tmpl->param('custom_diagnosis' => 1);
+  }
+
+  if ($INP{'medmn'} && !$INP{'medsch'}) {
+    my %search_settings = (
+      'template'  => $tmpl,
+      'formulary' => $ORG->get_field('medexactmatch') eq 'Y',
+      'inpat'     => ($ORG->get_field('medinpat')  eq 'Y' ? 'Y' : 'N'),
+      'outpat'    => ($ORG->get_field('medoutpat') eq 'Y' ? 'Y' : 'N'),
+      'pyxis'     => ($ORG->get_field('medpyxis')  eq 'Y' ? 'Y' : 'N'),
+      'pcng'      => 1,
+      'stype'     => ($selected_drug_db eq IBEX::OrgOptions::MEDISPAN() ? 1 : 0),
+      'search_params' => {'site' => $SITE},
+      'extra_data' => {'drug_db' => $selected_drug_db},
+   );
+
+    if ($selected_drug_db eq IBEX::OrgOptions::MEDISPAN()) {
+      $search_settings{'present_type'} = 'autocomplete.list-with-description-bold-template';
+      $search_settings{'present_keys'} = [{'template' => 'text', 'item' => 'Name'}, {'template' => 'description', 'item' => 'ProcedureName'}];
+      $search_settings{'search_term_only'} = 1;
+    }
+
+    my $drug_search = IBEX::Drug::Search->new(%search_settings);
+
+    $drug_search->step1_bar_search();
+    $tmpl->param('medmn' => 1);
+  }
+  elsif ( ( $iv_search && ! $iv_base_found ) || $INP{'basemn'} ) {
+    require IBEX::Autocomplete;
+    my $base_ac = IBEX::Autocomplete->new(
+      'name'          => 'drug_search',
+      'api_path'      => $PARENT_TYPE eq 'I' ? 'getIVBaseSearchPath' : 'getBaseAndAdditiveSarchPath',
+      'width'         => '300',
+      'select_action' => 'selectBase',
+      'delay'         => '300',
+      'min_length'    => '1',
+      'remote_params' => {
+        'name' => 'getSearchRequest',
+        'resultLimit' => 100,
+        'site' => $SITE,
+      },
+      'presentation_type' => 'autocomplete.list-with-description-bold-template',
+      'presentation_keys' => [{'template' => 'text', 'item' => 'Name'}, {'template' => 'description', 'item' => 'ProcedureName'}],
+   );
+
+    $tmpl->param('searcher' => $base_ac->render(), 'basemn' => 1);
+  }
+  elsif ( ( $iv_search && $iv_base_found ) || $INP{'addmn'} ) {
+    require IBEX::Autocomplete;
+    my $add_ac = IBEX::Autocomplete->new(
+      'name'          => 'drug_search',
+      'api_path'      => $PARENT_TYPE eq 'I' ? 'getIVAdditiveSearchPath' : 'getBaseAndAdditiveSarchPath',
+      'width'         => '300',
+      'select_action' => 'selectAdditive',
+      'delay'         => '300',
+      'min_length'    => '1',
+      'remote_params' => {
+        'name' => 'getSearchRequest',
+        'resultLimit' => 100,
+        'site' => $SITE,
+        'distinct' => 'true',
+      },
+      'presentation_type' => 'autocomplete.default-template',
+      'presentation_keys' => [{'template' => 'text', 'item' => 'Name'}],
+    );
+
+    $tmpl->param('searcher' => $add_ac->render(), 'addmn' => 1);
+  }
+
+  if ($INP{'combock'} || $INP{'ivck'}) {
+    my (@combo_meds, @combo_types, %combo_med, %combo_sel);
+
+    my $altcode = $INP{'combock'} ? 'X' : 'I';
+    my $sql = 'SELECT num FROM cde WHERE site=? AND type=? AND altcode=?';
+    while (my $res = $IDB->select_rows($sql, $SITE, 'T', $altcode)) {
+      push @combo_types, $res->{'num'};
+    }
+
+    $sql = 'SELECT num,name FROM cde WHERE grptype IN (' . join(',', map {'?'} @combo_types) . ') AND status=? and site=?';
+    while (my $res = $IDB->select_rows($sql, @combo_types, 'A', $SVCCS)) {
+      $combo_sel{$res->{'name'}} = $res->{'num'};
+    }
+
+    $sql = 'SELECT * from grp WHERE num in (' . join(',', map {'?'} values %combo_sel) . ') AND status=? and site=?';
+    while (my $res = $IDB->select_rows($sql, values %combo_sel, 'A', $SVCCS)) {
+      push @{ $combo_med{'num'} }, $res;
+    }
+
+    @combo_meds = ();
+    foreach my $sel (sort keys %combo_sel) {
+      my @components;
+
+      foreach my $med (@{$combo_med{$combo_sel{$sel}}}) {
+        push @components, $med;
+      }
+
+      push @combo_meds,
+        {
+          'group_num'  => $NUM,
+          'combo_name' => IBEX::Escape::html_escape($sel),
+          'code'       => $combo_sel{ $sel },
+          'components' => \@components
+        };
+    }
+
+    $tmpl->param('combock' => $INP{'combock'}, 'ivck' => $INP{'ivck'}, 'combo_meds' => \@combo_meds);
+  }
+  elsif ($INP{'base'}) {
+    my @bases;
+
+    my $sql = 'select procedure_name, procedure_code from QCPR_procedure where site = ? order by procedure_name';
+    while (my $res = $IDB->select_rows($sql, $SITE)) {
+      push @bases, {
+        'group_num' => $NUM,
+        'base_name' => IBEX::Escape::html_escape($res->{'procedure_name'}),
+        'code' => $res->{'procedure_code'}
+      };
+    }
+
+    $tmpl->param('use_base' => 1, 'procs' => \@bases);
+  }
+  elsif ($INP{'additive'}) {
+    my @adds;
+
+    my $sql = 'select product_name, product_code from QCPR_product where site = ? order by product_name';
+    while (my $res = $IDB->select_rows($sql, $SITE)) {
+      push @adds, {
+        'group_num' => $NUM,
+        'add_name' => IBEX::Escape::html_escape($res->{'product_name'}),
+        'code' => $res->{'product_code'}
+      };
+    }
+
+    $tmpl->param('use_adds' => 1, 'adds' => \@adds);
+  }
+
+  # output the list of elements that can be added to the group
+  if ($INP{'svctp'} || $INP{'svcsch'}) {
+    my $where_clause;
+    my @where_vals;
+
+    if ($INP{'svcsch'}) {
+      my $LIKET = ($INP{'svcl'} eq 'sw') ? '' : '%';
+      $where_clause = '(name LIKE ? OR code=?)';
+      push @where_vals, "$LIKET$INP{'svcst'}%", $INP{'svcst'};
+    }
+    else {
+      $where_clause = 'svctype=?';
+      push @where_vals, $INP{'svctp'};
+    }
+
+    my @svclist;
+    my %info;
+    my $cnt = 1;
+    my $sql_cnt;
+    my $sql = "SELECT $sql_limit code,name FROM svc WHERE site=? AND status=? AND $where_clause ORDER BY name";
+    while (my $res = $IDB->select_rows($sql, $SVCCS, 'A', @where_vals)) {
+      $sql_cnt++;
+      $info{'group_num'} = $NUM;
+      $info{'add_title'} = "Click to add to group";
+      $info{'code_' . $cnt } = IBEX::Escape::url_escape($res->{'code'});
+      $info{'name_' . $cnt } = $res->{'name'};
+      $cnt++;
+      if ($cnt == 4) {
+        my %tmp = %info;
+        push @svclist, \%tmp;
+        %info = ();
+        $cnt   = 1;
+      }
+    }
+    $tmpl->param('exceed_limit' => 1) if ($sql_cnt >= $limit);
+
+    push @svclist, \%info if (%info);
+    $tmpl->param(
+                  'svctp'   => 1,
+                  'svcname' => 'Search Results',
+                  'svclist' => \@svclist,
+               );
+  }
+
+  if ($INP{'cptck'} || $INP{'icdck'}) {
+    my $sel = $INP{'cptck'} ? 'cpt' : 'icd';
+    my $sql = "SELECT $sql_limit code,name FROM $sel";
+    my (@where, @vals);
+    if ($TYP eq 'ICD') {
+      push @where, 'status=?';
+      push @vals, 'A';
+    }
+
+    if ($INP{ $sel } =~ /\S/) {
+      my $codeSearch = $INP{$sel};
+      unless ($codeSearch =~ /[^a-zA-Z0-9]/) { # CPT codes can only be alphanumeric
+        $codeSearch = IBEX::DB::safe_sql($codeSearch);
+        my $b = ($INP{ $sel . 'ck'} ne 's') ? '%' : '';
+        my $e = ($INP{ $sel . 'ck'} ne 'e') ? '%' : '';
+        push @where, qq{code LIKE '${b}${codeSearch}${e}'};
+      }
+    }
+
+    if ($INP{ $sel . 'name'} =~ /\S/) {
+      my $b = ($INP{ $sel . 'nameck'} ne 's') ? '%' : '';
+      my $e = ($INP{ $sel . 'nameck'} ne 'e') ? '%' : '';
+      push @where, 'name LIKE ?';
+      push @vals, $b . $INP{ $sel . 'name'} . $e;
+    }
+
+    $sql .= ' WHERE ' . join(' AND ', @where) if (@where);
+
+    if ($sel eq 'icd') {
+      ## Get the different code_systems, which would include ICD-10 and ICD-10-CA
+      ## if the site is on ICD-10 mode or just ICD-9 if in ICD-9 mode
+      my @code_system_options;
+      if ($DX_TYPE ne IBEX::OrgOptions::ICD10()) {
+        push @code_system_options, IBEX::CodeSystem::ICD9_DIAG();
+      }
+      else {
+        push @code_system_options, IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG();
+      }
+      $sql .= ' AND code_system IN (' . join(',', map {'?'} @code_system_options) . ')';
+      push @vals, @code_system_options;
+    }
+
+    my $sql_cnt;
+    my @ck_list;
+    while (my $info = $IDB->select_rows($sql, @vals)) {
+      $sql_cnt++;
+      $info->{'name'}      =~ s/\s+$//;
+      $info->{'row'}       = $sql_cnt % 2;
+      $info->{'group_num'} = $NUM;
+      $info->{'type'}      = uc substr($sel, 0, 1);
+      $info->{'ttl'}       = 'Click to add to group';
+      $info->{'cde'}       = IBEX::Escape::url_escape($info->{'code'});
+      push @ck_list, $info;
+    }
+    $tmpl->param('exceed_limit' => 1) if ($sql_cnt >= $limit);
+
+    $tmpl->param(
+                  'cptck_icdck' => 1,
+                  'code_type'   => uc $sel,
+                  'desc_label'  => 'Description',
+                  'ck_list'     => \@ck_list,
+               );
+  }
+
+  if ($INP{'medsch'}) {
+    require IBEX::DrugDB;
+    my $drugdb = IBEX::DrugDB->new($ORG, $IDB);
+    my $formulary = IBEX::Formulary->new($ORG->get_field('frmcs'), $IDB);
+
+    my @med_list;
+    @med_list = sort { $a->{'brand'} cmp $b->{'brand'} || $a->{'dose_form'} cmp $b->{'dose_form'} || $a->{'strength'} cmp $b->{'strength'} } @{ $drugdb->get_drug_info_by_brand($BRAND, 'med') };
+
+    foreach my $sel (@med_list) { # needs to be in an separately from the above due to database usage
+      $sel->{'group_num'}      = $NUM;
+      $sel->{'ttl'}            = 'Click to add to group';
+      $sel->{'cde'}            = IBEX::Escape::url_escape($sel->{'ndc'});
+      $sel->{'formulary_icon'} = $formulary->get_icon_formulary($sel->{'ndc'});
+    }
+
+    $tmpl->param(
+                  'medsch'     => 1,
+                  'med_label'  => 'Medication',
+                  'code_label' => 'Code',
+                  'med_list'   => \@med_list,
+               );
+  }
+}
+
+print $tmpl->output();
+
+### end add/edit codes
+
+print '<BR><BR>'; # Links were getting cut off when a large number of services was present.
+print $MP->get_bottom();
+
+sub act {
+  my $show_records = shift;
+
+  my $SHOW = $MP->drs->display_options();
+  $SHOW->set_option(IBEX::DisplayOptions::RECORD_STATUS_SHOWN(), $show_records);
+  $SHOW->save_options($USER,$IDB);
+
+  IBEX::Utils::loc($ENV{'HTTP_REFERER'});
+}
+
+
+sub get_code_system_label {
+  my $type = shift;
+  my $dx_code_display = shift;
+  my $dx_type = shift;
+
+  if ($type ne 'ICD') {
+    return $type;
+  }
+
+  if ($dx_type eq 'C') {
+    return 0;
+  }
+
+  if ($dx_type eq IBEX::OrgOptions::ICD9()) {
+    return $dx_code_display->{IBEX::CodeSystem::ICD9_DIAG()};
+  }
+  else {
+    return $dx_code_display->{IBEX::CodeSystem::ICD10_DIAG()};
+  }
+}

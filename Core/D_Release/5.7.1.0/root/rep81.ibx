@@ -1,0 +1,557 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Medication;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib24.ibx';
+
+use constant {
+  ## Column headers
+  PATIENT     => 'Patient',
+  ORD_DOCTOR  => 'Ordering Physician',
+  MED         => 'Medication',
+  STRENGTH    => 'Strength',
+  FORM        => 'Form',
+  DOSE        => 'Dose',
+  ROUTE       => 'Route',
+  USER        => 'User',
+  ACTION      => 'Action',
+  ACTION_DATE => 'Action Date',
+  MANUAL_SIGN => 'Signature on File',
+};
+
+use constant ACTION_MAPPING => {
+  'cancel' => IBEX::Medication::CANCEL_TITLE(),
+  'cosign' => IBEX::Medication::COSIGN_TITLE(),
+  'del'    => IBEX::Medication::DELETE_TITLE(),
+  'give'   => IBEX::Medication::GIVE_TITLE(),
+  'hold'   => IBEX::Medication::HOLD_TITLE(),
+  'unhold' => IBEX::Medication::UNHOLD_TITLE(),
+  'discontinue' => IBEX::Medication::DISCONTINUE_TITLE(),
+  'discontinued' => IBEX::Medication::DISCONTINUED_TITLE(),
+};
+
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep81');
+
+my ($FROMDATE, $THRUDATE, $dogrid, %patients, %meds, $update, @overrides, $REP_USER, $IBEX, $PRINT, %doctors, $PRINTER, $TYPE);
+
+my $manual_sign_cbx = IBEX::Report::make_checkbox_name(MANUAL_SIGN);
+
+my $params = IBEX::Utils::get_params();
+foreach my $param ( IBEX::Utils::parse_params($params) ) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'adfrom_val') {
+    $FROMDATE = $value;
+  }
+  elsif ($name eq 'adthru_val') {
+    $THRUDATE = $value;
+  }
+  elsif ($name eq 'dogrid') {
+    $dogrid = $param->{'val'};
+  }
+  elsif ($name eq 'update') {
+    $update = 1;
+  }
+  elsif ($name eq $manual_sign_cbx) {
+    push @overrides, $value;
+  }
+  elsif ($name eq 'person') {
+    $REP_USER = $value;
+  }
+  elsif ($name eq 'p') {
+    $IBEX = $value;
+    $MP->pat($IBEX);
+  }
+  elsif ($name eq 'print') {
+    $PRINT = $value;
+  }
+  elsif ($name eq 'printer') {
+    $PRINTER = $value;
+  }
+  elsif ($name eq 'authreptype') {
+    $TYPE = $value;
+  }
+}
+
+my $SITE = $MP->site;
+my $drs = $MP->drs;
+my $org = $MP->org;
+
+my $sqllimit = $org->get_field('sqllimit');
+my $limit = $sqllimit;
+$limit =~ tr/0-9//dc;
+
+IBEX::Utils::wlr('U') if $drs->is_invalid_user();
+
+my $grid = $drs->permissions();
+IBEX::Utils::wlr('G') if    $grid->is_exclude(IBEX::Permission::USAGE_RPTS())
+                         && $grid->is_exclude(IBEX::Permission::MEDICATION_SVC())
+                         && $grid->is_exclude(IBEX::Permission::PRESCRIPTIONS());
+
+$MP->screen_name(_get_failure_type() . IBEX::PROGRAMS::program_name('rep81'));
+my $gridfile = $org->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep81.grid';
+my $baseurl  = "rep81.ibx?dogrid=rep81&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&p=$IBEX&person=$REP_USER";
+
+my $rep_user_name;
+if ($REP_USER) {
+  my $sql = 'select first + \' \' + last as name from drs where num = ?';
+  $rep_user_name = $IDB->select_row($sql, $REP_USER)->{'name'};
+}
+
+my $report = IBEX::Report->new($gridfile);
+my @header;
+if ($dogrid && !$update && !$PRINT) {
+  $report->extract($params);
+}
+else {
+  update_overrides(@overrides) if $update;
+
+  unless ($IBEX) {
+    push @header, PATIENT;
+  }
+  push @header, ORD_DOCTOR, MED, STRENGTH, FORM, DOSE, ROUTE;
+
+  unless ($REP_USER) {
+    push @header, USER;
+  }
+
+  push @header, ACTION, ACTION_DATE, MANUAL_SIGN;
+  $report->set_header(\@header);
+  $report->set_column_type(ACTION_DATE, IBEX::Report::DATE());
+  $report->set_column_type(MANUAL_SIGN, IBEX::Report::CHECKBOX());
+
+  my $sql = "SELECT $sqllimit f.id, f.usr, f.ibex, f.date, f.action, f.type, f.name, "
+          . 'f.signature_override, f.losecs, d.last + \', \' + d.first AS docname '
+          . 'FROM auth_failures f LEFT JOIN drs d ON d.num = f.usr '
+          . 'WHERE f.site = ?';
+  my @sql_params = ($SITE);
+  if ($TYPE ne 'all') {
+    $sql .= ' AND f.type = ?';
+    push @sql_params, $TYPE;
+  }
+  if ($REP_USER) {
+    push @sql_params, $REP_USER;
+    $sql .= ' AND f.usr = ?';
+  }
+
+  ##specific patient
+  if ($IBEX) {
+    push @sql_params, $IBEX;
+    $sql .= ' AND f.ibex = ?';
+    IBEX::Utils::wlr('K') unless $REP_USER;
+  }
+  ## regular from/thru dates
+  else {
+    push @sql_params, $FROMDATE, $THRUDATE;
+    $sql .= ' AND f.ibex BETWEEN ? and ?'
+  }
+
+  my %failures;
+  while (my $res = $IDB->select_rows($sql, @sql_params)) {
+    push @{ $failures{ $res->{'ibex'} }->{'failures'} }, $res;
+    $doctors{$res->{'usr'}} = $res->{'docname'} unless (exists $doctors{$res->{'usr'}});
+  }
+
+  foreach my $ibex (keys %failures) {
+    $failures{$ibex}->{'name'} = get_patient_name($ibex);
+  }
+
+  my $i;
+  my @rows;
+  foreach my $ibex (sort { $failures{$a}->{'name'} cmp $failures{$b}->{'name'} } keys %failures) {
+    my $style = 'data_row' . ((++$i % 2) ? '0' : '1');
+    # Process each row
+    foreach my $failure (sort { $a->{'date'} cmp $b->{'date'} } @{$failures{$ibex}->{'failures'}}) {
+
+      my @row_data;
+      unless ($IBEX) {
+        push @row_data, $failures{$ibex}->{'name'};
+      }
+
+      if ( $failure->{'type'} eq 'medsvc' ) {
+        my $med_data = get_medication_data($failure->{'ibex'}, $failure->{'losecs'});
+        my $order_for_usr = $med_data->get_order_for_usr();
+        if ( $failure->{'usr'} == $order_for_usr ) {
+          push @row_data, $failure->{'docname'};
+        } else {
+          push @row_data, get_doctor_name($order_for_usr);
+        }
+        push @row_data, $med_data->get_name;
+        if ( my @components = $med_data->get_components() ) {
+          my $comp = $components[0];
+          push @row_data, $comp->{'drug_strength'} =~ /\S/ ? $comp->{'drug_strength'} : '';
+          push @row_data, $comp->{'drug_form'} =~ /\S/ ? $comp->{'drug_form'} : '';
+        } else {
+          push @row_data, '', '';
+        }
+        push @row_data, $med_data->get_dose_unit_description;
+        push @row_data, $med_data->get_route_description;
+
+      }
+      elsif ( $failure->{'type'} eq 'rx' ) {
+        # Ordering physician N/A
+        push @row_data, '';
+        my ( $rx_name, $form, $strength, $route, $dose ) = split / : /, $failure->{'name'};
+        push @row_data, $rx_name, $strength, $form, $dose, $route;
+      }
+
+      unless ($REP_USER) {
+        push @row_data, $failure->{'docname'};
+      }
+
+      if ( $failure->{'type'} eq 'medsvc' ) {
+        push @row_data, ACTION_MAPPING()->{$failure->{'action'}};
+      }
+      elsif ( $failure->{'type'} eq 'rx' ) {
+        push @row_data, $failure->{'action'};
+      }
+
+      my $action_date = IBEX::Time::sql_datetime_to_timestamp($failure->{'date'});
+
+      if ($PRINT) {
+        my @row_copy = @row_data;
+        if ($IBEX) {
+          unshift @row_copy, $failures{$ibex}->{'name'};
+        }
+        push @row_copy, (
+          IBEX::Time::date2str($action_date), ## Update the action date to a readable string
+          $failure->{'signature_override'} ? IBEX::Report::CHECKED() : IBEX::Report::UNCHECKED(),
+        );
+
+        ## If printing, store the data for the output
+        push @rows, \@row_copy;
+      }
+
+      push @row_data, $action_date;
+
+      # Don't show the signature checkbox if the failure is an Rx.
+      unless ($failure->{'type'} eq 'rx') {
+        push @row_data, {'value' => $failure->{'id'}, 'checked' => $failure->{'signature_override'} eq 'Y'};
+      }
+
+      # Add a row to the report table
+      my $row = $report->add_row(@row_data);
+
+      unless ($IBEX) {
+        $row->get_cell(0)->set_html_prefix(qq[<input type="radio" name="ibex" value="$failure->{'ibex'}">]);
+      }
+
+      my $override_cell = $row->get_cell($#header);
+      my $override_class = 'centered';
+      $override_class .= $failure->{'signature_override'} ? '' : ' barber_shop';
+      $override_cell->set_html_class($override_class);
+      $row->set_class($style);
+    }
+  }
+
+  if ($PRINT) {
+    my @print_header = @header;
+    if ($IBEX) {
+      unshift @print_header, PATIENT;
+    }
+    make_printout(\@print_header, \@rows, $rep_user_name);
+  }
+}
+
+my $row_count = $report && $report->row_count() ? $report->row_count() : 0;
+
+print $MP->get_display(), '<center>';
+
+unless ($IBEX) {
+  print IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE);
+}
+
+print '<br>';
+
+if ($REP_USER) {
+  print 'User: ', $rep_user_name;
+}
+
+print "\n<!--Output Start-->\n",
+      '<form id="rep_form" action="rep81.ibx" method="POST">',
+      '<table class="grid highlightable">';
+
+# The rows should display in pajama style if $dogrid exists or if filtering is applied on the results
+if ($dogrid || $report->has_filters()) {
+  foreach my $cnt (0 .. $row_count-1) {
+    my $row = $report->fetch_row($cnt);
+    my $style = 'data_row' . (($cnt % 2) ? '1' : '0');
+    $row ->set_class($style);
+  }
+}
+
+$report->html_render($baseurl);
+
+## Don't show the change button when filtering
+if ($row_count && !$report->has_filters() && (
+      $grid->is_write(IBEX::Permission::USAGE_RPTS()) ||
+      ($grid->is_write(IBEX::Permission::MEDICATION_SVC()) && $REP_USER == $USER) ||
+      ($grid->is_write(IBEX::Permission::PRESCRIPTIONS()) && $REP_USER == $USER)
+    )
+) {
+  my @header_cols = $report->get_header();
+  if ($header_cols[-1]->get_value() eq MANUAL_SIGN) {
+    print '<tr class="grid_footer">', ('<td class="grid"></td>' x (@header_cols - 1));
+    print '<td class="grid centered"><input type="submit" name="update" value="Change"></td>';
+    print '<input type="hidden" name="authreptype" value="',$TYPE,'">';
+  }
+}
+
+print "<!--Output Stop-->\n</table>\n";
+
+if ($REP_USER && $row_count) {
+  print get_printers_display();
+}
+print '</form>';
+
+if ($row_count) {
+  print 'Total Cases ' . $row_count;
+
+  if ($limit == $row_count) {
+    print qq[<br><span class="moderate_info">Only $sqllimit rows are displayed</span>];
+  }
+  if ($grid->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('rep81.ibx', undef, $org->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep81');
+  }
+}
+elsif ($report->has_filters()) {
+  print 'No Cases';
+}
+
+print '</center>';
+print $MP->get_bottom();
+
+## Method: get_doctor_name
+##
+## Purpose: Get the ordering doctor name for a patient
+##
+## Parameters: 0 - the doctor's drs number
+##
+## Returns: The name of the doctor
+sub get_doctor_name {
+  my $drs_num = shift;
+
+  unless (exists $doctors{$drs_num}) {
+    $doctors{$drs_num} = $IDB->select_row('SELECT last + \', \' + first AS docname FROM drs WHERE num=?',$drs_num)->{'docname'};
+  }
+  return $doctors{$drs_num};
+}
+
+## Method: get_medication_data
+##
+## Purpose: Get all data for a patient's medication
+##
+## Parameters: 0 - the patient's ibex number
+##             1 - the losecs for the medication entry
+##
+## Returns: The name of the medication
+sub get_medication_data {
+  my $ibex = shift;
+  my $losecs = shift;
+
+  unless (exists $meds{$ibex}->{$losecs}) {
+    $meds{$ibex}->{$losecs} = IBEX::Medication->load_from_patient($IDB, $USER, $ibex, $SITE, $losecs);
+  }
+  return $meds{$ibex}->{$losecs};
+}
+
+## Method: get_patient_name
+##
+## Purpose: Get a patient's name
+##
+## Parameters: 0 - the patient's ibex number
+##
+## Returns: The patient's name
+sub get_patient_name {
+  my $ibex = shift;
+
+  unless (exists $patients{$ibex}) {
+    require IBEX::Patient;
+    $patients{$ibex} = IBEX::Patient->new({'ibex' => $ibex});
+  }
+
+  return $patients{$ibex}->get_name();
+}
+
+## Method: get_printers
+##
+## Purpose: Get printer data
+##
+## Parameters: None
+##
+## Returns: Array of printer data
+sub get_printers {
+  my $sql = 'SELECT num,descrip FROM dvc WHERE pfunction in(?,?) AND status=? AND site=? ORDER by descrip';
+  my @printers;
+  ## if running for a patient, we just came from Med Svc, so default to the med printer, otherwise, use the default
+  my $user_printer = $IBEX ? $drs->get_field('medprn') : $drs->get_field('prn');
+  while (my $res = $IDB->select_rows($sql, 'M', 'X', 'Y', $SITE)) {
+    push @printers, {
+      'value' => $res->{'num'},
+      'sel'   => ($user_printer == $res->{'num'}),
+      'name'  => $res->{'descrip'},
+    };
+  }
+
+  return @printers;
+}
+
+## Method: get_printers_display
+##
+## Purpose: Get html form data for printers
+##
+## Parameters: None
+##
+## Returns: html form data
+sub get_printers_display {
+  my @form = q[<br><div id="printers_display"><input type="hidden" name="print" id="do_print">];
+  my @printers = get_printers();
+  if (@printers == 1) {
+    push @form, qq[<input type="hidden" name="printer" id="rep_printer" value="$printers[0]->{'value'}">];
+  }
+  else {
+    push @form, 'Print to:&nbsp;<select name="printer" id="rep_printer"><option value="">Select...</option>';
+    foreach my $printer (@printers) {
+      push @form, qq[<option value="$printer->{'value'}"], $printer->{'sel'} ? ' selected' : '', '>', $printer->{'name'}, '</option>';
+    }
+    push @form, '</select>';
+  }
+
+  push @form, (
+    q[&nbsp;<input type="button" id="prtBtn" ],
+    q[onclick="if(!jQuery('#rep_printer').val()){alert('Please select a printer.'); return;} jQuery('#do_print').val(1); jQuery('#rep_form').submit();" ],
+    q[class="btn size_med printer_btn_normal" style="text-align:left;padding-left:28px" title="Print" ],
+    q[onmousedown="btnMouseDown(this)" value="Print">],
+    q[</div>],
+  );
+
+  return @form;
+}
+
+## Method: make_printout
+##
+## Purpose: Make a patient's print out
+##
+## Parameters: 0 - the header
+##             1 - the table row data
+##             2 - the user name
+##
+## Returns: None
+sub make_printout {
+  my $header = shift;
+  my $rows = shift;
+  my $user_name = shift;
+
+  require IBEX::Print;
+  require IBEX::Printout;
+
+  my $user_printer = $PRINTER || $drs->get_field('medprn') || $drs->get_field('prn');
+
+  my $sql = 'select type from dvc where num = ?';
+  my $printer_type = $IDB->select_row($sql, $user_printer)->{'type'} eq IBEX::Printout::PCL_PRINT_TYPE()
+                   ? IBEX::Printout::PCL_PRINT_TYPE() : IBEX::Printout::POSTSCRIPT_PRINT_TYPE();
+
+  my $printout = IBEX::Printout->new({
+    'site'     => $SITE,
+    'type'     => $printer_type,
+    'drs'      => $drs->get_all_fields(),
+    'org'      => $org->get_all_fields(),
+    'hospital' => $org->get_field('name'),
+    'title'    => _get_failure_type() . IBEX::PROGRAMS::program_name('rep81'),
+  });
+
+  $printout->add_line(_get_printout_header());
+  $printout->add_line("\n");
+  $printout->add_line('User: ' . $user_name);
+  unless ($IBEX) {
+    $printout->add_line('Triage Date range: ' . IBEX::Time::date2str($FROMDATE) . ' - ' . IBEX::Time::date2str($THRUDATE));
+  }
+
+  $printout->add_table({
+    'table_header' => $header,
+    'table_rows'   => $rows,
+  });
+
+  $printout->add_line(_get_printout_footer());
+
+  my @print_data = $printout->create_print();
+
+  my $printout_file = $org->get_field('root') . 'temp' . $IBEX::DIR . 'rep81' . $USER . 'printout.txt';;
+  open my $temp_printout, '>', $printout_file;
+  print $temp_printout @print_data;
+  close $temp_printout;
+
+  IBEX::Print::make_print($user_printer, $printout_file);
+
+  return;
+}
+
+## Method: update_overrides
+##
+## Purpose: Update the overrides for the failed authentications
+##
+## Parameters: 0+ - the list of auth_failures ids
+##
+## Returns: None
+sub update_overrides {
+  my @ids = @_;
+  my $sql = 'UPDATE auth_failures set signature_override = ? where id in (' . (join ',', ('?') x @ids) . ')';
+  $IDB->execute($sql, 'Y', @ids);
+
+  $sql = 'UPDATE auth_failures set signature_override = null where site = ?';
+  my @params;
+  if ($IBEX) {
+    $sql .= ' and ibex = ?';
+    push @params, $IBEX;
+  }
+  else {
+    $sql .= ' and ibex between ? and ?';
+    push @params, $FROMDATE, $THRUDATE;
+  }
+  if (@ids) {
+    $sql .= ' AND id not in (' . (join ',', ('?') x @ids) . ')';
+  }
+  $IDB->execute($sql, $SITE, @params, @ids);
+
+  return;
+}
+
+sub _get_printout_footer {
+  return __get_printout_file_data();
+}
+
+sub _get_printout_header {
+  return __get_printout_file_data(1);
+}
+
+sub __get_printout_file_data {
+  my $is_header = shift;
+  my $file = $org->get_field('root') . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR
+           . 'authfail' . ($is_header ? 'top' : 'end') . '.txt';
+  open my $f, '<', $file;
+  my @data = <$f>;
+  close $f;
+  return @data;
+}
+
+sub _get_failure_type {
+  if ($TYPE eq 'all') {
+    return 'All ';
+  } elsif ($TYPE eq 'medsvc') {
+    return 'Medication Services ';
+  } elsif ($TYPE eq 'rx') {
+    return 'Prescriptions ';
+  }
+}

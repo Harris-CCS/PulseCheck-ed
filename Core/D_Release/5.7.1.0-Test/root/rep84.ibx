@@ -1,0 +1,145 @@
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::ChangeRequest;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep84');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my $DRS = $MP->drs();
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? q[onClick="reportLocationEnd()"] : '';
+my $SITE = $DRS->get_field('site');
+my $grid = $DRS->permissions();
+IBEX::Utils::wlr('G') if $grid->is_exclude(IBEX::Permission::CHANGE_REQUEST_RPT());
+my $org = $MP->org();
+my ($FROMDATE, $THRUDATE, $dogrid, $REP_USER, %patients, %doctors);
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $dogrid      = $VAL; }
+  elsif ($NAM eq 'person')            { $REP_USER    = $VAL; }
+}
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE > $THRUDATE);
+my $gridfile = $org->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep84.grid';
+my $baseurl  = "rep84.ibx?dogrid=rep84&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&person=$REP_USER";
+my $redirect_url  = "rep84.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&person=$REP_USER";
+my $report = IBEX::Report->new($gridfile);
+if ($dogrid) {
+  $report->extract($params);
+}
+else {
+  my @header = (
+    'Patient',
+    'Requested By',
+    'Request Entered By',
+    'Original Documenter',
+    'Response',
+    'Status',
+    'Time',
+    'User',
+    'Respond'
+  );
+  $report->set_header(\@header);
+  my $sql = 'SELECT CR.* FROM change_requests CR LEFT JOIN pat ON pat.ibex = CR.ibex LEFT JOIN hst ON hst.ibex = CR.ibex AND hst.site >= 1 WHERE CR.site = ? AND CR.ibex BETWEEN ? AND ? AND CR.request_status <> ? AND COALESCE(hst.site, pat.site) >= 1';
+  my @sql_params = ($SITE, $FROMDATE, $THRUDATE, IBEX::ChangeRequest::CANCELED());
+  if ($REP_USER) {
+    $sql .= ' AND (documenter = ? OR entered_by = ? OR response_by = ?)';
+    push @sql_params, $REP_USER, $REP_USER, $REP_USER;
+  }
+  my $i;
+  my @change_requests;
+  while (my $res = $IDB->select_rows($sql, @sql_params)) {
+    push @change_requests, $res;
+  }
+  foreach my $change_request (@change_requests) {
+    my $row = $report->add_row(
+      IBEX::Escape::html_escape(get_patient_name($change_request->{'ibex'})),
+      IBEX::Escape::html_escape($change_request->{'requester'}),
+      IBEX::Escape::html_escape(get_doctor_name($change_request->{'entered_by'})),
+      IBEX::Escape::html_escape(get_doctor_name($change_request->{'documenter'})),
+      IBEX::Escape::html_escape($change_request->{'response'}),
+      IBEX::ChangeRequest::STATUS_DESCRIPTIONS()->{$change_request->{'request_status'}},
+      IBEX::Time::sql_datetime_to_timestamp($change_request->{'response_datetime'}),
+      IBEX::Escape::html_escape(get_doctor_name($change_request->{'response_by'})),
+      ''
+    );
+    $row->add_display_row(
+      IBEX::Time::date2str(
+        IBEX::Time::sql_datetime_to_timestamp($change_request->{'entered_datetime'})
+      )
+      . ' - '
+      . IBEX::Escape::html_escape($change_request->{'request_description'})
+    );
+    $row->get_cell(0)->set_html_prefix(qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$change_request->{'ibex'}" $AUTOSCROLL>]);
+    my $style = 'data_row' . ((++$i % 2) ? '0' : '1');
+    $row->set_class($style);
+    my $respond_cell = $row->get_cell($#header);
+    $respond_cell->set_html_class('centered');
+    my $respond_link = '<a href="#" onClick="respond('
+      . $change_request->{'id'} . ', \'' . IBEX::Escape::url_escape($redirect_url) . '\')">'
+      . '<img src="/rmi/images/reply.png" border="0" height="16" width="16"></a>';
+    $respond_cell->set_html_prefix($respond_link);
+  }
+  $report->set_column_type('Time', IBEX::Report::DATE());
+}
+$MP->set_all_params({
+  'screen_name' => 'Change Request Report',
+  'javascript' => 'javascript/change_request.js'
+});
+print $MP->get_display(), '<center>';
+print IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE);
+print '<br>';
+if ($REP_USER) {
+  print 'User: ', get_doctor_name($REP_USER);
+}
+print "\n<!--Output Start-->\n",
+  '<form name="forma" action="ibex37.mpex" method="POST">',
+  '<table class="grid highlightable">';
+$report->html_render($baseurl);
+print "<!--Output Stop-->\n";
+my $row_count = ($report && $report->row_count()) ? $report->row_count() : 0;
+if ($report && $row_count) {
+  print '<tr class="entry_row"><td colspan="9" class="grid">';
+  print IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $org->get_all_fields()), '</td></tr>';
+}
+print '</form></table>', "\n";
+if ( $row_count && $grid->is_at_least_read(IBEX::Permission::REPORT_EXTRACT()) ) {
+  IBEX::Report::extract_form('rep84.ibx', undef, $org->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'rep84');
+}
+print '<div class="select_info">', "\n";
+if ($row_count) {
+  print $row_count . ' case' . ($row_count > 1 ? 's' : '');
+} else {
+  print 'No cases found';
+}
+print '</div>';
+print '</center>';
+print $MP->get_bottom();
+
+sub get_patient_name {
+  my $ibex = shift;
+
+  unless (exists $patients{$ibex}) {
+    $patients{$ibex} = IBEX::Patient->new({'ibex' => $ibex});
+  }
+  return $patients{$ibex}->get_name();
+}
+
+sub get_doctor_name {
+  my $drs_num = shift;
+
+  unless (exists $doctors{$drs_num}) {
+    $doctors{$drs_num} = $IDB->select_row('SELECT last + \', \' + first AS docname FROM drs WHERE num=?',$drs_num)->{'docname'};
+  }
+  return $doctors{$drs_num};
+}

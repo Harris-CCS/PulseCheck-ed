@@ -1,0 +1,393 @@
+#!/perl/bin/perl
+use strict;
+
+use CGI;
+use CGI::Cookie;
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+use P4Driver;
+use Update::Templater;
+use Update::Permissions;
+use Update::Session;
+use Update::CVEntries;
+use Update::Config;
+
+
+use Data::Dumper;
+
+
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+our $session = Update::Session->load_session();
+our $permissions = new Update::Permissions( 'session'  =>  $session);
+
+
+my %HTML = {};
+
+$HTML{'USERNAME'} = $session->get('username');
+$HTML{'PAGE_TITLE'} = 'View CV Entries';
+
+
+my $template = new Update::Templater;
+
+
+
+my $p4 = new P4Driver (
+                       'USER'       => $session->get('username'),
+                      ); 
+
+my $cv_reader = new Update::CVEntries( 'p4'  =>   $p4);
+
+# format is xx.xx  (i.e. 0504 or 1040)
+my $mversion = $PARAMS->{'mversion'};
+
+unless (defined $mversion) {
+  $mversion = 'dev';
+}
+
+# Split the mversion from 0504 to 5.4 by splitting the number in two, first 2 and second 2 chars
+my $version = substr $mversion, 0, 2;
+# Strip leading 0's
+$version =~ s/^0//;
+my $subversion = substr $mversion, 2, 2;
+$subversion =~ s/^0//;
+$HTML{'MVERSION'} = "$version.$subversion";
+
+
+my @cv_entries    = $cv_reader->get_cv_filelist($mversion);
+
+_get_mversions();
+
+my @entries = _extract_cv_group ( $mversion, @cv_entries );
+_render_mversion_group( $mversion, @entries );
+
+
+
+my %VERSIONS;
+
+
+
+
+
+
+_render_page();
+
+
+
+# Functions ----------------------------------------------------------------------------
+
+
+# Return all the cv entries with the supplied mversion
+# ARGUMENTS -  cv entries array
+#              mversion
+sub _extract_cv_group {
+   my ( $mversion, @cv_entries ) = @_;
+
+   my @mversion_entries;
+
+   for my $entry (@cv_entries) {
+      if ($entry->{'MVERSION'} eq $mversion) {
+        push @mversion_entries, $entry;
+      }
+   }
+
+   return @mversion_entries;
+}
+
+
+
+sub _render_mversion_group {
+  my ( $mversion, @cv_entries ) = @_;
+
+  my $group_template = new Update::Templater;
+  $group_template->set_filename('cv_entry_group');
+
+  my $entries_output = '';
+
+  for my $entry (@cv_entries) {
+    my $entry_template = new Update::Templater;
+    $entry_template->set_filename('cv_entry');
+
+    $entry_template->param('VERSION',       $entry->{'VERSION'    });
+    $entry_template->param('MVERSION',      $mversion);
+    $entry_template->param('AUTHOR_INFO',   $entry->{'ENTRYDATE'  } . ' ' .$entry->{'AUTHOR'});
+    $entry_template->param('DESCRIPTION',   $entry->{'DESCRIPTION'});
+    $entry_template->param('JIRA_TICKET',   $entry->{'JIRA'       });
+    $entry_template->param('LAST_STEP',     $entry->{'LASTSTEP'   });
+    $entry_template->param('SAFE_TO_FAIL',  $entry->{'SAFETOFAIL' });
+    $entry_template->param('FINAL_PROCESS', $entry->{'FINALPROC'  });
+
+    $entry_template->param('SQL',      _process_sql($entry->{'SQL'}->{'STATEMENT'}));
+    $entry_template->param('COPY_SQL', _generate_clipboard_sql( $entry->{'VERSION'}, 
+                                                                $entry->{'SQL'}->{'STATEMENT'})
+                                                              );
+
+    $entry_template->param('MOVEFOLDER',   _process_movefiles($entry->{'MOVEFOLDER' }->{'FOLDER'}));
+    $entry_template->param('MOVEFILES',    _process_movefiles($entry->{'MOVEFILES'  }->{'FILE'  }));
+    $entry_template->param('DELETEFILES',  _process_movefiles($entry->{'DELETEFILES'}->{'FILE'  }));
+
+
+    $entry_template->param('SCRIPT', $entry->{'SCRIPT'}->{'content'}) ;
+    $entry_template->param('ASYNC', defined $entry->{'SCRIPT'}->{'ASYNC'} ? 'Y' : 'N');
+    $entry_template->param('SCRIPT_TARGET', $entry->{'SCRIPT'}->{'SCRIPTTARGET'});
+
+    $entries_output .= $entry_template->output;
+  }
+
+  my $collapsed = $mversion eq 'dev' ? 0 : 1;
+  my $cvrange_str = "$cv_entries[0]->{'VERSION'} - $cv_entries[-1]->{'VERSION'}";
+  $group_template->param('MVERSION',  $mversion);
+  $group_template->param('CV_RANGE',  $cvrange_str);    
+  $group_template->param('COLLAPSED', $collapsed);
+  $group_template->param('ENTRIES',   $entries_output);
+
+  $HTML{'ENTRIES'} .= $group_template->output;
+
+
+}
+
+
+
+
+
+
+
+
+
+
+
+# Generate the SQL for outputting into clipboard ready format
+# ARGUMENTS  -  Version Number
+#               SQL Statements Array (ref)
+sub _generate_clipboard_sql {
+  my ($cv_number, $sql_statements) = @_;
+
+  if (!defined $sql_statements) {
+    return 0;
+  }
+
+  my $output = "-- BEGIN CV ENTRY $cv_number SQL\n";
+
+  for my $sql (@{ $sql_statements} ) {
+     # Put GO statements after each ALTER TABLE statement
+     if ($sql =~ m/^\s*alter table\s+/i) {
+        $output .= "$sql;\nGO;\n"
+     } else {
+        $output .= "$sql;\n";
+     }
+  }
+
+  $output .= "-- END CV ENTRY $cv_number SQL\n\n";
+
+  return $output;
+}
+
+
+
+
+
+# Get and sort a lsit of all the mversion in the format of xx.xx with value xxxx 0 padded
+# ARGUMENTS  -  None
+sub _get_mversions {
+  my @mversions;
+
+  my @files = $p4->get_depot_files('depot'  =>  "//Updates/cv_entries/...");
+
+  for my $file (@files) {
+    my $depotFile = $file->{'depotFile'};
+    $depotFile =~ s#//Updates/cv_entries/##;
+
+    my $mversion = (split '/', $depotFile)[0];
+
+    unless ($mversion =~ m/^[\d]+$/) {
+      next;
+    }
+
+    # Split the mversion from 0504 to 5.4 by splitting the number in two, first 2 and second 2 chars
+    my $version = substr $mversion, 0, 2;
+    # Strip leading 0's
+    $version =~ s/^0//;
+    my $subversion = substr $mversion, 2, 2;
+    $subversion =~ s/^0//;
+    $mversion = "$version.$subversion";
+
+    if (!grep {$_ eq $mversion} @mversions) {
+
+      
+      push @mversions, $mversion;
+    }
+
+  }
+
+  @mversions = sort {$b <=> $a} @mversions;
+
+
+  for my $mversion (@mversions) {
+
+    # Unsplit the value version of the mversion [TODO: Push this into a hash for performance]
+    my @unformatted = split /\./, $mversion;
+
+    for my $index (0, 1) {
+       unless ($unformatted[$index] =~ /^0[\d]{1}/) {
+        $unformatted[$index] = '0' . $unformatted[$index];
+       }     
+    }
+
+    my $mversion_str = join ('', @unformatted);
+
+
+    $HTML{'MVERSIONS'} .= "<option value='$mversion_str'>$mversion</option>";
+  }
+}
+
+
+
+
+
+
+# Process each file in DeleteFiles array
+# ARGUMENTS  -  DeleteFiles Array
+sub _process_deletefiles {
+  my $file_entries = shift || return 0;
+  my $output = '';
+  my $counter = 1;
+
+  if (ref $file_entries ne 'ARRAY') {
+    return  "<p class='deletefile_item'>$counter. $file_entries</p>";
+  }
+
+  for my $file ( @{ $file_entries }) {
+    $output .= "<p class='deletefile_item'>$counter. $file</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each file in MoveFiles array
+# ARGUMENTS  -  MoveFiles Array
+sub _process_movefiles {
+  my $file_entries = shift || return 0;
+  my $output = '';
+  my $counter = 1;
+
+  if (ref $file_entries ne 'ARRAY') {
+    return  "<p class='movefile_item'>$counter. $file_entries</p>";
+  }
+
+  for my $file ( @{ $file_entries }) {
+    $output .= "<p class='movefile_item'>$counter. $file</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each folder in MoveFolder array and make into presentable format
+# ARGUMENTS  -  MoveFolder Array
+sub _process_movefolder {
+  my $folder_entries = shift || return 0;
+  my $output = '';
+  my $counter = 1;
+
+  if (ref $folder_entries ne 'ARRAY') {
+    return  "<p class='movefolder_item'>$counter. $folder_entries</p>";
+  }
+
+  for my $folder ( @{ $folder_entries }) {
+    $output .= "<p class='movefolder_item'>$counter. $folder</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each line of SQL in the array and make it into a presentable format
+# ARGUMENTS  -  SQL Array
+sub _process_sql {
+  my $sql_entries = shift || return 0;
+
+
+  my $output = '';
+
+   for my $sql (@{ $sql_entries }) {
+      my $statement = $sql;
+
+      $statement  =~  s/^\s*//;
+      $statement  =~  s/\t*//g;
+      $statement  =~  s/\n/<br>/g;
+      $statement  =~  s/ /&nbsp;/g;
+      $sql        =~  s/(\s+|\t+)/ /g;
+
+      $output .= "<p class='sql_item'>$statement</p>";
+   }
+
+   return $output;
+
+}
+
+
+
+
+
+# Render the page
+sub _render_page {
+
+  print $QUERY->header();
+
+  $template->set_permissions($permissions);
+
+  $template->param_loop_data('CSS', [ {'file' => 'cv_entries'}] );
+  $template->param_loop_data('JS',  [ {'file' => 'cv_entries'}] );
+  $template->param('PAGE_TITLE', $HTML{'PAGE_TITLE'});
+
+
+  my $page_content = <<EOHTML;
+
+
+    <form action='view_mversion_cv_entries.ibx' method='GET' id="mversions-form">
+
+      <select id='mversion' name='mversion'>
+          <option value='default'>Select Mversion</option>
+          $HTML{'MVERSIONS'}
+      </select>
+
+    </form>
+
+    <br /><br />
+
+
+    $HTML{'ENTRIES'}
+
+    <div style='height: 35px; width:100%' ></div>
+
+   <div id='copy_sql_area'>
+     <p class='close_btn'>Close</p>
+     <textarea id='copy_sql_textarea'></textarea>
+   </div>
+
+   <div id='cv_entries_toolbar'>
+      Jump To: <input type='text' id='jump_to_cv' placeholder = 'Jump To CV #' /><br /><br />
+      <input type='button' value='Uncheck SQL' id='uncheck_sql' />
+   </div>
+
+
+EOHTML
+
+  $template->param('PAGE_CONTENT', $page_content);
+  $template->set_filename('Main_Template');
+  print $template->output;
+  
+}

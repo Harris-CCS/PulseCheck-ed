@@ -1,0 +1,182 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep66');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $criteria, $legend, @dispos, $hst_col, $limited);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID      = $VAL; }
+  elsif ($NAM eq 'drillb')            { $drilling = $VAL; }
+  elsif (substr($NAM, -2) eq 'rp')    { $drill_downs{substr( $NAM, 0, -2)} = 1; }
+  elsif ($NAM eq 'criteria')          { $criteria = $VAL; }
+  elsif ($NAM eq 'legend')            { $legend = $VAL; }
+  elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+}
+
+my $sql_cols;
+if ($drilling) {
+  # create select list including drill-downs (less ibex) and other required cols
+  $sql_cols = ',' . join ',', map {"hst.$_"} (grep {$_ ne 'ibex'} keys %drill_downs, 'exittype', 'exitcode', 'ageunits', 'mname', 'suffix');
+}
+
+my $dispo_place_hldrs = join ',', map {'?'} @dispos;
+
+my $sql = "SELECT hst.ibex $sql_cols
+           FROM hst JOIN trx on trx.ibex=hst.ibex
+           WHERE trx.site=hst.site AND
+             hst.ibex BETWEEN ? AND ? AND hst.site = ? AND
+             hst.$hst_col IN ($dispo_place_hldrs) AND alienkey = ?
+           ORDER BY hst.lname, hst.fname, hst.mname";
+
+my (@ibex, %uniq_ibex);
+while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site, @dispos, 'RNP146')) {
+  # if ibex found more than once, then one with earliest trx.sysdate displayed
+  push @ibex, $res unless (exists $uniq_ibex{$res->{'ibex'}});
+  $uniq_ibex{$res->{'ibex'}} = 1;
+}
+
+my $sql = "SELECT hst.ibex $sql_cols
+           FROM hst JOIN trx on trx.ibex=hst.ibex
+           WHERE trx.site=hst.site AND
+             hst.ibex BETWEEN ? AND ? AND hst.site = ? AND
+             status = ? AND type = ? AND service = ? AND
+             alienkey = ?
+           ORDER BY lname, fname";
+
+my %trx_ibex;
+while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site, 'A', 'Q', 210, 'RNP147')) {
+  $trx_ibex{$res->{'ibex'}} = 1;
+}
+
+my %dci_ibex;
+foreach my $res (@ibex) {
+  $dci_ibex{$res->{'ibex'}} = ( $trx_ibex{$res->{'ibex'}} ) ? $trx_ibex{$res->{'ibex'}} : '';
+}
+
+my $grid_file_name = 'rep66' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep66.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&$hst_col=" . join "&$hst_col=", @dispos;
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+if( !$drilling ) {
+  my $dci_cnt = (grep {$dci_ibex{$_}} keys %dci_ibex);
+  my $total_cnt = scalar @ibex;
+  my $havenot_cnt = $total_cnt - $dci_cnt;
+  my $div = $total_cnt > 0 ? $total_cnt : 1;
+
+  $REPORT->set_header(['', qw(Numerator Denominator Percent)]);
+  if ($total_cnt > 0) {
+    my $dci_pcnt =  $dci_cnt == 0 ? 0 : ($dci_cnt / $div) * 100;
+    my $havenot_pcnt = $havenot_cnt == 0 ? 0 : ($havenot_cnt / $div) * 100;
+    my $new_row = $REPORT->add_row('Meets Criteria', $dci_cnt || 0, $total_cnt, $dci_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" checked VALUE="mc">');
+    my $new_row = $REPORT->add_row('Does not meet Criteria', $havenot_cnt || 0, $total_cnt, $havenot_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" VALUE="dnmc">');
+    $REPORT->add_submit('Drill Down');
+  }
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  else {
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', undef, 'rep66', {'exittype' => 1, 'exitcode' => 1});
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit = $sqllimit;
+    $limit =~ tr/0-9//dc;
+
+    my $display_result = 0;
+    my $cnt = 0;
+    foreach my $res (@ibex) {
+      if ($cnt >= $limit) {
+        $limited = $sqllimit;
+        last;
+      }
+      $display_result = ($dci_ibex{$res->{'ibex'}})
+                        ? ( $criteria eq 'mc' ? 1 : 0 ) : ( $criteria eq 'dnmc' ? 1 : 0);
+      if ( $display_result ) {
+        $REPORT->drill_output($res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, undef, 'rep66');
+        $cnt++;
+      }
+    }
+  }
+  $BASEURL .= "&dogrid=rep66&drillb=$drilling&criteria=$criteria";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+my $msg = '<br><br><b>Numerator (Meets Criteria)</b>: Patients who have the '
+        . 'following info documented on their chart: <br>'
+        . '"Patient was provided an electronic copy of Discharge Instructions."<br>'
+        . '<b>Denominator</b>: Total patients for the specified date range who '
+        . 'have "Patient requested an electronic copy of Discharge Instructions"<br>'
+        . 'documented on their chart with a Disposition Type or Disposition as '
+        . 'selected on the previous page.' if(!$drilling);
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="', ($drilling ? 'ibex37.mpex' : 'rep66.ibx'), '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if ($legend =~ /\S/ && $row_count > 0);
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep66', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep66.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

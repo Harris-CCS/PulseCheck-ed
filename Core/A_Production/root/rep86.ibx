@@ -1,0 +1,246 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib24.ibx';
+
+use constant {
+  NUM => 'Numerator',
+  DEN => 'Denominator',
+  PER => 'Percent',
+
+  NOTE => 'Note',
+
+  FOUND     => 'Meets Criteria',
+  NOT_FOUND => 'Does not meet Criteria',
+
+  INACTIVE  => 'I',
+
+  COMPLETED => 'C',
+  SUBMITTED => 'S',
+};
+
+use constant CUSTOM => [
+'Prescription', 'User', 'Time'
+];
+
+use constant EXCLUDE_ERX_STATUS => [
+  'P', # Prepared
+  'E', # Error
+  'T', # Temporary error, until the e-Rx status monitor would change its status and send any appropriate messages
+  'F', # Failed
+  'A', # Auth Required for EPCS
+  'D', # Deleted, for EPCS not Authenticated.
+  'X', # Cancelled, for EPCS Authenticated and non-controlled substance orders.
+  'U', # Changed, A new entry for with the changes is created
+  'V', # Verified
+  'R', # Resubmit
+];
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep86');
+
+my $row_count;
+my $drill_downs = {};
+my ($FROMDATE, $THRUDATE, $DOGRID, $drilling, $criteria, $legend , $ctl_sub, $repsel);
+
+my $params = IBEX::Utils::get_params();
+foreach my $param (IBEX::Utils::parse_params($params)) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if    ($name eq 'adfrom_val')     { $FROMDATE    = $value; }
+  elsif ($name eq 'adthru_val')     { $THRUDATE    = $value; }
+  elsif ($name eq 'dogrid')         { $DOGRID      = $value; }
+  elsif ($name eq 'drillb')         { $drilling    = $value; }
+  elsif ($name eq 'criteria')       { $criteria    = $value; }
+  elsif ($name eq 'legend')         { $legend      = $value; }
+  elsif ($name eq 'UMcs')           { $ctl_sub     = $value; }
+  elsif ($name eq 'repsel')         { $repsel = $value eq 'werx' ? 'rep86' : 'rep86-3'; $MP->screen_name( IBEX::PROGRAMS::program_name($repsel) ); }
+  elsif (substr($name, -2) eq 'rp') { $drill_downs->{substr( $name, 0, -2)} = 1; }
+}
+
+my $num_desc = 'Prescriptions that were sent using electronic prescribing during the reporting period.';
+my $den_desc = 'Total number of prescriptions for the specified date range for medications, '
+             . ($ctl_sub eq 'I' ? 'in' : 'ex') . 'cluding controlled substances and ' . ($ctl_sub eq 'I' ? 'excluding ' : '') . 'non-medication entries.';
+
+use constant NOTES => [
+  'Drill-down totals may not match initial totals because the drill-down page displays patients and the initial totals display prescription count.'
+];
+
+my $SITE = $MP->site();
+my $ORG = $MP->org();
+my $DRS = $MP->drs();
+
+my $ROOT = $ORG->get_field('root');
+my $SQLLIMIT = $ORG->get_field('sqllimit');
+
+my $ORG_HASH = $ORG->get_all_fields();
+my $DRS_HASH = $DRS->get_all_fields();
+
+my $PERM = $DRS->permissions();
+
+my $grid_file_name = 'rep86' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . $grid_file_name . '.grid';
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+my $form = 'ibex37.mpex';
+my $url  = 'rep86.ibx';
+my $query = "?adfrom_val=$FROMDATE&adthru_val=$THRUDATE";
+
+# initial count
+if (!$drilling) {
+  $form = 'rep86.ibx';
+
+  my ($sql, $params) = get_sql();
+  my $found = 0;
+  my $total = 0;
+  while (my $rx = $IDB->select_rows($sql, @{$params})) {
+    $total++;
+    $found++ if $rx->{'erx_status'} =~ /\S/;
+  }
+  my $not_found = $total - $found;
+  $row_count = $total;
+
+  # add rows
+  $REPORT->set_header(['',NUM(),DEN(),PER()]);
+  my $found_row = $REPORT->add_row(FOUND(), $found, $total, percent($found, $total));
+  my $not_found_row = $REPORT->add_row(NOT_FOUND(), $not_found, $total, percent($not_found, $total));
+
+  # add drill down options
+  $found_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" checked value="'.FOUND().'">');
+  $not_found_row->get_cell(0)->set_html_prefix('<input type="radio" name="criteria" value="'.NOT_FOUND().'">');
+  $REPORT->add_submit('Drill Down');
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  # filters and sorts
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  # drill down
+  else {
+    $REPORT->drill_header($IDB, $drill_downs, $SITE, \$legend, 'N', CUSTOM(), 'rep86');
+
+    my ($sql, $params) = get_sql();
+    while (my $rx = $IDB->select_rows($sql, @{$params})) {
+      $REPORT->drill_output($rx, undef, $DRS_HASH, 'N', 0, CUSTOM(), 'rep86');
+    }
+  }
+
+  $row_count = $REPORT->row_count();
+  $query .= "&dogrid=rep86&drillb=$drilling";
+  $query .= "&legend=$legend" if $legend;
+}
+
+print $MP->get_display, '<center>',
+  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), '<br><br>';
+
+if (!$drilling) {
+  print '<span style="font-weight:bold">',NUM(),' (',FOUND(),')</span>: ',$num_desc,'<br>';
+  print '<span style="font-weight:bold">',DEN(),'</span>: ',$den_desc,'<br><br>';
+  foreach my $note (@{NOTES()}) {
+    print NOTE(), ": $note<br>";
+  }
+}
+print '<form name="forma" action="',$form,'" method="POST">';
+print '<input type="hidden" name="repsel" value="', ($repsel eq 'rep86' ? 'werx' : 'werx-3'), '">' unless $drilling;
+print '<input type="hidden" name="UMcs" value="', $ctl_sub, '">' unless $drilling;
+print '<table class="grid highlightable">', "\n";
+
+if ($row_count || $DOGRID) {
+  $REPORT->html_render($url.$query);
+
+  if ($drilling) {
+    print '<tr class="entry_row"><td colspan="60" class="grid">';
+    IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG_HASH);
+    print '</td></tr>';
+  }
+}
+print '</table>';
+
+if ($drilling || !$row_count) {
+  my $cases = $row_count || 'No';
+  $cases .= ' case';
+  $cases .= 's' if $row_count != 1;
+  $cases .= ' found' unless $row_count;
+
+  print '<div class="select_info">',$cases,'</div>';
+
+  my ($which, $limit) = split /\s/, $SQLLIMIT;
+  if ($limit && $row_count >= $limit) {
+    print '<div class="moderate_info">Only ',$which,' ',$limit,' rows are displayed</div>', "\n";
+  }
+  print "<br>$legend\n" if $legend =~ /\S/ && $row_count;
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep86', $USER, $ORG_HASH );
+}
+print '</form>';
+
+if ($row_count && $PERM->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep86.ibx', undef, undef, $grid_file_name);
+}
+print '</center>',$MP->bottom;
+
+sub percent {
+  my $value = shift;
+  my $total = shift;
+
+  return 0 unless $total;
+  return 100 * ($value/$total);
+}
+
+sub get_sql {
+  my @params = ($SITE, @{EXCLUDE_ERX_STATUS()}, INACTIVE(), $FROMDATE, $THRUDATE);
+  my @fields = ('rx.ibex','rx.erx_status');
+  my $exclude = join ',', map {'?'} @{EXCLUDE_ERX_STATUS()};
+  my $extra;
+  my $cond;
+  my $join;
+  if ($drilling) {
+    push @fields, qw(hst.site hst.ibex hst.lname hst.fname hst.mname hst.suffix hst.ageunits);
+    foreach my $field (keys %{$drill_downs}) {
+      push @fields, 'hst.'.$field if !grep {$_ eq 'hst.'.$field} @fields;
+    }
+    push @fields, 'rx.name AS Prescription', 'drs.init AS "User"', 'rx.sysdate AS "Time"';
+    $extra = $SQLLIMIT;
+    $join = <<JOIN;
+ LEFT JOIN drs
+        ON rx.usr = drs.num
+       AND rx.site = drs.site
+JOIN
+    $cond = 'AND rx.erx_status ' . ($criteria eq FOUND() ? 'IN' : 'NOT IN') . ' (?,?)';
+    push @params, COMPLETED(), SUBMITTED();
+  }
+
+  my $ctl_sub_sql = $ctl_sub ne 'I' ? 'AND (rx.dea_schedule = 0 OR rx.dea_schedule IS NULL)': '';
+  my $fields = join ', ', @fields;
+  my $sql = <<SQL;
+    SELECT $extra $fields
+      FROM rx
+      JOIN hst
+        ON rx.ibex = hst.ibex
+       AND rx.site = hst.site
+      $join
+     WHERE rx.site = ?
+       AND rx.ndc != ''
+       AND rx.ndc IS NOT NULL
+       $ctl_sub_sql
+       AND rx.erx_status NOT IN ($exclude)
+       AND rx.status != ?
+       AND rx.sysdate BETWEEN ? AND ?
+       $cond
+  ORDER BY rx.sysdate
+SQL
+
+  return ($sql, \@params);
+}

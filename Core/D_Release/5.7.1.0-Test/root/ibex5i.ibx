@@ -1,0 +1,346 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::Audit;
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::CustomIndicators;
+use IBEX::Escape;
+use IBEX::Formulary;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex5i');
+
+our $SITE = $MP->site();
+our $ORG = $MP->org()->get_all_fields();;
+our $OPTS = IBEX::OrgOptions->new($ORG->{'opts'});
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user;
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::SITES());
+
+my $code_share = IBEX::CodeShare->new($IDB, $SITE);
+
+my (%INP, $AUDITINPUT);
+my $params = IBEX::Utils::get_params();
+if ($params =~ /\S/) {
+  foreach (IBEX::Utils::parse_params($params)) {
+    my $NAM = $_->{'name'};
+    my $VAL = $_->{'val'};
+    $VAL =~ tr/0-9//dc;
+    $NAM =~ tr/|//d;
+    $AUDITINPUT .= "$NAM=$VAL|";
+    $INP{$NAM} = $VAL;
+  }
+
+  my @cols = ('faxsite', grep { /cs\d?$/ } keys(%INP));
+  my $SQL = "UPDATE org SET " . join(',', map { "$_=?" } @cols) . " WHERE site=?";
+
+  $IDB->execute($SQL, @INP{@cols}, $SITE);
+  my $ERR = $IDB->error();
+
+  if ($ERR->num() > 0 || !update_code_share($code_share, \%INP)) {
+    IBEX::Utils::dtfl($SQL, ($ERR->text() || $code_share->error()), $ORG->{'root'}, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+
+  my $FORMU = IBEX::Formulary->new($INP{'frmcs'}, $IDB, $USER);
+  $FORMU->update_formulary_match({'type' => 'site', 'site' => $ORG->{'frmcs'}});
+
+  chop $AUDITINPUT;
+  IBEX::Audit::audit($IDB, $SITE, IBEX::Time::timestamp(), $USER, $ENV{'REMOTE_ADDR'}, 'ibex5i', $SITE, $AUDITINPUT);
+}
+
+my @sites;
+my $sql = "SELECT site,name,opts FROM org where status=? ORDER BY name";
+while (my $res = $IDB->select_rows($sql, 'A')) {
+  $res->{'org_opts'} = IBEX::OrgOptions->new($res->{'opts'});
+  push @sites, $res;
+}
+
+my $current_settings = $code_share->get_all_cs();
+
+$MP->screen_name('Code Sharing');
+print $MP->get_display(), '<CENTER>';
+print <<JS;
+<SCRIPT>
+function ow(parm) {
+  var urltxt='rep42.ibx?f=ibex5i&k=' + parm;
+  newWindow=window.open(urltxt,'new','toolbar=0,location=0,status=0,menubar=0,scrollbars=yes,resizable=yes,height=300,width=500,alwaysRaised=yes');
+}
+</SCRIPT>
+JS
+if ($GRID->is_at_least_read(IBEX::Permission::RECORD_CHANGES())) {
+  my $res = $IDB->select_row("SELECT num FROM aud WHERE site=$SITE AND prog='ibex5i' AND audkey='$SITE' AND dte>'0'");
+  if ($res->{'num'}) {
+    print '<A HREF="javascript:ow(' . "'" . $SITE . "'" . ');" class="popup">Change Record</A>';
+  }
+}
+
+print '<table class="template">';
+print '<form method="post" action="ibex5i.ibx">' if ($GRID->is_write(IBEX::Permission::SITES()));
+
+hdg('CODES');
+my @codes = (
+  cde('Triage',                     'admitcs'),
+  cde('Disposition',                'exitcs'),
+  cde('Payment',                    'paycs'),
+  cde('Condition',                  'concs'),
+  cde('Race',                       'racecs'),
+  cde('Preferred Language',         'langcs'),
+  cde('Address Book Type',          'faxcs'),
+  cde('Address Book',               'faxsite'),
+  cde('Service',                    'svccs', IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  cde('Department',                 'orderdeptcs'),
+  cde('Patient Timer',              'timercs'),
+  cde('Comment',                    'commentcs'),
+  cde('Pharmacy Formulary',         'frmcs', IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  cde('Prescription Schedule',      'tidcs'),
+  cde('Pharmacy Category',          'rxcatcs', IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  cde('Medication Route',           'medroutecs', IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  cde('Medication Schedule',        'medschdcs'),
+  cde('Medication Unit',            'medunitcs'),
+  cde('Complaint',                  'complaintcs'),
+  cde('Modifier',                   'hcpcscs'),
+  cde('Role',                       'rolecs'),
+  cde('Triage Transport',           'ttrancs'),
+  cde('Disposition Transport',      'dtrancs'),
+  cde('Special Instructions (DCI)', 'dischargecs'),
+  cde($ORG->{'urglabel'},           'urgcs'),
+  cde('New Chart',                  'nctcs'),
+  cde('Flowsheet and Ranges',       'vscs'),
+  cde('Billing Status',             'bilstatcs'),
+  cde('Biosurveillance Indicator',  'extracs'),
+  cde('Image Title',                'imgtlcs'),
+  cde('Result Diagnosis',           'resultdiagcs'),
+  cde('Follow Up',                  'fuwcs'),
+  cde('Interaction Override',       'interactcs'),
+  cde('Call Back',                  'callbackcs'),
+  cde('Ambulance Service',          'ambsvccs'),
+  cde('Ethnicity',                  'ethnicitycs'),
+  cde('Problem List Status',        'problemlistcs'),
+# cde('Protocols',                  'protocols'), ### Will Uncomment this line in Durango ###
+  cde('Coordination Board',         'coordboard'),
+  cde('Med Rights',                 'med_rights'),
+  cde('Medication Indication',      'med_indication', IBEX::OrgOptions::DRUG_DB_VENDOR()),
+  cde('Duration Override Reason',   'duration_override'),
+  cde('Gender Identity',            'gender_identity'),
+  cde('Sexual Orientation',         'sexual_orientation'),
+);
+
+if ($OPTS->is_YES(IBEX::OrgOptions::DOSING_DECISION_SUPPORT())) {
+  push @codes, cde('Dose Range Check Override Reason', 'ddsorcs');
+} else {
+  hid('ddsorcs', $ORG->{'ddsorcs'});
+}
+
+if ($ORG->{'gotrx'} eq 'Y' || $ORG->{'gotmeds'} eq 'Y') {
+  push @codes, cde('Allergy Reaction', 'algreactioncs'),
+               cde('Allergy Severity', 'algseveritycs'),
+               cde('Allergy Source', 'algsourcecs'),
+               cde('Allergies Pick List', 'algpicklistcs', IBEX::OrgOptions::DRUG_DB_VENDOR());
+} else {
+  hid('algreactioncs', $ORG->{'algreactioncs'});
+  hid('algseveritycs', $ORG->{'algseveritycs'});
+  hid('algsourcecs', $ORG->{'algsourcecs'});
+  hid('algpicklistcs', $ORG->{'algpicklistcs'});
+}
+
+if ($ORG->{'gotmeds'} eq 'Y') {
+  push @codes, cde('Current Medications Pick List', 'currentmedspicklistcs', IBEX::OrgOptions::DRUG_DB_VENDOR());
+} else {
+  hid('currentmedspicklistcs', $ORG->{'currentmedspicklistcs'});
+}
+
+if ($OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR())) {
+  push @codes, cde('Level Override Reason', 'lorcs');
+} else {
+  hid('lorcs', $ORG->{'lorcs'});
+}
+
+if ($ORG->{'maxdepts'} > 1) {
+  push @codes, cde('Occupancy Status', 'occycs');
+} else {
+  hid('occycs', $ORG->{'occycs'});
+}
+
+if (   $OPTS->get_option(IBEX::OrgOptions::ADMISSION_REQ()) eq IBEX::OrgOptions::CORE()
+    || $OPTS->get_option(IBEX::OrgOptions::ADMISSION_REQ()) eq IBEX::OrgOptions::CORE_INTERFACE()) {
+  push @codes, cde('Admission Request', 'admcs');
+} else {
+  hid('admcs', $ORG->{'admcs'});
+}
+
+if ($OPTS->is_YES(IBEX::OrgOptions::CAREBRIDGE())) {
+  push @codes, cde('CareBridge Override Reason', 'cborcs');
+} else {
+  hid('cborcs', $ORG->{'cborcs'});
+}
+
+tbl(@codes);
+
+unless (substr($ORG->{'orderentry'}, 1, 1) eq 'Y') {
+  hdg('ORDER CODES');
+  my @oe_codes = (
+    cde('Blood',               'bloodcs'),
+    cde('Body',                'bodycs'),
+    cde('Result Destination',  'resultdestcs'),
+    cde('Radiology Transport', 'transportcs'),
+    cde('Priority',            'prioritycs'),
+    cde('Specimen',            'specimencs'),
+    cde('Aerosol Medication',  'aerosolcs'),
+    cde('Frequency',           'frequencycs'),
+    cde('Reason for Test',     'reasoncs'),
+    cde('Collection Method',   'collectmethodcs'),
+  );
+
+  tbl(@oe_codes);
+}
+
+if ($GRID->is_write(IBEX::Permission::SITES())) {
+  print '<tr class="template_footer"><td colspan="4" align="center"><input type="submit" value="Enter"></td></form></tr>',
+}
+
+print '</table>', $MP->bottom();
+
+sub hid {
+  print '<input type=hidden name="', $_[0], '" value="', $_[1], '">';
+}
+
+sub hdg {
+  print '<tr class="template_header"><th colspan=4>', $_[0], '</th></tr>';
+}
+
+sub cde {
+  my $code_type = shift;
+  my $org_cs_col = shift;
+  my $opt_match = shift;
+  return {
+    'desc' => $code_type,
+    'org_cs_col' => $org_cs_col,
+    'cs_val' => $INP{$org_cs_col} || $ORG->{$org_cs_col} || $current_settings->{$org_cs_col} || $SITE,
+    'opt_match' => $opt_match,
+  };
+}
+
+sub tbl {
+  my @displays = @_;
+  @displays = sort { lc $a->{'desc'} cmp lc $b->{'desc'} } @displays unless $displays[0]->{'org_cs_col'} =~ /^anycs\d+$/;
+
+  ## Get the number of rows we need (rounding up)
+  my $CX = int((@displays + 1)/ 2);
+
+  for (my $IX = 0; $IX < $CX; $IX++) {
+    print '<TR class="template_row">';
+    my $MX = $IX;
+    for (my $AX = $IX; $AX < ($IX + 2); $AX++) {
+      my $info = $displays[$MX];
+      if ($info) {
+        print '<td class="rowlabel">', IBEX::Escape::html_escape($info->{'desc'}), '</TD>';
+        print '<td class="template"><select name="', $info->{'org_cs_col'}, '">';
+        foreach my $other_site (@sites) {
+          if (my $opt = $info->{'opt_match'}) {
+            next if $OPTS->get_option($opt) ne $other_site->{'org_opts'}->get_option($opt);
+          }
+
+          print '<option value="' . $other_site->{'site'} . '"';
+          print ' selected' if $other_site->{'site'} == $info->{'cs_val'};
+          print ">$other_site->{'name'}</option>";
+        }
+        print '</select></td>';
+      } else {
+        print '<td class="template" colspan=2>&nbsp;</td>';
+      }
+      $MX += $CX;
+    }
+    print '</tr>';
+  }
+  return;
+}
+
+sub update_code_share {
+  my $code_share = shift;
+  my $input = shift;
+
+  ## Until we remove the settings from the org table, we want to do a mapping so ord and code_share get updated
+  my %mapping = (
+    'admcs' => IBEX::CodeShare::ADMISSION_REQUEST(),
+    'faxsite' => IBEX::CodeShare::ADDRESS_BOOK(),
+    'faxcs' => IBEX::CodeShare::ADDRESS_BOOK_TYPE(),
+    'algpicklistcs' => IBEX::CodeShare::ALLERGY_PICK_LIST(),
+    'algreactioncs' => IBEX::CodeShare::ALLERGY_REACTION(),
+    'algseveritycs' => IBEX::CodeShare::ALLERGY_SEVERITY(),
+    'algsourcecs' => IBEX::CodeShare::ALLERGY_SOURCE(),
+    'ambsvccs' => IBEX::CodeShare::AMBULANCE(),
+    'bilstatcs' => IBEX::CodeShare::BILLING_STATUS(),
+    'extracs' => IBEX::CodeShare::BIOSURVEILLANCE(),
+    'callbackcs' => IBEX::CodeShare::CALL_BACK(),
+    'cborcs' => IBEX::CodeShare::CAREBRIDGE_OVERRIDE(),
+    'nctcs' => IBEX::CodeShare::CHARTING(),
+    ### IBEX::CodeShare::CODING_MODIFIER
+    ### IBEX::CodeShare::COMMENT
+    ### IBEX::CodeShare::COMPLAINT
+    'concs' => IBEX::CodeShare::CONDITION(),
+    ### IBEX::CodeShare::COORDINATION_BOARD
+    'currentmedspicklistcs' => IBEX::CodeShare::CURRENT_MEDS_PICK_LIST(),
+    ### IBEX::CodeShare::CUSTOM_INDICATORS
+    'dischargecs' => IBEX::CodeShare::DCI_SPECIAL_INSTRUCTIONS(),
+    'orderdeptcs' => IBEX::CodeShare::DEPARTMENT(),
+    'exitcs' => IBEX::CodeShare::DISPO(),
+    'dtrancs' => IBEX::CodeShare::DISPO_TRANSPORT(),
+    ### IBEX::CodeShare::DURATION_OVERRIDE
+    ### IBEX::CodeShare::ETHNICITY
+    'vscs' => IBEX::CodeShare::FLOWSHEET(),
+    'fuwcs' => IBEX::CodeShare::FOLLOW_UP(),
+    'frmcs' => IBEX::CodeShare::FORMULARY(),
+    ### IBEX::CodeShare::GENDER_IDENTITY
+    'imgtlcs' => IBEX::CodeShare::IMAGE_TITLE(),
+    'interactcs' => IBEX::CodeShare::INTERACTION_OVERRIDE(),
+    'langcs' => IBEX::CodeShare::LANGUAGE(),
+    'lorcs' => IBEX::CodeShare::LEVEL_OVERRIDE(),
+    ### IBEX::CodeShare::MED_INDICATION
+    ### IBEX::CodeShare::MED_RIGHTS
+    'medroutecs' => IBEX::CodeShare::MEDICATION_ROUTE(),
+    'medschdcs' => IBEX::CodeShare::MEDICATION_SCHEDULE(),
+    'medunitcs' => IBEX::CodeShare::MEDICATION_UNIT(),
+    ### IBEX::CodeShare::MEDSVC_CUSTOM_ACTION
+    'occycs' => IBEX::CodeShare::OCCUPANCY_STATUS(),
+    ### IBEX::CodeShare::PAYMENT
+    'rxcatcs' => IBEX::CodeShare::PHARMACY_CATEGORY(),
+    'problemlistcs' => IBEX::CodeShare::PROBLEM_LIST_STATUS(),
+    ### IBEX::CodeShare::PROTOCOLS - Will Uncomment this line in future ###
+    ### IBEX::CodeShare::RACE
+    'resultdiagcs' => IBEX::CodeShare::RESULTS_DX(),
+    ### IBEX::CodeShare::ROLE
+    'tidcs' => IBEX::CodeShare::RX_SCHEDULE(),
+    'svccs' => IBEX::CodeShare::SERVICE(),
+    ### IBEX::CodeShare::SEXUAL_ORIENTATION
+    ### IBEX::CodeShare::TIMER
+    'admitcs' => IBEX::CodeShare::TRIAGE(),
+    'ttrancs' => IBEX::CodeShare::TRIAGE_TRANSPORT(),
+    'urgcs' => IBEX::CodeShare::URGENCY(), 
+  );
+
+  my %updates;
+  foreach my $inp (keys %{$input}) {
+    if (exists $mapping{$inp}) {
+      $updates{$mapping{$inp}} = $input->{$inp};
+    }
+    elsif ($inp =~ /^(\w+)cs$/) {
+      $updates{$1} = $input->{$inp};
+    }
+    else {
+      $updates{$inp} = $input->{$inp};
+    }
+  }
+  $code_share->update_multiple(\%updates);
+}

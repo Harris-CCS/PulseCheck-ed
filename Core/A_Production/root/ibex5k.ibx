@@ -1,0 +1,313 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DrugDB;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib45.ibx';
+
+use constant {
+  FORMULARY_TABLE_COLUMNS => [
+    'multum', 'dnum', 'brand', 'active', 'svc', 'aliencode', 'usradd',
+    'dateadd', 'inpat', 'outpat', 'pyxis', 'drugcat',
+  ],
+
+  # These columns are used in the where clause in the formulary update
+  # SQL, and as column names in the formulary insert SQL.  When combined with
+  # the columns listed in the FORMULARY_TABLE_COLUMNS list, all columns present
+  # in the ibex..frm table are listed.
+  FORMULARY_TABLE_LOOKUP_CRITERIA => ['ndc', 'site'],
+};
+
+my ( $USER, undef, $IDB, $master_page ) = IBEX::AUTH::ibexinit( 'ibex5k' );
+
+my $DRS = $master_page->drs();
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude( IBEX::Permission::CODES );
+
+my $ORG = $master_page->org();
+my $ROOT = $ORG->get_field('root');
+my $formulary_cs = $ORG->get_field('frmcs');
+
+my $drugdb  = IBEX::DrugDB->new($ORG, $IDB);
+my $main_drug_code_mnemonic = $drugdb->main_drug_code_mnemonic();
+
+my (
+     $UPLOAD, $DELALL, $DO_DELALL, $UPLOADCODE, $DUMP,
+     %order,  %ndc,    %cb,        %svc,        %ali,
+     %inpat,  %outpat, %pyxis
+   );
+
+my $UPLOADTEMP = $ROOT . 'temp' . $IBEX::DIR . 'upload' . $USER;
+my ( $params, $UPLOADFILENAME ) = IBEX::Utils::multi_part_params( $UPLOADTEMP );
+
+$params = IBEX::Utils::get_params() if ( !$params );
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if    ( $NAM eq 'upload' )    { $UPLOAD     = $VAL; }
+  elsif ( $NAM eq 'delall' )    { $DELALL     = 'Y'; }
+  elsif ( $NAM eq 'do_delall' ) { $DO_DELALL  = $VAL; }
+  elsif ( $NAM eq 'upcode' )    { $UPLOADCODE = $VAL; }
+  elsif ( $NAM eq 'dump' )      { $DUMP       = 1; }
+  elsif ( $NAM =~ /^lib45_(.*)$/ ) { $order{ $1 }  = $VAL; }
+  elsif ( $NAM =~ /^cb(.*)$/ )     { $cb{ $1 }     = $VAL; }
+  elsif ( $NAM =~ /^svcbox(.*)$/ ) { $svc{ $1 }    = $VAL; }
+  elsif ( $NAM =~ /^alibox(.*)$/ ) { $ali{ $1 }    = $VAL; }
+  elsif ( $NAM =~ /^ndc(.*)$/ )    { $ndc{ $1 }    = $VAL; }
+  elsif ( $NAM =~ /^inpat(.*)$/ )  { $inpat{ $1 }  = $VAL; }
+  elsif ( $NAM =~ /^outpat(.*)$/ ) { $outpat{ $1 } = $VAL; }
+  elsif ( $NAM =~ /^pyxis(.*)$/ )  { $pyxis{ $1 }  = $VAL; }
+}
+
+# Determine if site is code sharing the formulary
+if ( $DRS->get_field('site') != $formulary_cs ) {
+  IBEX::Utils::loc( 'ibex5j.ibx?w=u&uperr=Cannot update from a code shared site' );
+}
+
+if ( !( $UPLOADCODE || $UPLOADFILENAME || $DO_DELALL || ( $DELALL && !$UPLOADFILENAME )) ) {
+  IBEX::Utils::loc( 'ibex5j.ibx?w=u&uperr=No options specified' );
+}
+
+if ( $DUMP ) {
+  IBEX::Utils::loc( 'ibex5j.ibx?w=d&uperr=Cannot open file for Save' ) unless open my $DMP, '>', $UPLOADFILENAME;
+  while ( my $res = $IDB->select_rows( 'SELECT * FROM frm WHERE site=?', $formulary_cs ) ) {
+    foreach ( keys %{ $res } ) {
+      $res->{ $_ } =~ s/\t/ /;
+      $res->{ $_ } =~ s/\s*$//;
+    }
+
+    print $DMP qq[$res->{'ndc'}\t$res->{'inpat'}\t$res->{'outpat'}\t$res->{'pyxis'}\t$res->{'svc'}\t$res->{'aliencode'}\n];
+  }
+
+  close $DMP;
+  IBEX::Utils::loc( 'ibex5j.ibx?w=d&uperr= Dump complete' );
+}
+
+$master_page->set_all_params( screen_name => 'Pharmacy Formulary' );
+print $master_page->get_display(), '<CENTER>', "\n";
+
+my ( %old_ndc, %new_ndc, %add_ndc, $load_type );
+my $clear_formulary = ($DO_DELALL eq 'Y' || ($DELALL && !$UPLOADFILENAME));
+
+if ($clear_formulary) {
+  $load_type = 'reload';
+
+  print '<P>Clearing the Formulary', "\n";
+
+  # all deleted ndc values must have formulary match adjusted even when the ndc is not in the upload
+  while ( my $res = $IDB->select_rows( 'SELECT ndc FROM frm WHERE site=?', $formulary_cs ) ) {
+    $new_ndc{ $res->{ 'ndc' } } = 1; # used to avoid duplicate nct entries
+  }
+
+  $IDB->execute('DELETE FROM frm WHERE site=?', $formulary_cs);
+  print '<P>The Formulary has been cleared', "\n";
+} else {
+  $load_type = 'upload';
+
+  while ( my $res = $IDB->select_rows( 'SELECT * FROM frm WHERE site=?', $formulary_cs ) ) {
+    $old_ndc{ $res->{ 'ndc' } } = $res; # used to avoid duplicate nct entries
+  }
+}
+
+if ( $UPLOAD or $UPLOADFILENAME or $UPLOADCODE ) {
+  my %config_hash = (
+    ndc => {
+             transform   => ['tr/-//d', 's/\s+//g'],
+             validate    => ['/^\d{1,11}$/'],
+             order       => -1,
+             required    => 'yes',
+             maxlength   => 11,
+             minlength   => 1,
+             displayname => $main_drug_code_mnemonic,
+           },
+
+    svc => {
+             transform   => ['tr/a-z/A-Z/'],
+             validate    => ['m{^[' . IBEX::Utils::FORM_SVC_ID_VALID_CHARS() . ']*$}'], # Code can only contain specific characters
+             order       => -1,
+             required    => 'no',
+             maxlength   => 20,
+             minlength   => 0,
+             displayname => 'SVC Code',
+           },
+
+    aliencode => {
+                   transform   => ['s/\s+//g'],
+                   validate    => ['m{^[' . IBEX::Utils::FORM_ALIEN_VALID_CHARS() . ']*$}'],
+                   order       => -1,
+                   required    => 'no',
+                   maxlength   => 20,
+                   minlength   => 0,
+                   displayname => 'Hospital ID',
+                 },
+
+    inpat => {
+               transform   => ['s/\s+//g'],
+               validate    => ['/^\w*$/'],
+               order       => -1,
+               required    => 'no',
+               maxlength   => 1,
+               minlength   => 0,
+               or          => 1,
+               displayname => 'Inpatient',
+             },
+
+    outpat => {
+                transform   => ['s/\s+//g'],
+                validate     => ['/^\w*$/'],
+                order       => -1,
+                required    => 'no',
+                maxlength   => 1,
+                minlength   => 0,
+                or          => 1,
+                displayname => 'Outpatient',
+              },
+
+    pyxis => {
+               transform   => ['s/\s+//g'],
+               validate    => ['/^\w*$/'],
+               order       => -1,
+               required    => 'no',
+               maxlength   => 1,
+               minlength   => 0,
+               or          => 1,
+               displayname => 'Dispensing Machine',
+             },
+  );
+
+  my $obj = IBEX::UPLOAD->new( $UPLOADTEMP, \%config_hash, $ROOT );
+
+  if ( $UPLOADFILENAME ) {
+    print
+      "Loading from file '$UPLOADFILENAME'<BR>",
+      '<form action=ibex5k.ibx method=post name=forma onsubmit="return isReady(forma);">',
+      qq[<input type="hidden" name="uploadfile" value="$UPLOADFILENAME">],
+      qq[<input type="hidden" name="do_delall" value="$DELALL">],
+      $obj->preview( 20 ),
+      '</form>';
+
+  }
+
+  if ( $UPLOADCODE ) {
+    print '<P>Upload formulary information';
+
+    $obj->upload( \%order );
+
+    my $res = $IDB->select_row( 'SELECT count(*) AS cnt FROM frm WHERE site=?', $formulary_cs );
+    my $formcnt = $res->{ 'cnt' };
+    my ( $cnt, $update_cnt );
+
+    # create the INSERT and UPDATE statement once
+    my $insert_frm = 'INSERT into frm (' .
+                     join( ', ', ( @{FORMULARY_TABLE_COLUMNS()}, @{FORMULARY_TABLE_LOOKUP_CRITERIA()} ) ) . ') VALUES (' .
+                     join( ', ', ( ('?') x @{FORMULARY_TABLE_COLUMNS()} ) ) . ', ' .
+                     join( ', ', ( ('?') x @{FORMULARY_TABLE_LOOKUP_CRITERIA()} ) ) . ')';
+
+    my $update_frm = 'UPDATE frm SET ' . join( ',', map { "$_=?" } @{FORMULARY_TABLE_COLUMNS()} ) . ' WHERE ndc=? AND site=?';
+    my $timestamp = IBEX::Time::timestamp_no_seconds();
+
+    while (my $row = $obj->getnextrow()) {
+      foreach my $formulary ( 'inpat', 'outpat', 'pyxis' ) {
+        $row->{$formulary} = uc $row->{$formulary} eq 'Y' || ( $row->{$formulary} ne 'N' && $row->{$formulary} ) ? 'Y' : 'N';
+      }
+
+      $row->{'usradd'}    = $USER;
+      $row->{'dateadd'}   = $timestamp;
+      $row->{'site'}      = $formulary_cs;
+      $row->{'svc'}       = $row->{'svc'} =~ /\S/ ? $row->{'svc'} : '';
+      $row->{'aliencode'} = $row->{'aliencode'} =~ /\S/ ? $row->{'aliencode'} : '';
+
+      if ( exists $add_ndc{ $row->{'ndc'} } ) {
+        $obj->adderr("Multiple occurrences of this 'ndc' in upload file");
+      }
+      else {
+        if ( exists $old_ndc{ $row->{'ndc'} } ) {
+          $add_ndc{ $row->{'ndc'} } = 1;
+          my $res = $old_ndc{ $row->{'ndc'} };
+
+          if ( $row->{'inpat'}     ne $res->{'inpat'} ||
+               $row->{'outpat'}    ne $res->{'outpat'} ||
+               $row->{'pyxis'}     ne $res->{'pyxis'} ||
+               $row->{'svc'}       ne $res->{'svc'} ||
+               $row->{'aliencode'} ne $res->{'aliencode'} ) {
+            if (run_formulary_sql($update_frm, $obj, $row, $res)) {
+              $new_ndc{ $row->{'ndc'} } = 1;
+              $update_cnt++;
+            }
+          }
+        }
+        else {
+          my $drug_info;
+          if (keys %{$row} && $row->{'ndc'}) {
+            # Try to find the drug info based on the input 'ndc'
+            $drug_info = $drugdb->get_drug_info_by_ndc([$row->{'ndc'}])->[0];
+          }
+          $drug_info->{'dnum'} = $drug_info->{'drug'};
+          if (run_formulary_sql($insert_frm, $obj, $row, $drug_info)) {
+            $add_ndc{ $row->{'ndc'} } = 1;
+            $new_ndc{ $row->{'ndc'} } = 1;
+            $cnt++;
+          }
+        }
+      }
+    }
+
+    print '<P><SPAN CLASS="title_info">Pharmacy Formulary Upload Summary</SPAN><BR>',
+          'Existing formulary = ', $formcnt, ( '&nbsp;' x 4 ),
+          'Formulary added = ', ($cnt) ? $cnt : '0', ( $update_cnt ? ", updated = $update_cnt" : '' ), ( '&nbsp;' x 4 ), '<br>',
+          $obj->showerr();
+  }
+}
+
+if ($clear_formulary || keys %new_ndc) {
+  print '<P>Processing Quick Lists for ', scalar( keys %new_ndc ), ' new Formulary entries';
+
+  $IDB->execute("DELETE from formulary_match");
+}
+
+print '<P><A HREF="ibex5j.ibx">Back to Pharmacy Formulary</A>',
+      $master_page->bottom();
+
+sub run_formulary_sql {
+  my ($sql, $obj, $row, $res) = @_;
+
+  foreach my $column ('multum', 'dnum', 'brand', 'active', 'drugcat') {
+    $row->{$column} = ($res->{$column} =~ /\S/ ? $res->{$column} :  '');
+  }
+
+  $IDB->execute($sql, @{$row}{ ( @{FORMULARY_TABLE_COLUMNS()}, @{FORMULARY_TABLE_LOOKUP_CRITERIA()} ) });
+
+  if ( !$res->{ 'multum' } || !$res->{ 'dnum' } ) {
+    $obj->adderr( $main_drug_code_mnemonic .' with no information in drug database');
+    return 0;
+  }
+  elsif ( !$res->{ 'brand' } ) {
+    $obj->adderr( 'drug with no known name (obsolete ' . $main_drug_code_mnemonic . ')' );
+    return 0;
+  } else {
+    my $ERR = $IDB->error();
+    if ( $ERR->num() > 0 ) {
+      my $text = $ERR->text();
+
+      # Remove multiple SQL driver identifiers enclosed in square brackets
+      $text =~ s/^(?:\[.*?\]\s*)*//g;
+
+      # Prepend 'err' to note that this is a database error, and should be
+      # shaded red when errors are displayed
+      $obj->adderr("err$text");
+
+      return 0;
+    }
+  }
+
+  return 1;
+}

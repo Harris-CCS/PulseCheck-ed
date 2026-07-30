@@ -1,0 +1,546 @@
+# post function library mimics a web browser to post information to various
+# applications for code re-use. security is maintained.
+# Cookie is passed through if recieved. Otherwise a valid user number must be
+# provided (for the interfaces). In the latter case, the parameter string is
+# digitally signed using the DSA key ONLY available to this application.
+
+package ibex_stub;
+use strict;
+
+use IBEX::DB;
+use IBEX::DrugDB;
+use IBEX::Org;
+use IBEX::Medication::Actions;
+use IBEX::Patient;
+use IBEX::Utils;
+use IBEX::WS::RESTAPI::Interfaces::TPED::Logger;
+
+use Crypt::OpenSSL::DSA;
+use Digest::SHA1( 'sha1', 'sha1_hex' );
+use Socket;
+use XML::Parser;
+
+use constant {
+  MED_SUCCESS => 'PM_37',
+  MED_FAILURE => 'PE_5',
+  INSTANCE_ID  => 100,
+  MESSAGE_TYPE => 'ORM',
+  EVENT_TYPE   => 'O01',
+  MEDSVC_PATH  => 'MedicationService',
+};
+
+## med change status actions
+## UNUSED: To be removed
+use constant MED_STATUS => {
+    'ack'    => 'ibex4q.ibx',
+    'del'    => 'ibex4q.ibx',
+    'hold'   => 'ibex4q.ibx',
+    'give'   => 'ibex4q.ibx',
+    'cancel' => 'ibex4q.ibx',
+    'unhold' => 'ibex4q.ibx',
+    'discontinue' => 'ibex4q.ibx',
+    'discontinued' => 'ibex4q.ibx'
+};
+
+my $PARAM_SIG  = 'trusted_signature=';
+my $PARAM_USER = 'lib39_user=';
+
+# Use ibex4c to post information to the ibex medical record
+sub post_to_chart {
+  my ( $ibex, $nctnum, $subsection, $data, $abnormal, $as_this_user ) = @_;
+
+  $data =~ tr/|//d;
+  $data =~ s/\&/ and /g;
+  $data =~ s/\n+/\<LF\>/g;
+  $data =
+      'p=' . $ibex
+    . '&n='. $nctnum
+    . '&^H='. url_encode( uc( $subsection ) )
+    . '&add=enter'
+    . '&^c=' . url_encode( $data );
+
+  _add_user_to_param( $as_this_user, $data );
+
+  $data .= '^^U' if $abnormal;
+
+  return (_http_request('POST', 'ibex4c.mpex', $data, 'reloadform', $ibex));
+}
+
+# Use medication services backend to enter freetext medication orders
+sub med_freetext {
+  my ( $ibex, $freename, $txt, $dr, $route, $routput, $logger_instance ) = @_;
+
+  my $data =
+      'p=' . $ibex
+    . '&enter_med=1&flag=I&ndc=ft&f=ft&xml=1'
+    . '&rte=' . url_encode( $route )
+    . '&drs=' . $dr
+    . '&freename=' . url_encode( $freename )
+    . '&box=' . url_encode( $txt );
+
+  _add_user_to_param( $dr, $data );
+
+  my $pat  = IBEX::Patient->new( {'ibex' => $ibex} );
+  my $site = $pat->get_field('site');
+
+  my $logger;
+
+  # If we already have an instance of the logger use that
+  if ( defined $logger_instance ){
+    $logger = $logger_instance;
+  }
+  else{
+    $logger = _get_tped_logger( $site, $pat );
+  }
+
+  unless ($dr) {
+    $logger->log_entry( MED_FAILURE(), "Missing ordering physician for patient $ibex and free text medication $freename" );
+    return 0;
+  }
+
+  my $ret = _http_request( 'POST', 'ibex4q.ibx', $data, undef, $ibex );
+
+  my $success = _set_errors($ret, $routput);
+  if ( ! $success ) {
+    $logger->log_entry( MED_FAILURE(), "Unable to add free text medication $freename for patient $ibex" );
+    return 0;
+  }
+  else {
+    $logger->log_entry( MED_SUCCESS(), "Added free text medication $freename for patient $ibex" );
+    return _losecs_return($ret->get_body());
+  }
+}
+
+# Use medication services backend to enter structured mediciation orders by ndc
+sub med_ndc {
+  my ( $ibex, $ndc, $dr, $route, $dosage, $unit, $time, $repeat, $notes, $routput, $logger_instance ) = @_;
+
+  my $db = IBEX::DB->allocate();
+
+  my $pat = IBEX::Patient->new({'ibex' => $ibex, IBEX::Patient::IDB() => $db});
+
+  my $site = $pat->get_field('site') || return 0;##return if we don't have a valid patient
+
+  my $org    = IBEX::Org->new($site);
+  my $drugdb = IBEX::DrugDB->new($org, $db);
+
+  my $drug_info = $drugdb->get_drug_info_by_ndc([$ndc])->[0];
+
+  my $logger;
+
+  # If we already have an instance of the logger use that
+  if ( defined $logger_instance ){
+    $logger = $logger_instance;
+  }
+  else{
+    $logger = _get_tped_logger( $site, $pat );
+  }
+
+  unless ($dr) {
+    $logger->log_entry( MED_FAILURE(), "Missing ordering physician for patient $ibex and NDC $ndc" );
+    return 0;
+  }
+
+  my $drug = $drug_info->{'drug'};
+  unless ($drug) {
+    $logger->log_entry( MED_FAILURE(), "Unable to add medication with NDC $ndc for patient $ibex" );
+    return 0;
+  }
+
+  my $data =
+      'p=' . $ibex
+    . '&enter_med=1&f=sr&xml=1&flag=I&ndc=' . $ndc
+    . '&rte=' . url_encode( $route )
+    . '&drs=' . $dr
+    . '&drug=' . $drug
+    . '&dosage=' . $dosage
+    . '&unit=' . $unit
+    . '&repeat=' . url_encode( $repeat )
+    . '&time=' . url_encode( $time )
+    . '&box=' . url_encode( $notes );
+
+  _add_user_to_param( $dr, $data );
+
+  my $ret = _http_request( 'POST', 'ibex4q.ibx', $data, undef, $ibex );
+  my $success = _set_errors($ret, $routput);
+  if ( ! $success ) {
+    $logger->log_entry( MED_FAILURE(), "Unable to add medication $drug_info->{'brand'} with NDC $ndc for patient $ibex" );
+    return 0;
+  }
+  else {
+    $logger->log_entry( MED_SUCCESS(), "Added medication $drug_info->{'brand'} with NDC $ndc for patient $ibex" );
+    return _losecs_return($ret->get_body());
+  }
+}
+
+# Use medication services backend to change medication order status
+sub med_change_status {
+  my ( $ibex, $losecs, $dr, $entry_usr, $new_status, $othertext, $routput, $logger_instance ) = @_;
+
+  my $pat  = IBEX::Patient->new( {'ibex' => $ibex} );
+  my $site = $pat->get_field('site') || return 0;
+
+  my $logger;
+
+  # If we already have an instance of the logger use that
+  if ( defined $logger_instance ){
+    $logger = $logger_instance;
+  }
+  else{
+    $logger = _get_tped_logger( $site, $pat );
+  }
+
+  my $med_actions = IBEX::Medication::Actions->new($site);
+  my $new_action = $med_actions->get_action_by_name($new_status);
+  if (!exists $new_action->{'code'}) {
+    if ($routput) {
+      $$routput = 'Invalid status passed to med_change_status (' . $new_status . ')';
+    }
+    $logger->log_entry( MED_FAILURE(), "Could not change medication with losecs $losecs to status $new_status for patient $ibex" );
+    return 0;
+  }
+  if ($new_action->{'template'}) {
+    $othertext = $othertext || 'Not specified';
+  }
+
+  my $data =
+      'flag=I'
+    . '&xml=1'
+    . '&ajax=1'
+    . '&a=' . $new_status
+    . '&p=' . $ibex
+    . '&l=' . $losecs
+    . '&' . url_encode( '^C^Other text:' ) . '=' . url_encode( $othertext );
+
+  unless ($entry_usr) {
+    $logger->log_entry( MED_FAILURE(), "Missing entry user for medication with losecs $losecs to status $new_status for patient $ibex" );
+    return 0;
+  }
+
+  _add_user_to_param( $dr, $data );
+
+  my $ret = _http_request('POST', 'ibex4q.ibx', $data, undef, $ibex);
+
+  unless (_set_errors($ret, $routput)) {
+    $logger->log_entry( MED_FAILURE, "Could not change medication with losecs $losecs to status $new_status for patient $ibex" );
+    return 0;
+  }
+
+  $logger->log_entry( MED_SUCCESS(), "Changed medication with losecs $losecs to status $new_status for patient $ibex" );
+  return 1;
+}
+
+sub url_encode {
+  my $d = shift;
+
+  $d =~ s/([^a-zA-Z0-9_.-])/uc sprintf("%%%02x",ord($1))/eg;
+
+  return $d;
+}
+
+sub verify_trusted_signature {
+
+  my $ROOT = IBEX::Utils::get_root();
+  if ( !$ROOT ) { return ( 'no root' ); }
+  my $idx = index( $_[0], $PARAM_SIG );
+  if ( $idx < 0 ) { return ( 'no sig' ); }
+  my $sig = substr( $_[0], $idx );
+  $sig =~ s/$PARAM_SIG//;
+  $sig =~ s/%([a-fA-F0-9][a-fA-F0-9])/pack("C",hex($1))/eg;
+  my $pub = $ROOT . 'sign' . $IBEX::DIR . 'report.pub';
+  if ( !-e $pub ) { return ( 'pub key fail ' . $pub ); }
+  my $pub_key = Crypt::OpenSSL::DSA->read_pub_key( $pub );
+  if ( !$pub_key ) { return ( 'pub key fail 2' ); }
+  $_[0] =~ /p\=(\d{14})/;
+  my $ibex = $1;
+  my $hash = sha1( $ibex );
+  $_[0] =~ /$PARAM_USER(\d+)/;
+  my $user = int( $1 );
+  my $v = $pub_key->verify( $hash, $sig );
+  if ( $v < 1 ) { return ( $v ); }
+  return ( $user );
+}
+
+sub _add_user_to_param {
+  my ( $u ) = @_;
+  $u = int( $u );
+  if ( $u ) { $_[1] .= '&' . $PARAM_USER . $u; }
+}
+
+sub _http_request {
+  my ( $type, $url, $data, $lookfor, $ibex ) = @_;
+  my $SOCK;
+  my $paddr = sockaddr_in( 80, inet_aton( '127.0.0.1' ) );
+  return ( undef ) if ( !$paddr );
+  return ( undef )
+    if (
+      !socket( $SOCK, PF_INET, SOCK_STREAM, getprotobyname( 'tcp' ) ) );
+  binmode $SOCK;
+  select $SOCK;
+  $| = 1;
+  select( STDOUT );
+
+  if ( !connect( $SOCK, $paddr ) ) {
+    close $SOCK;
+    return ( undef );
+  }
+  if ( !$ENV{ 'HTTP_COOKIE' } ) {
+    my $ROOT = IBEX::Utils::get_root();
+    my $priv = $ROOT . 'sign' . $IBEX::DIR . 'report.prv';
+    if ( !-e $priv ) { return ( undef ); }
+    my $priv_key = Crypt::OpenSSL::DSA->read_priv_key( $priv );
+    if ( !$priv_key ) { return ( undef ); }
+    my $hash = sha1( $ibex );
+    my $sig  = $priv_key->sign( $hash );
+    my $rp;
+    if   ( $type eq 'POST' ) { $rp = \$data; }
+    else                     { $rp = \$url; }
+    $$rp .= '&' . $PARAM_SIG . url_encode( $sig );
+  }
+  my $proxy = $type . ' /' . $url . ' HTTP/1.0' . "\nConnection: Close\n";
+  foreach ( grep /^HTTP/, keys %ENV ) {
+    my $key = $_;
+    s/^HTTP\_//;
+    $proxy .= ucfirst( lc( $_ ) ) . ':' . $ENV{ $key } . "\n";
+  }
+  if ($data =~ /\S/) {
+    $proxy .= "Content-length: " . length( $data ) . "\n";
+  }
+
+  print $SOCK "$proxy\n$data";
+  my $count       = 0;
+  my $status_code = '';
+  my $result      = '';
+  my $do_headers  = 1;
+  my %headers;
+  my $read_data = 0;
+  my $RIN;
+  my $rout;
+  vec( $RIN, fileno( $SOCK ), 1 ) = 1;
+
+  while ( <$SOCK> ) {
+    my $tmp = $_;
+    chomp( $tmp );
+    $do_headers = 0 if ( $do_headers && $tmp !~ /[a-zA-Z0-9]/ );
+    if ( $count++ == 0 ) {
+      $status_code = ( split / /, $_ )[1];
+      next;
+    }
+
+    #if($status_code ne '200'){ last; }
+    if ( $do_headers ) {
+      _ibex_stub_http_request::parse_headers($tmp, \%headers);
+    } else {
+      $read_data += length( $_ );
+    }
+    if ( $lookfor ) {
+      if ( index( $_, $lookfor ) > -1 ) {
+        $result = 1;
+        last;
+      }
+    } else {
+      $result .= $_;
+    }
+
+    last if ($headers{'content-length' } && $read_data >= $headers{'content-length'});
+    if (!$headers{'content-length'} && $read_data > 2) {
+      last unless select($rout = $RIN, undef, undef, .5);
+    }
+  }
+  close $SOCK;
+  if ($lookfor) {
+    return ($result);
+  } else {
+    return (_ibex_stub_http_request->new( $result, $status_code));
+  }
+}
+
+sub _losecs_return {
+  my $xml_ret  = shift;
+  my $xml_stat = shift;
+
+  my $xml = new XML::Parser( Style => 'Tree' );
+
+  my $tree;
+  eval { $tree = $xml->parse( $xml_ret ); };
+
+  if ( $@ ) {
+    return ( $xml_ret );
+  }
+
+  return ( int( $tree->[1]->[0]->{ 'losecs' } ) );
+}
+
+sub _set_errors {
+  my $ret = shift;
+  my $routput = shift;
+
+  if ($ret->get_tag('error') =~ /\S/) {
+    if ($routput) {
+      my $error = $ret->get_tag('error');
+      ${$routput} = $error->{'msg'} =~ /\S/ ? $error->{'msg'} : $error->{'type'};
+    }
+    return 0;
+  }
+
+  if ($ret->get_tag('msg') =~ /\S/) {
+    ${$routput} = $ret->get_tag('msg') if $routput;
+    return 0;
+  }
+
+  if (substr($ret->get_status(), 0, 1) ne '2') {
+    ${$routput} = $ret->get_all() if $routput;
+    return 0;
+  }
+
+  return 1;
+}
+
+sub _get_tped_logger {
+  my ( $site, $pat ) = @_;
+
+  # populate message id arguments
+  my $tped_message_id_args = {
+    'db'              => '',
+    'instance_id'     => INSTANCE_ID(),
+    'message_type'    => MESSAGE_TYPE(),
+    'message_event'   => EVENT_TYPE(),
+    'path'            => MEDSVC_PATH(),
+    'patient_fname'   => $pat->get_field( 'fname' ),
+    'patient_lname'   => $pat->get_field( 'lname' ),
+    'patient_acctnum' => $pat->get_field( 'acctnum' ),
+    'patient_medrec'  => $pat->get_field( 'medrec' ),
+    'site'            => $site,
+  };
+
+  # create logger instance
+  my $logger = IBEX::WS::RESTAPI::Interfaces::TPED::Logger->new();
+  my $tped_message_id = $logger->log( $tped_message_id_args );
+
+  unless( $tped_message_id ) {
+    return FAILURE();
+  }
+
+  return $logger;
+}
+
+package _ibex_stub_http_request;
+no strict 'refs';
+use XML::Simple;
+
+sub new {
+  my ( $class, $request_string, $status_code ) = @_;
+  my $alt_ret = chr( 13 ) . chr( 10 ) . chr( 13 ) . chr( 10 );
+  my ( $headers, $body ) = split( /$alt_ret/, $request_string, 2 );
+
+  my $self = bless {};
+  $self->{'headers'} = $headers;
+  $self->{'header'} = {};
+  foreach(split(/\n/, $headers)) {
+    parse_headers($_, $self->{'header'});
+  }
+
+  $self->{'body'}        = $body;
+  $self->{'status_code'} = $status_code;
+  $self->{'all'}         = $request_string;
+  $self;
+}
+
+sub get_all {
+  my $self = shift;
+
+  $self->_get_data('all');
+}
+
+sub get_body {
+  my $self = shift;
+
+  $self->_get_data('body');
+}
+
+sub get_header_item {
+  my $self = shift;
+  my $header_item = lc(shift);
+
+  return $self->{'header'}->{$header_item};
+}
+
+sub get_headers {
+  my $self = shift;
+
+  return _get_data('headers');
+}
+
+sub get_status {
+  my $self = shift;
+
+  return $self->{'status_code'};
+}
+
+sub get_tag {
+  my $self = shift;
+  my $node = lc(shift);
+
+  unless (exists $self->{'content'}) {
+    $self->{'content'} = {};
+    if ($self->get_header_item('content-type') =~ /text\/xml/i) {
+      my $body = $self->{'body'};
+      unless ($body =~ /^\s*<\?xml/i) {
+        $body = "<?xml version='1.0' encoding='ISO-8859-1'?>" . $body;
+      }
+      eval {
+        $self->{'content'} = XMLin($body);
+      };
+    }
+    elsif ($self->get_header_item('content-type') =~ /application\/json/i) {
+      require JSON;
+      eval {
+        $self->{'content'} = JSON::from_json($self->{'body'});
+      };
+    }
+  }
+
+  return $self->{'content'}->{$node};
+}
+
+sub parse_headers {
+  my $tmp = shift;
+  my $header_ref = shift;
+
+  if (index($tmp, ':') > -1) {
+    my ($key, $val) = (split(':', $tmp, 2));
+    $key = lc _remove_whitespace($key);
+    $val = _remove_whitespace($val);
+    if (ref $header_ref eq ref {}) {
+      $header_ref->{$key} = $val;
+    } else {
+      return ($key, $val);
+    }
+  } else {
+    return $tmp;
+  }
+}
+
+sub _get_data {
+  my $self = shift;
+  my $f    = shift;
+
+  return unless exists $self->{$f};
+
+  if ($self->{ $f } =~ /<ibexml>\s*<error type="([^"]+)"/) {
+    return $1;
+  } else {
+    return $self->{$f};
+  }
+}
+
+sub _remove_whitespace {
+  my $val = shift;
+
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+
+  return $val;
+}
+
+1;

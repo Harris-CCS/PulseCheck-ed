@@ -1,0 +1,1761 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+### display tasks                                              ###
+##################################################################
+use strict;
+
+use JSON;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Drug::Display;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+
+use lib54;
+
+use constant {
+  ALL_TAB_ID => 'all',
+};
+
+require 'lib12.ibx';
+
+my %hours;
+foreach (0 .. 23) {
+  my $number = sprintf '%02d', $_;
+  $hours{ $number } = $number;
+}
+
+my %minutes;
+foreach (0 .. 59) {
+  my $number = sprintf '%02d', $_;
+  $minutes{ $number } = $number;
+}
+
+my %interfaces = (
+  # ALL_TAB_ID is here only for the tabs, it is not an actual interface.
+  ALL_TAB_ID() => 'All',
+  'X'          => 'Radiology',
+  'L'          => 'Laboratory',
+  'R'          => 'Respiratory',
+  'E'          => 'EKG',
+  'D'          => 'Nutritional Services',
+  'H'          => 'Physical Therapy',
+  'C'          => 'CVT',
+  'N'          => 'EEG',
+  'Z'          => 'Consults',
+  'Q'          => 'Nurse',
+);
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex6d');
+
+my ($IBEXLOSECS, $FACE, $IBEX, $LOSECS, $LOSECSQUERY, $FACE_QUERY, $SORT_BY, $TAB,
+    $VIEWCANCELS, @required_fields, @numeric_queries);
+
+foreach (IBEX::Utils::get_params()) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+  next unless $value =~ /\S/;
+
+  if ($name eq 'p') {
+    $value =~ tr/0-9//dc;
+    $IBEXLOSECS  = $value;
+    $IBEX        = substr($value, 0, 14);
+    $LOSECS      = substr($value, 14);
+    $LOSECSQUERY = ' AND losecs=' . $LOSECS if $LOSECS;
+  } elsif ($name eq 'f') {
+    $FACE = $value;
+    $FACE_QUERY = " AND face = '$value'";
+  } elsif ($name eq 'v' && $value eq 'c') {
+    $VIEWCANCELS = 1;
+  } elsif ($name eq 'sort') {
+    $SORT_BY = $value;
+  } elsif ($name eq 't') {
+    $TAB = $value;
+  }
+}
+
+my $drs = $MP->drs()->get_all_fields();
+our $SITE = $drs->{'site'};
+
+IBEX::Utils::wlr('U') unless $drs->{'grid'};
+
+my $permissions = IBEX::Permission->new($drs->{'grid'});
+my $allergy_is_exclude = $permissions->is_exclude(IBEX::Permission::ALLERGIES());
+my $tasks_perm = $permissions->get_perm(IBEX::Permission::MY_TASKS);
+my $chart_perm = $permissions->is_write(IBEX::Permission::PHYSICIAN_CHART) || $permissions->is_write(IBEX::Permission::NURSE_CHART) || $permissions->is_write(IBEX::Permission::CARE_COORD_CHART());
+my $write_tasks = ($tasks_perm eq IBEX::Permission::WRITE_PERM());
+
+IBEX::Utils::wlr('G') if $tasks_perm eq IBEX::Permission::EXCLUDE_PERM;
+
+my $org = $MP->org()->get_all_fields();
+my $ORDTABLE = substr($org->{'orderentry'}, 1, 1) eq 'Y' ? 'ord_info' : 'ord';
+my $QUERY_STATUS = " AND $ORDTABLE.status<" . IBEX::OE::CANCELED_ORDER_1() . ' ';
+if ($VIEWCANCELS) {
+  $QUERY_STATUS = " AND $ORDTABLE.status<=" . IBEX::OE::CANCELED_ORDER_2() . ' ';
+}
+my $config = get_config();
+
+if ($LOSECSQUERY) {
+  $QUERY_STATUS = '';
+} else {
+  $QUERY_STATUS = " AND $ORDTABLE.status=" . IBEX::OE::PENDING_ORDER() . ' ' if $config->{'display_sent'} eq 'N';
+}
+
+my $pat = $MP->pat($IBEX)->get_all_fields();
+my ($ACCTNUM, $MEDREC, $VSTNUM) = @{$pat}{'acctnum', 'medrec', 'unit'};
+$ACCTNUM =~ s/\s+$//;
+$MEDREC =~ s/\s+$//;;
+
+#load patient allergies
+my $drug_display =
+  IBEX::Drug::Display->new(
+    'style'    => 'row',
+    'ibex'     => $IBEX,
+    'org'      => $org,
+    'drs'      => $drs,
+    'pat'      => $pat,
+    'site'     => $drs->{'site'},
+    'target'   => 'A',
+    'medrec'   => $MEDREC,
+ );
+
+my $PATALG = $drug_display->alg_hist();
+
+my $medalgtext = 'Medication Allergies';
+if ( !$PATALG && $allergy_is_exclude ) {
+  $medalgtext = '<span style="color:black;">No Medication Allergies Entered</span>';
+}
+elsif ( !$PATALG ) {
+  $medalgtext =
+    '<a style="color: blue; text-decoration: none;" target="_parent" href="ibex1s.ibx?AORM=A&p=' . $IBEX .
+    '">No Medication Allergies Entered</a>';
+}
+
+my %paramshash = (
+  'ibex' => $IBEX,
+  'medalgtext' => $medalgtext,
+);
+
+# TODO: We need to figure out how to display this in the new UI.
+if ($org->{'gothie'}) {
+  $paramshash{'ccd_confirmation'} = $drug_display->hie_confirmation();
+}
+
+my ($ACCTNOSENT, @neednumloop);
+if ($MEDREC !~ /\S/ || $ACCTNUM !~ /\S/ || ($config->{'check_visitnumber'} eq 'Y' && !$VSTNUM)) {
+  unless ($MEDREC =~ /\S/) {
+    push @neednumloop, {'neednumtext' => 'No Medical Record Number'};
+  }
+  unless ($ACCTNUM =~ /\S/) {
+    push @neednumloop, {'neednumtext' => 'No Account Number'};
+  }
+  if ($config->{'check_visitnumber'} eq 'Y' && !$VSTNUM) {
+    push @neednumloop, {'neednumtext' => 'No Visit Number'};
+  }
+  $ACCTNOSENT = 1;
+}
+
+# TODO: Can we not load all services?
+my %svcnames;
+my $sql = 'SELECT num,name FROM cde WHERE type=? AND site=?';
+while (my $res = $IDB->select_rows($sql, 'S', $org->{'svccs'})) {
+  $svcnames{ $res->{'num'} } = $res->{'name'};
+}
+
+# Used to store doctor num->initial lookups
+our %doctor_initials = ();
+
+#load printers
+$sql = "SELECT num,descrip FROM dvc
+        WHERE type IN ('I','W','P','D') AND status='Y' AND site=$drs->{'site'} AND pfunction='O'";
+my %printers;
+while (my $res = $IDB->select_rows($sql)) {
+  $printers{ $res->{'num'} } = $res->{'descrip'};
+}
+
+#load codes
+my $order_codes =
+  substr($org->{'orderentry'}, 2, 1) eq 'Y'
+  ? IBEX::OE::Codeset->new($org->{'svccs'})
+  : IBEX::OE::load_order_codes($org->{'root'}, $org->{'svccs'});
+
+#display orders
+my $PREV;
+$sql =
+  "SELECT name,resident,doctor,nurse,trxdate,thrudate,mins,usr,status,usrchg,face,svctype,losecs,riskred,riskgreen
+      FROM trx WHERE ibex=? AND site=? $LOSECSQUERY
+      AND type='Q' AND (service=210 or service=230)
+      AND face <> '' AND face <> ' ' AND face <> 'S' AND face IS NOT NULL
+      ORDER BY svctype,trxdate,name";
+my $ORDER          = 0;
+my $canceledorders = 0;
+my $javascript_id  = 0;
+my @svclist;
+my $have_orders = ($org->{'gotord'} eq 'S' || $org->{'gotrad'} eq 'S');
+my %drs_lookups;
+my @doctor_columns = qw(nurse doctor resident usr usrchg);
+
+while (my $order = $IDB->select_rows($sql, $IBEX, $drs->{'site'})) {
+  my %svchash = (
+    'ibex'    => $IBEX,
+    'rowspan' => (($order->{'riskgreen'} =~ /\S/ || $order->{'riskred'} =~ /\S/) ? 2 : 1),
+    'data'    => $order,
+  );
+
+  if ($have_orders) {
+    $paramshash{'haveorders'} = 1;
+    if($order->{'status'} eq 'I') {
+      $canceledorders = 1;
+    } else {
+      $ORDER = 1;
+    }
+    next;
+  }
+
+  $paramshash{'dosvc'}       = 1;
+  $paramshash{'servicetext'} = 'Service';
+  $paramshash{'ordertext'}   = 'Order';
+  $paramshash{'mdtext'}      = 'MD';
+  $paramshash{'rntext'}      = 'RN';
+  $paramshash{'statustext'}  = 'Status';
+  $paramshash{'starttext'}   = 'Start';
+  $paramshash{'endtext'}     = 'End';
+  $paramshash{'timetext'}    = 'Time';
+
+  my $MINS    = $order->{'mins'};
+  my $DESC    = substr($order->{'name'}, 0, 75);
+  my $STATUS  = $order->{'status'};
+  my $LOSECS  = $order->{'losecs'};
+  my $reason  = $order->{'riskgreen'};
+  my $comment = $order->{'riskred'};
+
+  @drs_lookups{@{$order}{@doctor_columns}} = ((1) x @doctor_columns);
+
+  my $FROM = IBEX::OE::format_time($order->{'trxdate'});
+  my $THRU;
+  $THRU = IBEX::OE::format_time($order->{'thrudate'}) if length($order->{'thrudate'}) == 12;
+
+  # If there is no end time, no total time should display.
+  my $time;
+  $time = IBEX::Time::minutes_to_los($MINS) if $MINS;
+  if ($order->{'svctype'} ne $PREV) {
+    $svchash{'gridtitle'} = $svcnames{ $order->{'svctype'} };
+    $PREV = $order->{'svctype'};
+  }
+
+  my $candone;
+  unless ($THRU || $STATUS eq 'I') {
+    $paramshash{'candone'} = 1;
+    $candone = 1;
+  }
+  $svchash{'inactstatus'} = $STATUS if $STATUS eq 'I';
+  $svchash{'ftshash'} = [
+    { 'grid_data' => $DESC },
+    { 'grid_data' => '' }, # This is filled in with user inits later
+    { 'grid_data' => '' }, # This is filled in with doc inits later
+    { 'grid_data' => '' }, # This is filled in with nurse inits later
+
+    # Do this for creating the checkboxes for done and cancel
+    { 'grid_data'  => '',  # This is filled in with status later
+      'candone'    => $candone,
+      'losecs'     => $LOSECS,
+      'canceltext' => 'Cancel',
+      'donetext'   => 'Done'
+    },
+    { 'grid_data' => $FROM, 'gridnum' => 1 },
+    { 'grid_data' => $THRU, 'gridnum' => 1 },
+    { 'grid_data' => $time, 'gridnum' => 1 },
+  ];
+
+  if ($reason =~ /\S/ || $comment =~ /\S/) {
+    $svchash{'rorc'}        = 1;
+    $svchash{'reasontext'}  = 'Reason';
+    $svchash{'commenttext'} = 'Comment';
+    $svchash{'reason'}      = $reason;
+    $svchash{'comment'}     = $comment;
+  }
+  push @svclist, \%svchash;
+}
+
+get_doctor_initials(keys %drs_lookups);
+
+foreach (@svclist) {
+  my $order = $_->{'data'};
+  my ($nur_init, $doc_init, $res_init, $usr_init, $ucg_init) = get_doctor_initials(@{$order}{'nurse','doctor','resident','usr','usrchg'});
+  my ($NUR, $DOC, $RES, $USR, $UCG);
+
+  $NUR = $nur_init if ($order->{'nurse'});
+  $DOC = $doc_init if ($order->{'doctor'});
+  $RES = $res_init if ($order->{'resident'});
+  $USR = $usr_init if ($order->{'usr'});
+  $UCG = $ucg_init if ($order->{'usrchg'});
+
+  $USR .= ' (' . $DOC . ')' if ($order->{'doctor'} != $order->{'usr'});
+  $DOC .= ' (' . $RES . ')' if $RES;
+
+  my $ORDSTAT;
+  if (length($order->{'thrudate'}) == 12 || $order->{'status'} eq 'I') {
+    $ORDSTAT = $UCG;
+  }
+
+  $_->{'ftshash'}->[1]->{'grid_data'} = $USR;
+  $_->{'ftshash'}->[2]->{'grid_data'} = $DOC;
+  $_->{'ftshash'}->[3]->{'grid_data'} = $NUR;
+  $_->{'ftshash'}->[4]->{'grid_data'} = $ORDSTAT;
+}
+
+$paramshash{'svclist'}   = \@svclist;
+$paramshash{'entertext'} = 'Enter';
+$paramshash{'ibexlosecs'} = $IBEXLOSECS;
+
+our $has_widget;
+my ($order_defaults, $ord_defaults, $instructions, $restrictedlists, %tabs);
+
+my %sorts = (
+  'byname' => {
+    'sort'    => "$ORDTABLE.department, $ORDTABLE.name, $ORDTABLE.dteorder",
+    'heading' => '(Sorted by Name)',
+
+  },
+  'bydate' => {
+    'sort'    => "$ORDTABLE.dteorder DESC, $ORDTABLE.department, $ORDTABLE.name",
+    'heading' => '(Sorted by Date)',
+  }
+);
+
+# By default, sort by name;
+# in screen display, svctype always comes first, to group the same type together
+my $sort_criteria;
+my $table_head = "Orders";
+if ($sorts{$SORT_BY}) {
+  $sort_criteria = $sorts{$SORT_BY}->{'sort'};
+  $table_head .= ' ' . $sorts{$SORT_BY}->{'heading'};
+}
+
+my @orders;
+if ($ORDER > 0 || $canceledorders > 0) {
+  $paramshash{'prog'} = 1;
+  if (!$LOSECSQUERY) {
+    my @orderlist;
+    my $sql = "SELECT DISTINCT face FROM $ORDTABLE WHERE ibex=? AND site=? $QUERY_STATUS ORDER BY face";
+    while (my $res = $IDB->select_rows($sql, $IBEX, $SITE)) {
+      next unless $res->{'face'} =~ /\S/ && $interfaces{$res->{'face'}};
+      $tabs{$res->{'face'}}++;
+      push @orderlist, {
+        'selecttext'     => 'Select All',
+        'face'           => $res->{'face'},
+        'interfacesface' => $interfaces{ $res->{'face'} },
+        'prog'           => 'ibex6d',
+        'ibexlosecs'     => $IBEXLOSECS,
+      };
+    }
+    $paramshash{'orderlist'} = \@orderlist;
+  }
+
+  my $orderby;
+  if ($sort_criteria) {
+    $orderby  = "ORDER BY $sort_criteria";
+  } elsif ($config->{'display_ord_sql'} =~ /\S/) {
+    $orderby = 'ORDER BY ' . $config->{'display_ord_sql'};
+  }
+
+  if ($VIEWCANCELS) {
+    $QUERY_STATUS = " AND $ORDTABLE.status <= " . IBEX::OE::CANCELED_ORDER_2();
+  }
+
+  my $sql_start = "
+    SELECT $ORDTABLE.*,ord_queries.mnemonic,ord_queries.description,
+           ord_queries.value,ord_queries.display_value,ord_queries.req,
+           ord_queries.usr,ord_queries.query_ts,trx.usrchg,trx.datechg,trx.alienkey
+    FROM $ORDTABLE
+    LEFT JOIN ord_queries ON
+      ord_queries.status = 'A' AND
+      ord_queries.ibex = $ORDTABLE.ibex AND
+      ord_queries.site = $ORDTABLE.site AND
+      ord_queries.losecs = $ORDTABLE.losecs
+    LEFT JOIN trx ON
+      trx.ibex = $ORDTABLE.ibex AND
+      trx.losecs = $ORDTABLE.losecs AND
+      trx.site = $ORDTABLE.site
+    WHERE $ORDTABLE.ibex='$IBEX' AND
+          $ORDTABLE.site=$drs->{'site'}
+  ";
+
+  if ($LOSECSQUERY) {
+    $LOSECSQUERY =~ s/losecs/$ORDTABLE.losecs/;
+    $sql = $sql_start . ' ' . $LOSECSQUERY;
+  } else {
+    $sql = $sql_start . " $QUERY_STATUS $FACE_QUERY $orderby";
+  }
+
+  ### if losecs specified display this one order
+  my (%mnemList, %alienkey, %seen, %drs_lookups);
+  my @doctor_columns = qw(doctor usrchg usrdone usrorder usrsend);
+  while (my $res = $IDB->select_rows($sql)) {
+    $mnemList{$res->{'mnemonic'}} = 1 if ($res->{'mnemonic'} =~ /\S/);
+    $alienkey{$res->{'alienkey'}} = 1 if ($res->{'alienkey'} =~ /\S/);
+
+    push(@orders, $res) unless $seen{$res->{'losecs'}}++;
+    @drs_lookups{@{$res}{@doctor_columns}} = ((1) x @doctor_columns);
+    push(@{$orders[-1]->{'queries'}}, $res);
+  }
+
+  get_doctor_initials(keys %drs_lookups);
+
+  $ord_defaults   = IBEX::OE::load_query_defaults($org->{'svccs'}, $IDB, \%alienkey);
+  $order_defaults = IBEX::OE::load_query_info($org->{'svccs'}, $IDB, [keys %mnemList]);
+  $instructions   = IBEX::OE::load_query_instructions($org->{'svccs'}, $IDB, [keys %mnemList]);
+
+  my @restricted;
+  foreach my $svc (keys %{$ord_defaults}) {
+    foreach (keys %{ $ord_defaults->{$svc}}) {
+      my $type = $order_defaults->{$_}{'type'};
+      next unless ($type eq 'code' || $type eq 'other');
+      push(@restricted, {
+        'mnemonic' => $_,
+        'svccode'  => $svc,
+        'gender'   => (
+              (
+                    !$pat->{'gender'}
+                  || $order_defaults->{$_}{'gender_defaults'} ne 'Y'
+                  || $pat->{'gender'} eq 'U'
+              ) ? 'O' : $pat->{'gender'}
+        )
+      });
+    }
+  }
+  $restrictedlists = IBEX::OE::get_restricted_codeset_list($IDB, $org->{'svccs'}, \@restricted);
+
+  # If the user did not pick a specific sort, put nursing orders first
+  unless($sort_criteria) {
+    @orders = sort {
+      if ($a->{'face'} eq 'Q' && $b->{'face'} ne 'Q') {
+        return -1;
+      } elsif ($b->{'face'} eq 'Q' && $a->{'face'} ne 'Q') {
+        return 1;
+      } else {
+        return ((lc "$a->{'department'}: $a->{'name'}" cmp lc "$b->{'department'}: $b->{'name'}") || ($b->{'dteorder'} <=> $a->{'dteorder'}));
+      }
+    } @orders;
+  }
+
+  my (%templates, %nct);
+  my $sql = "SELECT DISTINCT nct.tname,nct.rwx,svc.code,svc.template_id
+             FROM nct,svc
+             WHERE nct.num=svc.template_id AND nct.status='A' AND svc.site=? AND nct.site=? AND svc.code IN('" . join("','", keys %alienkey) . "')";
+  while(my $res = $IDB->select_rows($sql, $org->{'svccs'}, $org->{'nctcs'})) {
+    $templates{$res->{'code'}} = $res->{'template_id'};
+    $nct{$res->{'template_id'}} = $res;
+  }
+
+  my( %dept_label, %did_dept, @orderformloop );
+  foreach my $order ( @orders ) {
+    next unless $order->{'face'} =~ /\S/ && $interfaces{ $order->{'face'} };
+    if ($templates{$order->{'alienkey'}}     #check if service has template link match
+        && $chart_perm) {                    #check chart permission
+      $order->{'template_id'} = $templates{$order->{'alienkey'}};
+      if ($permissions->is_write($nct{$order->{'template_id'}}->{'rwx'})) {
+        $order->{'tname'} = $nct{$order->{'template_id'}}->{'tname'};
+      }
+    }
+    my $orderformhash = display_order($order, \%dept_label, \%did_dept);
+    push @orderformloop, $orderformhash;
+  }
+
+  ##don't like needing to build the javascript, but I think it's the best way here
+  if (@required_fields) {
+    $paramshash{'havereq'} = 1;
+    $paramshash{'needreqdesc'} = 'The following field(s) are required:';
+
+    my @reqfields;
+    foreach (@required_fields) {
+      my $field_name = IBEX::Escape::js_escape("$_->{'name'}: $_->{'field_name'}");
+      my $field_dept = IBEX::Escape::js_escape($_->{'department'});
+
+      $dept_label{$field_name} = $field_dept;
+      $did_dept{$field_dept} = 'false';
+
+      push @reqfields, {
+        'losecs'          => $_->{'losecs'},
+        'reqfieldtocheck' => $_->{'field'},
+        'reqfieldname'    => $field_name,
+      };
+    }
+
+    $paramshash{'reqfields'}   = \@reqfields;
+  }
+
+  $paramshash{'max_num_desc'}  = 'The following field(s) have an invalid value:';
+  $paramshash{'js_did_dept'}   = JSON::objToJson( \%did_dept );
+  $paramshash{'js_dept'}       = JSON::objToJson( \%dept_label );
+  $paramshash{'orderformloop'} = \@orderformloop;
+}
+
+if ($VIEWCANCELS && $ORDER == 1 && $canceledorders == 0 && !$LOSECSQUERY) {
+  $paramshash{'nocanceledorders'} = 'No Canceled Orders';
+}
+
+my @header_content;
+if ($have_orders) {
+  push(@header_content,
+    '<IBEX:Ibex_Select id="ordOpts" width=10 class="_lighter" style="display:none">',
+    '<IBEX:ibex_option value="all" display="All"></IBEX:ibex_option>',
+    '<IBEX:ibex_option value="none" display="None"></IBEX:ibex_option>',
+    '<IBEX:ibex_option value="pend" display="Outstanding"></IBEX:ibex_option>',
+    '<IBEX:ibex_option value="donesent" display="Sent/Done"></IBEX:ibex_option>',
+    '</IBEX:Ibex_Select>',
+    '<style type="text/css">',
+    '.Print_normal  { background-image:url(\'rmi/images/btn_mid_Print1.gif\'); }',
+    '.Print_pressed { background-image:url(\'rmi/images/btn_mid_Print2.gif\'); }',
+    qq[#sddm
+    {	margin: 0;
+      padding: 0;
+      z-index: 30}
+
+    #sddm div
+    { position: absolute;
+      left: 50%;
+      visibility: hidden;
+      margin-top: 14px;
+      padding: 0;
+      background: #C4DFF9;
+      border: 1px solid #283447}
+
+      #sddm div a
+      {	position: relative;
+        display: block;
+        margin: 0;
+        padding: 5px 10px;
+        width: auto;
+        white-space: nowrap;
+        text-align: left;
+        text-decoration: none;
+        color: #314853;
+        font: 12px arial}
+
+      #sddm div a:hover
+      {	background: #3B516C;
+        color: #FFF}],
+    '</style>',
+    '<script type="text/javascript" src="javascript/jsmenu.js"></script>',
+    '<form style="margin-top:0px" onsubmit="javascript:if(CheckRequired()){var dosubmit=notsubmitted; notsubmitted=false; return(dosubmit);} else { return(false); }" action="ibex6e.ibx" method="post" name="forma">',
+    '<input type="hidden" name="d" id="singleLosecs" value="">',
+    qq[<input type="hidden" name="sort" id="sortby" value="$SORT_BY">
+       <input type="hidden" name="p" value="$IBEX">
+       <input type="hidden" name="print" id="print" value="">
+       <table width="100%"><tr><th colspan="4" id="sddm">],
+  );
+
+  if (@orders == 1) {
+    push(@header_content, $table_head);
+  } else {
+    push(@header_content,
+      qq[<span onmouseover="mopen('order_sort_menu')" onmouseout="mclosetime()">$table_head],
+      qq[&nbsp;<img class="hand" width="13" height="6" onclick="mopen('order_sort_menu')"
+        src="rmi/images/arrow_expanded.gif"></span>],
+      qq[<div id="order_sort_menu"
+              onmouseover="mcancelclosetime()"
+              onmouseout="mclosetime()">
+          <a href="#" onclick="changeSort('$IBEX$LOSECS', '$FACE', 'byname'); return false">Sort by Name</a>
+          <a href="#" onclick="changeSort('$IBEX$LOSECS', '$FACE', 'bydate'); return false">Sort by Date</a>
+          </div>],
+    );
+  }
+  push(@header_content, '</th></tr><tr><td>');
+
+  # Put in the checkbox selector
+  push(@header_content,
+    '<span id="ordBox" style="padding-top:0px;margin-left:2px;cursor:pointer;border:1px solid black;background-color:#e5e5e5" onclick="manipulateDD(\'ordOpts\',true,true,this,\'standard\',\'highlighted\',selectOrders)">',
+    '<input id="ordCbx" type="checkbox" title="Select All" onclick="selectOrders(this, event);"><img src="rmi/images/arrow_expanded_results.gif" width="13" height="6" style="margin-top:-8px"/>',
+    '</span></td><td>',
+  );
+
+  # Put in the printing options
+  if (keys %printers) {
+    push(@header_content, 'Print to:&nbsp;<select name="printer" id="printer"><option value="">Select...</option>');
+    foreach my $printer (sort { uc($printers{$a}) cmp uc($printers{$b}) } keys %printers) {
+      push(@header_content, '<option value="', $printer, '"', ($printers{$printer} eq $drs->{'prn'} ? ' selected' : ''), '>', $printers{$printer}, '</option>');
+    }
+    push(@header_content, '</select>&nbsp;');
+    push(@header_content, '<input type="button" id="prtBtn" onclick="submitPrint(true)" class="btn size_med Print_normal" style="text-align:left;padding-left:28px" title="Print" onmousedown="btnMouseDown(this)" value="Print">');
+  }
+
+  # Put in the "Show Cancels" option if canceled orders are present
+  push(@header_content, '</td><td>');
+  if ($canceledorders) {
+    push(@header_content,
+      qq[<input type="checkbox" name="showCancels" value="canceled" onclick="showAll(this, '$IBEXLOSECS', '$FACE')" id="showCancels"],
+      ($VIEWCANCELS ? ' checked' : ''), '>&nbsp;Show Cancels',
+    );
+  };
+
+  # Put in the "Send/Done" button and finish the header
+  push(@header_content,'</td><td>');
+  unless(@neednumloop) {
+    push(@header_content,
+      '<input type="button" id="finishButton" onclick="submitAll()" class="btn size_med Blank_mid_normal" style="text-align:center" title="Send Outstanding Orders/Mark Nursing Orders as Done" onmousedown="btnMouseDown(this)" value="Send/Done">',
+      '<input type="hidden" name="send_done" id="send_done" value="">',
+    );
+  }
+  push(@header_content,
+    '</td></tr></table>',
+    '<div style="border-bottom:1px solid black;width:100%;line-height:2px"></div>',
+  );
+}
+
+my $filterValue = 'all';
+if ($LOSECSQUERY) {
+  $filterValue = $orders[0]->{'face'};
+} elsif ($TAB) {
+  $filterValue = $TAB;
+}
+
+$MP->set_all_params(
+  'screen_name'          => 'Clinical Pathways',
+  'calendar'             => $has_widget,
+  'javascript'           => [
+    'javascript/dropdown.js',
+    'javascript/my_tasks.js',
+    'client05.js',
+    'client06.js',
+  ],
+  'onload'               => ($filterValue ? "filterOrders('$filterValue')" : ''),
+  'no_pulsecheck_header' => 1,
+  'header_content'       => \@header_content,
+  'namespace'            => 'IBEX=""',
+);
+
+print $MP->get_display();
+print <<JS;
+<script type="text/javascript">
+var notsubmitted = true;//used to make sure multiple submit buttons are not chosen
+allowFutureYears = true;//set this so the calendar widget will allow future dates to be entered
+
+function CheckRequired() {
+  var errors = new Array();
+  var badnums = new Array();
+JS
+
+if ($paramshash{'havereq'}) {
+  print qq[
+    var singleLosecs = document.getElementById('singleLosecs');
+    if (singleLosecs.getAttribute('name') == 'c') {
+      return true;
+    }
+    var losecsMatchRe;
+    var didFocus = false;
+    var didDepartment = $paramshash{'js_did_dept'};
+    var departments = $paramshash{'js_dept'};
+    if (/\\S/.test(singleLosecs.value)) {
+      losecsMatchRe = new RegExp('^' + singleLosecs.value + '_');
+    } else {
+      var checkboxes = document.getElementsByName('cbx');
+      var checkboxCount = checkboxes.length;
+      var losecsMatch = [];
+      for(var i=0; i<checkboxCount; i++) {
+        if(checkboxes[i].checked && !checkboxes[i].disabled) {
+          losecsMatch.push(checkboxes[i].value);
+        }
+      }
+      if (losecsMatch.length) {
+        losecsMatchRe = new RegExp('^(' + losecsMatch.join('|') + ')_');
+      } else {
+        losecsMatchRe = /\\S/;
+      }
+    }
+  ];
+  foreach my $req (@{ $paramshash{'reqfields'} }) {
+    my $reqfieldname = IBEX::Escape::js_escape($req->{'reqfieldname'});
+    print qq[
+      var reqFieldToCheck = "$req->{'reqfieldtocheck'}";
+      if (losecsMatchRe.test(reqFieldToCheck)) {
+        var elem = document.getElementsByName(reqFieldToCheck).item(0);
+        if (elem == null) {
+          reqFieldToCheck = reqFieldToCheck+"|_val";
+          elem = document.getElementsByName(reqFieldToCheck).item(0);
+        }
+        if(elem && !checkRequired(reqFieldToCheck)) {
+          expandCollapseOrderDetails("$req->{'losecs'}", '');
+          if (!didFocus) {
+            if (elem.type == "hidden") {
+              document.getElementById(reqFieldToCheck+"|disp").focus();
+            }
+            else {
+              elem.focus();
+            }
+            didFocus = true;
+          }
+          if(!didDepartment[departments['$reqfieldname']]){
+            errors.push(departments['$reqfieldname']+':');
+            didDepartment[departments['$reqfieldname']] = true;
+          }
+          errors.push("      $reqfieldname");
+        }
+      }
+    ];
+  }
+
+  foreach my $numquery (@numeric_queries) {
+    my $num_field_name = IBEX::Escape::js_escape("$numquery->{'desc'}");
+    print qq[
+      if (losecsMatchRe.test("$numquery->{'query_name'}")) {
+        var elem = document.getElementsByName("$numquery->{'query_name'}").item(0);
+        if (elem.type == 'text') {
+          var query_val = elem.value;
+          if (query_val != "" && (query_val > $numquery->{'max'} || !query_val.match(/^\\-?\\d*.?\\d+\$/))) {
+            expandCollapseOrderDetails("$numquery->{'losecs'}", '');
+            if (!didFocus) {
+              elem.focus();
+              didFocus = true;
+            }
+            if(!didDepartment['max_num_'+departments['max_num_$num_field_name']]){
+              badnums.push(departments['max_num_$num_field_name']+':');
+              didDepartment['max_num_'+departments['max_num_$num_field_name']] = true;
+            }
+            badnums.push("      $num_field_name (maximum value: $numquery->{'max'})");
+          }
+        }
+      }
+    ];
+  }
+}
+
+print <<JS;
+  var error = "";
+  if(errors.length > 0) {
+    error = errors.join("\\n");
+  }
+
+  if(/\\S/.test(error)){
+    error = "$paramshash{'needreqdesc'}\\n" + error;
+  }
+
+  if (badnums.length > 0) {
+    var numerr = badnums.join("\\n");
+    if(/\\S/.test(numerr)){
+      if(/\\S/.test(error)){
+        error += "\\n\\n";
+      }
+      error += "$paramshash{'max_num_desc'}\\n" + numerr;
+    }
+  }
+
+  if (error != "") {
+    alert(error);
+    return(false);
+  } else {
+    return(true);
+  }
+}
+</script>
+JS
+
+my $orders_to_display = ($have_orders && ($ORDER || $canceledorders));
+
+print '<center><table class="grid" width="98%" style="border:0px;margin-bottom:4px"><tr><td valign="bottom" style="padding-right:4px">';
+if ($orders_to_display) {
+  print '<img src="/rmi/images/button_expand_all.gif" style="cursor:pointer;margin-bottom:-1px" title="Collapse All" onclick="expandCollapseAll(this)">';
+}
+print '</td><td style="padding:0px" width="100%"><table class="grid" width="100%">';
+if ($PATALG) {
+  print $PATALG;
+} else {
+  print qq[<tr><td class="title_info2">$paramshash{'medalgtext'}</td></tr>];
+}
+print '</table></td></tr></table>';
+
+if (@neednumloop) {
+  print '<span class="required_field">';
+  print "$_->{'neednumtext'}<br>" foreach @neednumloop;
+  print '</span>';
+}
+
+# Don't show tabs unless this site uses orders and there is more than
+# one tab to display. (One tab makes the tab and 'All' the same, so
+# they're kind of useless.)
+if ($orders_to_display && keys(%tabs) > 1) {
+  print '<table class="grid" width="98%"><tr><td>';
+  foreach my $tab (sort { lc $interfaces{$a} cmp lc $interfaces{$b} } (ALL_TAB_ID, keys %tabs)) {
+    my $class = ($tab eq ALL_TAB_ID ? 'tab_select macro_Tabselect' : 'tab');
+    print '<span class="', $class, '" style="padding:0px 13px 0px 13px" name="tab" id="tab_', $tab, '">',
+          '  <span class="tabbed_link2" style="cursor:pointer" onclick="filterOrders(\'', $tab, '\')">', $interfaces{$tab}, '</span>',
+          '</span>&nbsp;';
+  }
+  print '</td></tr></table>';
+}
+if ($paramshash{'dosvc'}) {
+  print <<SVC;
+  <form method="POST" action="ibex6e.ibx" target="right" name="form">
+    <input type="hidden" name="p" value="$IBEX">
+    <table class="grid">
+      <tr class="grid_header">
+        <th>$paramshash{'servicetext'}</th>
+        <th>$paramshash{'ordertext'}</th>
+        <th>$paramshash{'mdtext'}</th>
+        <th>$paramshash{'rntext'}</th>
+        <th>$paramshash{'statustext'}</th>
+        <th>$paramshash{'starttext'}</th>
+        <th>$paramshash{'endtext'}</th>
+        <th>$paramshash{'timetext'}</th>
+      </tr>
+SVC
+  foreach my $svc (@svclist) {
+    if ($svc->{'gridtitle'}) {
+      print
+        qq[<tr class="grid_header"><th colspan="9">$svc->{'gridtitle'}</th></tr>];
+    }
+    print '<tr class="data_row',
+      ($svc->{'inactstatus'} ? '_inactive' : 0), '">';
+    foreach my $fts (@{ $svc->{'ftshash'} }) {
+      print q[<td class="],
+        ($fts->{'grid_num'} ? 'grid_num' : 'grid'),
+        qq[" rowspan="$fts->{'rowspan'}">];
+      if ($fts->{'candone'}) {
+        print
+          qq[<input type="checkbox" name="d" value="$fts->{'losecs'}">$fts->{'donetext'}&nbsp;&nbsp;
+             <input type="checkbox" name="c" value="$fts->{'losecs'}">$fts->{'canceltext'}];
+      }
+      print "$fts->{'grid_data'}</td>";
+    }
+    print '</tr>';
+    if ($svc->{'rorc'}) {
+      print '<tr class="data_row',
+        ($svc->{'inactstatus'} ? '_inactive' : 0), '">';
+      print '<td class="grid" colspan="9">';
+      if ($svc->{'reason'} =~ /\S/) {
+        print "$svc->{'reasontext'}: $svc->{'reason'}<br>";
+      }
+      if ($svc->{'comment'} =~ /\S/) {
+        print "$svc->{'commenttext'}: $svc->{'comment'}<br>";
+      }
+      print '</td></tr>';
+    }
+  }
+
+  if ($paramshash{'candone'}) {
+    print '<tr class="grid_header"><td class="grid" colspan="8" align="center">';
+    if ($write_tasks) {
+      print qq[<input type="submit" value=" $paramshash{'entertext'} ">];
+    }
+    print '</td></tr>';
+  }
+  print '</table></form>';
+}
+
+if ($paramshash{'haveorders'} && $paramshash{'prog'}) {
+  foreach my $orderform (@{ $paramshash{'orderformloop'} }) {
+    my $header_class = "grid_header";
+    $header_class .= ' cancelled' if $orderform->{'inactive'};
+    print qq[<span name="orderSpan" $orderform->{'face'}="true">
+      <table class="grid" width="98%">
+        <tr class="$header_class">
+          <td class="grid" colspan="3">
+            <input style="margin-left:-5px" type="checkbox" name="cbx" value="$orderform->{'losecs'}" $orderform->{'order_status'}="true">&nbsp;$orderform->{'department'}: <span class="title_info">$orderform->{'name'}</span>
+          </td>
+        </tr>
+    ];
+    if ($orderform->{'inboundtext'}) {
+      print qq[
+        <tr class="grid_header">
+          <td class="grid" colspan="3">
+            <span class="title_info">$orderform->{'inboundtext'}</span>
+          </td>
+        </tr>
+      ];
+    }
+
+    # Print the Ordered/Done/Send/Cancel information
+    print '<tr class="info_row" style="text-decoration:none">';
+
+    my $i = 0;
+    my $colspan;
+    foreach my $cell (@{$orderform->{'cells'}}) {
+      my $width = ($i++ ? '30' : '40');
+
+      my $rowspan;
+      if ( $cell->{'display_cancel_reason'} ) {
+        $colspan = 2;
+        $rowspan = 2;
+      }
+      else {
+        $colspan = 3;
+      }
+
+      print qq[<td class="grid" rowspan="$rowspan" valign="middle" width="$width%">];
+
+      if ($cell->{'buttonname'}) {
+        if ($write_tasks) {
+          print qq[
+                   <button class="btn size_med Blank_mid_normal" style="text-align:center" title="$cell->{'labeltext'}"
+                    onmousedown="btnMouseDown(this)" name="$cell->{'buttonname'}" value="$cell->{'buttonvalue'}"
+                  ];
+          print qq[onclick="$cell->{'onclick'}"] if $cell->{'onclick'};
+          print qq[>$cell->{'labeltext'}</button>];
+          if ($cell->{'display_cancel_reason'}) {
+            print qq[
+              <br>
+              <input type=text value="           -- Reason --" style="color:gray;" maxlength="40" align="center"
+               onfocus="setReasonValue(this, '$orderform->{'losecs'}')"
+               onblur="setReasonValue(this, '$orderform->{'losecs'}')"
+               name="reason_for_cancel_$orderform->{'losecs'}"
+               id="reason_for_cancel_$orderform->{'losecs'}"
+              >
+            ];
+          }
+        }
+      }
+      else {
+        print qq[<span class="title_info">$cell->{'labeltext'}</span><br>];
+        print $cell->{'usertext'} =~ /\S/ ? $cell->{'usertext'} : '&nbsp;';
+
+        if ( $orderform->{'cancelreason'} =~ /\S/ && $cell->{'labeltext'} eq 'Canceled:' ) {
+          print qq[ <br>$orderform->{'cancelreason'} ];
+        }
+      }
+      print '</td>';
+    }
+    print '</tr>';
+
+    # Print the query information
+    print qq[
+             <tr class="data_row0" style="cursor:pointer" name="headingRow" id="$orderform->{'losecs'}" onclick="expandCollapseOrderDetails(this)">
+               <td colspan="$colspan" align="left">
+                 <img src="/rmi/images/down.gif" style="margin-left:5px" class="icon">
+                 &nbsp;$orderform->{'repeatingtext'}$orderform->{'orderdetailstext'}
+               </td>
+             </tr></table>
+           ];
+    my $class = 'grid';
+    $class .= ' cancelled' if $orderform->{'inactive'};
+    print qq[<table class="$class" width="98%" id="details_$orderform->{'losecs'}">];
+    foreach my $oi (@{ $orderform->{'orderinfo'} }) {
+      print qq[
+        <tr class="data_row0">
+          <td class="rowlabel">$oi->{'labeldata'}</td>
+          <td class="grid" colspan="2">$oi->{'labelrowdata'}</td>
+        </tr>
+      ];
+    }
+
+    print qq[
+      <tr class="data_row0">
+        <td class="rowlabel">
+          $orderform->{'rowlabel'}
+        </td>
+        <td class="grid" colspan="2">
+    ];
+    print ($orderform->{'neworder'} ? $orderform->{'widget'} : $orderform->{'datetime'}), '</td></tr>';
+
+    if ($orderform->{'specdatemin'}) {
+      print qq[
+        <tr class="data_row0">
+          <td class="rowlabel">
+            $orderform->{'specdateminlabel'}
+          </td>
+          <td class="grid" colspan="2">
+            $orderform->{'specdatemin'}
+          </td>
+        </tr>
+      ];
+    }
+
+    if ($orderform->{'repeatnewlabel'}) {
+      print qq[
+        <tr class="data_row0">
+          <td class="rowlabel">
+            $orderform->{'repeatnewlabel'}
+          </td>
+          <td class="grid" colspan="2">
+        ];
+      foreach my $selrep (@{ $orderform->{'selectrepeatloop'} }) {
+        print qq[<select name="$selrep->{'selectname'}">];
+        foreach my $opt (@{ $selrep->{'optionsloop'} }) {
+          print qq[<option value="$opt->{'optval'}" ],
+            ($opt->{'selected'} ? 'selected' : ''),
+            ">$opt->{'optdesc'}</option>";
+        }
+        print '</select>';
+        print $selrep->{'delimiter'};
+      }
+      print '</td></tr>';
+    }
+
+    if ($orderform->{'repeatagainlabel'}) {
+      print qq[
+        <tr class="data_row0">
+          <td class="rowlabel">
+            $orderform->{'repeatagainlabel'}
+          </td>
+          <td class="grid" colspan="2">
+            $orderform->{'repeat_string'}
+          </td>
+        </tr>
+        <tr class="data_row0">
+          <td class="rowlabel">
+            $orderform->{'againdatetimelabel'}
+          </td>
+          <td class="grid" colspan="2">
+            $orderform->{'againdatetime'}
+          </td>
+        </tr>
+      ];
+    }
+
+    foreach my $field (@{ $orderform->{'listoffields'} }) {
+      if ($field->{'instruction'}) {
+        print '<tr class="info_row"><td class="grid" colspan="3" align="left">';
+        if ($field->{'reqfield'}) {
+          print qq[
+                <span class="required_field">
+                  $field->{'fielddata'}
+                </span>
+          ];
+        } else {
+          print "$field->{'fielddata'}";
+        }
+        print '</td></tr>';
+      } else {
+        print '<tr class="data_row0"><td class="rowlabel">';
+        if ($field->{'reqfield'}) {
+          print qq[<span class="required_field">$field->{'rowlabel'}</span>];
+        } else {
+          print $field->{'rowlabel'};
+        }
+        print '</td><td class="grid" colspan="2">';
+
+        if ($field->{'neworder'}) {
+          if ($field->{'textbox'}) {
+            my $dispval = IBEX::Escape::html_escape($field->{'textvalue'});
+            print
+              qq[<input type="TEXT" name="$field->{'textname'}" size="$field->{'textsize'}" maxlength="$field->{'textlength'}" value="$dispval">];
+          }
+          elsif ($field->{'super_search'}) {
+            print $field->{'super_search'};
+          }
+
+          foreach my $option (@{$field->{'selectoptionsloop'}}) {
+            if ($option->{'widget'}) {
+              print $option->{'widget'};
+            } else {
+              print qq[<select name="$option->{'selectname'}">];
+              print '<option value=""></option>' unless $option->{'noblank'};
+              foreach (@{ $option->{'optionsloop'} }) {
+                print qq[<option value="$_->{'optval'}" ];
+                print 'selected' if $_->{'selected'};
+                print qq[>$_->{'optdesc'}</option>];
+              }
+              print qq[</select>$option->{'delimiter'}];
+            }
+          }
+        } else {
+          print $field->{'fielddata'};
+        }
+        print '</td></tr>';
+      }
+    }
+    if ($orderform->{'templatename'}) {
+      print qq[
+        <tr class="data_row0">
+          <td class="rowlabel">
+            Template Link
+          </td>
+          <td class="grid" colspan="2">
+            <a target="_top" href="ibex70.mpex?f=d&p=$IBEX&n2=$orderform->{'template_id'}">
+            $orderform->{'templatename'}
+            </a>
+          </td>
+        </tr>
+      ];
+    }
+
+    print qq[</table><br></span>];
+  }
+  print '</form>';
+}
+if ($paramshash{'nocanceledorders'}) {
+  print qq[<p>
+    <span class="required_field">
+      $paramshash{'nocanceledorders'}
+    </span>
+  ];
+}
+print '</center>', $MP->bottom();
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+      $EMR->write_lines(IBEX::EMR::Line->new({
+      'sys_time' => IBEX::Time::timestamp(),
+	  'user'     => $USER,
+      'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+      'section'  => IBEX::EMR::SECT_ADMIN(),
+      'part'     => 'MY TASKS ACCESSED',
+      'data'     => [],
+    }));
+
+sub display_order {
+  my( $order, $dept_label, $did_dept ) = @_;
+
+  my %orderformhash = (
+    'ibex'           => $IBEX,
+    'department'     => $order->{'department'},
+    'name'           => $order->{'name'},
+    'face'           => $order->{'face'},
+    'inactive'       => ($order->{'status'} gt IBEX::OE::RESULTED_ORDER()),
+  );
+
+  $order->{'flag'} = 'O' unless $order->{'flag'};
+  my $onclick = "setReasonValue(this, '$order->{'losecs'}'); setCompletionLosecs(this, '$order->{'losecs'}')";
+
+  my @form_fields = get_form_fields($order);
+
+  my ($user, $doctor, $cancel_user, $sent_user_init, $done_user_init) = get_doctor_initials(@{$order}{'usrorder','doctor','usrchg','usrsend','usrdone'});
+  if ($order->{'doctor'} != $order->{'usrorder'}) {
+    $user .= ' (' . $doctor . ')';
+  }
+
+  my $canel_time  = IBEX::Time::date2str($order->{'datechg'}, 1);
+  my $order_time  = IBEX::Time::date2str($order->{'dteorder'}, 1);
+
+  $orderformhash{'inboundtext'} = 'Order Inbound' if $order->{'flag'} eq 'I';
+
+  my $display_cancel_reason =
+    $order->{'task'} eq 'Z' ||
+    !( ( $config->{'cancel_requires_unit'} eq 'Y' && !$order->{'unit'} && $order->{'dtesend'} ) ||
+       ( $config->{'prohibit_cancel_spec'} eq 'Y' && length( $order->{'specdate'} ) == 12 ) );
+
+  my @cells;
+  if ($order->{'status'} eq IBEX::OE::REPEATING_ORDER()) {
+    $orderformhash{'order_status'} = 'pend';
+    my $sent_time = IBEX::Time::date2str($order->{'dtesend'}, 1);
+    my $sent_user = $sent_user_init;
+
+    push(@cells, {'labeltext' => 'Ordered:', 'usertext' => "$user $order_time"});
+    push(@cells, {'labeltext' => 'Started:', 'usertext' => "$sent_user $sent_time"});
+
+    push(
+          @cells,
+          {
+            'labeltext'             => 'Cancel Repeat',
+            'buttonname'            => 'cancel',
+            'onclick'               => $onclick,
+            'display_cancel_reason' => $display_cancel_reason,
+            'usertext'              => "$cancel_user $canel_time",
+          }
+    );
+  }
+  elsif (length($order->{'dtedone'}) == 12) {
+    $orderformhash{'order_status'} = 'donesent';
+    my ($sent_time, $sent_user);
+
+    my $done_label = 'Canceled:';
+    if (length($order->{'dtesend'}) == 12) {
+      $sent_time = IBEX::Time::date2str($order->{'dtesend'}, 1);
+      $sent_user = $sent_user_init;
+      $done_label = 'Done:';
+    }
+
+    my $done_time = IBEX::Time::date2str($order->{'dtedone'}, 1);
+    my $done_user = $done_user_init;
+
+    push(@cells, {'labeltext' => 'Ordered:', 'usertext' => "$user $order_time"});
+    push(@cells, {'labeltext' => 'Sent:',    'usertext' => "$sent_user $sent_time"});
+
+    push(@cells, {'labeltext' => $done_label, 'usertext' => "$done_user $done_time"});
+  }
+  elsif (length($order->{'dtesend'}) == 12) {
+    $orderformhash{'order_status'} = 'donesent';
+    my $sent_time = IBEX::Time::date2str($order->{'dtesend'}, 1);
+    my $sent_user = $sent_user_init;
+    my( $cancel, $buttonname );
+
+    if (!$display_cancel_reason) {
+      $cancel = '';
+    }
+    elsif ( $order->{'status'} ge IBEX::OE::CANCELED_ORDER_1() ) {
+      $cancel = 'Canceled:';
+    }
+    else {
+      $cancel     = 'Cancel';
+      $buttonname = 'cancel';
+    }
+
+    push(@cells, {'labeltext' => 'Ordered:', 'usertext' => "$user $order_time"});
+    push(@cells, {'labeltext' => 'Sent:',    'usertext' => "$sent_user $sent_time"});
+
+    push(
+          @cells,
+          {
+            'labeltext'             => $cancel,
+            'buttonname'            => $buttonname,
+            'onclick'               => $onclick,
+            'display_cancel_reason' => $display_cancel_reason,
+            'usertext' => $order->{'status'} ge IBEX::OE::CANCELED_ORDER_1() ? "$cancel_user $canel_time" : '',
+          }
+    );
+  }
+  else {
+    my $SNDNAM;
+    if ( $order->{'status'} lt IBEX::OE::SENT_ORDER() ) {
+      $SNDNAM = 'Send' unless $ACCTNOSENT;
+      $SNDNAM = 'done' if ($order->{'task'} eq 'Z' && !$ACCTNOSENT);
+    }
+
+    push(@cells, {'labeltext' => 'Ordered:', 'usertext' => "$user $order_time"});
+
+    if ($SNDNAM) {
+      push(@cells, {'labeltext' => ucfirst($SNDNAM), 'buttonname' => $SNDNAM, 'buttonvalue' => $order->{'losecs'}, 'onclick' => $onclick});
+    } else {
+      push(@cells, {'labeltext' => ''});
+    }
+
+    my $cancel_label;
+    my $cancel_button;
+
+    if ($display_cancel_reason) {
+      $cancel_label  = 'Cancel';
+      $cancel_button = 'cancel';
+    }
+
+    if ( $order->{'status'} ge IBEX::OE::CANCELED_ORDER_1() ) {
+      $cancel_label  = 'Canceled:';
+      $cancel_button = '';
+    }
+    else {
+      $orderformhash{'order_status'} = 'pend';
+    }
+
+    push(
+          @cells,
+          {
+            'labeltext'             => $cancel_label,
+            'buttonname'            => $cancel_button,
+            'onclick'               => $onclick,
+            'display_cancel_reason' => $display_cancel_reason,
+            'usertext'              => "$cancel_user $canel_time",
+          }
+    );
+  }
+
+  $orderformhash{'cells'}            = \@cells;
+  $orderformhash{'orderdetailstext'} = 'Order Details';
+  if ($order->{'repeattimes'} && $order->{'dteagain'}) {
+    $orderformhash{'repeatingtext'}    = 'Repeating';
+  }
+
+  my @orderinfo;
+  if ($order->{'unit'}) {
+    push @orderinfo, {
+      'labeldata'    => $config->{'unit_label'},
+      'labelrowdata' => $order->{'unit'},
+    };
+  }
+  if ($order->{'error'}) {
+    push @orderinfo, {
+      'labeldata' => 'Error',
+      'labelrowdata' => $order->{'error'},
+    };
+  }
+
+  push @orderinfo, {
+    'labeldata'    => 'Picis Order Number',
+    'labelrowdata' => 'IBEX' . sprintf('%09d', $order->{'order_number'}),
+  };
+
+  $orderformhash{'orderinfo'} = \@orderinfo;
+
+  if ($order->{'status'} eq IBEX::OE::PENDING_ORDER()) {
+    $orderformhash{'neworder'} = 1;
+    $orderformhash{'rowlabel'} = 'Start Date/Time';
+    $has_widget                = 1;
+
+    my @selectloop;
+    my (undef, $min, $hour, $day, $mon, $year) = IBEX::Time::formatted_times();
+    my $datetime = "$year$mon$day$hour$min" . "00";
+    $orderformhash{'widget'} =
+      IBEX::LocalizedDateTimeEntry::long_widget(
+                                {
+                                  'prefix' => "start$order->{'losecs'}",
+                                  'datetime'   => $datetime,
+                                  'type'       => 'S',
+                                  'beg_year'   => $year - 1,
+                                  'end_year'   => $year + 1,
+                                  'split_time' => 1,
+                                  'no_blanks'  => 1
+                                }
+      );
+  }
+  else {
+    my $start_date_time = $order->{'dtestart'};
+    $orderformhash{'rowlabel'} = 'Start Date/Time';
+    $orderformhash{'datetime'} =
+      IBEX::Time::date2str($start_date_time);
+  }
+  my $specimen_rec_time;
+  if (length($order->{'specdate'}) == 12) {
+    $specimen_rec_time = IBEX::Time::date2str($order->{'specdate'});
+  }
+
+  $config->{'Specimen_Received_label'} ||= 'Order Received Time';
+
+  if (length($order->{'specdate'}) == 12
+       && $order->{'specminutes'} > 0)
+  {
+    $orderformhash{'specdatemin'} = $specimen_rec_time;
+    $orderformhash{'specdateminlabel'} =
+      $config->{'Specimen_Received_label'};
+  }
+
+  my %intervals = (1 => 'Immediately');
+  foreach (15, 30, 45) {
+    $intervals{ $_ } = "At $_ Minute Intervals";
+  }
+  for (1 .. 24) {
+    $intervals{ ($_ * 60) } = "At $_ Hour Intervals";
+  }
+
+  if ($order->{'repeat'} eq 'Y' && $order->{'status'} eq IBEX::OE::PENDING_ORDER()) {
+    $orderformhash{'repeatnewlabel'} = 'Repeat';
+    my @selectloop;
+
+    push @selectloop,
+      do_opt_range('repeattimes', -1, 0, 10, 'Times&nbsp;'),
+      do_opt_list('repeatintervals', -1, \%intervals);
+
+    $orderformhash{'selectrepeatloop'} = \@selectloop;
+  }
+  if ($order->{'repeattimes'} && $order->{'dteagain'}) {
+    my $repeat_string =
+        $order->{'repeattimes'}
+      . ' Times '
+      . (
+          (exists $intervals{ $order->{'repeatintervals'} })
+          ? $intervals{ $order->{'repeatintervals'} }
+          : "At $order->{'repeatintervals'} Minute Intervals"
+        );
+
+    $orderformhash{'repeatagainlabel'}   = 'Repeat';
+    $orderformhash{'repeat_string'}      = $repeat_string;
+    $orderformhash{'againdatetimelabel'} = 'Next Repeat Date/Time';
+    $orderformhash{'againdatetime'} =
+      IBEX::Time::date2str($order->{'dteagain'});
+  }
+  if ($order->{'tname'}) {
+    $orderformhash{'templatename'} = $order->{'tname'};
+    $orderformhash{'template_id'}  = $order->{'template_id'};
+  }
+
+  my @listoffields;
+  my ($sec, $min, $hour, $day, $mon, $year) = IBEX::Time::formatted_times();
+  my $timestamp = join('', $year, $mon, $day, $hour, $min, $sec);
+  foreach my $form_field (@form_fields) {
+    my (
+         $field_name,      $field,        $default_value,
+         $required,        $name,         $max_length,
+         $type,            $type_options, $value,
+         $gender_defaults, $havenotdisplayed
+       )
+      = @{$form_field}{qw(field_name field default_value
+                          required name max_length type
+                          type_options value gender_defaults
+                          havenotdisplayed)};
+
+    next if $type eq 'hidden' || $type eq 'email';
+
+    $field_name = $order->{'losecs'} . '_' . $field_name;
+
+    ##if we didn't display on the orders screen, we need to enter the default value
+    if ($havenotdisplayed && !$value) {
+      if ($gender_defaults eq 'Y') {
+        if ($pat->{'gender'} eq 'M') {
+          $value = $form_field->{'default_value_male'};
+        } elsif ($pat->{'gender'} eq 'F') {
+          $value = $form_field->{'default_value_female'};
+        }
+      } else {
+        $value = $form_field->{'default_value'};
+      }
+    }
+
+    my %fieldlisthash;
+    if ($required eq 'Y' && $order->{'status'} eq IBEX::OE::PENDING_ORDER()) {
+      $fieldlisthash{'reqfield'} = 1;
+      push @required_fields, {
+        'department' => $order->{'department'},
+        'losecs'     => $order->{'losecs'},
+        'field'      => $field_name,
+        'field_name' => $name,
+        'name'       => $order->{'name'},
+      };
+    }
+
+    # The first group of types are info table headers
+    if ($type eq 'instruction') {
+      $fieldlisthash{'instruction'} = 1;
+      $instructions->{ $field } =~ s/[\^\n]/<br>/g;##Older instructions were saved with carets instead of new lines
+      $fieldlisthash{'fielddata'} = $instructions->{ $field };
+      push @listoffields, \%fieldlisthash;
+      next;
+    }
+
+    # the following types are entry rows where the first column is a 'rowlabel'
+    $fieldlisthash{'rowlabel'} = $name;
+
+    if ($order->{'status'} eq IBEX::OE::PENDING_ORDER()) {
+      $fieldlisthash{'neworder'} = 1;
+      my @selectoptionsloop;
+
+      if ($type eq 'text' || $type eq 'number' || $type eq 'diagnosis') {
+        $fieldlisthash{'textbox'}  = 1;
+        $fieldlisthash{'textname'} = $field_name;
+        $fieldlisthash{'textsize'} = $max_length > 40 ? 40 : $max_length;
+        $fieldlisthash{'textsize'} = 5 if $fieldlisthash{'textsize'} < 5;
+        $fieldlisthash{'textvalue'}  = $value;
+        $fieldlisthash{'textlength'} = $max_length;
+
+        if ( $type eq 'number' ) {
+          my $js_field_dept = IBEX::Escape::js_escape( $order->{'department'} );
+          my $js_field_name = IBEX::Escape::js_escape("$order->{'name'}: $name");
+
+          $dept_label->{"max_num_$js_field_name"} = $js_field_dept;
+          $did_dept->{"max_num_$js_field_dept"}   = 'false';
+
+          numeric_type( $name, $field_name, $max_length, $order );
+        }
+      }
+      elsif ($type eq 'code' || $type eq 'other') {
+        my $codes = $order_codes->get_values($type_options);
+        ## If we have a dropdown or other, we need to allow any values typed in
+        ## to be allowed. The value for a dropdown or other should be what's
+        ## displayed, when the dropdown needs the code
+        my $ddoo;
+        my $search_box_id = $field_name;
+        if ($type eq 'other') {
+          $ddoo = 'true';
+        } else {
+          $ddoo = 'false';
+          $search_box_id .= '|disp';
+        }
+
+        my $gender = (!$pat->{'gender'}
+                      || $gender_defaults ne 'Y'
+                      || $pat->{'gender'} eq 'U'
+                     ) ? 'O' : $pat->{'gender'};
+
+        my $value_display = $type eq 'code' ? $codes->{$value}{'name'} : $value;
+        $fieldlisthash{'super_search'} = qq[<span class="super_search" onClick="showOptions('$search_box_id');">
+                                              <input type="text" size="20" id="$search_box_id" name="$search_box_id"
+                                                     value="$value_display" maxlength="$max_length"
+                                                     onfocus="createQueryCodesetSearch('$field_name', '$type_options', $org->{'svccs'}, $ddoo, '$field', '$form_field->{'svccode'}', '$gender');">
+                                            </span>];
+
+        unless ($type eq 'other') {
+          $fieldlisthash{'super_search'} .= qq[<input name="$field_name" value="$value"
+                                                      type="hidden" id="$field_name|hidden">];
+        }
+      }
+      elsif ($type eq 'time') {
+        $has_widget = 1;
+        my ($localyear, $localmon, $localday, $localhour, $localmin) =
+          ($year, $mon, $day, $hour, $min);
+        ($localyear, $localmon, $localday, $localhour, $localmin) =
+          IBEX::Time::parse_time_info($value)
+          if length($value) == 12;
+        $field_name .= '|';
+        my $datetime =
+          $havenotdisplayed || $value
+          ? "$localyear$localmon$localday$localhour$localmin" . "00"
+          : '';
+        push(
+              @selectoptionsloop,
+              {
+                'widget' =>
+                  IBEX::LocalizedDateTimeEntry::long_widget(
+                                       {
+                                         'prefix'     => $field_name,
+                                         'datetime'   => $datetime,
+                                         'type'       => 'S',
+                                         'beg_year'   => $localyear - 1,
+                                         'end_year'   => $localyear + 1,
+                                         'split_time' => 1,
+                                         'no_blanks' => $required eq 'Y'
+                                       }
+                  )
+              }
+            );
+        $fieldlisthash{'selectoptionsloop'} = \@selectoptionsloop;
+      }
+      elsif ($type eq 'dateonly') {
+        $has_widget = 1;
+        my ($localyear, $localmon, $localday) = ($year, $mon, $day)
+          ;    ##don't want to change global date variables
+        if (length($value) == 8) {
+          $localyear = substr($value, 0, 4);
+          $localmon  = substr($value, 4, 2);
+          $localday  = substr($value, 6, 2);
+        }
+        $field_name .= '|';
+        my $datetime =
+          $havenotdisplayed || $value
+          ? "$localyear$localmon$localday$hour$min" . "00"
+          : '';
+        push(
+              @selectoptionsloop,
+              {
+                'widget' =>
+                  IBEX::LocalizedDateTimeEntry::short_widget(
+                                       {
+                                         'prefix'     => $field_name,
+                                         'datetime'   => $datetime,
+                                         'type'       => 'S',
+                                         'beg_year'   => $year - 1,
+                                         'end_year'   => $year + 1,
+                                         'split_time' => 1,
+                                         'no_blanks' => $required eq 'Y'
+                                       }
+                  )
+              }
+            );
+        $fieldlisthash{'selectoptionsloop'} = \@selectoptionsloop;
+      }
+      elsif ($type eq 'timeonly') {
+        my ($localhour, $localmin) = ($hour, $min);
+        if (length($value) == 4) {
+          $localhour = substr($value, 0, 2);
+          $localmin  = substr($value, 2, 2);
+        }
+        $field_name .= '|';
+        ($localhour, $localmin) = ('', '') unless $havenotdisplayed || $value;
+        my %localhours   = %hours;
+        my %localminutes = %minutes;
+
+        unless ($required eq 'Y') {
+          $localminutes{''} = $localhours{''} = '';
+        }
+        push @selectoptionsloop,
+          do_opt_list($field_name . 'hour', $localhour, \%localhours, ':'),
+          do_opt_list($field_name . 'minute', $localmin, \%localminutes);
+
+        $fieldlisthash{'selectoptionsloop'} = \@selectoptionsloop;
+      }
+      else {
+        $fieldlisthash{'fielddata'} = '&nbsp;';
+      }
+    }
+    elsif ($value =~ /\S/) {
+      if ($type eq 'time') {
+        $value = IBEX::Time::short_date_time($value);
+      }
+      elsif ($type eq 'dateonly') {
+        $value = IBEX::Time::short_date($value);
+      }
+      elsif ($type eq 'timeonly') {
+        $value = IBEX::Time::short_time(substr($timestamp, 0, 8) . $value);
+      }
+
+      if ($type eq 'code' && ${ $order_codes->get_values($type_options) }{ $value }{'name'}) {
+        $value = ${ $order_codes->get_values($type_options) }{ $value }{'name'};
+      }
+
+      $fieldlisthash{'fielddata'} = $value =~ /\S/ ? $value : '&nbsp;';
+    }
+    push @listoffields, \%fieldlisthash;
+  }
+
+  $orderformhash{'listoffields'} = \@listoffields;
+
+  if ( $order->{'status'} ge IBEX::OE::CANCELED_ORDER_1() ) {
+    $orderformhash{'cancelreason'}   = IBEX::Escape::html_escape($order->{'cancelreason'});
+  }
+
+  $orderformhash{'losecs'} = $order->{'losecs'};
+
+  return \%orderformhash;
+}
+
+sub do_opt_list {
+  my ($id, $sel, $list, $delimiter) = @_;
+  my (%selectinfo, @options);
+
+  $selectinfo{'selectname'} = $id;
+  $selectinfo{'delimiter'} = $delimiter;  #what to print after the select box
+  $selectinfo{'noblank'} = 1;             #don't have an empty option tag
+  foreach (sort { $a <=> $b } keys %{ $list }) {
+    push @options, {
+      'optval'   => $_,
+      'optdesc'  => $list->{ $_ },
+      'selected' => $sel eq $_ ? 1 : 0
+    };
+  }
+
+  $selectinfo{'optionsloop'} = \@options;
+  return \%selectinfo;
+}
+
+sub do_opt_map {
+  my ($id, $sel, $show, $list, $java, $jid) = @_;
+  my $select = '<SELECT NAME="' . $id . "\"$java$jid>\n<OPTION>\n";
+  my (%selectinfo ,@options);
+
+  $selectinfo{'selectname'} = $id;
+  foreach (sort { lc $list->{ $a }{'name'} cmp lc $list->{ $b }{'name'} } keys %{$list}) {
+    next unless $show->{ $_ };
+    push @options, {
+      'optval'   => $_,
+      'selected' => $_ eq $sel ? 1 : 0,
+      'optdesc'  => $list->{ $_ }{'name'}
+    };
+  }
+
+  $selectinfo{'optionsloop'} = \@options;
+  return \%selectinfo;
+}
+
+sub do_opt_other {
+  my ($sel, $show, $list) = @_;
+  my @options;
+  foreach (sort { lc $list->{$a}{'name'} cmp lc $list->{$b}{'name'} } keys %{$list}) {
+    next unless $show->{ $_ };
+    push @options, {
+      'optval'   => $list->{ $_ }{'name'},
+      'selected' => $list->{ $_ }{'name'} eq $sel,
+      'optdesc'  => $list->{ $_ }{'name'}
+    };
+  }
+  return \@options;
+}
+
+sub do_opt_range {
+  my ($id, $sel, $start, $end, $delimiter) = @_;
+  my (%selectinfo, @options);
+
+  $selectinfo{'selectname'} = $id;
+  $selectinfo{'delimiter'}  = $delimiter;
+  $selectinfo{'noblank'} = 1; #don't have an empty option tag
+  for ($start .. $end) {
+    $_ = '0' . $_ if length($_) < 2;
+    push @options, {
+      'optval'   => $_,
+      'optdesc'  => $_,
+      'selected' => $sel == $_ ? 1 : 0
+    };
+  }
+  $selectinfo{'optionsloop'} = \@options;
+  return \%selectinfo;
+}
+
+sub get_config {
+  my $config_file =
+      $org->{'root'} . 'inc'
+    . $IBEX::DIR . '1'
+    . $IBEX::DIR
+    . 'ip.xml';
+  return {} unless -e $config_file;
+  require XML::Simple;
+  my $config_xml = XML::Simple::XMLin(
+    $config_file,
+    KeyAttr => {'face' => 'name', 'set' => 'name'},
+    ForceArray    => ['face'],
+    SuppressEmpty => '',
+  );
+
+  return {
+    'unit_label' => $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'order_number_label'}{'val'},
+    'Specimen_Received_label' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'Specimen_Received_label'}{'val'},
+    'cancel_requires_unit' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'cancel_requires_unit'}{'val'},
+    'prohibit_cancel_spec' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'prohibit_cancel_spec'}{'val'},
+    'display_sent' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}{'display_sent'}
+      {'val'},
+    'display_ord_sql' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'display_ord_sql'}{'val'},
+    'check_visitnumber' =>
+      $config_xml->{'options'}{'ibexsnd'}{'set'}
+      {'check_visitnumber'}{'val'}
+  };
+
+}
+
+sub get_doctor_initials {
+  my @nums = @_;
+  my @lookups = grep { $_ > 0 && !exists $doctor_initials{$_} } @nums;
+  if (@lookups) {
+    # Default initials to blank in case they are not found in the database.
+    # This way we don't repeatedly look up something that will never be found.
+    @doctor_initials{@lookups} = (('') x @lookups);
+
+    my $sql = "SELECT num, init FROM drs WHERE num IN(" . join(',', (('?') x @lookups)) . ')';
+    while(my $res = $IDB->select_rows($sql, @lookups)) {
+      $doctor_initials{$res->{'num'}} = $res->{'init'};
+    }
+  }
+
+  return @doctor_initials{@nums};
+}
+
+sub get_form_fields {
+  my $order = shift;
+
+  my $service_code = $order->{'alienkey'};
+  my @form_fields;
+  use locale;
+  foreach my $query (
+    sort {
+      $order_defaults->{ $a->{'mnemonic'} }{'priority'} <=> $order_defaults->{ $b->{'mnemonic'} }
+        {'priority'}
+        or lc $order_defaults->{ $a->{'mnemonic'} }{'name'}
+        cmp lc $order_defaults->{ $b->{'mnemonic'} }{'name'}
+    } @{$order->{'queries'}}
+    )
+  {
+    next unless $query->{'req'} =~ /^[YN]$/;
+    my $mnemonic = $query->{'mnemonic'};
+    next if $mnemonic eq 'promptreq';
+    my $query_default = $ord_defaults->{ $service_code }{ $mnemonic };
+    my $query_info = $order_defaults->{ $mnemonic };
+    push(@form_fields, {
+        'field'         => $mnemonic,
+        'default_value' => $query_default->{'default_value'},
+        'required'      => $query->{'req'},
+        'name'          => ($query->{'description'} =~ /\S/ ? $query->{'description'} : $query_info->{'name'}),
+        'max_length'    => $query_info->{'max_length'},
+        'type'          => $query_info->{'type'},
+        'type_options'  => $query_info->{'type_options'},
+        'value'         => $query->{'value'},
+        'field_name'    => $mnemonic,
+        'svccode'       => $service_code,
+        'default_value_male'   => $query_default->{'default_value_male'},
+        'default_value_female' => $query_default->{'default_value_female'},
+        'gender_defaults'      => $query_info->{'gender_defaults'},
+
+        # If set to 'Y' it would have displayed on OE
+        'havenotdisplayed' => $query_info->{'orderspage'} ne 'Y',
+      }
+    );
+  }
+
+  return @form_fields;
+}
+
+sub numeric_type {
+  my ($query_desc, $query_name, $max_val, $order) = @_;
+  push @numeric_queries, {
+    'query_name' => $query_name,
+    'losecs'     => $order->{'losecs'},
+    'desc'       => "$order->{'name'}: $query_desc",
+    'department' => $order->{'department'},
+    'max'        => $max_val,
+  };
+}

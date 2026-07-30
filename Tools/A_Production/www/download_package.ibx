@@ -1,0 +1,149 @@
+#!/perl/bin/perl
+use strict;
+use warnings;
+
+use CGI;
+use CGI::Cookie;
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+use P4Driver;
+use Update::Templater;
+use Update::Session;
+use Update::Permissions;
+use Update::Templater;
+use Update::Config;
+use Data::Dumper;
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+our $session = Update::Session->load_session();
+our $permissions = new Update::Permissions( 'session'     =>  $session,
+ 																					 'page_level'  => ANY_PERMISSIONS
+	                                       );
+
+
+if (!defined $PARAMS->{'submit'} ) {
+	print "Location:dashboard.ibx\n\n";
+	exit(0);
+}
+
+
+my $p4 = new P4Driver (
+                       'USER'       => $session->get('username'),
+                      ); 
+
+$p4->clear_workspace();
+my $clientname = $p4->get_clientname();
+
+
+
+my $stream = $p4->get_specific_stream($PARAMS->{'stream'}, 'edpctasks'); 
+my $label_name  = $PARAMS->{'label'};
+my $mversion    = _check_mversion( $PARAMS->{'mversion'} );
+my $should_save = $PARAMS->{'save_perforce'} eq 'on' ? 1 : 0;
+my $skip_extras = $PARAMS->{'skip_extras'}   eq 'on' ? 1 : 0;
+
+my $start_cv    = $PARAMS->{'start_cv_range'}  || undef;
+my $end_cv      = $PARAMS->{'end_cv_range'}    || undef;
+my $skip_range  = $PARAMS->{'skip_cv_entries'} || undef;
+my $skip_range_values = ();
+
+# Parse the range inputted. Valid range is comma and/or dash separated list
+# Example: 1,2,3, 5-10 would skip 1,2,3,5,6,7,8,9,10
+if (defined $skip_range) {
+
+  my @values = split (/\s?,\s?/, $skip_range);
+
+  for my $value (@values) {
+    $value =~ s/\s//g; # Remove any lingering whitespace
+
+    # If only digits, then push this value
+    if ($value =~ /^\d+$/) {
+      push @{$skip_range_values}, $value;
+    }
+    # If contains dash, split and include subrange
+    elsif ($value =~ /\d+\-\d+/) {
+      my @range = split (/\-/, $value);
+      my @sub_range = ($range[0] .. $range[1]);
+
+      push @{$skip_range_values}, @sub_range;
+    }
+
+    # Value does not conform -> next;
+  }
+}
+
+
+
+my @views = (
+  "//Updates/cv_entries/... //$clientname/cv_entries/...",
+  "//Updates/packages/... //$clientname/update_package/...",
+  "//Tools/Updater/Installer/... //$clientname/installer/...",   
+  "//Tools/Updater/Verifier/... //$clientname/verifier/...",
+);
+unless ( $skip_extras ) {
+  push @views,
+    "$stream->{'Stream'}/... //$clientname/files/...",
+    "//Updates/modules/... //$clientname/cv_perl_mods/...";
+}
+$p4->create_client_with_views( 'views' => \@views );
+
+
+
+$p4->download_label_contents($stream->{'Stream'} , $label_name) unless $skip_extras;
+$p4->download_depot_contents('//Updates/cv_entries/' . $mversion);
+$p4->download_depot_contents('//Tools/Updater/Installer');
+$p4->download_depot_contents('//Updates/modules') unless $skip_extras;
+$p4->download_depot_contents('//Tools/Updater/Verifier');
+$p4->download_depot_file("//Updates/packages/$label_name.zip");
+
+
+$p4->process_perl_mods() unless $skip_extras; # Determine which perl mod to copy into package
+$p4->process_cv_entries($mversion, $start_cv, $end_cv, $skip_range_values, $skip_extras);
+$p4->process_verifier();
+$p4->create_package_zip( 'label'      =>  $label_name,
+                         'mversion'   =>  $mversion
+	                     );
+
+$p4->save_package_zip( 'label'     =>  $label_name,
+	                     'save'      =>  $should_save,
+	                     'username'  =>  $session->get('username')
+                     );
+
+
+
+open my $package, '<', $p4->get_package_path( $label_name ) or die "Can't open $label_name.zip: $!";
+binmode $package;
+my $filesize = -s $package;
+
+print "Content-Type: application/zip\n";
+print "Content-Disposition: attachment;filename=$label_name.zip\n";
+print "Content-Transfer-Encoding: binary\n";
+print "Content-Length: $filesize\n\n";
+
+my $buffer = '';
+
+while ((read $package, $buffer, 65536) != 0) {
+	print $buffer;
+}
+
+close $package;
+
+
+unlink $p4->get_package_path( $label_name );
+
+# Functions ---------------------------------------------------------------------
+
+
+# Current MVersion is called dev but can be displayed to user as Development,
+#   Determine if the mversion entered is supposed to be development or not
+# ARGUMENTS  -  mversion
+sub _check_mversion {
+	my $mversion = shift;
+
+	if ($mversion =~ /^dev(elopment)?$/i) {
+		return 'dev';
+	}
+	else {
+		return $mversion;
+	}
+}

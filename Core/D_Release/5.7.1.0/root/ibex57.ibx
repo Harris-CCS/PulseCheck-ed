@@ -1,0 +1,645 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::OrgOptions;
+
+require 'lib14.ibx';
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex57' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+# Supported HTML tags in messages
+our $supported_tags = join('|', qw(A B UL LI SPAN FONT));
+
+my $REDIRECT; # URL to which user should be redirected after messages are acknowledged
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'prt' ) {
+    $PRT = 'Y';
+  }
+  elsif ( $NAM eq 'adv' ) {
+    $MODE = 'a';
+  }
+  elsif ( $NAM eq 'ack' ) {
+    push @ACK, $VAL;
+  }
+  elsif ( $NAM eq 'ackbut' ) {
+    $DOACK = 1;
+  }
+  elsif ( $NAM eq 's' ) {
+    $STORE = $VAL;
+  }
+  elsif ( $NAM eq 'dmid' ) {
+    $DELETE = 1;
+  }
+  elsif ( $NAM eq 'col' ) {
+    $col = $VAL;
+  }
+  elsif ( $NAM eq 'dir' ) {
+    $dir = $VAL;
+  }
+  elsif ( $NAM eq 'adv2' ) {
+    $MODE = 'a';
+    $ADV2 = 1;
+  }
+  elsif ( $NAM eq 'redirect' ) {
+    $REDIRECT = IBEX::Escape::url_unescape($VAL);
+  }
+  elsif ( $NAM eq 'message_center' && $VAL == 1) {
+    IBEX::Utils::loc('pcng.ibx#message-center');
+  }
+}
+
+$MODE ||= 'b';
+$STORE = 'N' if ( $STORE ne 'O' );
+undef @ACK if ( $ADV2 );
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,prn,msthome,init,home,direct_address FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ site };
+IBEX::Utils::wlr( 'U' ) if ( $DRS->{ 'grid' } eq '' );
+my $GRID = IBEX::Permission->new($DRS->{'grid'});
+my $mail_perm = $GRID->get_perm(IBEX::Permission::MAIL());
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,generic,
+            root,mailroot,gotmail,site FROM org WHERE site=$SITE" );
+if ($mail_perm eq IBEX::Permission::EXCLUDE_PERM() ||
+    $ORG->{'gotmail'} !~ /^\d+$/) {
+  IBEX::Utils::wlr('G');
+}
+
+$ROOT     = $ORG->{ root };
+$MAILROOT = $ORG->{ mailroot };
+$MAILROOT .= $IBEX::DIR unless ( $MAILROOT =~ /$IBEX::DIR$/ );
+
+my $SQL = 'SELECT site,name FROM org';
+while ( $res = $IDB->select_rows( $SQL ) ) {
+  $SITES{ $res->{ 'site' } } = $res->{ 'name' };
+}
+$SQL = 'SELECT last,first,num,site FROM drs WHERE status=\'A\'';
+while ( $res = $IDB->select_rows( $SQL ) ) {
+  $STAFF{ $res->{ 'num' } } = {
+                   'name' => $res->{ 'first' } . ' ' . $res->{ 'last' },
+                   'site' => $SITES{ $res->{ 'site' } }
+  };
+}
+
+if (    ( $MODE ne 'a' && $PRT eq 'Y' )
+     || ( $MODE eq 'a' && !$DELETE && !$ADV2 ) )
+{
+  $DOACK = 1;
+}
+
+if ( scalar @ACK > 0 && $DOACK ) {
+  $res = $IDB->select_row(
+    "SELECT count(mid) as cnt FROM mal WHERE rec=$USER AND status='$STORE' AND site=$SITE"
+  );
+  $TOTmess = $res->{ 'cnt' } || 0;
+  if ($MP->org->org_options->is_ON(IBEX::OrgOptions::DIRECT_MESSAGING()) &&
+      $MP->drs->permissions->is_write(IBEX::Permission::DIRECT_MESSAGING()) &&
+      $MP->drs->get_field('direct_address')) {
+    $TOTmess += $MP->drs->get_direct_message_count('U');
+  }
+
+  require IBEX::Mail::Internal;
+  my $int_mail =
+    IBEX::Mail::Internal->new({'db'       => $IDB,
+                               'site'     => $SITE,
+                               'mailroot' => $MAILROOT});
+  foreach my $acks ( @ACK ) {
+    if ($acks =~ /^direct(\d+)/) {
+      ack_direct_message($1);
+      next;
+    }
+    my $h = $IDB->select_row(
+      "SELECT rr,fr,subject FROM mal WHERE rec=$USER AND mid='$acks' AND status='N' AND site=$SITE"
+    );
+    if ( $h->{ 'rr' } eq 'Y' ) {
+      my $rrtext =
+          'Return Receipt: Message with subject "'
+        . $h->{ 'subject' }
+        . '" was acknowledged.';
+      my $othersite = $IDB->select_row("SELECT site FROM drs WHERE num=$h->{'fr'}")->{ 'site' };
+      $int_mail->send_message({'to'        => $h->{ 'fr' },
+                               'subject'   => 'Return Receipt',
+                               'message'   => $rrtext,
+                               'from'      => $USER,
+                               'othersite' => $othersite
+                              }
+                             );
+    }
+    $IDB->execute(
+      "UPDATE mal set status='O',rr='N' WHERE rec=$USER AND mid='$acks' AND site=$SITE"
+    );
+  }
+
+  # Only redirect once all messages have been acknowledged.
+  if ($REDIRECT) {
+    IBEX::Utils::loc($REDIRECT);
+  }
+  else {
+    IBEX::Utils::loc($DRS->{ 'home' }) if $MODE ne 'a' && $PRT ne 'Y' && $TOTmess == @ACK;
+  }
+}
+
+if ( $DELETE ) {
+  foreach my $ack ( @ACK ) {
+    unlink $MAILROOT . $USER . $IBEX::DIR . $ack;
+    $IDB->execute(
+      "DELETE FROM mal WHERE rec=$USER AND mid='$ack' AND site=$SITE" );
+  }
+  @ACK = ();
+}
+
+if ( $PRT eq 'Y' ) {
+  require IBEX::Print;
+  my $ack_count = scalar( @ACK );
+  my @TEXT;
+  my $PREPLINE =
+      'Printed: '
+    . IBEX::Time::datetime_str() . ' by '
+    . $DRS->{ 'init' };
+  foreach my $aack ( @ACK ) {
+    if ($aack =~/^direct(\d+)/) {
+      my $sql = "SELECT m.* from messages AS m JOIN message_folders AS mf ON m.id = mf.message_id WHERE mf.id = ?";
+      my $row = $IDB->select_row($sql, $1);
+      push @TEXT,
+       'Date: ' . IBEX::Time::date2str(IBEX::Time::sql_datetime_to_timestamp($row->{'message_datetime'})),
+       'From: ' . $row->{'sender_name'},
+       'Subject: ' . $row->{'subject'},
+       split(/\n/, $row->{'body'}),
+       "\n\n";
+       next;
+    }
+    my $h = $IDB->select_row(
+      "SELECT fr,dateadd,subject FROM mal WHERE mid='$aack' AND rec=$USER AND site=$SITE"
+    );
+    $h->{ 'subject' } =
+      IBEX::Escape::html_escape( $h->{ 'subject' } );
+    my $ack_file = $MAILROOT . $USER . $IBEX::DIR . $aack;
+    push( @TEXT,
+          'Date: ' . IBEX::Time::date2str( $h->{ 'dateadd' } ),
+          'From: ' . $STAFF{ $h->{ 'fr' } }->{ 'name' },
+          'Subject: ' . $h->{ 'subject' },
+          split( /\n/, message_convert( $ack_file, 1 ) ),
+          "\n",
+          "\n" );
+  }
+  my $PRTUSERNAME = $ORG->{ 'name' } . ' - ' . $DRS->{ 'first' } . ' ' . $DRS->{ 'last' };
+  my $PRTFILE = $ROOT . 'temp' . $IBEX::DIR . 'mail_' . $USER;
+  my @message_output = IBEX::Print::text2pcl( \@TEXT, undef, $PREPLINE, undef, $PRTUSERNAME, 'Picis Mail' );
+  open my $PRT, '>', $PRTFILE;
+  print $PRT @message_output;
+  close $PRT;
+  IBEX::Print::make_print( $DRS->{ prn }, $PRTFILE, 1 );
+  unlink $PRTFILE;
+  @ACK = ();
+
+  # Redirect back to DRS.home if printing and the user has printed all
+  # of their messages.
+  IBEX::Utils::loc( $DRS->{ 'home' } )
+    if ( $MODE ne 'a' && $TOTmess == $ack_count );
+}
+
+$NBSP = '&nbsp;' x 3;
+IBEX::HEADER::top(
+                   $DRS,
+                   'My Mail',
+                   $ORG, undef, undef, undef, undef,
+                   undef,
+                   (
+                       ( $MODE eq 'b' )
+                     ? { 'onload' => 'startKeyHandler()' }
+                     : {}
+                   )
+                 );
+
+$res = $IDB->select_row(
+  "SELECT count(mid) as cnt FROM mal WHERE rec=$USER AND status='$STORE' AND site=$SITE"
+);
+$TOTmess = $res->{ 'cnt' } || 0;
+my $direct_message_count;
+if ($MODE ne 'a' &&
+    $MP->org->org_options->is_ON(IBEX::OrgOptions::DIRECT_MESSAGING()) &&
+    $MP->drs->permissions->is_write(IBEX::Permission::DIRECT_MESSAGING()) &&
+    $MP->drs->get_field('direct_address')) {
+  my $sql = "SELECT COUNT(id) AS message_count FROM message_folders" .
+            " WHERE folder = 'inbox' AND status = ? AND (user_id = ? OR direct_address = ?)";
+  $direct_message_count = $IDB->select_row($sql, 'U', $USER, $DRS->{'direct_address'})->{'message_count'};
+  $TOTmess += $direct_message_count;
+}
+
+print <<'EOJS';
+<style type="text/css">
+  .Blank_mid_normal {
+    background-image:url('rmi/images/btn_mid1.gif');
+  }
+  .Blank_mid_pressed {
+    background-image:url('rmi/images/btn_mid2.gif');
+  }
+  .Blank_lrg_normal {
+    background-image:url('rmi/images/btn_large1.gif');
+  }
+  .Blank_lrg_pressed {
+    background-image:url('rmi/images/btn_large2.gif');
+  }
+  .Print_normal {
+    background-image:url('rmi/images/btn_mid_Print1.gif');
+  }
+  .Print_pressed {
+    background-image:url('rmi/images/btn_mid_Print2.gif');
+  }
+  @media screen {
+    .scrollable {
+      overflow-y:scroll;
+    }
+  }
+  @media print {
+    .scrollable {
+      overflow-y:visible;
+    }
+    input {
+      display:none;
+    }
+  }
+  pre {
+    white-space: pre-wrap;
+    word-wrap: break-word;
+  }
+  .formatted {
+    table-layout:fixed;
+    word-break:break-word;
+  }
+</style>
+<script type="text/javascript">
+  function _keyHandler(evt) {
+    evt = window.event;
+    var key = evt.keyCode;
+
+    if (key == 13) {
+      doSubmit('ackbut');
+    }
+  }
+
+  function startKeyHandler() {
+    document.body.onkeydown = _keyHandler;
+  }
+
+  function seldes(c) {
+    var cbxList = document.getElementsByName('ack');
+    for (var i=0; i<cbxList.length; i++) {
+      cbxList[i].checked = c.checked;
+    }
+  }
+
+  function checkSelected() {
+    var cbxList = document.getElementsByName('ack');
+    for (var i=0; i<cbxList.length; i++) {
+      if (cbxList[i].checked) {
+        return true;
+      }
+    }
+    alert("Please select at least one Pulse Mail Message");
+    return false;
+  }
+
+  function doSubmit(nme) {
+    var list = ['prt','adv2','ackbut','message_center'];
+    for(var i=0; i<list.length; i++) {
+      document.getElementsByName(list[i]).item(0).checked = false;
+    }
+    document.getElementsByName(nme).item(0).checked = true;
+    if (nme == "adv2" || nme == "message_center" || checkSelected()) {
+      document.forms[0].submit();
+    }
+  }
+
+  var minHeight = 100;
+  function resizeContent() {
+    var bodyElem = document.getElementsByTagName("body").item(0);
+    var fixedContent = document.getElementById("fixed_content");
+    var contentSpan = document.getElementById("contentSpan");
+    var fixedHeader = document.getElementById("fixed_header");
+    var bottomDiv = document.getElementById("bottom_div");
+    var newHeight = bodyElem.offsetHeight - fixedHeader.offsetHeight - bottomDiv.offsetHeight - 50;
+    if (newHeight > minHeight) {
+      contentSpan.style.height = newHeight;
+      fixedContent.style.overflowY = "hidden";
+      bodyElem.style.overflowY = "hidden";
+    } else {
+      contentSpan.style.height = minHeight;
+      fixedContent.style.overflowY = "auto";
+      bodyElem.style.overflowY = "auto";
+    }
+    if (!bodyElem.onresize) {
+      bodyElem.onresize = resizeContent;
+    }
+  }
+</script>
+EOJS
+
+# Column keys mapped to database column used for sorting, and the column's
+# displayed name at the top of the table
+my %COLMAPPINGS = (
+  'd' => { 'column' => 'mal.dateadd', 'name' => 'Date' },
+  'f' => { 'column' => 'frstaff',     'name' => 'From' },
+  's' => { 'column' => 'subject',     'name' => 'Subject' }
+);
+
+# Initial sort column and direction setup
+my $sortdir;
+unless ( $col && $dir ) {
+  $col     = 'd';
+  $sortdir = 'DESC';
+}
+else {
+  $sortdir = ( $dir eq 'A' ) ? '' : 'DESC';
+}
+my $sortcol = $COLMAPPINGS{ $col }->{ 'column' };
+
+print
+  '<form method="post" name="cont" action="ibex57.ibx" onsubmit="return checkSelected()">',
+  "\n";
+print
+  '<span style="display:none"><input type="checkbox" name="ackbut" value="1">',
+  '<input type="checkbox" name="adv2" value="1">',
+  '<input type="checkbox" name="message_center" value="1">',
+  '<input type="checkbox" name="prt" value="1">',
+  '<input type="checkbox" name="dmid" value="1"></span>', "\n";
+
+if ( $MODE eq 'a' ) {
+  print '<center>';
+  print '<a href="ibex57.ibx?adv=y&s=N">New Messages</a>', $NBSP, "\n",
+    '<a href="ibex57.ibx?adv=y&s=O">Old Messages</a>', $NBSP, "\n";
+
+  if ($mail_perm eq IBEX::Permission::WRITE_PERM()) {
+    print '<a href="ibex60.ibx">Mail</a><br>', "\n";
+  }
+
+  my $mesg_age = 'New';
+  if ( $STORE eq 'O' ) {
+    $mesg_age = 'Old';
+    print 'Messages are kept ', $ORG->{ gotmail }, ' weeks.';
+  }
+  else {
+    print '<br>';
+  }
+
+  if ( $TOTmess ) {
+    $TH =
+      '<tr class="grid_header"><th style="padding:0px"><input type="checkbox" name="seldes_cbx" onclick="seldes(this)" title="Select/Clear all messages"></th><th style="text-align:left">'
+      . $mesg_age;
+
+   # Generate the From, Subject, and Date column headings, in that order
+    foreach ( 'f', 's', 'd' ) {
+      $TH .=
+        '</th><th style="cursor:hand;text-align:left" onclick="window.location=\'ibex57.ibx?adv=y&s='
+        . $STORE
+        . "&col=$_";
+      my ( $img, $newdir, $title ) =
+        ( 'updown', 'A', 'Ascending Sort' );
+      if ( $_ eq $col ) {
+        if ( $dir eq 'D' ) {
+          $img    = 'desc';
+          $newdir = '';
+          $title  = 'Remove Sort';
+        }
+        elsif ( $dir eq 'A' ) {
+          $img    = 'asc';
+          $newdir = 'D';
+          $title  = 'Descending Sort';
+        }
+      }
+      $TH .=
+          '&dir='
+        . $newdir
+        . '\'" title="'
+        . $COLMAPPINGS{ $_ }->{ 'name' } . ': '
+        . $title . '">'
+        . $COLMAPPINGS{ $_ }->{ 'name' }
+        . '&nbsp;<img border="0" src="/rmi/images/'
+        . $img
+        . '.gif">';
+    }
+    $TH .= "</th></tr>\n";
+    print '<table class="grid" width="80%">', "\n", $TH, "\n";
+
+    my $MC;
+    my $SQL =
+      "SELECT mid,drs.first+' '+drs.last as frstaff,subject,mal.dateadd FROM mal LEFT JOIN drs on drs.num=mal.fr WHERE mal.rec=$USER AND mal.status='$STORE' AND mal.site=$SITE ORDER BY $sortcol $sortdir";
+    while ( my $h = $IDB->select_rows( $SQL ) ) {
+      $h->{ 'subject' } =
+        IBEX::Escape::html_escape( $h->{ 'subject' } );
+      print '<tr class="data_row'
+        . ( ( ++$MC % 2 ) ? 0 : 1 ) . '">'
+        . '<td class="norm" align="center"><input type="checkbox" name="ack" value="'
+        . $h->{ 'mid' }
+        . '"></td>' . "\n"
+        . '<td class="norm" align="right">'
+        . $MC
+        . '.</td>' . "\n"
+        . '<td class="grid">'
+        . $h->{ 'frstaff' } . '</td>' . "\n"
+        . '<td class="grid"><a href="ibex57.ibx?ack='
+        . $h->{ 'mid' } . '&s='
+        . $STORE
+        . '&adv=y#view_message">'
+        . $h->{ 'subject' }
+        . '</a></td>'
+        . '<td class="grid">'
+        . IBEX::Time::date2str( $h->{ 'dateadd' } )
+        . "</td>\n</tr>\n";
+    }
+    print
+      '<tr class="entry_row"><td class="grid" colspan="5" style="padding:5 0 5 0">',
+      "\n",
+      '<input type="hidden" name="adv" value="y">', "\n",
+      '<input type="hidden" name="s" value="', $STORE, '">', "\n";
+    print
+      '<button class="btn size_med Print_normal" name="prt_but" type="button" onclick="doSubmit(\'prt\')" onmousedown="btnMouseDown(this)">',
+      "\n",
+      '<span class="btn_text" style="padding-left:10px">Print</span>',
+      "\n",
+      '</button>', "\n";
+    print
+      '&nbsp;<button class="btn size_med Blank_mid_normal" name="dmid_but" type="button" onclick="doSubmit(\'dmid\')" onmousedown="btnMouseDown(this)">',
+      "\n",
+      '<img src="/rmi/images/trash.gif" class="icon">',
+      '<span class="btn_text" style="padding-left:6px">Delete</span>',
+      "\n",
+      '</button>', "\n";
+    print '</form></table>', "\n";
+  }
+
+  if ( scalar @ACK > 0 ) {
+    my $h = $IDB->select_row(
+      "SELECT fr,dateadd,subject FROM mal WHERE mid='$ACK[0]' AND site=$SITE"
+    );
+    $h->{ 'subject' } =
+      IBEX::Escape::html_escape( $h->{ 'subject' } );
+    print '<br><a name="view_message"><table class="grid formatted" width="80%">',
+      "\n";
+    print '<tr class="grid_header"><th>', "\n";
+
+    if ($mail_perm eq IBEX::Permission::WRITE_PERM()) {
+      print '<a href="ibex60.ibx?r=', $ACK[0], '">Reply</a>', $NBSP,
+            '<a href="ibex60.ibx?t=Z&f=', $ACK[0], '">Forward</a>', $NBSP;
+    }
+
+    print '<a href="ibex57.ibx?adv=Y&ack=', $ACK[0], '&s=', $STORE,
+      '&prt=Y">Print</a>',              $NBSP,
+      '<a href="ibex57.ibx?adv=Y&ack=', $ACK[0], '&s=', $STORE,
+      '&dmid=Y">Delete</a>',            "\n";
+    print '</th></tr><tr class="data_row0"><td class="grid">', "\n";
+    print
+      '<table cellspacing="2"><tr><td align="right"><b>Date:</b></td><td>',
+      IBEX::Time::date2str( $h->{ 'dateadd' } ), '</td></tr>', "\n";
+    print '<tr><td align="right"><b>From:</b></td><td>',
+      $STAFF{ $h->{ 'fr' } }->{ 'name' }, '</td></tr>', "\n";
+    print '<tr><td align="right"><b>Subject:</b></td><td>',
+      $h->{ 'subject' }, '</td></tr></table></td></tr>', "\n";
+    my $mfile = $MAILROOT . $USER . $IBEX::DIR . $ACK[0];
+    print '<tr><td><pre>',
+      message_convert( $mfile ), '</pre></td></tr></table></form>', "\n";
+  }
+}
+else {
+  my $MC;
+  print
+    '<span style="width:30px;text-align:center"><input type="checkbox" name="seldes_cbx" onclick="seldes(this)" checked title="Select/Clear all messages"></span><b>Select/Clear All</b><br>',
+    "\n";
+  print
+    '<div id="contentSpan" class="scrollable" style="width:100%;height:300px;border-top:1px solid black;border-bottom:1px solid black;padding-right:10px">';
+  print '<table border="0" cellpadding="0" cellspacing="0" class="formatted">';
+  my $SQL =
+    "SELECT top 100 mid,fr,subject,dateadd FROM mal WHERE rec=$USER AND status='N' AND site=$SITE ORDER BY dateadd DESC";
+  while ( my $h = $IDB->select_rows( $SQL ) ) {
+    $h->{ 'subject' } =
+      IBEX::Escape::html_escape( $h->{ 'subject' } );
+    my $MID   = $h->{ 'mid' };
+    my $MFILE = $MAILROOT . $USER . $IBEX::DIR . $MID;
+    $MC++;
+    print
+      '<tr><td width="30" align="center"><input type="checkbox" name="ack" value="',
+      $MID, '" checked></td>',
+      '<td class="strong_info"><span class="larger" style="padding-left:0px">Message ',
+      "$MC of $TOTmess</span>", '</td>',
+      '<td class="strong_info" style="padding-left:5px">',
+      IBEX::Time::date2str( $h->{ 'dateadd' } ), "</td></tr>\n",
+      '<tr><td></td><td><span class="larger" style="padding-left:0px">',
+      $h->{ 'subject' }, '</td><td>';
+    if ( $STAFF{ $h->{ 'fr' } }->{ 'name' } =~ /\S/ ) {
+      print '<span class="larger" style="padding-left:5px">From: ',
+        $STAFF{ $h->{ 'fr' } }->{ 'name' }, '</span>[',
+        $STAFF{ $h->{ 'fr' } }->{ 'site' }, ']'
+    }
+    print "</td></tr>\n";
+    print '<tr><td></td><td colspan="2" class="norm_info"><pre>',
+      message_convert( $MFILE ), "</pre></td></tr>\n";
+  }
+  if ($MP->org->org_options->is_ON(IBEX::OrgOptions::DIRECT_MESSAGING()) &&
+        $MP->drs->permissions->is_write(IBEX::Permission::DIRECT_MESSAGING()) &&
+        $MP->drs->get_field('direct_address')) {
+    my $limit = 100 - ($TOTmess - $direct_message_count);
+    if ($limit > 0) {
+      $SQL = "SELECT TOP $limit m.*, mf.id AS folder_id FROM messages AS m JOIN message_folders AS mf ON (m.id = mf.message_id)" .
+             " WHERE mf.folder = 'inbox' AND mf.status = 'U' AND (mf.user_id = ? OR mf.direct_address = ?)" .
+             " ORDER BY m.message_datetime DESC";
+      while (my $message = $IDB->select_rows($SQL, $USER, $DRS->{'direct_address'})) {
+        my $MID = "direct$message->{'folder_id'}";
+        $MC++;
+        print
+          '<tr><td width="30" align="center"><input type="checkbox" name="ack" value="',
+          $MID, '" checked></td>',
+          '<td class="strong_info"><span class="larger" style="padding-left:0px">Message ',
+          "$MC of $TOTmess</span>", '</td>',
+          '<td class="strong_info" style="padding-left:5px">',
+          IBEX::Time::date2str( IBEX::Time::sql_datetime_to_timestamp($message->{ 'message_datetime' }) ), "</td></tr>\n",
+          '<tr><td></td><td><span class="larger" style="padding-left:0px">',
+          IBEX::Escape::html_escape($message->{'subject'}), '</td><td>';
+          print '<span class="larger" style="padding-left:5px">From: ',
+            "$message->{'sender_name'}</span> ($message->{'sender_direct_address'})";
+        print "</td></tr>\n";
+        print '<tr><td></td><td colspan="2" class="norm_info"><pre>',
+          IBEX::Escape::html_escape($message->{'body'}), "</pre></td></tr>\n";
+      }
+    }
+  }
+  print '</table></div><div id="bottom_div"><center>', "\n";
+  if ( $TOTmess > 100 ) {
+    print
+      '<b><i>Only 100 most current messages are displayed</i></b><br>';
+  }
+  print
+    '<br><button class="btn size_lrg Blank_lrg_normal" name="ack_but" type="button" onclick="doSubmit(\'ackbut\')" onmousedown="btnMouseDown(this)">',
+    "\n",
+    '<span class="btn_text">Acknowledge</span>', "\n",
+    '</button>',                                 "\n";
+  if ($GRID->get_perm(IBEX::Permission::MAIL()) eq IBEX::Permission::WRITE_PERM()) {
+    print
+      '&nbsp;<button class="btn size_med Blank_mid_normal" name="adv_but" type="button" onclick="doSubmit(\'adv2\')" onmousedown="btnMouseDown(this)">',
+      "\n",
+      '<span class="btn_text">Advanced</span>', "\n",
+      '</button>',                              "\n";
+  }
+  if ($direct_message_count) {
+    print
+      '&nbsp;<button class="btn size_lrg Blank_lrg_normal" name="message_center" type="button" onclick="doSubmit(\'message_center\')" onmousedown="btnMouseDown(this)">',
+      "\n",
+      '<span class="btn_text">Message Center</span>', "\n",
+      '</button>',                              "\n";
+  }
+  print
+    '&nbsp;<button class="btn size_med Print_normal" name="prt_but" type="button" onclick="doSubmit(\'prt\')" onmousedown="btnMouseDown(this)">',
+    "\n",
+    '<span class="btn_text" style="padding-left:10px">Print</span>',
+    "\n",
+    '</button>', "\n";
+  print '</div></form>', "\n";
+  print '<script type="text/javascript">resizeContent();</script>';
+}
+
+print IBEX::HEADER::bottom();
+
+# Read in a message body and pass it through a few regular expressions to
+# make it acceptable for display or printing
+sub message_convert {
+  my ( $file, $plaintext ) = @_;
+
+  open my $mail_file, '<', $file;
+  my $content = join('', <$mail_file> );
+  close $mail_file;
+
+  # Make tabs take up a bit less horizontal space
+  $content =~ s/\t/   /g;
+
+  if ( $plaintext ) {
+    $content =~ s/\x0A|\x0D/\n/g;
+    # Remove supported HTML tags if plaintext is desired (for printing), but
+    # keep other HTML since that would normally be displayed
+    $content =~ s/<(\/?($supported_tags)\b)[^>]*>//gi;
+    $content =~ s/<BR>//gi;
+  } else {
+    # Convert opening HTML angle brackets to &lt;, but don't break our
+    # supported HTML tags
+    $content =~ s/<(?!\/?($supported_tags)\b)/&lt;/gi;
+  }
+  return $content;
+}
+
+sub ack_direct_message {
+  my $folder_id = shift;
+
+  my $sql = "UPDATE message_folders SET status = 'A' WHERE id = ?";
+  $IDB->execute($sql, $folder_id);
+}

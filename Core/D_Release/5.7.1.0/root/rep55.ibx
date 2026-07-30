@@ -1,0 +1,191 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CareBridge;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::Report;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Time;
+
+use constant {
+  TYPE_DESC => {
+    'calc'     => 'CareBridge Calculations',
+    'override' => 'CareBridge Overrides',
+    'both'     => 'CareBridge Calculations and Overrides',
+   },
+
+  SERVICE_MAP => {
+    10 => 'Calculation',
+    20 => 'Override',
+  },
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('rep55');
+
+my $DRS = $MP->drs();
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? q[onClick="location.replace('\#end')"] : '';
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+
+my $ORG = $MP->org();
+my ($REPORT, $GRIDFILE, $FROMDATE, $THRUDATE, $all_mr, $type, $DOGRID);
+my $params = IBEX::Utils::get_params();
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if    ( $NAM eq 'adfrom_val' )  { $FROMDATE   = $VAL; }
+  elsif ( $NAM eq 'adthru_val' )  { $THRUDATE   = $VAL; }
+  elsif ( $NAM eq 'all_mr' ) { $all_mr     = $VAL; }
+  elsif ( $NAM eq 'type' )   { $type     = $VAL; }
+  elsif ($NAM eq 'dogrid') { $DOGRID = $VAL; }
+}
+
+$GRIDFILE = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep55.grid';
+my $BASEURL = "rep55.ibx?dogrid=rep55&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&all_mr=$all_mr&type=$type";
+if ( $DOGRID ) {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  $REPORT->extract( $params );
+}
+else {
+  require IBEX::Patient;
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  my @header = ('Patient', 'Triage', 'User', 'Time of Entry', 'Attending', 'Disposition Type', 'CareBridge Status');
+  push @header, 'Override Reason' unless $type eq 'calc';
+  push @header, 'CareBridge Type' if $type eq 'both';
+
+  $REPORT->set_header(\@header);
+
+  my $sql = "
+    Select
+      hst.ibex,
+      lname,
+      fname,
+      mname,
+      suffix,
+      exittype,
+      carebridge,
+      trx.doctor,
+      " . (join ',', @{IBEX::CareBridge::TRX_COLUMNS()}) . "
+    from
+      trx RIGHT JOIN
+      hst ON hst.ibex = trx.ibex
+    WHERE
+      trx.site = $SITE AND
+      trx.ibex BETWEEN '$FROMDATE' AND '$THRUDATE' AND
+      type = 'L'";
+
+  $sql .= " AND status='A'" if $all_mr eq 'recent';
+  if ($type eq 'override') {
+    $sql .= " AND service = 20";
+  }
+  elsif ($type eq 'calc') {
+    $sql .= " AND service = 10";
+  }
+
+  $sql .= ' order by lname, fname, mname, sysdate';
+
+  my (%users, @trx_entries);
+  while (my $res = $IDB->select_rows($sql)) {
+    push @trx_entries, $res;
+    $users{$res->{'usr'}} = 1;
+    $users{$res->{'doctor'}} = 1;
+  }
+
+  $sql = "select init, num from drs where site = $SITE and num in (" .
+          (join ',', keys %users) .
+          ')';
+
+  my %user_inits;
+  while (my $res = $IDB->select_rows($sql)) {
+    $user_inits{$res->{'num'}} = $res->{'init'};
+  }
+
+  my %dispo_type_name;
+  $sql = "select name, id from idx where site = ".$ORG->get_field('exitcs')." and type = 'ET' and (id = 'OBS' or id = 'INPT')";
+  while (my $res = $IDB->select_rows($sql)) {
+    $dispo_type_name{$res->{'id'}} = $res->{'name'};
+  }
+
+  my $cb = IBEX::CareBridge->new({'idb' => $IDB, 'site' => $SITE, 'org' => $ORG->get_all_fields()});
+
+  foreach (@trx_entries) {
+    $_->{IBEX::CareBridge::DISPO_TX_RX()} = $cb->convert_dispo_tx_rx($_->{IBEX::CareBridge::DISPO_TX_RX()});
+
+    my $patient = IBEX::Patient->new({'ibex' => $_, 'site' => $ORG});
+    my $row = $REPORT->add_row(
+                               IBEX::Escape::html_escape($patient->get_name()),
+                               $_->{'ibex'},
+                               $user_inits{$_->{'usr'}},
+                               $_->{IBEX::CareBridge::SYSDATE()},
+                               $user_inits{$_->{'doctor'}},
+                               $cb->map_dispo_type($_->{IBEX::CareBridge::DISPO_TX_RX()}->[IBEX::CareBridge::TX()]),
+                               $cb->get_message({'body' => 1,
+                                                 IBEX::CareBridge::DISPO_TX_RX() => $_->{IBEX::CareBridge::DISPO_TX_RX()}
+                                                }
+                                               ),
+                              );
+
+    $row->add_cell($_->{'service'} == IBEX::CareBridge::TRX_CB_SVC_OVERRIDE() ?
+                                  $_->{IBEX::CareBridge::OVERRIDE()} :
+                                  ''
+                  ) unless $type eq 'calc';
+
+    $row->add_cell(SERVICE_MAP()->{$_->{'service'}}) if $type eq 'both';
+
+    $row->get_cell(0)->set_html_prefix(qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$_->{'ibex'}" $AUTOSCROLL>]);
+  }
+}
+
+$MP->set_all_params('screen_name' => 'CareBridge Report');
+print $MP->get_display();
+
+print
+  '<center><span class="title_info">',
+  ($all_mr eq 'all' ? 'All' : 'Most Recent'),
+  ' ', TYPE_DESC->{$type}, '</span><br>',
+  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), '<br>';
+
+print "<!--Output Start-->\n";
+print '<form name=forma action="ibex37.mpex" method="POST">';
+print '<table class="grid highlightable">', "\n";
+
+$REPORT->html_render( $BASEURL );
+
+print "<!--Output Stop-->\n";
+my $row_count;
+$row_count = $REPORT->row_count() if $REPORT;
+if ( $REPORT && $row_count > 0 ) {
+  print '<tr class="entry_row"><td colspan="9" class="grid">';
+  print IBEX::Report::enter_and_display_dropdowns($DRS->get_field('grid'), $ORG->get_all_fields()), '</td></tr>';
+}
+
+print '</table></form>','<div class="select_info">', "\n";
+
+if ( $REPORT && $row_count > 0 ) {
+  print $row_count . ' case' . ( $row_count > 1 ? 's' : '' );
+}
+else {
+  print 'No cases found';
+}
+
+print '</div>', "\n";
+
+if ( $row_count > 0 && $GRID->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() ) ) {
+  IBEX::Report::extract_form('rep55.ibx',
+             undef,
+             $ORG->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()),
+             'rep55');
+}
+
+print $MP->bottom();

@@ -1,0 +1,656 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeSystem;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Settings::Site;
+
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex51');
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user;
+
+my ($doing_chart_coding, $WHAT, $IBEX, $APC, $APCCK, $CODE, $CODECK, $NAME, $NAMECK,
+    $WINDOW, $HAND, $SEARCHFORADD, $AJAX, $MAXRESULTS, $all, %outbound_codes_N,
+    %outbound_codes_Y, $code_system, $popup, $search_page, $end_user_page, 
+    $search_type, $NUM);
+    
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+     if ( $NAM eq 'f' ) { $doing_chart_coding = 1; }
+  elsif ( $NAM eq 't' ) { $WHAT  = $VAL; }
+  elsif ( $NAM eq 'p' ) { $IBEX = $VAL; }
+  elsif ( $NAM eq 'apc' )    { $APC          = $VAL; }
+  elsif ( $NAM eq 'apcck' )  { $APCCK        = $VAL; }
+  elsif ( $NAM eq 'code' )   { $CODE         = $VAL; }
+  elsif ( $NAM eq 'codeck' ) { $CODECK       = $VAL; }
+  elsif ( $NAM eq 'name' )   { $NAME         = $VAL; }
+  elsif ( $NAM eq 'nameck' ) { $NAMECK       = $VAL; }
+  elsif ( $NAM eq 'w' )      { $WINDOW       = 1; }
+  elsif ( $NAM eq 'popup')   { $popup        = 1; }
+  elsif ( $NAM eq 'h' )      { $HAND         = 'Y'; }
+  elsif ( $NAM eq 's' )      { $SEARCHFORADD = 1; }
+  elsif ( $NAM eq 'ajax' ) {
+    $AJAX = 1;
+    $NAME = $VAL;
+    $NAMECK = 'a';
+  }
+  elsif ( $NAM eq 'mx' ) {
+    $VAL =~ tr/0-9//dc;
+    if ( $VAL =~ /\S/ ) {
+      $MAXRESULTS = $VAL;
+    }
+  }
+  elsif ($NAM eq 'all') {
+    $all = 1;
+  }
+  elsif ($NAM =~ /^hidden_/) {
+    my $code = substr $NAM, 7;
+    if ( $VAL eq 'N' ) {
+      $outbound_codes_N{$code} = $VAL;
+    }
+    else {
+      $outbound_codes_Y{$code} = $VAL;
+    }
+  }
+  elsif ($NAM eq 'dx_type') {
+    $code_system = $VAL;
+  }
+  elsif ($NAM eq 'search_page') {
+    $search_page = $VAL; 
+  }
+  elsif ($NAM eq 'end_user_page') {
+    $end_user_page = 1; 
+  }
+  elsif ($NAM eq 'search_type') {
+    $search_type = $VAL; 
+  }
+  elsif ($NAM eq 'n') {
+    $NUM = $VAL; 
+  }
+}
+
+unless ($code_system) {
+  $code_system = $MP->org->org_options->get_option(IBEX::OrgOptions::ICD_REVISION());
+}
+
+my $site_settings = IBEX::Settings::Site->new({
+  'site' => $MP->org->get_field('site'),
+  'db' => $IDB
+});
+
+my $PERM = IBEX::Permission::CPT_CODES();
+
+my $user_permissions = $MP->drs->permissions;
+
+if ( $user_permissions->is_write($PERM) && (%outbound_codes_N || %outbound_codes_Y) ) {
+  my $update_cpt = 'UPDATE cpt SET outbound_procedure = ? WHERE code IN (' . ( join ', ', ( ('?') x keys %outbound_codes_N ) ) . ')';
+  $IDB->execute( $update_cpt, 'N', keys %outbound_codes_N ) if %outbound_codes_N;
+
+  $update_cpt = 'UPDATE cpt SET outbound_procedure = ? WHERE code IN (' . ( join ', ', ( ('?') x keys %outbound_codes_Y ) ) . ')';
+  $IDB->execute( $update_cpt, 'Y', keys %outbound_codes_Y ) if %outbound_codes_Y;
+
+  IBEX::Utils::loc('ibex50.ibx?t=c');
+}
+
+my $SQLLIMIT = $MP->org->get_field('sqllimit');
+my $LIMIT;
+if ($AJAX) {
+  require 'lib26.ibx';
+  $LIMIT = $MAXRESULTS || 300;
+  $SQLLIMIT =~ s/\d+\s*$/$LIMIT/;
+}
+else {
+  $LIMIT = $SQLLIMIT;
+  $LIMIT =~ tr/0-9//dc;
+}
+
+my ($TTL, $ADDLABEL, $SQL, $PREFERREDSORT);
+if ($WHAT eq 'a') {
+  $TTL      = 'APC Codes';
+  $ADDLABEL = 'APC Code';
+  $SQL      = "SELECT $SQLLIMIT apc,name,status FROM apc WHERE ";
+}
+elsif ($WHAT eq 'c') {
+  $TTL      = 'CPT Codes';
+  $ADDLABEL = 'CPT Code';
+  $SQL      = "SELECT $SQLLIMIT * FROM cpt WHERE ";
+}
+elsif ($WHAT eq 'p' || ($WHAT eq 'i' && $AJAX)) {
+  my @columns = ('dxs.code', 'dxs.name as pref_name', 'dxs_snomed.snomed_code', 'icd.name', 'icd.code_system', 'code_systems.oid', '1 as is_pref');
+  if ($WHAT eq 'p') {
+    push @columns, 'dxs.num', q[ROW_NUMBER() OVER(Order by dxs.name, icd.name) as 'row_number'], q[COUNT(*) over () as 'dxs_count'];
+  }
+  $SQL = 'with results as (select '. (join ',', @columns)
+       . ' from dxs left join icd on dxs.code = icd.code and icd.code_system = dxs.code_system'
+       . ' left join dxs_snomed on dxs.code = dxs_snomed.code and dxs_snomed.code_system = dxs.code_system'
+       . ' left join code_systems on code_systems.id = icd.code_system ';
+
+  if ($WHAT eq 'i') {
+    my @additional_criteria = ('name' . add_search_clause($NAME, $NAMECK, 1));
+    if ($code_system eq 'custom') {
+      push @additional_criteria, 'icd.code_system = ' . IBEX::CodeSystem::CUSTOM_DIAGNOSIS();
+    }
+    elsif ($code_system eq IBEX::OrgOptions::ICD9()) {
+      push @additional_criteria, 'icd.code_system=' . IBEX::CodeSystem::ICD9_DIAG();
+    }
+
+    else {
+      push @additional_criteria, 'icd.code_system in(' . IBEX::CodeSystem::ICD10_DIAG() . ',' . IBEX::CodeSystem::ICD10_CA_DIAG() .')';
+    }
+    
+    $SQL .= 'WHERE dxs.' . (join ' AND ', @additional_criteria);
+    if ($all) {
+      $SQL .= ' UNION select icd.code, NULL as pref_name, dxs_snomed.snomed_code, icd.name, icd.code_system, code_systems.oid, 0 as is_pref'
+           .  ' from icd'
+           .  ' left join dxs_snomed on icd.code = dxs_snomed.code and dxs_snomed.code_system = icd.code_system'
+           .  ' left join code_systems on code_systems.id = icd.code_system where icd.'
+           .  (join ' AND ', @additional_criteria);
+    }
+  }
+  else {
+    $PERM     = IBEX::Permission::PREF_DIAGNOSIS();
+    $TTL      = 'Preferred Diagnoses';
+    $ADDLABEL = 'Preferred Diagnosis';
+    
+    my @additional_criteria;
+    # Custom diagnosis
+    if ($code_system eq 'custom') {
+      push @additional_criteria, 'dxs.code_system IN(' . IBEX::CodeSystem::CUSTOM_DIAGNOSIS() . ')';
+    }
+    ## If it should be ICD-10
+    elsif ($code_system eq IBEX::OrgOptions::ICD10()) {
+      push @additional_criteria, 'dxs.code_system in(' . IBEX::CodeSystem::ICD10_DIAG() . ',' . IBEX::CodeSystem::ICD10_CA_DIAG() .')';
+    }
+    ## If $NAME and $CODE weren't passed in, the user clicked the link to see all ICD-9 codes
+    elsif ($code_system eq IBEX::OrgOptions::ICD9() && (
+            ((!defined $CODE) && (!defined $NAME)) ||
+            $end_user_page) 
+    ) {
+      push @additional_criteria, 'dxs.code_system in(' . IBEX::CodeSystem::ICD9_DIAG() . ')';
+    }
+
+    if ($CODE =~ /\S/) {
+      push(@additional_criteria, 'dxs.code' . add_search_clause($CODE, $CODECK, 1));
+    }
+    if ($NAME =~ /\S/) {
+      push(@additional_criteria, 'dxs.name' .  add_search_clause($NAME, $NAMECK, 1));
+    }
+
+    if (@additional_criteria) {
+      $SQL .= 'WHERE ' . join(' AND ', @additional_criteria);
+    }
+  }
+
+  $SQL .= ") select $SQLLIMIT * from results";
+  
+  if (!$AJAX) {
+    ## set the search limits, taking into account SQL Server is 1-based (as opposed to 0-based)
+    my $lower_search_limit = $search_page * $LIMIT;
+    $SQL .= sprintf ' where row_number between %d and %d', $lower_search_limit + 1, $lower_search_limit + $LIMIT;
+  }
+
+  $PREFERREDSORT = ' ORDER BY is_pref desc, pref_name, name';
+}
+else {
+  $PERM     = IBEX::Permission::PREF_DIAGNOSIS();
+  $TTL      = 'ICD Codes';
+  if ($code_system eq 'custom') {
+    $ADDLABEL = $site_settings->get("custom_diagnosis_title");
+  }
+  elsif ($code_system eq IBEX::OrgOptions::ICD10()) {
+    $ADDLABEL = 'ICD-10';
+  }
+  else {
+    $ADDLABEL = 'ICD';
+  }
+  $ADDLABEL .= ' Code';
+
+  $WHAT     = 'i';
+  $SQL = "SELECT $SQLLIMIT code, name AS icdname, alternate_name, status, code_system FROM icd WHERE ";
+
+  ## Get the different code_systems, which would always include ICD-10 and ICD-10-CA,
+  ## and ICD-9 if the site is on ICD-9 or ICD-10 Transition mode (which means NOT on ICD-10 mode)
+  ## Chart Coding will send in the system its using
+  ## AJAX searches should only use the site setting
+  my @code_system_options;
+  
+  if ($code_system eq 'custom') {
+    push @code_system_options, IBEX::CodeSystem::CUSTOM_DIAGNOSIS();
+  } 
+  else {
+    if ($code_system ne IBEX::OrgOptions::ICD10() && $search_type != IBEX::CodeSystem::ICD10_DIAG()) {
+      push @code_system_options, IBEX::CodeSystem::ICD9_DIAG();
+    }
+    if (($doing_chart_coding && $code_system eq IBEX::OrgOptions::ICD10()) || (!$doing_chart_coding && $search_type != IBEX::CodeSystem::ICD9_DIAG())) {
+      push @code_system_options, IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG();
+    }
+  }
+
+
+
+  $SQL .= 'code_system IN (' . (join ',', @code_system_options) . ') AND ';
+
+  $SQL .= "status='A' AND " if ($doing_chart_coding || $WINDOW || $AJAX || $popup);
+  if ($CODE =~ /\S/) {
+    $SQL .= 'icd.code';
+    $SQL .= add_search_clause($CODE, $CODECK);
+  }
+  if ($NAME =~ /\S/) {
+    $SQL .= '(icd.name' . add_search_clause($NAME, $NAMECK, 1);
+    $SQL .= ' OR alternate_name' . add_search_clause($NAME, $NAMECK, 1) . ')';
+  }
+  $SQL = stripand($SQL) . ' ORDER BY icd.name';
+}
+
+if ($WHAT ne 'i' && $WHAT ne 'p') {
+  if ( $APC =~ /\S/ ) {
+    $SQL .= 'apc' . add_search_clause($APC, $APCCK);
+  }
+  if ( $CODE =~ /\S/ ) {
+    $SQL .= 'code' . add_search_clause($CODE, $CODECK);
+  }
+  if ( $NAME =~ /\S/ ) {
+    $SQL .= 'name' . add_search_clause($NAME, $NAMECK);
+  }
+}
+
+$SQL = stripand($SQL);
+$SQL =~ s/WHERE\s$//;
+
+unless ($AJAX || $doing_chart_coding || $popup || $user_permissions->is_at_least_read($PERM)) {
+  IBEX::Utils::wlr('G');
+}
+
+if (!$AJAX) {
+  if ($doing_chart_coding && $WHAT ne 'i' && $user_permissions->is_write(IBEX::Permission::CHART_CODING())) {
+    require lib54;
+    require IBEX::Time;
+    require IBEX::RenderObject::Element;
+    
+    my $now = IBEX::Time::timestamp();
+    
+    my $time_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+      'datetime'   => $IBEX,
+      'expand_ymd' => IBEX::LocalizedDateTimeEntry::ALWAYS(),
+      'min'        => $IBEX,
+      'no_blanks'  => 1,
+      'prefix'     => 'charge_date',
+      'beg_year'   => substr($IBEX, 0, 4),
+      'end_year'   => substr($now, 0, 4),
+      'split_time' => 1,
+      'type'       => $IBEX::LocalizedDateTimeEntry::FREE_TEXT,
+      'expand_ymd' => 1,
+    });
+    
+    my $time_header = IBEX::RenderObject::Element->new('div', {
+      'class' => 'section',
+      'innerHTML' => $time_widget,
+    });
+    
+    $MP->set_all_params(
+      'header_content' => [$time_header->get_html()],
+      'no_pulsecheck_header' => 1,
+      'calendar' => 1,
+    );
+  }
+  elsif ($doing_chart_coding || $WINDOW || $HAND eq 'Y' || $popup) {
+    $MP->no_fixed_header(1); 
+  }
+ 
+  $MP->screen_name($TTL);
+
+  print $MP->get_display;
+
+  print <<HTML;
+  <script type="text/javascript">
+  function selectCheckboxes(selectClear) {
+    selectClear.setAttribute("title", (selectClear.checked ? 'Clear' : 'Select') + ' All');
+
+    var inputTag = document.getElementsByName("outbound");
+    for(var i=0; i<inputTag.length; i++) {
+      if (inputTag[i].checked == selectClear.checked) {
+        continue;
+      }
+      inputTag[i].checked = selectClear.checked;
+      changeHidden(inputTag[i]);
+    }
+  }
+
+  function changeHidden(checkboxObj) {
+    checkboxObj.nextSibling.value = (checkboxObj.checked ? 'Y' : 'N');
+  }
+  
+  function setSearchPage(button) {
+    jQuery('#search_page').val(jQuery(button).val());
+  }
+  
+  function selectCpt(cpt) {
+    var charge_date = jQuery('#charge_date_val').val();
+    top.frames["left"].location = "ibex92.ibx?p=$IBEX&i=1&charge_date=" + charge_date + '&cpt=' + cpt;
+  }
+  </script>
+HTML
+
+  print qq[<center><form id="search_form" action="ibex51.ibx" method="post"><tr class="grid_header"><table id="search_results" class="grid">];
+}
+
+$SQL .= $PREFERREDSORT;
+
+my ($results_count, $have_more_results);
+if ( $WHAT eq 'a' ) {
+  print '<th>Code</th><th>Description</th></tr>';
+  while (my $res = $IDB->select_rows($SQL)) {
+    $results_count++;
+    $APC = $res->{'apc'};
+
+    my $class = $res->{'status'} eq 'I' ? 'data_row_inactive' :
+                $results_count % 2      ? 'data_row0' :
+                                          'data_row1';
+    print qq(<tr class="$class"><td class="grid">);
+
+    if (!$popup && !$WINDOW && !$doing_chart_coding && $user_permissions->is_write($PERM)) {
+      print qq[<a href="ibex52.ibx?t=a&c=$APC">$APC</a>];
+    }
+    else {
+      print $APC;
+    }
+    print qq(</td><td class="grid">$res->{'name'}</td></tr>\n);
+  }
+}
+elsif ($WHAT eq 'c') {
+  my $cpt_write = $user_permissions->is_write($PERM);
+
+  print '<th>CPT</th><th>APC</th>';
+  print '<th>RVU</th>' unless $doing_chart_coding;
+  print '</th><th>Description';
+  print '</th><th>Outbound Procedure<br>' unless $doing_chart_coding;
+
+  if ($cpt_write && !$doing_chart_coding) {
+    print '<input type="checkbox" name="select_clear" title="Select All" ',
+          'style="margin-left:3px" onClick="selectCheckboxes(this);">';
+  }
+
+  print '</th></tr>';
+  my $has_chart_coding_perm = $user_permissions->is_write(IBEX::Permission::CHART_CODING());
+  while (my $res = $IDB->select_rows($SQL)) {
+    $results_count++;
+    
+    $APC  = ( $res->{'apc'} !~ /\S/ ) ? '&nbsp;' : $res->{'apc'};
+    my $RVU  = ( $res->{'rvu'} == 0 ) ? '&nbsp;' : $res->{'rvu'};
+    my $class = ( $results_count % 2 ) ? 'data_row0' : 'data_row1';
+    $class = 'data_row_inactive' if ( $res->{'status'} eq 'I' );
+    print qq(<tr class="$class"><td class="grid">\n);
+
+    if (!$popup && !$WINDOW && !$doing_chart_coding && $cpt_write) {
+      print qq[<a href="ibex52.ibx?t=c&c=$res->{'code'}">$res->{'code'}</a></td>];
+    }
+    elsif ($doing_chart_coding && $has_chart_coding_perm) {
+      print qq(<span class="tabbed_link_select"><a href="#" onclick="selectCpt('$res->{'code'}')">$res->{'code'}</a></span></td>\n);
+    }
+    else {
+      print "$res->{'code'}</td>";
+    }
+    print qq(<td class="grid">$APC</td>);
+    print qq(<td class="grid" align="right">$RVU</td>) unless $doing_chart_coding;
+    print qq(<td class="grid">$res->{'name'}</td>);
+
+    unless ($doing_chart_coding) {
+      my $outbound = $res->{'outbound_procedure'};
+
+      print qq[<td class="grid" align="center"><input type="checkbox" name="outbound" value="$res->{'code'}" onclick="changeHidden(this);"];
+      print ' CHECKED' if $outbound eq 'Y';
+
+      print $cpt_write ? '>' : ' DISABLED>';
+      print qq(<input type="hidden" name="hidden_$CODE" id="hidden_$CODE" value="$outbound"></td></tr>);
+    }
+  }
+
+  unless ($doing_chart_coding) {
+    my $colspan = $cpt_write ? 4 : 5;
+    print '<tr class="grid_footer" align="center"><td class"grid" colspan="', $colspan, '">',
+      '<input type="button" value="Back" onClick=window.location.href="ibex50.ibx?t=c"></td>';
+
+    if ($cpt_write) {
+      print '<td class="grid"><input type="Submit" value="Save"></td>';
+    }
+  }
+
+  print '</tr>';
+}
+elsif ( $WHAT eq 'p' ) {
+  if ($WINDOW) {
+    print '<TH COLSPAN=3>Use Number for Group Entry</th></tr><tr class="grid_header"><th>Number</th>';
+  }
+  
+  ## Pre-load the labels for the codes
+  my $code_label;
+  require IBEX::CodeSystem;
+  require IBEX::CodeSystem::Searcher;  
+  my $code_searcher = IBEX::CodeSystem::Searcher->new();
+  $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_DIAG());
+  $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_CA_DIAG());
+  if ($code_system eq IBEX::OrgOptions::ICD10()) {
+    $code_label = 'ICD-10';
+  }
+  elsif ($code_system eq 'custom') {
+    $code_label = $site_settings->get("custom_diagnosis_title");
+  }
+  else {
+    $code_label = 'ICD';
+    $code_searcher->find_by_id(IBEX::CodeSystem::ICD9_DIAG());
+  }
+  $code_label .= ' Code';
+  
+  print "<th>$code_label</th><th>Preferred Description</th><th>SNOMED Code</th></tr>";
+  while (my $res = $IDB->select_rows($SQL)) {
+    $results_count++;
+    my $class;
+    $class = ( $results_count % 2 ) ? 'data_row0' : 'data_row1';
+    print qq(<tr class="$class">);
+    if ($WINDOW) {
+      print '<td class="grid" ALIGN=RIGHT>', $res->{'num'}, '</td>';
+    }
+    print '<td class="grid">';
+    if (!$popup && !$WINDOW && !$doing_chart_coding && $user_permissions->is_write($PERM)) {
+      print qq[<a href="ibex52.ibx?t=p&c=$res->{'num'}">$res->{'code'}</a>];
+    }
+    elsif ($popup) {
+      my $title = 'Add ' . $code_searcher->find_by_id($res->{'code_system'})->get_display() . ' Code';
+      print qq[<a href="#" class="search_results" title="$title">$res->{'code'}</a>];
+    }
+    else {
+      print $res->{'code'};
+    }
+    print '</td><td class="grid">', $res->{'pref_name'}, '</td><td class="grid">', $res->{'snomed_code'}, '</td></tr>';
+    ## if we have a limit of 1000 and 3000 results, don't show a next button when we display rows 2001-3000
+    $have_more_results = $res->{'dxs_count'} > $search_page * $LIMIT + $LIMIT;
+  }
+}
+elsif ($WHAT eq 'i') {
+  if ($AJAX) {
+    my @data;
+    while (my $res = $IDB->select_rows($SQL)) {
+      push @data, {
+        'key'   => "$res->{'code'} ",# Having a trailing space at the end of the code will prevent the .0 from getting truncated
+        'value' => $res->{'pref_name'} || $res->{'name'},
+        'meta'  => {
+                     'name' => $res->{'name'}, 
+                     'code_system' => $res->{'oid'},
+                     'snomed' => $res->{'snomed_code'},
+                   },
+        'className' => $res->{'snomed_code'} =~ /\S/ ? 'bold' : '',
+      };
+    }
+    require IBEX::MasterPage;
+    print IBEX::MasterPage::HTTP_CONTENT_JSON(), "\n", 
+          IBEX::MasterPage::HTTP_NO_CACHE(), "\n\n",
+          IBEX::AJAX::build_json_list(\@data);
+    exit;
+  }
+  else {
+    require IBEX::CodeSystem;
+    require IBEX::CodeSystem::Searcher;
+    my $code_searcher = IBEX::CodeSystem::Searcher->new();
+    my $label;
+    ## look up the ICD displays here to avoid doing a query while looping thru query results
+    if ($doing_chart_coding && $code_system eq IBEX::OrgOptions::ICD9()) {
+      $label = $code_searcher->find_by_id(IBEX::CodeSystem::ICD9_DIAG())->get_display()
+    }
+    elsif (($code_system eq IBEX::OrgOptions::ICD10() && !$search_type) || $search_type == IBEX::CodeSystem::ICD10_DIAG()) {
+      $label = $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_DIAG())->get_display();      
+      $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_CA_DIAG());
+    }
+    elsif (($code_system eq 'custom')) {
+      $label = $code_searcher->find_by_id(IBEX::CodeSystem::CUSTOM_DIAGNOSIS())->get_display();  
+    }
+    else {
+      $label = 'ICD'; 
+      $code_searcher->find_by_id(IBEX::CodeSystem::ICD9_DIAG());
+      $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_DIAG());
+      $code_searcher->find_by_id(IBEX::CodeSystem::ICD10_CA_DIAG());
+    }
+    
+    print "<th>$label Code</th><th>Description</th></tr>";
+    my $has_chart_coding_perm = $user_permissions->is_write(IBEX::Permission::CHART_CODING());
+    while (my $res = $IDB->select_rows($SQL)) {
+      $results_count++;
+
+      my $class = $res->{'status'} eq 'I' ? 'data_row_inactive'
+                : $results_count % 2      ? 'data_row0' 
+                :                           'data_row1';
+      
+      my $title_sys = $code_searcher->find_by_id($res->{'code_system'})->get_display() . ' code';
+      
+      print qq(<tr class="$class"><td class="grid">);
+      if ($doing_chart_coding && $has_chart_coding_perm) {
+        print qq(<span class="tabbed_link_select"><a href="ibex92.ibx?icd=$res->{'code'}&code_system=$res->{'code_system'}&p=$IBEX&i=1" target="left">$res->{'code'}</a></span>);
+      }
+      elsif ($SEARCHFORADD && !$doing_chart_coding && $user_permissions->is_write($PERM)) {
+        print qq(<a href="ibex53.ibx?t=p&s=s&code=$res->{'code'}&code_system=$res->{'code_system'}" title="Add $title_sys to Preferred Diagnoses">$res->{'code'}</a>);
+      }
+      elsif (!$search_type) {
+        print qq[<span title="$title_sys">$res->{'code'}</span>];
+      }
+      else {
+        print qq(<a href="#" title="Add $title_sys to Complaint">$res->{'code'}</a>);
+      }
+
+      print qq[</td><td class="grid">$res->{'icdname'}];
+      print qq[<br>$res->{'alternate_name'}] if lc $res->{'alternate_name'} ne lc $res->{'icdname'};
+      print '</td></tr>';
+    }
+  }
+}
+
+print '</table>';
+if (!$WINDOW && !$popup && !$doing_chart_coding && $WHAT ne 'i' && $user_permissions->is_write($PERM)) {
+  if ( $WHAT eq 'p' ) {
+    print '<a href="ibex50.ibx?t=i&s=s">Add Preferred Diagnosis</a>';
+  }
+  else {
+    print qq[<a href="ibex52.ibx?t=$WHAT">Add $ADDLABEL</a>];
+  }
+  print '<br><br>';
+}
+
+if ($SQLLIMIT && (($results_count == $LIMIT && !($WHAT eq 'p' && !$have_more_results)) || $search_page)) {
+  print qq(<span class="strong_info">Only $results_count records displayed.</span>);
+}
+
+if (!$AJAX) {
+  if ($WHAT eq 'p' && ($search_page || $results_count == $LIMIT)) {
+    my $prev = $search_page - 1;
+    my $next = $search_page + 1;
+    print qq[<input type="hidden" name="t" value="$WHAT">],
+          qq[<input type="hidden" name="dx_type" value="$code_system">],
+          qq[<input type="hidden" name="search_page" id="search_page">],
+          qq[<input type="hidden" name="code" value="$CODE">],
+          qq[<input type="hidden" name="codeck" value="$CODECK">],
+          qq[<input type="hidden" name="name" value="$NAME">],
+          qq[<input type="hidden" name="nameck" value="$NAMECK">];
+    if ($popup) {
+      print qq[<input type="hidden" name="popup" value="$popup">];
+    }
+    if ($WINDOW) {
+      print qq[<input type="hidden" name="w" value="$WINDOW">];
+    }
+    if ($SEARCHFORADD) {
+      print qq[<input type="hidden" name="s" value="$SEARCHFORADD">];
+    }
+    if ($doing_chart_coding) {
+      print qq[<input type="hidden" name="f" value="$doing_chart_coding">];
+    }
+    print '<br>';        
+    if ($search_page) {
+      print qq[<br><button type="submit" value="$prev" onclick="btnMouseDown(this); setSearchPage(this);">Previous</button>];
+    }
+    if ($have_more_results) {
+      print qq[&nbsp;<button type="submit" value="$next" onclick="btnMouseDown(this); setSearchPage(this);">Next</button>];
+    }
+  }
+  if ($IBEX) {
+    print qq[<input type="hidden" name="p" value="$IBEX">];
+  }
+  if ($doing_chart_coding) {
+    print q[<input type="hidden" name="i" value="1">],
+          q[<input type="hidden" name="cpt" id="hidden_cpt">],
+          q[<input type="hidden" name="charge_date" id="hidden_charge_date">];
+  }
+  print '</form>'; 
+}
+
+if ($doing_chart_coding || $popup) {
+  btn('Back', q[window.history.back()]);
+}
+elsif ($WINDOW) {
+  btn('Close', 'window.close()');
+}
+else {
+  print $MP->bottom();
+}
+
+sub add_search_clause {
+  my ($search_val, $search_pos, $do_not_add_AND) = @_;
+
+  # Escape SQL special characters
+  $search_val =~ s/([%\[_])/\[$1\]/g;
+  $search_val =~ s/'/''/g;
+  
+  my $sql;
+  if ($search_pos eq 's') {
+    $sql .= " LIKE '" . $search_val . "%'";
+  }
+  elsif ($search_pos eq 'e') {
+    $sql .= " LIKE '%" . $search_val . "'";
+  }
+  elsif ($search_pos eq 'a') {
+    $sql .= " LIKE '%" . $search_val . "%'";
+  }
+  $sql .= ' AND ' unless $do_not_add_AND;
+
+  return $sql;
+}
+
+sub btn {
+  my $value = shift;
+  my $onclick = shift;
+
+  print qq[<button onclick="$onclick" onmousedown="btnMouseDown(this)">$value</button>];
+  return;
+}
+
+sub stripand {
+  my $sql = shift;
+
+  $sql =~ s/\s+AND\s+$//;
+  return $sql;
+}

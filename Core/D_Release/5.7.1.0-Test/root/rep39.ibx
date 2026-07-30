@@ -1,0 +1,372 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep39' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my (
+  $RESTART,  $WHAT,     $S,         %DEPTSITES, $REPARM,
+  $ALLDEPTS, $DEPTS,    %AREASITES, $ALLAREAS,  $AREAS,
+  $FROMDATE, $THRUDATE, $DOGRID,    $ROWS,      $ROWLIMIT
+);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  next if ($NAM =~ /^ad(?:from|thru)/ && $NAM !~ /_(?:val|dt)$/);
+  if ( $NAM eq 'r' ) {
+    $RESTART = $VAL;
+  }
+  elsif ( $NAM ne 'dogrid' ) {
+    $REPARM .= $NAM . '=' . $VAL . '&';
+  }
+  if ( $NAM eq 't' ) {
+    $WHAT = $VAL;
+    $VAL =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'dept' ) {
+    my $D;
+    ( $S, $D ) = split( /\|/, $VAL );
+    $S =~ tr/0-9//dc;
+    $DEPTSITES{ $S } = 1;
+    $ALLDEPTS .= $D . '|';
+    $DEPTS .= "(hst.site=$S AND hst.dept='$D') OR ";
+  }
+  elsif ( $NAM eq 'area' ) {
+    my ( $D, $A );
+    ( $S, $D, $A ) = split( /\|/, $VAL );
+    $S =~ tr/0-9//dc;
+    $AREASITES{ $S } = 1;
+    $ALLAREAS .= $D . '|' . $A . '&';
+    $AREAS .= "(hst.site=$S AND hst.dept='$D' AND hst.ward='$A') OR ";
+  }
+  elsif ( $NAM eq 'adfrom_val' ) {
+    $FROMDATE = $VAL;
+  }
+  elsif ( $NAM eq 'adthru_val' ) {
+    $THRUDATE = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $DOGRID = 1;
+  }
+  elsif ( $NAM eq 'rows' ) {
+    $ROWS = $VAL;
+  }
+  elsif ( $NAM eq 'rowlmt' ) {
+    $ROWLIMIT = $VAL;
+  }
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+my $GRID     = $DRS->{ 'grid' };
+my $usr_grid = IBEX::Permission->new( $GRID );
+IBEX::Utils::wlr( 'G' )
+  if $usr_grid->get_perm( IBEX::Permission::INTERPRETATION_RPTS() ) eq
+    IBEX::Permission::EXCLUDE_PERM();
+
+my $SITE = $DRS->{ 'site' };
+my $AUTOSCROLL = ( $DRS->{ 'autoscroll' } eq 'Y' ) ? qq[onClick="reportLocationEnd()"] : '';
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my %DRSINI = (0 => ' ');
+
+my $sql = "SELECT num,init FROM drs WHERE type IN ('D','N') AND site=$SITE";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $DRSINI{ $res->{ 'num' } } = $res->{ 'init' };
+}
+
+my $ORG = $MP->org()->get_all_fields();
+
+my %EXITS;
+$sql = 'SELECT id,name,type FROM idx WHERE type IN(?,?) AND site=?';
+while ( my $res = $IDB->select_rows( $sql, 'E', 'ET', $ORG->{'exitcs'} ) ) {
+  $EXITS{$res->{'type'}}->{$res->{'id'}} = $res->{'name'};
+}
+
+my $REPORTSITE = "hst.site=$SITE";
+
+if ( $ALLDEPTS ) {
+  if ( %DEPTSITES == 1 ) {
+    chop $ALLDEPTS;
+    $ALLDEPTS =~ s/\|/','/g;
+    $DEPTS = "hst.site=$S AND hst.dept IN ('$ALLDEPTS')";
+  }
+  else {
+    $DEPTS = substr( $DEPTS, 0, -4 );
+    $DEPTS = '(' . $DEPTS . ')';
+  }
+  $REPORTSITE = $DEPTS;
+}
+if ( $ALLAREAS ) {
+  chop $ALLAREAS if ( %AREASITES == 1 );
+  $AREAS      = substr( $AREAS, 0, -4 );
+  $AREAS      = '(' . $AREAS . ')';
+  $REPORTSITE = $AREAS;
+}
+
+my $TRXTYPE = 'I';
+my $TTL;
+if ( $WHAT eq '201' ) {
+  $TTL = 'EKG Interpretations';
+}
+elsif ( $WHAT eq '204' ) {
+  $TTL = 'Radiology Interpretations';
+}
+elsif ( $WHAT eq '211' ) {
+  $TTL     = 'Call Backs';
+  $TRXTYPE = 'C';
+}
+else {
+  $TTL  = 'Lab Interpretations';
+  $WHAT = '203';
+}
+
+$MP->screen_name($TTL);
+
+$ROWLIMIT ||= 20;
+my $TOPLIMIT = 'TOP ' . $ROWLIMIT * 20;
+if (length($FROMDATE) != 14 || !IBEX::Time::is_sane_date($FROMDATE)) {
+  $MP->editchecks('Not a valid from date: ' . (IBEX::Time::date2str($FROMDATE) || $FROMDATE));
+}
+if (length($THRUDATE) != 14 || !IBEX::Time::is_sane_date($THRUDATE)) {
+  $MP->editchecks('Not a valid through date: ' . (IBEX::Time::date2str($THRUDATE) || $THRUDATE));
+}
+
+if ($MP->editchecks()) {
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+
+($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE) if ($FROMDATE gt $THRUDATE);
+
+my $DATELINE = IBEX::Time::date2str( $FROMDATE );
+$DATELINE .= ' - ' . IBEX::Time::date2str( $THRUDATE ) if $FROMDATE ne $THRUDATE;
+
+print
+  $MP->get_display(), "<CENTER>$DATELINE\n",
+  '<TABLE class="grid highlightable"><FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>',"\n";
+
+my $GRIDFILE = $ORG->{'root'} . 'temp' . $IBEX::DIR . $USER . 'rep39' . $WHAT . '.grid';
+my $BASEURL = "rep39.ibx?dogrid=rep39&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&t=$WHAT&site=$SITE&rowlmt=$ROWLIMIT";
+
+print "<!--Output Start-->\n";
+
+my $REPORT = IBEX::Report->new($GRIDFILE);;
+if ( $DOGRID ) {
+  $BASEURL .= '&rows=' . $ROWS;
+  $REPORT->extract($params);
+}
+else {
+  my @FLDNAMES = (
+    'Patient',        $gender_system_label,
+    'Medical Record', 'Age',
+    'Diagnosis',      'Phone',
+    'MD',             'RN',
+    'Triage',         'Disposition Type',
+    'Disposition',
+  );
+  $REPORT->set_header( \@FLDNAMES );
+
+  my $STARTDATE = ( length( $RESTART ) == 14 ) ? $RESTART : $FROMDATE;
+  my $SQL_QRY =
+    "SELECT $TOPLIMIT trx.site,trx.ibex,age,ageunits,gender,gender_system,lname,
+                   fname,mname,suffix,trx.doctor,primarynurse,medrec,phone,
+                   diagnosis,admitday,exittype,exitcode
+         FROM hst,trx
+       WHERE hst.ibex BETWEEN '$STARTDATE' AND '$THRUDATE' AND $REPORTSITE
+       AND trx.ibex BETWEEN '$STARTDATE' AND '$THRUDATE'
+       AND trx.service=$WHAT AND trx.type='$TRXTYPE' AND trx.site=hst.site
+       AND trx.ibex=hst.ibex";
+
+  $ROWS = 0;
+
+  my %hsthash;
+  while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+    next if $hsthash{ $res->{ 'ibex' } };
+    $hsthash{ $res->{ 'ibex' } } = $res;
+  }
+
+  foreach my $patient ( sort { $a <=> $b } keys %hsthash ) {
+    my $IBEX = $hsthash{ $patient }->{ 'ibex' };
+    $ROWS++;
+    if ( $ROWS > $ROWLIMIT ) {
+      $RESTART = $IBEX;
+      last;
+    }
+
+    my $pat = IBEX::Patient->new('ibex' => $hsthash{$patient});
+    my $new_row = $REPORT->add_row(
+      $pat->get_name(),
+      $pat->get_gender(1),
+      $hsthash{ $patient }->{ 'medrec' },
+      $pat->get_age(),
+      IBEX::Escape::html_escape($hsthash{ $patient }->{ 'diagnosis' }),
+      $hsthash{ $patient }->{ 'phone' },
+      $DRSINI{ $hsthash{ $patient }->{ 'doctor' } },
+      $DRSINI{ $hsthash{ $patient }->{ 'primarynurse' } },
+      $IBEX,
+      $EXITS{'ET'}->{$hsthash{ $patient }->{ 'exittype' }},
+      $EXITS{'E'}->{$hsthash{ $patient }->{ 'exitcode' }},
+    );
+
+    $new_row->get_cell( 0 )
+      ->set_html_prefix(
+       qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$IBEX" $AUTOSCROLL>] );
+
+    my $EMR = IBEX::EMR->new($SITE, $IBEX);
+    next unless $EMR;
+    foreach my $chartline (@{$EMR->get_active_emr_lines($WHAT)}) {
+      my $DTE = ' ' . IBEX::Time::date2str($chartline->{'sys_time'}) . ' ' . $DRSINI{$chartline->{'user'}};
+      my $rowinfo = cht(@{IBEX::EMR::Line->new($chartline)->data()});
+      $rowinfo =~ s/\n/<BR>/g;
+      $new_row->add_display_row("$DTE - $rowinfo");
+    }
+  }
+  $BASEURL .= "&rows=$ROWS&r=$RESTART";
+}
+
+$REPORT->html_render( $BASEURL );
+
+print "<!--Output Stop-->\n";
+
+if ( $REPORT && $REPORT->row_count() ) {
+  print '<TR class="entry_row"><TD COLSPAN=11 class="grid">', "\n";
+  IBEX::Report::enter_and_display_dropdowns( $GRID, $ORG ),
+  print '</TD></TR>', "\n";
+}
+
+my $IX = $REPORT->row_count();
+my $casecount;
+if ($IX > 1) {
+  $casecount = $IX . ' cases';
+} elsif ($IX < 1) {
+  $casecount = 'No cases';
+} else {
+  $casecount = '1 case';
+}
+
+print "</FORM></TABLE>\n$casecount\n";
+if ( $ROWS > $ROWLIMIT ) {
+  print
+    '<br><span class="select_info">Only ', $IX, ($IX == 1 ? ' case is' : ' cases are'), ' displayed. ',
+    'Press <A HREF="rep39.ibx?', $REPARM, 'r=', $RESTART, '">here</A> to continue.</span>', "\n";
+}
+if (    $IX > 0
+     && $usr_grid->get_perm( IBEX::Permission::REPORT_EXTRACT() ) ne
+     IBEX::Permission::EXCLUDE_PERM() )
+{
+  IBEX::Report::extract_form( 'rep39.ibx', $params, substr($ORG->{'opts'}, 58, 1), 'rep39' . $WHAT );
+}
+print $MP->bottom();
+
+sub cht {
+  my @PAIRS = @_;
+
+  my ( $chtretval, $currentpre );
+  my $PX = 0;
+  foreach my $segment ( @PAIRS ) {
+    next unless ref $segment; # This is a bit stupid; flowsheet entries should really be skipped by the caller...
+    my ( $NAM, $VAL ) = split(/=/, $segment, 2);
+    my $VAL = $segment->value();
+
+    if ( $WHAT eq '211' ) {
+      $VAL =~ s/(#)[^#]*$/$1/;
+    }
+
+    if ( $PX > 4 ) {
+      $chtretval .= '<BR>';
+      $PX = 0;
+    }
+
+    my $PC = substr( $segment->chart_writer(), 0, 1 );
+    my $EC = substr( $segment->chart_writer(), 1 );
+
+    $VAL = IBEX::Escape::html_escape($VAL);
+    my $POSITIVE = $segment->abnormal();
+    my ( $POSLT, $POSRT );
+    my $VL = ', ';
+    if ( $PC eq 'U' && $VAL ne '' ) { $POSITIVE = 'U'; $PC = 'C'; }
+    if ( $PC eq 'u' && $VAL ne '' ) { $POSITIVE = 'U'; $PC = 'c'; }
+
+    if ( $POSITIVE eq 'U' ) {
+      $POSLT = '<span class="strong_info">';
+      $POSRT = '</span>';
+    }
+    if ( $PC eq 'D' ) {
+      $chtretval .= $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'd' ) {
+      $chtretval .= $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'n' ) {
+      $chtretval .= $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'N' ) {
+      $chtretval .= $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+
+    if ( $PC eq 'Y' && $VAL =~ /\S/ ) {
+      $chtretval .= $EC . ' ' . $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'C' && $VAL ne '' ) {
+      $chtretval .= $EC . ' ' . $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'c' && $VAL ne '' ) {
+      $chtretval .= $POSLT . $VAL . $POSRT;
+      $PX++;
+    }
+    if ( $PC eq 'S' && $VAL =~ /\S/ ) {
+      $chtretval .= $EC . ' ' . $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 's' && $VAL =~ /\S/ ) {
+      $chtretval .= $EC . ' ' . $POSLT . $VAL . $POSRT . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'E' && $VAL =~ /\S/ ) {
+      $chtretval .= $EC . ' ' . $VAL . $VL;
+      $PX++;
+    }
+    if ( $PC eq 'h' && $VAL =~ /\S/ ) { $currentpre = $VAL; }
+  }
+  if ( substr( $chtretval, -2 ) eq ', ' ) {
+    $chtretval = substr( $chtretval, 0, -2 );
+  }
+  if ( substr( $chtretval, -4 ) eq '<BR>' ) {
+    $chtretval = substr( $chtretval, 0, -4 );
+  }
+  if (    substr( $chtretval, -1 ) ne '.'
+       && substr( $chtretval, -8 ) ne '.</span>'
+       && $chtretval =~ /[a-zA-Z0-9]/ )
+  {
+    $chtretval .= '.';
+    $chtretval = "$currentpre $chtretval" if $currentpre;
+  }
+
+  return $chtretval;
+}

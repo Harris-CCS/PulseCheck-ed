@@ -1,0 +1,2901 @@
+=head1 NAME
+
+patch.ibx
+
+=cut
+
+=head1 SYNOPSIS
+
+>perl patch.ibx -build file1;file2;file3 -nodb -host <host ip>
+
+>perl patch.ibx -buildff file.lis -nodb -host <host ip>
+
+>perl patch.ibx -buildsp -list file1;file2;file3 -nodb -host <host ip>
+
+>perl patch.ibx -buildsp -all -nodb -host <host ip>
+
+>perl patch.ibx -unencrypt file
+
+The usage of the generated patch file (.bin) file:
+
+>perl ED_PulseCheck_patch_1085h.bin -nodb -sign
+
+>perl ED_PulseCheck_cumulative_patch_1085.bin -nodb -sign
+
+=head1 DESCRIPTION
+
+Script is used to collect file content and to generate a patch executable (.bin file) in a certain format. The executable is a self-serviced file that contains this script and a data section, which again contains the patch_number, the patch file list with its checksum and all the file contents appended.
+
+
+=cut
+
+use strict;
+use warnings;
+use Getopt::Long;
+use Pod::Text;
+use File::Copy;
+use Win32::File qw( SetAttributes GetAttributes );
+
+# Patch machine
+my $host                        = 'picischi-6prod'; # Default host is production machine of GA version
+my $ROOT                        = 'C:/ibex/';       # Default ROOT is C:/ibex/
+my $is_force                    = undef;            # force overwrite with -force option
+my $is_force_sql                = undef;            # force overwrite with -forcesql option
+my $file_list_to_build;
+my $file_to_build;
+my $list_of_file_for_sp;
+my $is_buildsp;
+my $is_buildsql;
+my $is_nodb;
+my $is_all;
+my $is_sign;
+my $is_sign_noencrypt;
+my $file_to_be_unencrypted;
+my $is_base64;
+my $incdir;
+my $sql_in_this_patch;
+
+my @args = @ARGV;
+my %opt = ();
+GetOptions (
+             \%opt,
+             'help',
+             'buildff=s'        => \$file_list_to_build,
+             'build=s'          => \$file_to_build,
+             'buildsp',
+             'list'             => \$list_of_file_for_sp,
+             'buildsql',
+             'all',
+             'nodb',
+             'root=s'           => \$ROOT,
+             'host=s'           => \$host,
+             'sign',
+             'sign_noencrypt',
+             'unencrypt=s'      => \$file_to_be_unencrypted,
+             'base64',
+             'force',
+             'forcesql',
+             'tp',
+             'incdir=s'         => \$incdir,
+           );
+
+if ( $opt{'help'} ) {
+  print "\n\n";
+  print "Usage:\n";
+  pod2text $0;
+  exit 0;
+}
+
+$is_buildsp         = 1         if $opt{'buildsp'};
+$is_buildsql        = 1         if $opt{'buildsql'};
+$is_nodb            = '-nodb'   if $opt{'nodb'} && ($file_list_to_build || $is_buildsp); ## only available during build
+$is_all             = 1         if $opt{'all'};
+$is_sign            = 1         if $opt{'sign'};
+$is_sign_noencrypt  = 1         if $opt{'sign_noencrypt'};
+$is_base64          = '-base64' if $opt{'base64'};
+$is_force           = 1         if $opt{'force'};
+$is_force_sql       = 1         if $opt{'forcesql'};
+$ROOT              .= '/'       if $opt{'root'};
+
+use DBI;
+use Digest::SHA1 qw(sha1 sha1_hex);
+use Crypt::OpenSSL::DSA;
+use Crypt::TripleDES;
+use Win32::TieRegistry( TiedHash=>'%WINREG');
+use File::Basename;
+use File::Path qw(remove_tree);
+use Data::Dumper;
+use Cwd;
+use MIME::Base64;
+use Archive::Extract;
+
+use constant PATCHER_VERSION    => '6.0';    # Can now do SQL!!!
+
+use constant FAIL               => "Service Pack FAILED!!!! Something went wrong when trying to apply the update.\n" .
+                                   "The original program files were left unchanged.\n" .
+                                   "You should contact PulseCheck support during business hours to remedy the problem.";
+use constant REPORT             => 'This error should be reported to PulseCheck support.';
+use constant REVERT_PATCH       => 'Reverting Service Pack.';
+use constant TOMCAT_STARTUP_ERR => "Service Pack FAILED!!!! Something went wrong when trying to apply the update.\n" .
+                                   "The new program files have been applied. The Tomcat service needs to be restarted.\n" .
+                                   "You should contact PulseCheck support during business hours to remedy the problem.";
+use constant PRE                => '*' x 22;
+use constant SIGPRE             => PRE . 'SIGNATURE';
+use constant SETTINGSDAT        => 'settings.dat';
+use constant KEY                => '15f73da35d30e15e82d957595593236b98bb9da9406e275a';
+#use constant MIN_VERSION        => 1550;     # Kona CV entry
+use constant EMPTY_STRING       => '';
+
+use constant PULSECHECK_PREFIX  => 'ED_PulseCheck_';
+use constant PULSECHECK_TITLE   => 'ED PulseCheck';
+use constant PULSECHECK_DSN     => 'ibex';
+use constant TOUCHPOINT_PREFIX  => 'TouchPoint_';
+use constant TOUCHPOINT_TITLE   => 'TouchPoint';
+use constant TOUCHPOINT_DSN     => 'touchpoint';
+use constant NEW_FILE           => 'NEW';
+use constant SQL_FILE           => 'SQL';
+use constant NO_PATCHES         => '';
+use constant WAR_FILE_SIZE      => 25000000;
+
+# Server types
+use constant UNKNOWN            => 'UNKNOWN';
+use constant DATABASE           => 'DATABASE';
+use constant STANDALONE         => 'STANDALONE';
+use constant WEB                => 'WEB';
+use constant INTERFACE          => 'INTERFACE';
+
+# SQL module specifications
+use constant PROC_SPEC          => qr/PROCEDURE|PROC/;
+use constant FUNC_SPEC          => qr/FUNCTION/;
+use constant VIEW_SPEC          => qr/VIEW/;
+use constant TRIGGER_SPEC       => qr/TRIGGER/;
+# add as many sub-folder names as necessary - all do not have to be included here
+use constant SQL_PRECEDENCE     => [
+                                     'tables',
+                                     'functions',
+                                     'views',
+                                     'triggers', 
+                                     'SP_SQL_Changes',
+                                     'procedures',
+                                     'scripts',
+                                   ];
+
+# Java war file paths
+use constant PERFORCE_WAR_PATH  => 'pcng/deploy/pcng.war';
+use constant WEBAPPS_WAR_PATH   => '/webapps/pcng.war';
+use constant WEBAPPS_PCNG_DIR   => '/webapps/pcng/';
+use constant DEFAULT_WAR_PATH   => 'pcng\apache-tomcat-7.0.42';
+use constant DEFAULT_TOMCAT_SERVICE_NAME => 'Tomcat7';
+
+# Registry related
+use constant SERVICES_KEY       => 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services';
+use constant LOCAL_MACHINE_KEY  => 'HKEY_LOCAL_MACHINE';
+
+# Stored procedure create searches
+use constant CREATE_SEARCH_PROC => [
+                                     qr/create_fdb_ca_search/i,
+                                     qr/create_fdb_search/i,
+                                     qr/create_vantagerx_search/i,
+                                   ];
+
+# GIT based constant(s) ### Maintain - currently tied to ross-patcher ###
+use constant EXPORT_PATH          => 'C:/Patches/dev';
+use constant REPO_PATCHER_PATH    => 'C:/Users/Public/Documents/patcher_data';
+use constant REPO_PULSECHECK_PATH => 'C:\Users\Public\Documents\pulsecheck';
+
+use constant CV_PATCH_MAP         => {
+#                                     '1735' => {'number' => '5.5',   'name' => 'copper'},
+#                                     '1830' => {'number' => '5.6',   'name' => 'edelweiss'},
+                                      '1875' => {'number' => '5.7',   'name' => 'fairmont',    'previous_patch' => undef,              'previous_entry' => undef},
+                                      '571'  => {'number' => '5.7.1', 'name' => 'fairmont_mu', 'previous_patch' => 'fairmont_patch_p', 'previous_entry' => '1875'},
+                                     };
+use constant PERL_VERSION         => 'C:\Perl_5.16\bin\perl.exe';
+
+# Compile related constant(s)
+use constant DO_NOT_COMPILE       => qr/(?:pie\.ibx|digsig\.ibx|erx_status_monitor|textindex|dciupdate|patients_data|patients_grammar|patients_notify)/;
+use constant COMPILE_FAILURES_LIST => [
+                                       '/root/IBEX/Patient.pm',
+                                      ];
+
+# Drug DB Vendors
+use constant DRUG_VENDOR_MAP      => {
+                                      'M' => {'name' => 'vantagerx', 'regexp' => qr/vantagerx_/i},
+                                      'F' => {'name' => 'fdb',       'regexp' => qr/fdb_(?!ca_)/i},
+                                      '1' => {'name' => 'fdb_ca',    'regexp' => qr/fdb_ca_/i},
+                                      '2' => {'name' => 'medispan',  'regexp' => qr/medispan_/i},
+                                     };
+
+#================================================================
+#   Global variables
+#================================================================
+my $error_count          = 0;
+my ($site_version_full, $site_version, $site_version_patch_letter);
+my $product_version;
+my $user_patch_version;
+my $patch_file_name_prefix = $opt{'tp'} ? TOUCHPOINT_PREFIX : PULSECHECK_PREFIX;
+
+my %binary_file_types = (
+                         '.cab'   => 'cab',
+                         '.gif'   => 'gif',
+                         '.ico'   => 'ico',
+                         '.jar'   => 'jar',
+                         '.jpg'   => 'jpg',
+                         '.png'   => 'png',
+                         '.war'   => 'war',
+						 '.exe'   => 'exe',
+						 '.class' => 'class',
+                        );
+my %no_hash_file_type = %binary_file_types;
+@no_hash_file_type{ '.css', '.scss', '.xml' } = qw/css scss xml/;
+
+my $OUTFILE;           # The output file
+my $output_fh;         # The output file handle
+my %patch_file_table;  # Hash table to hold file => its content
+my $checksums_ref;     # reference to checksum hash
+my $title = $opt{'tp'} ? TOUCHPOINT_TITLE : PULSECHECK_TITLE;
+my $perl_version;      # path to perl
+my %drug_db_vendor;    # list of all drug db vendors for all sites
+my $rebased_patch;     # patch spans more than one main git branch
+my $patch_version_zero;      # patch is version 0
+my $patch_version_zero_plus; # patch is at least version 0
+
+#================================================================
+logit("$title Application Service Pack Version " . PATCHER_VERSION . "\n");
+my $cmd_line = 'Command line: ' . $0;
+$cmd_line .= ' ' . $_ foreach @args,"\n";
+logit( $cmd_line );
+
+# Get DB connection if necessary
+my $dbh;
+my $dsn   = $opt{'tp'} ? TOUCHPOINT_DSN : PULSECHECK_DSN;
+unless ($is_nodb) {
+  # The following line is to be used once the touchpoint DSN is defined for all TP clients
+  #$dbh = DBI->connect( "dbi:ODBC:$dsn" ) or my_die( "Cannot connect to database.  $DBI::errstr" );
+  $dbh = DBI->connect( "dbi:ODBC:" . PULSECHECK_DSN ) or my_die( "Cannot connect to database.  $DBI::errstr" );
+  $dbh->{'ChopBlanks'}  = 1;
+  $dbh->{ 'LongReadLen' } = 20000; # not sure minimum length needed so picked a round length
+}
+
+#================================================================
+#   check database and get site version, $ROOT
+#================================================================
+if ( $dbh and not $is_nodb ) {
+  $dbh->do( "use $dsn" ) or my_die( "Cannot use $dsn" ); # To be removed when TouchPoint DSN created
+  my $sql = "SELECT root, version, substring(opts,55,1) AS drug_vendor, site, status FROM org";
+  my $sth = $dbh->prepare( $sql ) or my_die( "Cannot prepare $sql: " . $dbh->errstr );
+  $sth->execute() or my_die( "Cannot execute $sql: " . $sth->errstr );
+  while (my $href = $sth->fetchrow_hashref) {
+    if ($href eq undef and $sth->err) {
+      my_die( "Cannot fetch row for $sql: " . $sth->err . " => " . $sth->errstr );
+    }
+    if ( $href->{ 'site' } == 1 ) {
+      $ROOT = $href->{ 'root' };
+      $site_version_full = $href->{ 'version' };
+    }
+    # Add value to hash if valid - using hard code string for comparison (based upon DRUG_VENDOR_MAP keys)
+    $drug_db_vendor{ $href->{ 'drug_vendor' } } = 1 if index('MF12', $href->{ 'drug_vendor' }) >= 0 && $href->{ 'status' } eq 'A';
+  }
+  $sth->finish;
+  if ($site_version_full !~ /_/) {
+    ($site_version              = $site_version_full) =~ tr/0-9//cd;
+    ($site_version_patch_letter = $site_version_full) =~ tr/0-9//d;
+  } else {
+    ($site_version, $site_version_patch_letter) = split /_/, $site_version_full;
+  }
+}
+elsif ( $is_nodb ) {
+  logit( "No DB - using $ROOT for root..." );
+}
+else {
+  my_die( "Cannot connect to database. Is this the $title server?... quitting" );
+}
+
+if ( $is_force ) {
+  apply_patch();
+}
+elsif ( $file_list_to_build or $file_to_build ) {
+  # if the file is in the format of such as patch_1085i.lis as we generally use
+  # parse the file name to find version and patch version
+  if ($file_list_to_build =~ /patch_(\d+)_*([a-zA-Z]+|\d+)/) {
+    $product_version    = $1;
+    $user_patch_version = $2;
+    print "version: $product_version\n";
+    print "patch version: $user_patch_version\n";
+  }
+  else {
+    $product_version    = ask_user_for_version();
+    $user_patch_version = ask_user_for_patch_version();
+  }
+
+  unless ( grep {$_ eq $product_version} keys %{CV_PATCH_MAP()}  ) {
+    my $product = exists $opt{'tp'} ? 'TouchPoint' : 'PulseCheck';
+    logit( "This version of the patcher does not support this $product version.  Exiting." );
+    exit 1;
+  }
+
+  if ( $user_patch_version !~ /^[a-zA-Z0-9]+$/  ) {
+    logit( "This version of the patcher does not support this patch version.  Exiting." );
+    exit 1;
+  } 
+
+  $rebased_patch = CV_PATCH_MAP()->{$product_version}->{'previous_patch'} ? 1 : 0;
+  $patch_version_zero = $user_patch_version eq '0' ? 1 : 0;
+  $patch_version_zero_plus = ord($user_patch_version) < ord('a') ? 1 : 0;
+  
+  $perl_version = get_perl_version();
+
+  my $patch_version_addition = ($patch_version_zero_plus ? '_' : '') . $user_patch_version;
+  logit("Building patch $product_version$patch_version_addition");
+  load_me( $product_version . $patch_version_addition, 'patch' );
+  output_patch_version_to_bin( $OUTFILE, $product_version . $patch_version_addition );
+
+  # call read_orig to build %patch_file_table
+  if ( $file_to_build ) {
+    read_orig( $file_to_build, EMPTY_STRING );
+  }
+  elsif ( $file_list_to_build ) {
+    # If patch a, then assume the base version is the release name
+    # Otherwise, assume the base version is the immediately preceding letter version, number version, or last_letter
+    my $base_version;
+    my $patch_version = CV_PATCH_MAP()->{$product_version}->{'name'} && $patch_version_zero ? CV_PATCH_MAP()->{$product_version}->{'name'} : CV_PATCH_MAP()->{$product_version}->{'name'}.'_patch_'.$user_patch_version;
+    if ( $user_patch_version gt 'a' || $user_patch_version > 0 ) {
+      $base_version = CV_PATCH_MAP()->{$product_version}->{'name'}.'_patch_'.chr(ord($user_patch_version)-1);
+    } elsif ( $patch_version_zero ) {
+      $base_version = CV_PATCH_MAP()->{$product_version}->{'previous_patch'};
+    } else {
+      $base_version = CV_PATCH_MAP()->{$product_version}->{'name'};
+    }
+    # call GIT to create the .lis file and add the patch files
+    get_files_from_git($base_version, $patch_version, $product_version.$patch_version_addition);
+    read_orig( $file_list_to_build, 'ff' );
+  }
+
+  # Need to convert war file from deployment path to PulseCheck path, if it exists
+  if ( $patch_file_table{ PERFORCE_WAR_PATH() } ) {
+    my ($pulsecheck_war_path, $service_name) = get_tomcat_info();
+    $patch_file_table{ $pulsecheck_war_path . WEBAPPS_WAR_PATH() } = $patch_file_table{ PERFORCE_WAR_PATH() };
+    delete $patch_file_table{ PERFORCE_WAR_PATH() };
+    # set encoding to base64 to help upload performance
+    $is_base64 = '-base64';
+  }
+
+  $checksums_ref = get_checksums();
+  output_patch_file_list_to_bin( $OUTFILE, \%patch_file_table );
+  output_file_content_to_bin( $OUTFILE, \%patch_file_table );
+  print "Retain a backup copy of $OUTFILE.\n";
+  retain_backup_copy( $OUTFILE );
+
+  # Sign the file after building it.
+  logit( "Start signing $OUTFILE ... \n" );
+  sign_file($OUTFILE);
+  my $continue;
+  unless ($is_buildsp) {
+    print "Continue to build service pack $product_version with all existing patch files?";
+    chomp( $continue = <STDIN> );
+  }
+  if ( $is_buildsp or $continue =~ /Y(ES)?/i ) {
+    $is_buildsp = 1;
+    $is_all     = 1;
+    build_service_pack();
+    logit( 'Service pack build complete.' );
+  }
+  else {
+    print "patch build is done.\n";
+  }
+}
+elsif ( $is_buildsp ) {
+  build_service_pack();
+  logit( 'Service pack build complete.' );
+}
+elsif ( $is_buildsql ) {
+  #TBD
+}
+#=======================================================================
+# Now we sign the file after build is done. Keep below block of code
+# only for some sort of backward compatibality. Generally, this block
+# won't get executed.
+# ======================================================================
+elsif ( $is_sign || $is_sign_noencrypt ) {
+  # In this case, the file to be signed is $0 itself.
+  logit( "Start signing $0 ... \n" );
+  sign_file($0);
+}
+#=======================================================================
+# with -unencrypt option, it unencrypt the file and overwrite the file
+# in command line.
+# ======================================================================
+elsif ( $file_to_be_unencrypted ) {
+  my $output = unencrypt($file_to_be_unencrypted);
+  open my $output_fh, '>', $file_to_be_unencrypted;
+  print $output_fh $output;
+  close $output_fh;
+}
+elsif ( @ARGV > 0 ) {
+  print "The command options @ARGV are not right.\n";
+  print "Usage:\n";
+  pod2text $0;
+  exit 0;
+}
+else {
+  apply_patch();
+}
+
+$dbh->disconnect if $dbh;
+exit 0;
+
+#=======================================================================
+# End of main program
+# ======================================================================
+
+=head1 Subroutine List:
+
+build_service_pack()
+
+sign_file()
+
+get_file_content()
+
+apply_patch()
+
+recover_backup_files()
+
+logit()
+
+get_checksums()
+
+compiling_test()
+
+build_file_list_table_from_setting_section()
+
+build_file_list()
+
+get_perl_version()
+
+get_build_number()
+
+extract_section_from_file()
+
+extract_sections_from_file()
+
+get_unencrypted_files_from_commandline()
+
+get_unencrypted_files_from_dir()
+
+ask_user_for_version()
+
+ask_user_for_patch_version()
+
+load_me()
+
+output_patch_version_to_bin()
+
+output_patch_file_list_to_bin()
+
+output_file_content_to_bin()
+
+retain_backup_copy()
+
+read_orig()
+
+crand()
+
+unencrypt()
+
+by_patch_letter()
+
+by_lettered_version()
+
+by_version()
+
+patch_compare_letters()
+
+patch_compare()
+
+get_apache_root()
+
+get_tomcat_info()
+
+hex_encode()
+
+hex_decode()
+
+my_die()
+
+create_directory()
+
+update_cv_server_table_exists()
+
+get_server_information()
+
+update_server_info()
+
+get_patch_files_from_cms()
+
+apply_sql()
+
+get_sql_info()
+
+get_sql_def()
+
+get_files_from_git()
+
+export_patch_files()
+
+extract_zip_archive()
+
+generate_list_file()
+
+check_sql_load()
+
+apply_scripts()
+
+copy_sql_files()
+
+get_patch_content()
+
+=cut
+
+sub build_service_pack {
+  my @unencrypted_files; # array of all unencrypted files (file contents, not file names)
+
+  if ( $is_all ) { # with -all option, all earlier version of patch files will be processed into this service patch.
+    $product_version = ask_user_for_version() unless defined $product_version;
+    unless ( grep {$_ eq $product_version} keys %{CV_PATCH_MAP()} ) {
+      my $product = exists $opt{'tp'} ? 'TouchPoint' : 'PulseCheck';
+      logit( "This version of the patcher does not support this $product version.  Exiting." );
+      exit 1;
+    }
+
+    get_unencrypted_files_from_dir(\@unencrypted_files);
+  }
+  elsif ( $list_of_file_for_sp ) {
+    get_unencrypted_files_from_commandline(\@unencrypted_files);
+  }
+
+  #if ( @unencrypted_files < 2 ) {
+  #  logit("A patch must contain at least two valid patches");
+  #  exit 0;
+  #}
+
+  my $patch_version;
+  my %unencrypted_file_table;
+  my %patch_number; # A hash to store all patch number from several .bin files
+
+  foreach ( @unencrypted_files ) {
+    my $settings_section_ref = [ split /\n/, extract_section_from_file(SETTINGSDAT, $_) ];
+    $patch_version = (map { $1 if /^patch_version\|(.+)$/xm } grep (/patch_version/, @{$settings_section_ref}))[0];
+
+    if ( !$patch_version ) {
+      logit("Could not read settings in version: $patch_version");
+      exit 1;
+    }
+
+    my $temp_number = get_build_number($patch_version);
+    $patch_number{ $temp_number } = undef if ( !exists $patch_number{$temp_number} );
+
+    if ( !exists $unencrypted_file_table{ $patch_version } ) {
+      $unencrypted_file_table{ $patch_version } = ($_ =~ /\n$/) ? $_ : $_ . "\n";
+    }
+    else {
+      logit('Can not place two of the same patch in the service pack: ' . $patch_version);
+      exit 1;
+    }
+  }
+
+  #=====================================================================
+  # Now we have:
+  # A hash table %unencrypted_file_table: patch_version => file content
+  # A hash table %patch_number: patch_number => undef
+  #=====================================================================
+
+  # It is illegal to have more than 1 patch number in one patch
+  if ( scalar( keys(%patch_number) ) > 1 && !$rebased_patch ) {
+    logit( "A service pack cannot contain patches from more than one version. "
+         . "You tried to make a service pack from patches from the following versions: "
+         . join ',', keys(%patch_number) );
+    exit 1;
+  }
+
+  $product_version = $product_version || (keys %patch_number)[0];
+  #==================================================================
+  # A check to see whether it contains sql statement: TBD
+  # =================================================================
+
+  # Make the patch files ordered, so only later patches are applied
+  my @ordered_unencrypted_patches = map{ $unencrypted_file_table{$_} } sort by_version keys %unencrypted_file_table;
+  my $max_patch_version = (sort by_lettered_version keys %unencrypted_file_table)[0];
+
+  # Process array of files
+  my %file_list;
+  foreach my $unencrypted_patch ( @ordered_unencrypted_patches ) {
+    my $settings_section_ref = [ split /\n/, extract_section_from_file( SETTINGSDAT, $unencrypted_patch ) ];
+
+    # Get full patch version (i.e., '1375a') and patch letter (i.e., 'a') from settings.dat section
+    my ($patch_version, $patch_letter);
+    for ( @{ $settings_section_ref } ) {
+      if (/^patch_version\|(\d+_*(\w+))$/) {
+        ($patch_version, $patch_letter) = ($1, $2);
+        last;
+      }
+    }
+
+    my %patch_file_list;  # hash table $file => \@arr. see sub build_file_list_table_from_setting()
+
+    build_file_list_table_from_setting_section(\%patch_file_list, $settings_section_ref);
+
+    # Save checksums and patch letter, if applicable
+    while ( my ($k, $v) = each %patch_file_list ) {
+      push @{$file_list{$k}{'sha'}}, @{$v};
+      $file_list{$k}{'latest_patch'} = $patch_letter unless exists $file_list{$k}{'latest_patch'};
+    }
+
+    # Build a hash table for all patch files %patch_file_table with $file => $file_content
+    foreach my $file ( keys %patch_file_list ) {
+      next if $patch_file_table{$file};
+      my $file_content = extract_section_from_file($file, $unencrypted_patch);
+      if ( !defined $file_content ) {
+        logit( "Can not find file $file in unencrypted_patch");
+        exit 1;
+      }
+      else {
+        $patch_file_table{$file} = $file_content;
+      }
+    }
+    logit( "Patch $patch_version processed" );
+  }
+
+  # Now we have %patch_file_table contains all patch files $filename => $its content
+  # Run compiling test for all .ibx .mpex .pl .pm file
+  print "\nThe full file list:\n";
+  logit( "The full file list:" );
+  foreach (keys %patch_file_table) {
+    print $_, "\n";
+    logit( "\t$_" );
+  }
+  print "\n\n";
+
+  foreach ( sort keys %patch_file_table ) {
+#    my $script = substr($_, 0, 7) eq 'scripts';
+#    if ( /\.ibx|\.mpex|\.pl|\.pm/i && !$script ) {
+#next if $_ eq 'root/ibex/orgoptions/admin.pm' || $_ eq 'root/ibex23.mpex'; ### hack until I figure out why this happens ###
+#      if ( compiling_test($_, $patch_file_table{$_}) ) {
+#        logit('Can not compile application '.$_.' originally extracted from patch');
+#        exit 1;
+#      }
+#      else {
+        logit( "File $_ processed" );
+#      }
+#    }
+  }
+
+  # Start building cumulative patch file.
+  load_me( $max_patch_version, 'cumulative' );
+  print "This service patch file name is $OUTFILE\n";
+  print "The max patch_version is $max_patch_version\n";
+  output_patch_version_to_bin($OUTFILE, $max_patch_version);
+  open $output_fh, ">>", $OUTFILE or die "Cannot open $OUTFILE for writing: $!\n";
+  foreach (sort keys %patch_file_table) {
+    # Create a list of checksums and their respective patch letter, filter out duplicates (most notably NEWs)
+    my %seen;
+    my $line = $_ . ':' . $file_list{$_}{'latest_patch'} . '|' . join('|', grep { not $seen{ $_ }++ } @{$file_list{$_}{'sha'}}) . "\n";
+    print $output_fh $line;
+  }
+  print $output_fh PRE, SETTINGSDAT, PRE, "\n";
+  close $output_fh;
+  output_file_content_to_bin($OUTFILE, \%patch_file_table);
+  print "Retain a backup copy of $OUTFILE.\n";
+  retain_backup_copy($OUTFILE);
+
+  # set to base64 if war file included to speed up encoding
+  $is_base64 = '-base64' if (!$is_base64 && grep { $_ =~ /pcng/ } keys %patch_file_table);
+
+  # Sign the file after build is done.
+  logit( "Start signing $OUTFILE ... \n" );
+
+  # Due to memory issues in running sign_file() at this point, it is easiest to just
+  #  start a new process and let this process die gracefully.
+  # Future Investigate: add more args to patch_sign.pl call
+  my $exec_cmd = $perl_version . ' patch_sign.pl ' . ($is_base64 ? '-base64' : '') . ' -ver ' . $product_version . ($rebased_patch ? '_' : '') . $user_patch_version;
+  exec $exec_cmd or print STDERR "Could not execute patch_sign.pl: $!";
+  #sign_file($OUTFILE);
+}
+
+sub sign_file {
+  my $file_to_be_signed = shift;
+  print "The to-be-signed file is: $file_to_be_signed\n\n";
+
+  my $file_content = EMPTY_STRING;
+  my $content_start;
+  # Read all content to $file_content while checking whether it is signed.
+  open my $input_fh, "<", $file_to_be_signed or die "Cannot open $file_to_be_signed : $!\n";
+  while ( <$input_fh> ) {
+    $file_content .= $_;
+    if ( /^__DATA__/ ) {
+      $content_start = 'TRUE';
+    }
+    if ( defined $content_start ) {
+      if ( index($_, SIGPRE) == 0 ) {
+        logit( "$file_to_be_signed is already signed. Quitting." );
+        exit 1;
+      }
+    }
+  }
+  close $input_fh;
+
+  my $settings_section_ref = [ split /\n/, extract_section_from_file(SETTINGSDAT, $file_content) ];
+
+  my %file_list;
+  build_file_list_table_from_setting_section(\%file_list, $settings_section_ref);
+  if ( scalar(keys %file_list) == 0 ) {
+    logit("Settings.dat information incomplete (hashes or version missing)");
+    exit 1;
+  }
+
+  # set to base64 if war file included to speed up encoding
+  # need to handle cases where 'sign' and 'sign_noencrypt' arguments included - not covered otherwise
+  $is_base64 = '-base64' if (!$is_base64 && ($is_sign || $is_sign_noencrypt) && grep { $_ =~ /pcng/ } keys %file_list);
+
+  # start signing the file
+  my $key = $ROOT.'\\sign\\patch.prv';
+
+  unless ( -e $key ) {
+    logit("Private key error. $key missing. Exiting sign.", $!);
+    exit 1;
+  }
+  my $priv_key = Crypt::OpenSSL::DSA->read_priv_key($key);
+  unless ( $priv_key ) {
+    logit('Private key error. Failed to generate a private key. Exiting sign.', $!);
+    exit 1;
+  }
+
+  my $sig = hex_encode($priv_key->sign(sha1($file_content)));
+  unless ($sig) {
+    logit("Signature failed. Quitting.", $!);
+    exit 1;
+  }
+  # wrap the code with SIGPRE
+  $file_content .= SIGPRE . $sig . SIGPRE;
+
+  # If -base64 is specified on command line we use undef, otherwise we use Crypt::TripleDES.
+  my $des = ( $is_base64 ) ? undef : new Crypt::TripleDES;
+
+  # Try to clear up memory before cumulative encode
+  if ( $file_to_be_signed =~ /cumulative/ ) {
+    # undefine globals
+    $sig = undef;
+    $checksums_ref = undef;
+    undef %patch_file_table;
+  }
+
+  # Overwrite $file with the new signed content. $file is the .bin file.
+  my $file_content2 = $is_sign_noencrypt ? $file_content
+                    : $is_base64         ? encode_base64($file_content)
+                    :                      $des->encrypt3($file_content,KEY);
+
+  $file_content = undef;
+  open my $output_fh, '>', $file_to_be_signed;
+  if ( $is_base64 ) {
+    # Since base64 is ASCII, just print it.
+    print $output_fh $file_content2;
+  }
+  else {
+    my $offset = 0;
+    my $len = length $file_content2;
+    while ($len) {
+      my $bytes_written = syswrite $output_fh, $file_content2, $len, $offset;
+      unless (defined $bytes_written) {
+        logit("Unable to write to $file_to_be_signed. Quitting.");
+        exit 1;
+      }
+      $offset += $bytes_written;
+      $len    -= $bytes_written;
+    }
+  }
+  close $output_fh;
+}
+
+sub get_file_content {
+  my ($file) = @_;
+  my $content = EMPTY_STRING;
+  local $\;
+  open my $fh, "<", $file or die "cannot open $file for reading: $!\n";
+  while ( <$fh> ) {
+    $content .= $_;
+  }
+  close $fh;
+  return $content;
+}
+
+sub apply_patch {
+  # Get server name
+  my $server_name = get_server_name($dbh);
+  #
+  # Get server information - patch level and type
+  #
+  my ($server_patch_letter, $server_type) = get_server_information( $server_name );
+  logit("Server type from get_server_information: $server_type");
+
+  # Get all patch content
+  my $patch_content = get_patch_content();
+
+  # Break patch content into sections/files
+  my $sections = extract_sections_from_file( $patch_content );
+
+  # Get hash section
+  my $patch_version = $sections->{ 'patch_version' };
+  $patch_version =~ /^(\d+)_*(\w+)$/;
+  $product_version = $1;
+  # Get letter of patch being applied
+  my $product_patch_letter = lc $2;
+
+  $perl_version = get_perl_version();
+
+  my $errmsg = "Site version is $site_version_full\n" .
+               "Service Pack version is $patch_version\n";
+
+  if ( $patch_version !~ /^$site_version/ && CV_PATCH_MAP()->{$product_version}->{'previous_patch'} ne $site_version) {
+    my_die( "Version mismatch!\n" . $errmsg );
+  }
+
+  # Are we trying to apply a patch that has already been applied
+  if ( ( $product_patch_letter ge 'a' && ( $product_patch_letter lt lc $site_version_patch_letter || $site_version_patch_letter lt 'a' ) ) ||
+       ( $product_patch_letter lt 'a' && $site_version_patch_letter lt 'a' && $product_patch_letter lt $site_version_patch_letter ) ) {
+    my_die( "Cannot reapply previous service pack!\n" . $errmsg );
+  }
+
+  # Has this patch already been applied to this server?
+  if ($product_patch_letter eq $server_patch_letter) {
+    my_die( "Service pack already applied to this server!\n"       .
+            "Server service pack letter is $server_patch_letter\n" .
+            $errmsg );
+  }
+
+  #=======================================================================
+  # Only move forward with signed data
+  #=======================================================================
+  my $sig_delimiter = SIGPRE;
+  if ( $patch_content =~ /\Q$sig_delimiter\E([0-9a-z]+)\Q$sig_delimiter/ ) {
+    ( my $signature = hex_decode( $1 ) ) =~ s/\s+$//;
+
+    my_die( 'Service Pack file is not signed. Quitting' ) unless $signature;
+  }
+
+  #=======================================================================
+  # Get list of files for this patch and separate out any SQL and scripts
+  #=======================================================================
+  my $err_count = 0;
+  my $dest_file_content;
+  my $dest_fh;
+  my %file_list = build_file_list($sections, $server_patch_letter);
+  my %sql_files_to_copy;
+
+  # Pull any SQL files from the list
+  my (@sql, @sql_to_run, @create_sql, @create_to_run);
+  # Added case insensitive sorting to sql files to ensure predictable ordering of execution
+  # Handle procedures starting with 'create_' first
+  for my $filename (grep /(?:\.sql)$/i, sort {lc $a cmp lc $b} keys %file_list) {
+    # skip drug db specific sql that is not the proper type
+    if ( grep {$filename =~ /$_->{'name'}/i} values %{DRUG_VENDOR_MAP()} ) {
+      unless ( grep {$filename =~ /${\(DRUG_VENDOR_MAP()->{$_}->{'regexp'})}/} keys %drug_db_vendor ) {
+        delete $file_list{ $filename };
+        next;
+      }
+    }
+    if ( $filename =~ /create\_/ && grep {$filename =~ /$_/ } @{CREATE_SEARCH_PROC()} ) {
+      push @create_sql, { 'filename' => $filename, 'sql' => $sections->{$filename}->{'content'}, 'create' => 1 };
+    } else {
+      push @sql, { 'filename' => $filename, 'sql' => $sections->{$filename}->{'content'} };
+    }
+    delete $file_list{ $filename };
+    $sql_files_to_copy{$filename} = $sections->{$filename}->{'content'};
+  }
+  # Re-sort the @sql based upon the sql precedence
+  my (@ordered_sql, $folders, $found);
+  foreach my $sql_path ( @sql ) {
+    $found = 0;
+    foreach my $sql_folder ( @{SQL_PRECEDENCE()} ) {
+      if ( $sql_path->{'filename'} =~ /sql\/${sql_folder}\//i ) {
+        push @{$folders->{$sql_folder}}, $sql_path;
+        $found = 1;
+        last;
+      }
+    }
+    unless ( $found ) {
+      push @{$folders->{'*dont_care*'}}, $sql_path;
+    }
+  }
+  foreach my $sql_folder ( @{SQL_PRECEDENCE()} ) {
+    push @ordered_sql, @{$folders->{$sql_folder}} if exists $folders->{$sql_folder} && @{$folders->{$sql_folder}};
+  }
+  push @ordered_sql, @{$folders->{'*dont_care*'}} if exists $folders->{'*dont_care*'} && @{$folders->{'*dont_care*'}};
+  @sql = @ordered_sql;
+
+  # Pull any scripts from the list
+  my @scripts_to_run;
+  for my $filename (grep /^scripts\//i, sort {lc $a cmp lc $b} keys %file_list) {
+    push @scripts_to_run, { 'filename' => $filename, 'content' => $sections->{$filename}->{'content'} };
+    delete $file_list{ $filename };
+  }
+
+  my $total_file_num = scalar keys %file_list;
+  my $website_webroot;
+  if ( $total_file_num ) {
+    $website_webroot = get_apache_root();
+    if ( !$website_webroot ) {
+      my_die( 'Web server not properly configured... quitting' );
+    }
+    $website_webroot .= $IBEX::DIR;
+  }
+  else {
+    my_die( 'No files in update file!!!' ) unless @sql || @create_sql;
+  }
+
+  #=======================================================================
+  # several scenarios for file types
+  # 1. 'NEW' file: marked by filename|NEW in settings section. Write in.
+  # 2. 'css' or 'x': write in.
+  # 3. not 1 || 2: make a backup copy, do some checking before overwriting.
+  # ======================================================================
+
+  my $file_count = 0;
+  my @files_to_patch;
+  my $war_file_exists;
+  my $replace_root = $website_webroot;
+  my ($tomroot, $service_name);
+  my %invalid_version_count;
+  foreach my $file ( sort keys %file_list ) {
+    $file_count++;
+    my $suffix = (fileparse( $file, qr/\.[^.]*/ ))[-1];
+
+    my $file_content = join "\n", @{$sections->{ $file }->{ 'content' }};
+
+    logit( "Validating file $file ($file_count of $total_file_num)" ) unless $is_force;
+
+    # Normalize directory path
+    my $dest_file = $replace_root . $IBEX::DIR . $file;
+    $dest_file =~ s/\\/\//g;
+    $dest_file =~ s/\/+/\//g;
+    $dest_file =~ s/^\//\/\//;
+    $dest_file =~ s/\/ibex\/root\/link/\/ibex\/link/;
+
+    # There are several conditions for treating a file as "new":
+    #   - the file type does not generate hashes (.jpg, .css, etc.)
+    #   - the file type is marked as NEW in the hash table, either as its only entry or as one of its entries
+    #   - we are forcing the installation of this patch ($is_force)
+    if ( exists $no_hash_file_type{ $suffix }                                                       or
+         (@{ $sections->{$file}->{'hash'} } == 1 and $sections->{$file}->{'hash'}->[0] eq NEW_FILE) or
+         (grep /${\NEW_FILE}/, @{ $sections->{$file}->{'hash'} } and not -e $dest_file)             or
+         $is_force ) {
+
+      # war file need special handling
+      # It is possible that the destination path doesn't match the file path
+      # This means that the Tomcat deployment location on the destination machine is different than the build machine
+      if ($suffix eq '.war') {
+        $war_file_exists = 1;
+        ($tomroot, $service_name) = get_tomcat_info();
+        unless ( $tomroot ) {
+          logit( "Can not find tomcat server" );
+          exit 1;
+        }
+        my $temp_tomroot = $replace_root . $IBEX::DIR . $tomroot;
+        $temp_tomroot =~ s/\\/\//g;
+        if ( $file !~ /^${temp_tomroot}/i ) {
+          $dest_file = $temp_tomroot . WEBAPPS_WAR_PATH;
+          $file = $dest_file;
+          $file =~ s/\//\\/g;
+        }
+      }
+
+      my $href = {
+                   'file'    =>  $file,
+                   'content' =>  $file_content,
+                   'suffix'  =>  $suffix,
+                 };
+      # Only include a destination file if the file to be patched is not new
+      # and the is_force flag is set or the file type is a known binary type
+      if (($is_force or exists $binary_file_types{$suffix}) and $sections->{$file}->{'hash'}->[0] ne NEW_FILE) {
+        $href->{'dest_file'} = $dest_file;
+      }
+      $href->{'dest_file_check'} = $dest_file;
+      push @files_to_patch, $href;
+
+      logit( "Adding $file to list of files to service pack." );
+    }
+    elsif ( !exists $no_hash_file_type{$suffix} ) {
+      # This is not a new file nor one of the excluded file extensions, check the content
+      unless ( $file_content ) {
+        my_die( "New content for $file not found" );
+      }
+
+      # Are there any hashes for this file?
+      unless ( $sections->{$file}->{'hash'}->[0] ) {
+        logit( 'Hash is empty in settings.dat... it is not safe to apply this service pack' );
+        $err_count++;
+        next;
+      }
+
+      # Looks like everything is good so far. Proceed with updating.
+      my $dest_fh;
+      if ( ! open $dest_fh, '<', $dest_file ) {
+        my_die( "Can not open original program $dest_file for reading", $! );
+      }
+      else {
+        # check the destination file is the one we expect
+        local $/;
+        $dest_file_content = <$dest_fh>;
+
+        # source and destination files are identical?
+        # Strip non-ASCII from source and destination
+        (my $source                          = $file_content)      =~ s/[^\x20-\x7E]+//;
+        (my $source_no_whitespace            = $file_content)      =~ s/\s+//g;
+        (my $dest                            = $dest_file_content) =~ s/[^\x20-\x7E]+//;
+        (my $dest_file_content_no_whitespace = $dest_file_content) =~ s/\s+//g;
+        chomp $source_no_whitespace;
+        chomp $dest_file_content_no_whitespace;
+        if ( $source eq $dest or $source_no_whitespace eq $dest_file_content_no_whitespace ) {
+          logit("Source and destination file are identical... skipping");
+          next;
+        }
+
+        my $dest_hash = sha1_hex($dest_file_content);
+        chomp (my $dest_file_content1 = $dest_file_content);
+        my $dest_hash1 = sha1_hex($dest_file_content1);
+        my $dest_hash2 = sha1_hex($dest_file_content_no_whitespace);
+
+        my $good;
+        foreach my $hash ( @{ $sections->{$file}->{'hash'} } ) {
+          next if $hash eq '';
+          if ($dest_hash eq $hash or $dest_hash2 eq $hash or $dest_hash1 eq $hash) {
+            $good = 1;
+            last;
+          }
+        }
+
+        unless ( $good ) {
+          logit( "It is unsafe to update this file ($file) because it is not an expected version. " . REPORT );
+          logit( "$file: $dest_file_content_no_whitespace" ) if $invalid_version_count{'files'}++ > 1;
+          $err_count++;
+        }
+        else {
+          push @files_to_patch, {
+                                  'file'      =>  $file,
+                                  'content'   =>  $file_content,
+                                  'suffix'    =>  $suffix,
+                                  'dest_file' =>  $dest_file,
+                                };
+          logit( "Successful validation of $file." );
+          logit( "Adding $file to list of files to update." );
+        }
+
+        close $dest_fh;
+      }
+    }
+  }
+
+  ###
+  ### Handle sql files
+  ###
+  $file_count = 0;
+  foreach my $sql_file ( @create_sql, @sql ) {
+    logit( "Validating sql $sql_file->{'filename'} (" . ++$file_count . " of " . (@sql+@create_sql) . ")" ) unless $is_force || $is_force_sql;
+
+    my $create_flag = $sql_file->{'create'} ? 1 : 0;
+	my $sql_info = get_sql_info($sql_file->{'sql'}, 1);
+    my $sql_def = get_sql_def($dbh, $sql_file->{'filename'}, $sql_info->{'use'});
+
+    # There are a few conditions for treating sql as "new":
+    #   - the sql is marked as NEW in the hash table, either as its only entry or as one of its entries
+    #   - we are forcing the installation of this patch ($is_force or $is_force_sql)
+    if ( (@{ $sections->{$sql_file->{'filename'}}->{'hash'} } == 1 && $sections->{$sql_file->{'filename'}}->{'hash'}->[0] eq NEW_FILE) ||
+         !$sql_def || $is_force || $is_force_sql ) {
+      unless ( $create_flag ) {
+        push @sql_to_run, $sql_file->{'sql'};
+      } else {
+        push @create_to_run, $sql_file->{'sql'};
+      }
+      logit( "Adding $sql_file->{'filename'} to list of sql to service pack." );
+      next;
+    }
+    else {
+      # This is not a new sql module, check if there's content
+      unless ( $sql_file->{'sql'} ) {
+        my_die( "New content for $sql_file->{'filename'} not found" );
+      }
+    }
+
+    # Are there any hashes for this sql?
+    unless ( $sections->{$sql_file->{'filename'}}->{'hash'}->[0] ) {
+      logit( 'Hash is empty in settings.dat... it is not safe to apply this service pack' );
+      $err_count++;
+      next;
+    }
+
+    # test if source and destination sql defs are identical
+    # Strip non-ASCII from source and destination
+    my $scrubbed_sql          = get_sql_info($sql_file->{'sql'}, 1);
+    (my $source               = $scrubbed_sql->{'sql'}) =~ s/[^\x20-\x7E]+//;
+    (my $source_no_whitespace = $scrubbed_sql->{'sql'}) =~ s/\s+//g;
+    (my $dest                 = $sql_def)               =~ s/[^\x20-\x7E]+//;
+    (my $dest_no_whitespace   = $sql_def)               =~ s/\s+//g;
+    chomp $source_no_whitespace;
+    chomp $dest_no_whitespace;
+    # Added no square bracket compare to deal with source not usually having them
+    (my $source_no_brackets   = $source_no_whitespace)  =~ s/[\[\]]//g;
+    (my $dest_no_brackets     = $dest_no_whitespace)    =~ s/[\[\]]//g;
+    if ( $source eq $dest || $source_no_whitespace eq $dest_no_whitespace || $source_no_brackets eq $dest_no_brackets ) {
+      logit("Source and destination sql are identical... skipping");
+      next;
+    }
+
+    my $dest_hash = sha1_hex($sql_def);
+    chomp (my $dest_content1 = $sql_def);
+    my $dest_hash1 = sha1_hex($dest_content1);
+    my $dest_hash2 = sha1_hex($dest_no_whitespace);
+    my $dest_hash3 = sha1_hex($dest_no_brackets);
+
+    my $good;
+    foreach my $hash ( @{ $sections->{$sql_file->{'filename'}}->{'hash'} } ) {
+      next unless $hash;
+      if ($dest_hash eq $hash || $dest_hash2 eq $hash || $dest_hash1 eq $hash || $dest_hash3 eq $hash) {
+        $good = 1;
+        last;
+      }
+    }
+
+    unless ( $good ) {
+      logit( "It is unsafe to update this sql ($sql_file->{'filename'}) because it is not an expected version. " . REPORT );
+      logit( "$sql_file->{'filename'}: $dest_no_brackets" ) if $invalid_version_count{'sql'}++ > 1;
+      $err_count++;
+    }
+    else {
+      unless ( $create_flag ) {
+        push @sql_to_run, $sql_file->{'sql'};
+      } else {
+        push @create_to_run, $sql_file->{'sql'};
+      }
+      logit( "Successful validation of sql $sql_file->{'filename'}." );
+      logit( "Adding $sql_file->{'filename'} to list of sql to update." );
+    }
+  }
+
+  if ($err_count || ((@sql_to_run || @create_to_run) && $server_type eq UNKNOWN)) {
+    my $errmsg;
+    $errmsg  = "$err_count errors encountered.  " if $err_count;
+    $errmsg .= "Unable to determine server type - cannot run SQL.  " if ((@sql_to_run || @create_to_run) && $server_type eq UNKNOWN);
+    my_die( "$errmsg  Service Pack not applied.", "Server name: $server_name" );
+  }
+
+  #
+  #  Begin application of service pack
+  #
+  logit( 'Applying service pack' );
+
+  # Apply any SQL changes
+  $sql_in_this_patch = (@sql_to_run || @create_to_run) && ($server_type eq DATABASE || $server_type eq STANDALONE);
+  apply_sql( $dbh, 1, \@create_to_run ) if $sql_in_this_patch && @create_to_run;
+  apply_sql( $dbh, 0, \@sql_to_run ) if $sql_in_this_patch && @sql_to_run;
+  copy_sql_files(\%sql_files_to_copy) if keys %sql_files_to_copy;
+
+  # Execute scripts
+  apply_scripts(\@scripts_to_run) if @scripts_to_run;
+
+  my ($sec, $min, $hr, $d, $m, $yr) = (localtime)[0 ..5];
+  my $datestamp = sprintf '%4d%02d%02d%02d%02d%02d', $yr + 1900, $m + 1, $d, $hr, $min, $sec;
+  my $extension_for_backup = '.orig.' . $datestamp . '.' . $patch_version;
+
+  my @backup_files;
+  my $patched_file_count = 0;
+  for my $fhash (@files_to_patch) {
+    # If not a new file (key 'dest_file' exists) or if we think it is a new file
+    # but the file exists in the file system, create a backup and turn off
+    # read-only attribute.
+    #
+    # Kludge alert: due to a limitation of the checksum script (sha1_root.ibx), the
+    # patcher may be fooled into thinking a file is new when it really is not.  Until
+    # this can be fixed in the checksum script (in Kona as of this writing), we must
+    # check the existance of all new files.;
+    if ( -e $fhash->{'dest_file'} || -e $fhash->{'dest_file_check'}) {
+      # See Kludge alert above
+      $fhash->{'dest_file'} = $fhash->{'dest_file_check'} if exists $fhash->{'dest_file_check'};
+
+      # This is not a new file, make a backup copy
+      my $backup_file = $fhash->{'dest_file'} . $extension_for_backup;
+      unless (copy $fhash->{'dest_file'}, $backup_file) {
+        logit( "Cannot create backup file $backup_file.", $^E );
+        # Don't worry about binary file types - may be a new icon so let copy fail and continue
+        # If not a binary file type then fail
+        ### Warning: kludge on a kludge ###
+        if ($fhash->{'suffix'} eq '.css' && !-e $fhash->{'dest_file'}) { # add $is_force?
+          ## Do nothing - simply move along
+          ## Expect that GetAttributes & SetAttributes will fail below w/o fatal error
+        }
+        elsif (not exists $binary_file_types{ $fhash->{'suffix'} }) { ### End kludge on a kludge
+          logit("File extension not a binary type: $fhash->{'suffix'}");
+          logit( REVERT_PATCH );
+          recover_backup_files( $extension_for_backup, @backup_files );
+          my_die();
+        }
+      }
+      else {
+        push @backup_files, $backup_file;
+      }
+
+      # Turn off Read-Only attribute of file
+      my $attribs;
+      GetAttributes( $fhash->{'dest_file'}, $attribs );
+      SetAttributes( $fhash->{'dest_file'}, $attribs & ~Win32::File::READONLY() );
+    }
+    else {
+      # New file - create its destination file
+      my $dest_file = $replace_root . $IBEX::DIR . $fhash->{'file'};
+      $dest_file =~ s/\\/\//g;
+      $dest_file =~ s/\/+/\//g;
+      $dest_file =~ s/^\//\/\//;
+      $dest_file =~ s/\/ibex\/root\/link/\/ibex\/link/;
+      unless (create_directory( dirname( $dest_file ) )) {
+        logit( REVERT_PATCH );
+        recover_backup_files( $extension_for_backup, @backup_files );
+        my_die();
+      }
+      $fhash->{'dest_file'} = $dest_file;
+    }
+
+    # No matter what, time to write in.
+    my $dest_fh;
+    if ( !open $dest_fh, '>', $fhash->{'dest_file'} ) {
+      logit( "Cannot open original program $fhash->{'dest_file'} for writing. " . REPORT, $^E );
+      logit( REVERT_PATCH );
+      recover_backup_files( $extension_for_backup, @backup_files );
+      my_die();
+    }
+    else {
+      $patched_file_count++;
+      logit( "Updating $fhash->{'dest_file'}." );
+      if (exists $binary_file_types{ $fhash->{'suffix'} }) {
+        # Binary file - output in binmode, remove all CRs from base64 encoded content
+        # and print decoded content
+        binmode $dest_fh;
+        $fhash->{'content'} =~ s/\n//mg;
+        unless (print $dest_fh decode_base64( $fhash->{'content'} ) ) {
+          logit( "Cannot write to $fhash->{'dest_file'}.", $! );
+          logit( REVERT_PATCH );
+          recover_backup_files( $extension_for_backup, @backup_files );
+          my_die();
+        }
+      }
+      else {
+        unless (print $dest_fh $fhash->{'content'} ) {
+          logit( "Cannot write to $fhash->{'dest_file'}.", $! );
+          logit( REVERT_PATCH );
+          recover_backup_files( $extension_for_backup, @backup_files );
+          my_die();
+        }
+      }
+      unless (close $dest_fh) {
+        logit( "Cannot close $fhash->{'dest_file'}.", $! );
+        logit( REVERT_PATCH );
+        recover_backup_files( $extension_for_backup, @backup_files );
+        my_die();
+      }
+    }
+
+    #================================================================================
+    # Do a final verification on the destination file and source file
+    # (Skip this step for binary file types)
+    # Now the old (BACKUP) file is with .orig extension.
+    #================================================================================
+    unless (exists $binary_file_types{ $fhash->{'suffix'} }) {
+      my $verify = get_file_content( $fhash->{'dest_file'} );
+      if ($verify ne $fhash->{'content'}) {
+        logit("Final verification of file $fhash->{'dest_file'} failed. " . REPORT);
+        logit( REVERT_PATCH );
+        recover_backup_files( $extension_for_backup, @backup_files );
+        my_die();
+      }
+    }
+  }
+
+  #==============================================================================
+  # Everything is good, stop and start the service if a war file is patched
+  #==============================================================================
+  if ($war_file_exists) {
+    my $stop = `net stop $service_name`;
+    if ( $stop =~ /service was stopped successfully/ ) {
+      logit("Stopped the $service_name service");
+    } else {
+      # service was already stopped so just continue
+      logit("$service_name service was already stopped");
+    }
+
+    # remove the pcng folder before starting the service
+    my ($res, $err); # can add use later if desired
+    my $num_deleted = remove_tree($ROOT . $tomroot . WEBAPPS_PCNG_DIR, {'result' => \$res, 'error' => \$err});
+    unless ($num_deleted || @{$err}) {
+      logit('Failed to delete the webapps pcng folder');
+      my $didit;
+      foreach my $diag ( @{$err} ) {
+        my ($file, $msg) = %{$diag};
+        unless ( $file ) {
+          logit("\tGeneral remove tree error: $msg");
+          next;
+        } elsif ( !$didit++ ) {
+          logit("\tUnlinking file $file using remove tree error: $msg");
+        }
+      }
+    } else {
+      logit('Deleted the webapps pcng folder');
+    }
+
+    my $start = `net start $service_name`;
+    if ( $start =~ /service was started successfully/ ) {
+      logit("Started the $service_name service");
+    } else {
+      # service could not be started so there's a grande problemo. Revert files and stop the presses.
+      logit("$service_name service could not be started and returned: $start\n");
+      logit( TOMCAT_STARTUP_ERR );
+      exit 1;
+    }
+  }
+
+  #==============================================================================
+  # Everything is still good, commit SQL if it exists
+  #==============================================================================
+  # If there was SQL in this patch, commit the changes and revert the DB handle attributes
+  if ($sql_in_this_patch) {
+    $dbh->commit;
+
+    # Reset DB handle attributes
+    $dbh->{'AutoCommit'} = 1;     # Turn on auto-commit
+    $dbh->{'RaiseError'} = 0;     # Turn off raise error
+
+    # Check if the stored procedures really loaded
+    check_sql_load( [@sql_to_run, @create_to_run] );
+    # End check
+
+    logit( (@sql+@create_sql) . " sql module(s) SUCCESSFULLY updated to version $patch_version" );
+  }
+
+  #==============================================================================
+  # Next, update version in org table
+  #==============================================================================
+  logit( "$patched_file_count file(s) SUCCESSFULLY updated to version $patch_version" );
+  # validation of the new patch and its compatibility with the existing patch was done in top of apply_patch() 
+  if ($patch_version) {
+    $patch_version = substr $patch_version, 0, 7;
+    my @params = ($patch_version);
+    my $sql = "UPDATE org SET version = ?";
+    # If there is a new type $product_version (i.e., three digits), update mversion column too
+    if (CV_PATCH_MAP()->{$product_version}->{'previous_patch'}) {
+      $sql .= ', mversion = ?';
+      push @params, $product_version;
+    }
+    $dbh->do( $sql, undef, @params )
+      or logit( "Cannot update DB version ($patch_version): $sql => " . $dbh->errstr . ' ' . $! );
+  }
+
+  #==============================================================================
+  # Lastly, update server information with new patch letter
+  #==============================================================================
+  update_server_info( $product_patch_letter, $server_name );
+}
+
+sub recover_backup_files {
+  my $ext = shift;
+  my @backup_files = @_;
+
+  for my $backup_file (@backup_files) {
+    (my $orig_file = $backup_file) =~ s/\Q$ext//;
+    unless (move $backup_file, $orig_file) {
+      logit( "Error recovering $orig_file: $!" );
+    }
+    else {
+      logit( "Recovered $orig_file" );
+    }
+  }
+}
+
+sub logit {
+  my ($message, $message2) = @_;
+  print $message,"\n";
+  my $filename = $opt{'tp'} ? 'touchpoint' : 'ibex';
+  open my $log, '>>', "${filename}patch.log";
+  print $log '[', scalar localtime, ($product_version) ? ' '.$product_version : '', " ($$)] ", $message,  "\n";
+  print $log '[', scalar localtime, ($product_version) ? ' '.$product_version : '', " ($$)] ", $message2, "\n" if $message2;
+  close $log;
+}
+
+sub get_checksums {
+  my $local_dir        = getcwd();
+  my $repo_path        = REPO_PATCHER_PATH();
+  my $export_path      = EXPORT_PATH();
+  my $patch_branch     = 'master';
+
+  my $patch_version = CV_PATCH_MAP()->{$product_version}->{'name'}.'_patch_'.$user_patch_version;
+  my $file_name = $patch_version . '_hash.txt';
+  my $full_file_name =  CV_PATCH_MAP()->{$product_version}->{'number'}.'/'.$file_name;
+  unless (-e $export_path.'/'.$file_name) {
+    my $new_patch_branch = 'patch_' . $product_version.$user_patch_version . '_hash';
+    my $archive_output = `git -C "$repo_path" archive -o "$export_path/$new_patch_branch.zip" $patch_branch $full_file_name`;
+    if ( $? == 0 ) {
+      logit('Checksum Archive creation SUCCESS');
+    } else {
+      logit('!!! Checksum Archive creation FAIL !!!');
+      my_die();
+    }
+
+    my $result = eval {
+      my $extractor = Archive::Extract->new('archive' => "$export_path/$new_patch_branch.zip");
+      $extractor->extract('to' => $export_path);
+      unlink "$export_path/$new_patch_branch.zip";
+    };
+
+    if ( $result ) {
+      logit('Checksum Archive extract SUCCESS');
+    } else {
+      logit("Checksum Archive extract error: $@");
+      my_die();
+    }
+  }
+
+  my %checksums;
+  open my $hash, '<', $export_path.'/'.$file_name;
+  while (<$hash>) {
+    if (/->/) {
+      chomp;
+      my ($k, $v) = split /->/;
+      $checksums{$k} = $v;
+    }
+  }
+
+  unless ( keys %checksums ) {
+    logit( "Cannot get checksums!\n" );
+    my_die();
+  }
+
+  return \%checksums;
+}
+
+sub compiling_test {
+  my $file = shift;
+
+  return 0 if $file =~ DO_NOT_COMPILE();
+  my $temp_file = $ROOT . $file . &crand();
+  my $content = shift @_;
+  my $test_return = 1;
+  open my $tmp_fh, ">", $temp_file or die "Cannot open $temp_file for writing: $!\n";
+  print $tmp_fh $content;
+  close $tmp_fh;
+
+  # Build "include lib" list
+  my @include_dirs;
+  push @include_dirs, '"' . dirname( $file_list_to_build ) . '"'      if $file_list_to_build;
+  push @include_dirs, '"' . dirname( $file_list_to_build ) . '/root"' if $file_list_to_build;
+  push @include_dirs, '"' . $incdir . '"'                                if $incdir;
+  push @include_dirs, '"' . $incdir . '/modules"'                        if $incdir;
+  push @include_dirs, qq[$ROOT/root];                       # ED PulseCheck core code
+  push @include_dirs, qq[$ROOT/root/tbuilder/lib];          # ED PulseCheck Template Builder code
+  push @include_dirs, qq[$ROOT/link];                       # Interfaces
+  push @include_dirs, qq[$ROOT/link/pie];                   # TouchPoint ED
+  push @include_dirs, qq[$ROOT/link/pie/modules];
+  push @include_dirs, qq[$ROOT/link/RulesEngine];           # Rules Engine
+  push @include_dirs, qq[$ROOT/link/RulesEngine/InSightED];
+  my $includes = join ' ', map { "-I $_"; } @include_dirs;
+
+  logit( "\n\n+++++ Compiling $file +++++\n" );
+  my $cmd = "$perl_version " . $includes . ' -c ' . $temp_file;
+  logit( "\n\nCommand used: $cmd\n" );
+  $test_return = system( $cmd );
+  unlink $temp_file;
+
+  $test_return >>= 8;
+  return $test_return;
+}
+
+# Build a list of files that need to be patched.
+sub build_file_list_table_from_setting_section {
+  my ($hash_ref, $array_ref) = @_;
+  foreach ( @{ $array_ref } ) {
+    if ( /\|/ && ! /patch_version/ ) {
+      # Get filename and list of hashes
+      my ($temp, @hashes) = split /\|/;
+      my ($file, $file_patch_letter) = split /:/, $temp;
+      $hash_ref->{ $file } = \@hashes;
+    }
+  }
+}
+
+# Exclude all files that are have already been patched (file patch letter < server patch letter)
+sub build_file_list {
+  my ($sections, $patch_letter) = @_;
+  my %file_list;
+  foreach my $file ( keys %{ $sections } ) {
+    next if $file eq 'patch_version';
+    if ($patch_letter and $sections->{ $file }->{ 'patch' } le $patch_letter) {
+      logit( "Skipping $file: already patched (server: $patch_letter, file: $sections->{ $file }->{ 'patch' })" );
+      next;
+    }
+    $file_list{ $file } = 1;
+  }
+
+  return %file_list;
+}
+
+sub get_perl_version {
+  # user perl version 5.16
+  return PERL_VERSION();
+}
+
+sub get_build_number {
+  return ($_[0] =~ /^(\d+)/) ? $1 : '';
+}
+
+#==============================================================================
+# Subroutine:  extract_section_from_file
+# Input:       A string as search criteria
+#              A file to be read
+# Output:      A string contains the whole section of lines from the file
+# Description: subroutine extract the contents in the section
+# started with and ended with "FRE . $search . FRE" and return it as string.
+# =============================================================================
+sub extract_section_from_file {
+  my $search = shift;
+  my $file = shift;
+  my $section_contents = EMPTY_STRING;
+  my @file_contents;
+
+  if ( $file ) {
+    @file_contents = map { $_ . "\n"; } split /\n/, $file;
+  }
+
+  my $section_mark = PRE . $search . PRE;
+  my $go = 0;
+  foreach ( @file_contents ) {
+    my $find = index($_, $section_mark);
+    if ( $find > -1 ) {
+      if ($go) {
+        $section_contents .= substr($_,0,$find) if $_ ne $section_mark;
+      }
+      $go = ( $go ) ? 0 : 1;
+      last unless $go;
+      next if $go;
+    }
+    if ( $go ) {
+      $section_contents .= $_;
+    }
+  }
+  ( $section_contents ) ? $section_contents : undef;
+}
+
+
+#==============================================================================
+# Subroutine:  extract_sections_from_file
+# Input:       A string containing the content of the DATA section
+# Output:      A hash ref to the processed DATA section
+# Description: extract the contents of the DATA section by breaking up areas
+# starting with and ending with PRE . ([^*]+) . PRE, resulting in the following
+# data structure:
+#
+# hash_ref => {
+#   filename => {
+#                 hash    => [ array of hash values ],
+#                 content => [ array of file contents ],
+#                 patch   => patch letter for which this file was last modified
+#               },
+#   ...
+#   patch_version => version info (CV # followed by patch letter or version
+#                                  followed by patch number)
+#             }
+#
+# Note: the settings.dat section is broken out and hash values are assigned to
+# their respective files.  The patch_version entry is then made into a separate
+# entry of the hash.
+# =============================================================================
+sub extract_sections_from_file {
+  my $file = shift;
+  my @file_contents = split /\n/, $file;
+
+  # Construct RE for 'section' separator
+  # - 22 *'s followed by a filename followed by 22 *'s
+  # - each file starts and ends with this delimiter
+  my $section_re_string = '^([^*]*)' . quotemeta( PRE ) . '([^*]+)' . quotemeta( PRE ) . '$';
+  my $section_re = qr/$section_re_string/;
+
+  # Extract each 'section'
+  my %sections;
+  my @section_contents = ();
+  foreach ( @file_contents ) {
+    if ( /$section_re/ ) {
+      if (exists $sections{ $2 }) {
+        push @section_contents, $1 if $1;
+        $sections{ $2 }{'content'} = [ @section_contents ];
+        @section_contents = ();
+      }
+      else {
+        $sections{ $2 }{'content'} = [];
+      }
+      next;
+    }
+    push @section_contents, $_;
+  }
+
+  # Process the hash section
+  # - extract the patch version
+  # - extract the hash values and last patch letter for each file
+  for my $line (@{ $sections{ SETTINGSDAT() }{ 'content' } }) {
+    my ($filename, @hash) = split /\|/, $line;
+    if ($filename eq 'patch_version') {
+      $sections{ $filename } = $hash[0];
+    }
+    else {
+      my ($name, $patch) = split /:/, $filename;
+      @{ $sections{ $name } }{ 'patch', 'hash' } = ($patch, \@hash);
+    }
+  }
+  delete $sections{ 'settings.dat' };
+
+  return \%sections;
+}
+
+sub get_unencrypted_files_from_commandline {
+  my ($array_ref) = @_;
+  my @bin_files = split /;/, $list_of_file_for_sp;
+
+  logit( "Processing service pack from patches:\n\t" . join "\n\t", @bin_files );
+
+  # If this code is ever used in the future, it will need to be updated for war files
+  # similarly to get_unencrypted_files_from_dir() below.
+  foreach ( @bin_files ) {
+    logit( "Reading $_" );
+    # unencrypt the file and push into @ue
+    push @{$array_ref}, unencrypt( $_ );
+  }
+}
+
+sub get_unencrypted_files_from_dir {
+  my ($array_ref) = @_;
+
+  # Retrieve patch files from CMS (VSS or Perforce or Git)
+  get_patch_files_from_cms() if ( $user_patch_version gt 'a' || $patch_version_zero_plus );
+
+  opendir(PATCH_DIR, '.');
+  # Only look at unsigned patch files
+  my $version = CV_PATCH_MAP()->{$product_version}->{'previous_entry'} ? CV_PATCH_MAP()->{$product_version}->{'previous_entry'} : $product_version;
+  my @bin_files = sort by_patch_letter grep /^${patch_file_name_prefix}patch_(?:${version}|${product_version})_*([a-z~0-9]){1,2}\.unsigned\.bin$/, readdir(PATCH_DIR);
+  closedir(PATCH_DIR);
+
+  if ( !@bin_files ) {
+    warn "No valid patches found for service patch build.\n";
+    exit 0;
+  }
+
+  logit( "Processing service pack from patches:\n\t" . join "\n\t", @bin_files );
+  # determine if there are multiple patches with war files. If so, only use the last one.
+  # To do that, we need to find where each preceding one is.
+  my $local_dir = getcwd();
+  my $count = -1;
+  my (%war_pos, $max_pos);
+  foreach my $file_name ( @bin_files ) {
+    ++$count;
+    next if ((stat($local_dir.'/'.$file_name))[7] < WAR_FILE_SIZE);
+    $war_pos{$count} = 1;
+    $max_pos = $count;
+  }
+  $count = -1;
+  foreach my $file ( @bin_files ) {
+    ++$count;
+    logit( "Reading $file" );
+    # push file into @{$array_ref}
+    my $data;
+    if ($file =~ /unsigned/) {
+      my $ifh;
+      if (open $ifh, $file) {
+        # check if this file contains a war file and it is not the last one in list.
+        # If so, don't include the war file code.
+        if ($war_pos{$count} && $count < $max_pos) {
+          my $skip_flag;
+          my $pcng_marker = PRE . 'pcng';
+          while (my $line = <$ifh>) {
+            if (substr($line, 0, 26) eq $pcng_marker && $line =~ /pcng\.war/) {
+              $skip_flag = $skip_flag ? 0 : 1;
+              next;
+            }
+            if ($skip_flag) {
+              next;
+            }
+            if (substr($line, 0, 4) eq 'pcng' && $line =~ /pcng\.war/) {
+              next;
+            }
+			chomp($line) if $line =~ /\n$/;
+            $data .= $line . "\n";
+          }
+
+        } else {
+          while (my $line = <$ifh>) {
+            chomp($line) if $line =~ /\n$/;
+            $data .= $line . "\n";
+          }
+        }
+        close $ifh;
+      }
+      else {
+        logit( "Can not open $file" );
+        exit 1;
+      }
+    }
+    else {
+      $data = unencrypt( $file );
+    }
+    push @{$array_ref}, $data;
+  }
+}
+
+sub ask_user_for_version {
+  my $product = exists $opt{'tp'} ? 'TouchPoint' : 'PulseCheck';
+
+  print "What version of $product is this for? ";
+  chomp( my $user_ver = <STDIN> );
+  die "No version is specified!" if ( !$user_ver );
+  return $user_ver;
+}
+
+sub ask_user_for_patch_version {
+  print 'What patch version is this? ';
+  chomp(my $user_patch_version = <STDIN>);
+  return $user_patch_version;
+}
+
+sub load_me {
+  my ($ver, $suffix) = @_;
+  $OUTFILE = $patch_file_name_prefix . $suffix . ($ver ? '_'.$ver : EMPTY_STRING) . '.bin';
+  print "OUTFILE now is $OUTFILE\n";
+  open $output_fh, '>', $OUTFILE or die "Cannot open $OUTFILE: $!";
+  unless (open ME, $0) {
+    logit( "Can not open my own code for build. Exiting." );
+    exit 1;
+  }
+
+  # If this is a TouchPoint patch, need to fake out patch file into thinking
+  # it was started with the -tp option
+  if (exists $opt{'tp'}) {
+    my $opt_tp_flag;
+    while (<ME>) {
+      if (/opt\{'tp'\}/ and not $opt_tp_flag) {
+        print $output_fh '$opt{\'tp\'} = 1;'."\n";
+        $opt_tp_flag = 1;
+      }
+      print $output_fh $_;
+    }
+  }
+  else {
+    print $output_fh $_ while <ME>;
+  }
+  close ME;
+  print $output_fh "\n__DATA__\n";
+  close $output_fh;
+}
+
+sub output_patch_version_to_bin {
+  my ($file, $ver) = @_;
+  open $output_fh, ">>", $file or die "cannot open $file for writing: $!\n";
+  print $output_fh PRE, SETTINGSDAT, PRE, "\n";
+  print $output_fh 'patch_version|'.$ver,"\n";
+  close $output_fh;
+}
+
+sub output_patch_file_list_to_bin {
+  my ($file, $hash_ref) = @_;
+  open $output_fh, ">>", $file or die "cannot open $file for writing: $!\n";
+  foreach ( sort keys %{$hash_ref} ) {
+    my ($filename, $path, $suffix) = fileparse ($_, qr/\.[^.]*/ );
+    # SQL has a quirk where the Perforce full path name doesn't match the hash derived full path name
+    #  To make them match, the intermediate levels of the Perforce full path name must be removed
+    my $orig_full_name = $_;
+    if ( $suffix eq '.sql' ) {
+      if ($path =~ /${\PROC_SPEC}|${\FUNC_SPEC}|${\VIEW_SPEC}|${\TRIGGER_SPEC}/i) {
+        $path =~ s/^(sql\/(?:procedures|functions|views|triggers)\/)(?:.+)$/$1/;
+        $_ = $path . $filename . $suffix;
+      }
+    }
+    my $fake_hash = exists $no_hash_file_type{ $suffix } ? $no_hash_file_type{ $suffix }
+                  : exists $checksums_ref->{$_}          ? $checksums_ref->{$_}
+                  :                                        NEW_FILE;
+    print $output_fh "$orig_full_name|$fake_hash\n";
+  }
+  print $output_fh PRE, SETTINGSDAT, PRE, "\n";
+  close $output_fh;
+}
+
+sub output_file_content_to_bin {
+  my ($file, $hash_ref) = @_;
+  open $output_fh, ">>", $file or die "cannot open $file for writing: $!\n";
+  for ( sort keys %{$hash_ref} ) {
+    my $dline = PRE.$_.PRE."\n";
+    print $output_fh $dline, $hash_ref->{$_}, $dline;
+  }
+  close $output_fh;
+  logit( '' );
+  logit( "Build to $file completed.\n" );
+}
+
+sub retain_backup_copy {
+  my ($file) = @_;
+  use File::Copy;
+  if ( $file =~ /^(.+)(\.[^\.]*)$/ ) {
+    my $unsigned_backup_file = $1 . '.unsigned' . $2;
+    copy($OUTFILE, $unsigned_backup_file);
+  }
+}
+
+=head2 subroutine: read_orig
+
+Input1: A file to read.
+Input2: 'ff' or empty string to indicate Input1 contains file list or is file list itself.
+Output: Populate the global hash tabel %patch_file_tabel with file name and its 'patch' contents.
+From the code, looks like it is always the case of 'ff'
+
+=cut
+sub read_orig {
+  my ($file_to_read, $second_parameter) = @_;
+  print "file to read is: $file_to_read\n";
+  my $file_array_ref;
+  if ( $second_parameter eq 'ff' ) {
+    open my $fh, $file_to_read or die "Cannot open $file_to_read for read: $!";
+    chomp( my @files = <$fh> );
+    close $fh;
+    $file_array_ref = [ @files ];
+  }
+  elsif ( $second_parameter eq EMPTY_STRING ) {
+    $file_array_ref = [ split /;/, $file_to_read ];
+  }
+
+  my $patch_dir = lc EXPORT_PATH().'/patch_'.$product_version.($rebased_patch ? '_' : '').$user_patch_version.'/';
+  my $regexp = qr/$patch_dir/;
+
+  ### Update compile failure files by removing BEGIN block ###
+  foreach my $file_from_list ( @{COMPILE_FAILURES_LIST()} ) {
+    my $file_to_backup = $file_list_to_build ? dirname( $file_list_to_build ) . $file_from_list : 'c:/ibex' . $file_from_list;
+    next unless -e $file_to_backup;
+    unless (File::Copy::syscopy $file_to_backup, $file_to_backup . 'backup') {
+      my_die( "Cannot create backup file $file_to_backup".'backup. '.$^E );
+    }
+    my $content = EMPTY_STRING;
+    my $skip_flag = 0;
+    local $\;
+    open my $fh, "<", $file_to_backup or my_die("cannot open $file_to_backup for reading: $!\n");
+    while ( <$fh> ) {
+      if ($_ =~ /^BEGIN {/) {
+        $skip_flag = 1;
+        next;
+      }
+      if ($skip_flag && $_ =~ /^}/) {
+        $skip_flag = 0;
+        next;
+      }
+      next if $skip_flag;
+      $content .= $_ ;
+    }
+    close $fh;
+    open my $fh, ">", $file_to_backup or my_die("cannot open $file_to_backup for writing: $!\n");
+    print $fh $content;
+    close $fh;
+  }
+  ### END ###
+  
+  foreach my $file_entry ( @{$file_array_ref} ) {
+    # Remove leading or trailing white space
+    $file_entry =~ s/^\s+//;
+    $file_entry =~ s/\s+$//;
+    my $file = lc $file_entry;
+
+    my $pfh;
+    unless (open $pfh, $file) {
+      logit( "Cannot open file $file to patch (BUILD MODE)" );
+      next;
+    }
+    my ($filename, $path, $suffix) = fileparse ($file, qr/\.[^.]*/ );
+    $path =~ tr#/#/#s;    # Remove extra '/'s from path
+    $path =~ s/${regexp}//;
+    $suffix = lc $suffix;
+    if (exists $binary_file_types{ $suffix }) {
+      binmode $pfh;
+    }
+
+    {
+      local $/;
+      my $file_content = <$pfh>;
+      my $script = substr($path, 0, 7) eq 'scripts';
+      if ( $suffix =~ /\.ibx|\.mpex|\.pl|\.pm/i && !$script ) {
+        # compile the file
+        my $compiling_test = compiling_test($filename, $file_content);
+        if ( $compiling_test ) {
+          logit( "Perl script you are trying to use as a build target ($file) WILL NOT COMPILE... skipping" );
+        }
+      }
+      elsif (exists $binary_file_types{ $suffix }) {
+        # Base64 encode binary files
+        $file_content = encode_base64( $file_content );
+      }
+      $patch_file_table{$path . $filename . $suffix} = $file_content . "\n"; # Add \n to ensure sql runs
+    }
+    close $pfh;
+  }
+  
+  ### Restore compile failure files ###
+  foreach my $file_from_list ( @{COMPILE_FAILURES_LIST()} ) {
+    my $file_to_backup = $file_list_to_build ? dirname( $file_list_to_build ) . $file_from_list : 'c:/ibex' . $file_from_list;
+    next unless -e $file_to_backup;
+    unlink $file_to_backup;
+    unless (File::Copy::move $file_to_backup . 'backup', $file_to_backup) {
+      my_die( "Cannot restore original file $file_to_backup. ".$^E );
+    }
+  }
+  ### END ###
+}
+
+sub crand {
+  my ($numchar) = @_;
+  $numchar = $numchar || 6;
+  my $tmpNum;
+  my $tmpChar;
+  my $buildChar;
+  for (my $i = 0; $i <= ($numchar/2)-1; $i++) {
+    RAND: {
+      $tmpNum    = int rand 255;
+      $tmpChar   = chr $tmpNum ;
+      $buildChar .= $tmpChar;
+    }
+  }
+  $buildChar = unpack 'H*', $buildChar;
+  $buildChar;
+}
+
+sub unencrypt {
+  my ($file) = @_;
+  my $out;
+  local $/;     # Set slurp mode
+  my $efh;
+  if (open $efh, $file) {
+    binmode $efh;
+    my $data = <$efh>;
+    close $efh;
+    # If the file contains any non-base 64 encoding characters (except \r and \n)
+    # then it is using a different encryption scheme (DES).
+    if ($data =~ m![^A-Za-z0-9+/=\r\n]!) {
+      my $des = new Crypt::TripleDES;
+      $out = $des->decrypt3($data, KEY);
+    }
+    else {
+      $out = decode_base64($data);
+    }
+    unless ($out) {
+      logit( "$file is not encrypted or corrupted" );
+      exit 1;
+    }
+  }
+  else {
+    logit( "Can not open $file" );
+    exit 1;
+  }
+  $out;
+}
+
+sub by_patch_letter {
+  # Since we are guaranteed that $a and $b will contain the string "patch_\d+_*([a-z~]+|\d+)"
+  # we do not wrap them in conditionals
+  $a =~ m/patch_\d+_*([a-z~]+|\d+)/i;
+  my $ver_a = $1;
+  $b =~ m/patch_\d+_*([a-z~]+|\d+)/i;
+  my $ver_b = $1;
+
+  my $digit_a = ord($ver_a) < ord('a');
+  my $digit_b = ord($ver_b) < ord('a');
+  # Version '~' should always be last
+  if ($ver_a eq '~') {
+    return -1;
+  }
+  elsif ($ver_b eq '~') {
+    return 1;
+  }
+  elsif (length $ver_a < length $ver_b) {
+    return -1;
+  }
+  elsif (length $ver_a > length $ver_b) {
+    return 1;
+  }
+  else {
+    unless ( $digit_a || $digit_b ) {
+      return $ver_a cmp $ver_b;
+    } else {
+      if ( $digit_a && !$digit_b ) {
+        return 1;
+      } elsif ( $digit_b && !$digit_a ) {
+        return -1;
+      } else {
+        return $ver_a <=> $ver_b;
+      }
+    }
+  }
+}
+
+sub by_lettered_version {
+  get_build_number($b) cmp get_build_number($a) || patch_compare_letters($b,$a);
+}
+
+sub by_version {
+  get_build_number($b) cmp get_build_number($a) || patch_compare($b,$a);
+}
+
+sub patch_compare_letters {
+  my ($ver_b, $ver_a) = @_;
+  tr/a-z0-9//cd for ($ver_b, $ver_a);
+  if (length($ver_b) < length($ver_a)) {
+    -1;
+  }
+  elsif (length($ver_b) > length($ver_a)) {
+    1;
+  }
+  else {
+    $ver_b cmp $ver_a;
+  }
+}
+
+sub patch_compare {
+  if (length($_[0]) < length($_[1])) {
+    -1;
+  }
+  elsif (length($_[0]) > length($_[1])) {
+    1;
+  }
+  else {
+    $_[0] cmp $_[1];
+  }
+}
+
+sub get_apache_root {
+  my $docroot;
+  # get a list of all apache service names - except apache2.4
+  my @apaches = grep {/^Apache/ && !/^Apache2.4/} keys(%{$WINREG{SERVICES_KEY()}});
+  unshift @apaches, 'Apache2.4';
+  my @mapped_apache =  map{ $WINREG{SERVICES_KEY()}->{$_} } @apaches;
+  foreach my $apache ( @mapped_apache ) {
+    if ($apache) { #found apache service
+      my $val = $apache->{'ImagePath'};
+      $val =~ s/\"//g;
+      my $conf_path = dirname($val) . '\\..\\conf\\httpd.conf';
+      my $fh;
+      if (-e $conf_path && open $fh, $conf_path) { #found httpd.conf
+        while (<$fh>) {
+          chomp;
+          if (/DocumentRoot(?:\s+)(.+)/) {
+            $docroot = $1;
+            $docroot =~ tr/"//d;
+            $docroot =~ s/root\/?\s*$//i;
+            last;
+          }
+        }
+        close $fh;
+      }
+      return $docroot if $docroot and -e $docroot . '/root/ibex1i.ibx'; # looks like a good webroot
+    }
+  }
+  undef;
+}
+
+########################       NOTES      #########################
+# Should look at possibility of changing this like deploy_war.pl  #
+# Can use `sc qc Tomcat7` to get the service name and binary path #
+###################################################################
+sub get_tomcat_info {
+  # return defaults if building a patch
+  if ( $file_list_to_build || $file_to_build || $is_buildsp ) {
+    return (DEFAULT_WAR_PATH(), DEFAULT_TOMCAT_SERVICE_NAME());
+  }
+
+  my ($service_name, $tomcat);
+  # Connect to the local machine (during application of build) to get the Tomcat registry key info
+  ($service_name) = grep /^Tomcat/, keys(%{$WINREG{SERVICES_KEY()}}); # if multiple services, take last one
+  $tomcat         = $WINREG{SERVICES_KEY()}->{$service_name};
+
+  $service_name =~ s/\\+//; # remove any trailing backslashes to use with Win32::Service
+  if ($tomcat) {  # found the tomcat service
+    my $tomroot = $tomcat->{'ImagePath'};
+    return (undef, undef) unless $tomroot;
+    $tomroot =~ s/\"//g;
+    $tomroot =~ /(pcng.+?)\\bin/i; # capture the pcng tomcat portion of the path
+    return ($1, $service_name) if ($1 && -e $ROOT . $1 . WEBAPPS_WAR_PATH()); # looks like a good tomcat root
+  }
+  return (undef, undef);
+}
+
+sub hex_encode {
+  my $ret;
+  foreach (split //, $_[0]) {
+    $ret .= sprintf '%02lx', ord;
+    #if(length($hex) < 2){ $hex ='0'.$hex; }
+    #$ret .= $hex;
+  }
+  $ret;
+}
+
+sub hex_decode {
+  my $ret;
+  for (my $i = 0; $i < length $_[0]; $i+=2) {
+    $ret .= chr( hex( substr $_[0], $i, 2));
+  }
+  $ret;
+}
+
+sub my_die {
+  my $message = shift;
+  logit( $message );
+  logit( FAIL );
+  eval { $dbh->rollback } if $sql_in_this_patch;
+  exit 1;
+}
+
+sub create_directory {
+  my $dir = shift;
+  return 1 if -e $dir;
+  return 0 unless create_directory( dirname( $dir ) );
+  unless (mkdir $dir) {
+    logit( "Unable to create new directory $dir", $! );
+    return 0;
+  }
+  return 1;
+}
+
+sub update_cv_server_table_exists {
+  # Check if database 'ibex_update' exists
+  my $sql = 'select * from master.dbo.sysdatabases where name = ?';
+  my $sth;
+  unless ($sth = $dbh->prepare( $sql )) {
+    logit( "Cannot prepare $sql: " . $dbh->errstr . ' ' . $^E );
+    return 0;
+  }
+  unless ($sth->execute( 'ibex_update' )) {
+    logit( "Cannot execute $sql: " . $sth->errstr . ' ' . $^E );
+    return 0;
+  }
+  my $href = $sth->fetchrow_hashref;
+  $sth->finish;
+  # Attempt to create the ibex_update database and update_cv_server table if it doesn't exist
+  unless ($href) {
+    logit( 'Database ibex_update does not exist - creating it.' );
+    unless ($dbh->do( 'create database ibex_update' )) {
+      logit( "Cannot create database: " . $dbh->errstr . ' ' . $^E );
+      return 0;
+    }
+    logit( 'Creating table update_cv_server.' );
+    unless ($dbh->do( 'CREATE TABLE ibex_update..update_cv_server (
+                         ip varchar(20),
+                         server VARCHAR(200),
+                         type VARCHAR(20),
+                         patch_level VARCHAR(2) )' )) {
+      logit( "Cannot create table " . $dbh->errstr . ' ' . $^E );
+      return 0;
+    }
+  }
+
+  # Database 'ibex_update' exists
+  # Now check if table 'update_cv_server' exists
+  $sql = 'select count(*) as cnt from ibex_update..update_cv_server';
+  unless ($sth = $dbh->prepare( $sql )) {
+    logit( "Cannot prepare $sql: " . $dbh->errstr . ' ' . $^E );
+    return 0;
+  }
+  unless ($sth->execute) {
+    logit( "Cannot execute $sql: " . $sth->errstr . ' ' . $^E );
+    return 0;
+  }
+  $href = $sth->fetchrow_hashref;
+  $sth->finish;
+  # Attempt to create the table update_cv_server if it doesn't exist
+  unless ($href) {
+    logit( 'Creating table update_cv_server.' );
+    unless ($dbh->do( 'CREATE TABLE ibex_update..update_cv_server (
+                         ip varchar(20),
+                         server VARCHAR(200),
+                         type VARCHAR(20),
+                         patch_level VARCHAR(2) )' )) {
+      logit( "Cannot create table " . $dbh->errstr . ' ' . $^E );
+      return 0;
+    }
+  }
+
+  # If we get to this point, database and table exist
+  return 1;
+}
+
+# Returns patch level and server type for the given server
+# If no entry is found in the database, the default is no patch level and unknown server type
+# patch level should be lower case and server type should be upper case
+sub get_server_information {
+  my $server_name = shift;
+
+  # Need to treat TouchPoint patches differently
+  return (lc $site_version_patch_letter, UNKNOWN) if $opt{'tp'};
+
+  return (NO_PATCHES, UNKNOWN) unless update_cv_server_table_exists();
+
+  my $sql = 'select patch_level, type from ibex_update..update_cv_server where server = ?';
+  my $sth;
+  unless ($sth = $dbh->prepare( $sql )) {
+    logit( "Cannot prepare $sql: " . $dbh->errstr . ' ' . $^E );
+    return (NO_PATCHES, UNKNOWN);
+  }
+  unless ($sth->execute( $server_name )) {
+    logit( "Cannot execute $sql ($server_name): " . $sth->errstr . ' ' . $^E );
+    return (NO_PATCHES, UNKNOWN);
+  }
+  my $href = $sth->fetchrow_hashref;
+  return (NO_PATCHES, UNKNOWN) unless $href;
+  $sth->finish;
+
+  for (qw/ patch_level type /) {
+    $href->{ $_ } =~ s/^\s+//;
+    $href->{ $_ } =~ s/\s+$//;
+  }
+
+  return (lc $href->{ 'patch_level' }, uc $href->{ 'type' });
+}
+
+sub update_server_info {
+  my ($letter, $server_name) = @_;
+
+  # See if an entry exists for this server
+  my $sql = 'select count(*) as cnt from ibex_update..update_cv_server where server = ?';
+  my $sth;
+  unless ($sth = $dbh->prepare( $sql )) {
+    logit( "Cannot prepare $sql: " . $dbh->errstr . ' ' . $^E );
+    return;
+  }
+  unless ($sth->execute( $server_name )) {
+    logit( "Cannot execute $sql ($server_name): " . $sth->errstr . ' ' . $^E );
+    return;
+  }
+  my $href = $sth->fetchrow_hashref;
+  $sth->finish;
+
+  $sql = $href->{ 'cnt' } ? 'update ibex_update..update_cv_server set patch_level = ? where server = ?'
+                          : 'insert into ibex_update..update_cv_server (patch_level, server) values (?, ?)';
+
+  unless ($dbh->do( $sql, undef, $letter, $server_name )) {
+    logit( "Cannot execute $sql ($letter, $server_name): " . $dbh->errstr . ' ' . $^E );
+    return;
+  }
+}
+
+#==============================================================================
+# Subroutine:  get_patch_files_from_cms
+# Input:       None
+# Output:      None
+# Description: Pulls all missing unsigned patch files from the configuration
+#              management system. Currently, Git is the cms.
+# =============================================================================
+sub get_patch_files_from_cms {
+  my $local_dir        = getcwd();
+  my $repo_path        = REPO_PATCHER_PATH();
+  my $export_path      = EXPORT_PATH();
+  my $new_patch_branch = 'unsigned_patches';
+  my $patch_branch     = 'master';
+
+  my @downloads;
+  my ($ver, $letter);
+  if ($rebased_patch) {
+    CV_PATCH_MAP()->{$product_version}->{'previous_patch'} =~ /^(\w+?)_patch_(\w+)$/;
+	($ver, $letter) = ($1, $2);
+  }
+  my $base_vers = $letter ? $letter : chr(ord($user_patch_version)-1);
+  foreach my $pvers ('a' .. $base_vers) {
+    my $version = $letter ? CV_PATCH_MAP()->{$product_version}->{'previous_entry'} : $product_version;
+    my $file_name = PULSECHECK_PREFIX().'patch_'.$version.$pvers.'.unsigned.bin';
+    next if -e $local_dir.'/'.$file_name;
+    push @downloads, CV_PATCH_MAP()->{$version}->{'number'}.'/'.$file_name;
+    logit("File to download: ".CV_PATCH_MAP()->{$version}->{'number'}.'/'.$file_name)
+  }
+
+  if ($user_patch_version > 0) {
+    $base_vers = $user_patch_version - 1;
+    foreach my $pvers (0 .. $base_vers) {
+      my $file_name = PULSECHECK_PREFIX().'patch_'.$product_version.'_'.$pvers.'.unsigned.bin';
+      next if -e $local_dir.'/'.$file_name;
+      push @downloads, CV_PATCH_MAP()->{$product_version}->{'number'}.'/'.$file_name;
+      logit("File to download: ".CV_PATCH_MAP()->{$product_version}->{'number'}.'/'.$file_name)
+    }
+  }
+
+  if ( @downloads ) {
+    my $file_list = join "\n", @downloads;
+    my $archive_output = `git -C "$repo_path" archive -o "$export_path/$new_patch_branch.zip" $patch_branch $file_list`;
+    if ( $? == 0 ) {
+      logit('CMS Archive creation SUCCESS');
+    } else {
+      logit('!!! CMS Archive creation FAIL !!!');
+      my_die();
+    }
+
+    my $result = eval {
+      my $extractor = Archive::Extract->new('archive' => EXPORT_PATH()."/$new_patch_branch.zip");
+      $extractor->extract('to' => EXPORT_PATH());
+      unlink "$export_path/$new_patch_branch.zip";
+    };
+
+    # Copy files under root to the top level in the patch folder.
+    (my $source      = "$export_path/".CV_PATCH_MAP()->{$product_version}->{'number'}.'/') =~ s/\//\\/g;
+    (my $destination = "$local_dir/") =~ s/\//\\/g;
+
+    # Using system calls because Perl copy functionality sucks and too lazy to install modules from CPAN.
+    `echo off`;
+    `xcopy /y /e "$source*" "$destination"`;
+    `rd /s /q "$source"`;
+
+    if ( $result ) {
+      logit('CMS Archive extract SUCCESS');
+    } else {
+      logit("CMS Archive extract error: $@");
+      my_die();
+    }
+  }
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  apply_sql
+# Input:       $dbh => database handle
+#              $create => flag to indicate whether or not a procedure needs to
+#                         be executed also
+#              $sql_ref => list of SQL statements to execute (arrayref of
+#                          arrayrefs)
+# Output:      None
+# Description: Run all SQL statements for this patch.  The statements will be
+#              wrapped in a transaction.
+# =============================================================================
+sub apply_sql {
+  my ($dbh, $create, $sql_ref) = @_;
+
+  $dbh->{'AutoCommit'} = 0;     # Turn off auto-commit
+  $dbh->{'RaiseError'} = 1;     # Turn on raise error
+
+  foreach my $stmts ( @{$sql_ref} ) {
+    # Get the sql module name and type where available
+    # Drop the current sql (if exists)
+    #  and then run the complete sql file(s)
+    my $sql_info = get_sql_info( $stmts, 1 );
+
+    # Handle potentially changing dbs
+    # Store the current one for recall when finished
+    my $current_db_use;
+    if ($sql_info->{'use'}) {
+      my $sth = $dbh->prepare( 'SELECT DB_NAME() AS [Current Database];' );
+      $sth->execute();
+      my $href = $sth->fetchrow_hashref;
+      $sth->finish;
+      my $current_db = $href->{'Current Database'};
+	  $current_db_use = 'use [' . ($current_db ? $current_db : 'ibex') . ']';
+      $dbh->do( 'use [' . $sql_info->{'use'} . ']');
+    }
+
+    if ( $sql_info->{'type'} && $sql_info->{'name'} ) {
+      # this is a proper 'CREATE PROCEDURE' or 'CREATE FUNCTION' or 'CREATE VIEW' sql statement
+      logit( "Updating SQL $sql_info->{'type'} $sql_info->{'name'}." );
+      if ( get_sql_def($dbh, $sql_info->{'name'}, $sql_info->{'use'}) ) { ### replace with 'if object_id($sql_info->{name}) DROP $sql_info->{type} $sql_info->{name}' ###
+        my $drop_sql = "DROP $sql_info->{'type'} $sql_info->{'name'}";
+        $dbh->do( $drop_sql );
+      }
+      $sql_info->{'sql'} = [ $sql_info->{'sql'} ];
+    } else {
+      # this is not a proper 'CREATE PROCEDURE' or 'CREATE FUNCTION' or 'CREATE VIEW' sql statement
+      $sql_info->{'sql'} = cleanup_sql($stmts);
+      logit( "Executing SQL Statements starting with: $sql_info->{'sql'}->[0]." );
+    }
+
+    foreach my $sql ( @{$sql_info->{'sql'}} ) {
+      # Remove 'GO' lines at end
+      $sql =~ s/(?:^\s*|\s+)GO\s*$//i;
+      # skip blank lines
+      next if $sql !~ /\S/;
+      eval {
+        $dbh->do( $sql );
+      };
+      if ($@) {
+        # WORK NEEDED: Need a means to check the safe to fail flag and then skip if it is set
+        # Notify user of error.  Write SQL statement to log file.
+        logit( "SQL error encountered: $@", "SQL stmt: $sql" );
+        my_die();
+      }
+      if ( $create ) {
+        # an extra check just in case something slipped by get_sql_info()
+        next unless grep {$sql_info->{'name'} =~ /$_/ } @{CREATE_SEARCH_PROC()};
+        eval {
+          $sql_info->{'name'} =~ /create_(\w+)_search$/i;
+          if ( my $sth = $dbh->prepare( 'SELECT name FROM sys.databases WHERE name = ?' ) ) {
+            $sth->{ChopBlanks} = 1;
+            if ( $sth->execute($1) ) {
+              my $res = $sth->fetchrow_hashref();
+              next unless $res->{'name'};
+              logit( "Drug Database '$res->{name}' is installed" );
+              $sth->finish();
+            }
+          }
+          my $execute = 'EXECUTE ';
+          # currently just for dbo schema (not api) and stored procs have no params
+          $execute .= ($sql_info->{'name'} =~ /^\[*dbo\]*\./i ? $sql_info->{'name'} : 'dbo.'.$sql_info->{'name'});
+          $dbh->do( $execute );
+		  logit( "SQL execute: $execute" );
+        };
+        if ($@) {
+          # WORK NEEDED: Need a means to check the safe to fail flag and then skip if it is set
+          # Notify user of error.  Write SQL statement to log file.
+          logit( "SQL error encountered: $@", "SQL execute stmt: $sql" );
+          my_die();
+        }
+      }
+    }
+    # Recall initial db in the event it was changed
+    if ($sql_info->{'use'}) {
+      $dbh->do( $current_db_use );
+    }
+  }
+}
+
+#==============================================================================
+# Subroutine:  cleanup_sql
+# Input:       $sql_list => list of SQL statement lines to compile (array ref)
+# Output:      $final_sql => list of one compilable sql statement per line (array ref)
+# Description: Clean up the sql lines to make one compilable and executable line
+#              per array ref element.
+# =============================================================================
+sub cleanup_sql {
+  my ($sql_list) = @_;
+
+  my (@final_list, @temp_list, $working_sql);
+  my @found = grep { /^\s*GO\s*$/i } @{$sql_list};
+  # If there are 'GO' statements, then allow for a sql statement to span more
+  #  than one line and separate statements on 'GO' or on ';'. If no GO's, expect
+  #  either an executable statement on each line or a single statement
+  #  line in total (if you are going to span multiple statements over more
+  #  than a single line each, use the 'GO').
+
+  # Put in compile mode and turn warning and fatal error handling off
+  $dbh->do('SET NOEXEC ON');
+  $dbh->{'PrintError'} = 0;
+  $dbh->{'RaiseError'} = 0;
+
+  # remove comment only lines and blank lines - currently handle only one line at a time
+  my @temp_sql_lines;
+  foreach my $sql_line (@{$sql_list}) {
+    next if ( $sql_line =~ /^\s*\/\*/ && $sql_line =~ /\*\/\s*$/ ) || ( $sql_line =~ /^\s*\-\-/ ) || ( $sql_line !~ /\S/ );
+    push @temp_sql_lines, $sql_line;
+  }
+  @{$sql_list} = @temp_sql_lines;
+
+  if ( @found ) {
+    foreach my $sql (@{$sql_list}) {
+      if ($sql =~ /^\s*GO\s*$/i) {
+        push @temp_list, $working_sql if $working_sql;
+        $working_sql = '';
+      } elsif ($sql =~ /;\s*$/ ) {
+        push @temp_list, $working_sql . $sql;
+        $working_sql = '';
+      } else {
+        $working_sql .= $sql . ' ';
+      }
+    }
+    chomp($working_sql);
+    push @temp_list, $working_sql if $working_sql;
+  } else {
+    my ($cnt, $single);
+    foreach my $sql (@{$sql_list}) {
+      if (!$single) {
+        $cnt++;
+        if ($cnt == 1) {
+          $dbh->do($sql);
+          if ($dbh->errstr) {
+            $single = 1;
+            $working_sql = $sql . ' ';
+          } else {
+            push @temp_list, $sql;
+          }
+        } else {
+          push @temp_list, $sql;
+        }
+      } else {
+        $working_sql .= $sql . ' ';
+      }
+    }
+    chomp($working_sql);
+    push @temp_list, $working_sql if $working_sql;
+  }
+
+  # Test out the sql statements to see if they compile
+  foreach my $sql (@temp_list) {
+    $dbh->do($sql);
+    if ($dbh->errstr) {
+      logit("Skipping SQL statement, compilation error on: $sql with error: " . $dbh->errstr . ", $^E");
+      next;
+    }
+    push @final_list, $sql;
+  }
+  # Restore defaults
+  $dbh->{'PrintError'} = 1;
+  $dbh->{'RaiseError'} = 1;
+  $dbh->do('SET NOEXEC OFF');
+
+  return \@final_list;
+}
+
+#==============================================================================
+# Subroutine:  get_sql_info
+# Input:       $sql => list of SQL statements to check (array ref)
+#              $scrub => 1: remove prelude sql, 0: do not remove any code
+# Output:      \%sql_mod => hash ref to scrubbed sql
+# Description: The sql info is found from a sql definition. Optionally, it can
+#              be scrubbed to eliminate any possible prelude sql like
+#              "USE ibex;GO IF EXISTS..." for comparison purposes.
+# =============================================================================
+sub get_sql_info {
+  my ($sql, $scrub) = @_;
+
+  my (%sql_mod, $found, $prelude);
+  # loop through the sql module statements
+  foreach my $stmt ( @{ $sql } ) {
+    chomp $stmt;
+    $prelude .= $stmt . "\r\n" if !$found && !$scrub;
+    $sql_mod{'use'} = $1 if $stmt =~ /^\s*use\s+\[?([\w]+)\]?;?\s*$/i && !$found;
+    # look for sql module info (find the name and type)
+    next if $stmt !~ /^\s*CREATE\s+(${\PROC_SPEC}|${\FUNC_SPEC}|${\VIEW_SPEC}|${\TRIGGER_SPEC})\s+([\w\.\[\]]+)/i && !$found;
+    $sql_mod{'type'} = $1 unless $found;
+    $sql_mod{'name'} = $2 unless $found;
+    # append statement if scrub or not scrub and found
+    #   don't want to add create line twice when not scrub
+    $sql_mod{'sql'} .= $stmt . "\r\n" if $scrub || $found;
+    $found = 1;
+  }
+  $sql_mod{'sql'} = $prelude . $sql_mod{'sql'};
+
+  return \%sql_mod;
+}
+
+#==============================================================================
+# Subroutine:  get_sql_def
+# Input:       $dbh - database handle
+#              $sql_file_name - file name of sql module
+#              $db_name - database name
+# Output:      $sql_def - sql definition in string format
+# Description: Retrieves the sql definition of a sql module from the database
+# =============================================================================
+sub get_sql_def {
+ my ($dbh, $sql_file_name, $db_name) = @_;
+
+  my $sql_def;
+  $db_name = $db_name || 'ibex';
+  my $sql = 'SELECT CAST(mod.definition AS TEXT) AS definition FROM '.$db_name.'.sys.objects obj '
+          . 'JOIN '.$db_name.'.sys.sql_modules mod ON obj.object_id=mod.object_id '
+          . 'WHERE obj.name = ?';
+  my $sth = $dbh->prepare( $sql ) or die $dbh->errstr;
+  $sql_file_name =~ s/[\[\]]//g; # remove square brackets
+  my $prefix = substr($sql_file_name,0,4);
+  if ($prefix eq 'sql/') {
+    $sql_file_name =~ s/^sql\/(?:\w+\/)+(\w+)\.sql$/$1/; # expecting format sql/<sql_type>/<module_name>.sql
+  } elsif ($prefix eq 'dbo.' || $prefix eq 'api.') {
+    $sql_file_name = substr($sql_file_name,4); # expecting format dbo.<module_name>
+  }
+  $sth->execute($sql_file_name);
+  my $href = $sth->fetchrow_hashref();
+  $sql_def = $href->{'definition'};
+  $sth->finish;
+
+  return $sql_def;
+}
+
+#==============================================================================
+# Subroutine:  get_files_from_git
+# Input:       $main_branch - previous branch name to diff against
+#              $patch_branch - branch name
+#              $new_patch_branch - full patch name
+# Output:      none
+# Description: Utilize GIT to create the .lis file and add the patch files to
+#              the patch files folders
+# =============================================================================
+sub get_files_from_git {
+  my $main_branch      = shift;
+  my $patch_branch     = shift;
+  my $new_patch_branch = 'patch_' . shift;
+
+  my $patch_files = export_patch_files($main_branch, $patch_branch, $new_patch_branch);
+  extract_zip_archive($new_patch_branch);
+  generate_list_file($new_patch_branch, $patch_files);
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  export_patch_files
+# Input:       $main_branch - previous branch name to diff against
+#              $patch_branch - branch name
+#              $new_patch_branch - full patch name
+# Output:      $patch_files - array ref of files to be patched
+# Description: Export the patch files from Git as defined by the diff of the
+#              patch branch against the baseline.
+# =============================================================================
+sub export_patch_files {
+  my ($main_branch, $patch_branch, $new_patch_branch) = @_;
+
+  # Get file diff list from Git
+  my $diff_filter = 'ACMRTUXB'; # Include all diff types except deleted files.
+  my $repo_path = REPO_PULSECHECK_PATH();
+  my @patch_files = grep {`git -C $repo_path diff --diff-filter=$diff_filter --ignore-space-change --ignore-blank-lines $main_branch..$patch_branch -- $_`}
+    split "\n", `git -C $repo_path diff --diff-filter=$diff_filter --name-only $main_branch..$patch_branch`;
+  # Remove java source files, t folder files, services files, and htdocs files
+  @patch_files = grep {!/\.java/ && !/^root\/java\// && !/^root\/t\// && !/^services/ && !/^htdocs/ && !/^link\/pie\/t\//i && !/\.t$/} @patch_files;
+  # Sort alphabetically for easy human reading
+  @patch_files = sort {$a cmp $b} @patch_files;
+
+  # Generate the archive from the diff list
+  my $file_list = join "\n", @patch_files;
+  # Change constant to scalar to make backtick command happy
+  my $export_path = EXPORT_PATH();
+  my $archive_output = `git -C $repo_path archive -o "$export_path/$new_patch_branch.zip" $patch_branch $file_list`;
+
+  # Print success/fail message
+  if ( $? == 0 ) {
+    logit('Archive creation SUCCESS');
+  } else {
+    logit('!!! Archive creation FAIL !!!');
+    my_die();
+  }
+
+  return \@patch_files;
+}
+
+#==============================================================================
+# Subroutine:  extract_zip_archive
+# Input:       $new_patch_branch - full patch name
+# Output:      none
+# Description: Extract the archive - git-archive stores it as an archive.
+# =============================================================================
+sub extract_zip_archive {
+  my $new_patch_branch = shift;
+
+  # As a safety measure, remove old directory prior to extracting
+  if ( -d EXPORT_PATH()."/$new_patch_branch/" ) {
+    my ($res, $err); # can add use later if desired
+    my $num_deleted = remove_tree(EXPORT_PATH()."/$new_patch_branch/", {'result' => \$res, 'error' => \$err});
+    unless ($num_deleted || @{$err}) {
+      logit('Failed to remove the patch source folder');
+    }
+  }
+
+  my $result = eval {
+    my $extractor = Archive::Extract->new('archive' => EXPORT_PATH()."/$new_patch_branch.zip");
+    $extractor->extract('to' => EXPORT_PATH()."/$new_patch_branch");
+    unlink EXPORT_PATH()."/$new_patch_branch.zip";
+  };
+
+  if ( $result ) {
+    logit('Archive extract SUCCESS');
+  } else {
+    logit("Archive extract error: $@");
+    my_die();
+  }
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  generate_list_file
+# Input:       $new_patch_branch - full patch name
+#              $patch_files - array ref of files to be patched
+# Output:      none
+# Description: Create a list file which contains the files to be patched
+# =============================================================================
+sub generate_list_file {
+  my ($new_patch_branch, $patch_files) = @_;
+
+  my @lines;
+  for my $file (@{$patch_files}) {
+    my $line .= EXPORT_PATH() . "/$new_patch_branch";
+    $line .= '/' . $file;
+    push @lines, $line;
+  }
+
+  open my $list_file, '>', EXPORT_PATH()."/$new_patch_branch/$new_patch_branch".'.lis';
+  print $list_file join "\n", @lines;
+  print $list_file "\n";
+  close $list_file;
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  check_sql_load
+# Input:       $sql_to_run - arrayref of arrayrefs of sql
+# Output:      none
+# Description: verify if all of the stored procedures, functions, and views
+#              were properly loaded
+# =============================================================================
+sub check_sql_load {
+  my ($sql_to_run) = @_;
+
+  foreach my $stmts (@{$sql_to_run}) {
+    my $sql_info = get_sql_info( $stmts, 1 );
+    next unless ( $sql_info->{'type'} && $sql_info->{'name'} );
+    # Remove 'GO' lines at end
+    $sql_info->{'sql'} =~ s/(?:^\s*|\s+)GO\s*$//i;
+    # compare sql in file (source) to sql in db (dest)
+    my $sql_def = get_sql_def($dbh, $sql_info->{'name'}, $sql_info->{'use'});
+    (my $source               = $sql_info->{'sql'})     =~ s/[^\x20-\x7E]+//;
+    (my $source_no_whitespace = $sql_info->{'sql'})     =~ s/\s+//g;
+    (my $dest                 = $sql_def)               =~ s/[^\x20-\x7E]+//;
+    (my $dest_no_whitespace   = $sql_def)               =~ s/\s+//g;
+    (my $source_no_brackets   = $source_no_whitespace)  =~ s/[\[\]]//g;
+    (my $dest_no_brackets     = $dest_no_whitespace)    =~ s/[\[\]]//g;
+    next if ( $source eq $dest || $source_no_whitespace eq $dest_no_whitespace || $source_no_brackets eq $dest_no_brackets );
+    logit("ATTENTION!!! $sql_info->{'type'} $sql_info->{'name'} was not loaded properly. Please contact PulseCheck support.");
+  }
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  apply_scripts
+# Input:       $scripts_to_run => list of scripts to execute (arrayref of
+#                                 arrayrefs)
+# Output:      None
+# Description: Run all scripts for this patch.
+# =============================================================================
+sub apply_scripts {
+  my ($scripts_to_run) = @_;
+
+  require Win32;
+  foreach my $script (@{$scripts_to_run}) {
+    my $filename = $script->{'filename'};
+    $filename = substr($filename,8); # must start with 'scripts/'
+    my $script_path = $ROOT.'root/script_'.$filename;
+    my $script_content = join "\n", @{$script->{ 'content' }};
+    open my $script_handle,'>',$script_path or die "Cannot open $script_path for writing: $!\n";
+    print $script_handle $script_content;
+    close $script_handle;
+    my $retval = system($perl_version, $script_path);
+    if ($? == -1) {
+      logit("Failed to execute script $filename: $!");
+      logit("'$filename' not started - " . Win32::FormatMessage( Win32::GetLastError() ));
+###      my_die();
+    } elsif ($? & 127) {
+      logit("Child script $filename died with signal " .($? & 127) . (($? & 128) ? ' with' : ' without') . " coredump");
+      logit("'$filename' not started - " . Win32::FormatMessage( Win32::GetLastError() ));
+###      my_die();
+    } elsif ($? >> 8) { # will be 0 if successful
+      logit("Child script $filename exited with value ". ($? >> 8));
+      logit("'$filename' not started - " . Win32::FormatMessage( Win32::GetLastError() ));
+###      my_die();
+    }
+    unlink $script_path unless ($? == -1 || $? & 127 || $? >> 8);
+    logit("Executed script $filename");
+  }
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  copy_sql_files
+# Input:       $sql_file_list => list of sql files to copy (hashref with sql
+#                                filename as key and content as value)
+# Output:      None
+# Description: Copy all sql files to client for this patch.
+# =============================================================================
+sub copy_sql_files {
+  my $sql_file_list = shift;
+
+  foreach my $file ( sort keys %{$sql_file_list} ) {
+    my $file_content = join "\n", @{$sql_file_list->{ $file }};
+    my $dest_file = $ROOT . $file;
+    unless (create_directory( dirname( $dest_file ) )) {
+      logit( "ATTENTION!!! Unable to make directory for file $dest_file" );
+    }
+    my $dest_fh;
+    if ( !open $dest_fh, '>', $dest_file ) {
+      logit( "ATTENTION!!! Cannot open $dest_file for writing. " . $^E );
+    }
+    print $dest_fh $file_content;
+    logit("ATTENTION!!! Failed to write to file $dest_file") unless -e $dest_file;
+  }
+
+  return;
+}
+
+#==============================================================================
+# Subroutine:  get_server_name
+# Input:       $dbh - database handle
+# Output:      $server_name - server name
+# Description: Get the server name (type and ip also).
+# =============================================================================
+# This function basically mimics the update.ibx code for determining server name & server type
+sub get_server_name {
+  my ($dbh) = @_;
+
+  my $server_ip;
+  my $server_type = STANDALONE;
+  my $server_name = lc ( (gethostbyname('localhost'))[0] );
+  if ( $ENV{'IBEX_DB_SERVER'} ) { # For non-standard cluster servers
+    $server_type = DATABASE;
+    $server_name = $ENV{'IBEX_DB_SERVER'};
+  } elsif ( $ROOT =~ /^[\\\/]+([^\\\/]*)/ ) { # something like '\\servername\share' in this case
+    # whenever 'root' is a UNC path the server is not a Stand Alone server
+    my $sql = 'SELECT @@servername as servername';
+    my $sth = $dbh->prepare( $sql ) or die $dbh->errstr;
+    $sth->execute();
+    my $info = $sth->fetchrow_hashref();
+    $sth->finish;
+    my $db_servername = lc $info->{'servername'};
+    $db_servername =~ s/[\/\\].*//; # strip secondary name if one exists.
+    if ( lc $server_name eq lc $db_servername ) {
+      # should handle all non-cluster db servers
+      $server_type = DATABASE;
+    } else {
+      my $by_root_name = lc ( (gethostbyname($1))[0] );
+      if ( lc $by_root_name eq lc $server_name ) {
+        $server_type = DATABASE;
+      } else {
+        eval { system 'cluster res > cluster.dat'; };
+        if ( ! $@ ) {
+          my $by_cluster;
+          my $by_sql_network_name;
+          open my $fp, 'cluster.dat';
+          while ( <$fp> ) {
+            if ( $_ =~ /Cluster Name\s+Cluster Group\s+([^\s]+)/ ) {
+              $by_cluster = lc $1;
+            }
+            if ( $_ =~ /SQL Network Name\s+[(]([^)]+)/ ) {
+              $by_sql_network_name = lc $1;
+            }
+          }
+          close $fp;
+          if ( $by_root_name =~ /^[^.]+(.+)/ ) {
+            $by_cluster .= $1 if $by_cluster;
+            $by_sql_network_name .= $1 if $by_sql_network_name;
+          }
+          if ( lc $by_cluster eq lc $by_root_name || lc $by_sql_network_name eq lc $by_root_name ) {
+            $server_name = $by_root_name;
+            $server_type = DATABASE;
+          } else {
+            $server_type = $ENV{'IBEX_INTERFACE'} ? WEB : INTERFACE;
+          }
+        } else {
+          logit( "CRITICAL SERVER RESTRICTION. Cannot do 'update' from a workstation" );
+        }
+        unlink 'cluster.dat';
+      }
+      if ( $server_type eq DATABASE() ) {
+        unless ( $server_name =~ /^$db_servername/i ) {
+          logit( "CRITICAL SERVER NAME ERROR. Host Name: '$server_name' Sql Server Name: '$db_servername'"  );
+        }
+        unless ( $ROOT =~ /^[\/\\]+$db_servername/i ) {
+          logit( "CRITICAL SERVER NAME ERROR. PulseCheck Root: '$ROOT' Sql Server Name: '$db_servername'"  );
+        }
+      }
+      # Provide an environment variable for scripts to know that
+      # the current server being updated is a Database Server.
+      $ENV{'IBEX_DB_SERVER'} = gethostbyname($server_name) if $server_type eq DATABASE() && ! $ENV{'IBEX_DB_SERVER'} ;
+    }
+  }
+  require Socket;
+  my $packed_ip = gethostbyname($server_name);
+  if (defined $packed_ip) {
+    $server_ip = Socket::inet_ntoa($packed_ip);
+  } else {
+    logit( "CRITICAL SERVER IP ERROR. Server Name : '$server_name' - Cannot associate to an IP address"  );
+  }
+  logit( '', "Server name = |$server_name| Server type = |$server_type| Server IP = |$server_ip|" );
+  logit( '', "ENV{'IBEX_DB_SERVER'} = |$ENV{'IBEX_DB_SERVER'}|" );
+
+  return $server_name;
+}
+
+sub get_patch_content {
+  no warnings;  # Turn off warning about DATA used only once
+  local $/;     # slurp mode
+  my $patch_content = <DATA>;
+  return $patch_content;
+}

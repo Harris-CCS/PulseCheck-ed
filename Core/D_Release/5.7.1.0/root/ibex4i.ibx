@@ -1,0 +1,193 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Transaction;
+use IBEX::Utils;
+our ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit('ibex4i');
+
+use Compress::Zlib;
+use Digest::SHA1 qw(sha1_hex);
+
+require 'lib34.ibx';
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,ip,sess,timeout,prn,home,init
+      FROM drs
+            WHERE num=$USER"
+                       );
+$SITE = $DRS->{ site };
+$GRID = $DRS->{ grid };
+if ( $GRID eq '' ) { IBEX::Utils::wlr( 'U' ); }
+if ( substr( $GRID, 73, 1 ) eq 'X' ) { IBEX::Utils::wlr( 'G' ); }
+
+$ORG = $IDB->select_row(
+  "SELECT site,timeout,nct,opts,name,ccowclsid,ccowsuffix,ccowpage,exitcs,maxdepts,
+     root,gotdsign FROM org WHERE site=$SITE" );
+$ROOT = $ORG->{ root };
+if ( $ORG->{ gotdsign } ne 'Y' ) { IBEX::Utils::wlr( 'G' ); }
+
+my $params = IBEX::Utils::get_params();
+$params = IBEX::Utils::grid_params( $params );
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+    $LOC = substr( $NAM, 4 );
+    IBEX::Utils::loc();
+  }
+  if ( $NAM eq 'file' ) {
+    $DOCFILE = $VAL
+  }
+  elsif ( $NAM eq 'ibex' ) {
+    push( @IBEX2, $VAL );
+  }
+  elsif ( $NAM eq 'i' ) {
+    $IBX = $VAL;
+    push( @IBEX2, $VAL );
+  }
+  elsif ( $NAM eq 'docu' ) {
+    $DOCU = $VAL
+  }
+  elsif ( $NAM eq 'print' ) {
+    $PRINT = $VAL;
+  }
+  elsif ( $NAM eq 'fname' ) {
+    $FNAME = $VAL;
+  }
+  elsif ( $NAM eq 'sign' ) {
+    $SIGN = $VAL;
+  }
+  elsif ( $NAM eq 'dogrid' ) {
+    $PROG = $VAL;
+  }
+}
+
+if ( $PROG && !$IBX ) {
+  $LOC = $PROG . '.ibx?' . $params;
+  IBEX::Utils::loc();
+}
+
+if ( $DOCFILE eq '' ) { $LOOKUP = 'Y'; }
+if ( $PRINT ) {
+  $TMPFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . '-signed.txt';
+  open OUT, ">" . $TMPFILE;
+  IBEX::CHART::file_lock( \*OUT, 1 );
+  for ( $IX = 0; $IX < @IBEX2; $IX++ ) {
+    $IBEX = $IBEX2[$IX];
+    if ( $LOOKUP eq 'Y' ) {
+      my $sql =
+        "SELECT alienkey FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='D' ORDER BY alienkey";
+      while ( $res = $IDB->select_rows( $sql ) ) {
+        my $akey = $res->{ 'alienkey' };
+        if ( length( $akey ) == 20 ) { $akey = substr( $akey, 0, 10 ); }
+        $DOCFILE =
+            $ROOT . 'dsigs'
+          . $IBEX::DIR
+          . substr( $IBEX, 0, 4 )
+          . $IBEX::DIR
+          . substr( $IBEX, 4, 2 )
+          . $IBEX::DIR
+          . $IBEX . '-'
+          . $akey . '.sedf';
+        &prt;
+      }
+    }
+    else {
+      &prt;
+    }
+  }
+  close OUT;
+  require IBEX::Print;
+  IBEX::Print::make_print( $DRS->{ prn }, $TMPFILE, 1 );
+  unlink $TMPFILE;
+}
+
+my @ED_MESSAGES;
+
+if ( $SIGN ) {
+  if ( @IBEX <= 1 ) { $IBEX = $IBEX2[0] }
+  $TMPFILE = $ROOT . 'temp' . $IBEX::DIR . $IBEX . '-' . $DOCU;
+  $OUTFILE = $TMPFILE . '-signed.txt';
+  if ( !-e $OUTFILE ) {
+    push( @ED_MESSAGES,
+          'Document not signed. Please click the Sign button below the signature before Submit.'
+        );
+    &err;
+  }
+  my $cols = 'ibex,resident,drextender,doctor,primarynurse,extender';
+  $PAT = $IDB->select_row(
+    "SELECT $cols,bed,ward,dept FROM pat WHERE ibex='$IBEX' AND site=$SITE"
+  );
+  if ( $PAT->{ 'ibex' } eq '' ) {
+    $PAT = $IDB->select_row(
+            "SELECT $cols FROM hst WHERE ibex='$IBEX' AND site=$SITE" );
+    if ( $PAT->{ 'ibex' } eq '' ) { IBEX::Utils::wlr( 'K' ); }
+  }
+
+  $PAT->{ drextender } = $PAT->{ drextender } || 0;
+
+  $NAME = $FNAME;
+  $NAME =~ tr/_/ /;
+  $SERVICE = ( $NAME eq 'Discharge Instructions' ) ? 0 : 1;
+  my $LOSECS = &trx( $SERVICE, $NAME, $DOCU );
+  open IN, $OUTFILE;
+  IBEX::CHART::file_lock( \*IN, 1, 1 );
+  while ( <IN> ) { $psfile .= $_; }
+  close IN;
+  $cpsfile = compress( $psfile );
+  my $dsigs = $ROOT . 'dsigs' . $IBEX::DIR . substr( $IBEX, 0, 4 );
+  mkdir( $dsigs, 0777 );
+  $dsigs .= $IBEX::DIR . substr( $IBEX, 4, 2 );
+  mkdir( $dsigs, 0777 );
+  $dsigs .= $IBEX::DIR . $IBEX . '-' . $DOCU . '.sedf';
+  open OUT, ">$dsigs";
+  IBEX::CHART::file_lock( \*OUT, 1 );
+  binmode OUT;
+  print OUT $cpsfile;
+  close OUT;
+  unlink $OUTFILE;
+  unlink $TMPFILE . '-' . $FNAME . '.uedf';
+  unlink $TMPFILE . '-' . $FNAME . ".add";
+  $dsigs .= '.hash';
+  my $digest = sha1_hex( $psfile );
+  $IDB->execute(
+    "INSERT INTO sgn (ibex,losecs,site,type,page,data) VALUES ('$IBEX','$LOSECS',$SITE,'U','','$digest')"
+  );
+}
+
+$LOC = $DRS->{ home };
+IBEX::Utils::loc();
+
+sub trx {
+  my %trxhash = (
+                  service  => $_[0],
+                  type     => 'D',
+                  name     => $_[1],
+                  alienkey => $_[2]
+                );
+
+  return
+    IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT,
+                                        \%trxhash );
+}
+
+sub err {
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck( $DRS, $ORG, 1, \@ED_MESSAGES );
+  exit 0;
+}
+
+sub prt {
+  open IN, $DOCFILE;
+  IBEX::CHART::file_lock( \*IN, 1, 1 );
+  binmode IN;
+  while ( <IN> ) { $cpsfile .= $_; }
+  $psfile = uncompress( $cpsfile );
+  undef $cpsfile;
+  close IN;
+  print OUT $psfile;
+}

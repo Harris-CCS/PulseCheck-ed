@@ -1,0 +1,348 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::AUTH;
+use IBEX::AdmissionRequest;
+use IBEX::Department;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+require 'lib19.ibx';
+
+use constant PENDING         => 'P';
+use constant FINAL_DIAGNOSIS => 201;
+
+my $params = IBEX::Utils::get_params();
+my $DOGRID;
+my $admitted;
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  $DOGRID = $VAL if $NAM eq 'dogrid';
+  $admitted = 1 if $NAM eq 'm';
+}
+
+my ( $USER, undef, $DBI, $MP ) = IBEX::AUTH::ibexinit( 'ibex6x' );
+
+my $DRS = $MP->drs()->get_all_fields();;
+my $SITE = $DRS->{ 'site' };
+
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+IBEX::Utils::wlr( 'G' )
+  if ( $GRID->get_perm( IBEX::Permission::ADMISSION_REQUEST() ) eq
+       IBEX::Permission::EXCLUDE_PERM() );
+
+my $gender_system = IBEX::SitePreferences->new($DBI, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $GENDER_SYSTEM_LABEL = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my $ORG = $MP->org()->get_all_fields();;
+my $ROOT = $ORG->{ 'root' };
+
+my $depts = IBEX::Department::get_dept({'site' => $SITE, 'status' => IBEX::Department::ACTIVE()});
+my $num_act_dept = scalar(keys(%{$depts}));
+
+# Header fields list
+my @FLDNAMES = ( 'Patient' );
+push( @FLDNAMES, 'Dept' ) if ( $num_act_dept > 1 );
+push( @FLDNAMES,
+      'ED Bed',
+      $GENDER_SYSTEM_LABEL,
+      'Age',
+      'Final Diagnosis',
+      'Admit Room',
+      'Admit Area' );
+
+# Get information for queries that are supposed to display on the pending ED
+# admits screen and store them in sequence order
+my $AdmissionRequest = IBEX::AdmissionRequest->new( $DBI, undef, $ORG );
+my @pending_queries = @{ $AdmissionRequest->get_pending_queries() };
+
+# Used to retrieve query info from a provided query mnemonic
+my %pending_info;
+
+# Store query info for each mnemonic and add the query description to the list of fields
+my @column_types = map { undef } @FLDNAMES;
+
+foreach my $pending ( @pending_queries ) {
+  $pending_info{ $pending->{ 'mnemonic' } } = $pending;
+  push( @FLDNAMES,     $pending->{ 'description' } );
+  push( @column_types, $pending->{ 'column_type' } );
+}
+
+# Finish up header field list creation
+push( @FLDNAMES,
+      'Time Since Request',
+      'Request to Assigned',
+      'Assigned to Ready' );
+
+# Get all required patient information for patients that wil be displayed on
+# the pending ED admits screen
+my $adm_req_sql = "SELECT ibex, id,
+                          request_date_time, assign_date_time, ready_date_time,
+                          admdoc, attdoc, refdoc, admitroom, admitarea
+                  FROM admission_request
+                  WHERE site = $SITE AND status = '" . PENDING
+  . "' ORDER BY request_date_time DESC";
+my %ADM_REQ_DATA;
+
+# List of patients and their information
+my @pending_patients;
+while ( my $adm_req = $DBI->select_rows( $adm_req_sql ) ) {
+  push( @pending_patients, $adm_req );
+}
+
+# Go through each patient and set up their row data
+my $query_columns;
+foreach my $adm_req ( @pending_patients ) {
+
+  ## pull info out of PAT table
+  my $pat_sql =
+    "SELECT lname, fname, mname, suffix, dept, bed, ward, age, ageunits, gender, ibex
+                 FROM pat
+                 WHERE ibex='$adm_req->{ibex}' AND site = $SITE";
+  my $pat_info = $DBI->select_row( $pat_sql );
+
+  unless (defined $pat_info->{'lname'}  || defined $pat_info->{'fname'}) {
+    # If patient removed from ED, no record will be in PAT table, skip this patient
+    next;
+  }
+
+
+  ## build button for admitroom and admitarea
+  my $admit_area_link = "ibex6v.ibx?p=$adm_req->{'ibex'}&u=admitarea";
+  my $admit_room_link = "ibex6v.ibx?p=$adm_req->{'ibex'}&u=admitroom";
+
+  my $room_button =
+    create_button( $admit_room_link, $adm_req->{ 'admitroom' } );
+
+  my $link_admitroom = create_link(
+                                    $admit_room_link,
+                                    $adm_req->{ 'admitroom' },
+                                    $adm_req->{ 'admitroom' }
+                                  );
+
+  my $area_button =
+    create_button( $admit_area_link, $adm_req->{ 'admitarea' } );
+
+  my $link_admitarea = create_link(
+                                    $admit_area_link,
+                                    $adm_req->{ 'admitarea' },
+                                    $adm_req->{ 'admitarea' }
+                                  );
+
+  my $pat = IBEX::Patient->new({'ibex' => $pat_info});
+  my $pat_name = $pat->get_name();
+  my $pat_gender = $pat->get_gender();
+  my $pat_bed  = "$pat_info->{'ward'} $pat_info->{'bed'}";
+
+  ## pull out the final diagnosis from the admission_request _diagnosis table
+  my $adm_req_fin_dia_sql = "SELECT name, alienkey
+                             FROM admission_request_diagnosis
+                             WHERE ibex='$adm_req->{ibex}' AND site = $SITE AND
+                                   status = 'P' AND service = '"
+    . FINAL_DIAGNOSIS . "'";
+  my $fin_dia = $DBI->select_row( $adm_req_fin_dia_sql );
+
+  ## calculate the times for request,assigned and ready statuses of the request for that patient
+  my $time_request =
+    IBEX::Time::diff_minutes( $adm_req->{ 'request_date_time' } );
+  my $time_req_assign =
+    ( $adm_req->{ 'assign_date_time' } =~ /^\d+$/ )
+    ? IBEX::Time::diff_minutes( $adm_req->{ 'assign_date_time' },
+                                $adm_req->{ 'request_date_time' } )
+    : '';
+  my $time_assign_ready =
+    (    $adm_req->{ 'ready_date_time' } =~ /^\d+$/
+      && $adm_req->{ 'assign_date_time' } =~ /^\d+$/ )
+    ? IBEX::Time::diff_minutes( $adm_req->{ 'ready_date_time' },
+                                $adm_req->{ 'assign_date_time' } )
+    : '';
+
+  $time_request      = 1 if $time_request      eq '0';
+  $time_req_assign   = 1 if $time_req_assign   eq '0';
+  $time_assign_ready = 1 if $time_assign_ready eq '0';
+
+  $time_request = IBEX::Time::minutes_to_los( $time_request );
+  $time_req_assign =
+    ( $time_req_assign ne '' )
+    ? IBEX::Time::minutes_to_los( $time_req_assign )
+    : '';
+  $time_assign_ready =
+    ( $time_assign_ready ne '' )
+    ? IBEX::Time::minutes_to_los( $time_assign_ready )
+    : '';
+
+  $ADM_REQ_DATA{ $adm_req->{ 'ibex' } } = {
+    'patient_name' => $pat_name,
+    'department'   => $pat_info->{ 'dept' },
+    'ed_bed'       => $pat_bed,
+    'age'          => $pat_info->{ 'age' } == 0 ? '' : $pat_info->{ 'age' } . $pat_info->{ 'ageunits' },
+    'gender'          => $pat_gender,
+    'final_diagnosis' => "$fin_dia->{'alienkey'} $fin_dia->{'name'}",
+    'admitroom' => $adm_req->{ 'admitroom' } =~ /\S/ ? $link_admitroom : $room_button,
+    'admitarea' => $adm_req->{ 'admitarea' } =~ /\S/ ? $link_admitarea : $area_button,
+    'time_req'          => $time_request,
+    'time_req_assign'   => $time_req_assign,
+    'time_assign_ready' => $time_assign_ready
+  };
+
+  # Add query displays for this patient
+  my @patient_queries;
+
+  my $saved_queries =
+    $AdmissionRequest->get_saved_queries( $adm_req->{ 'id' } );
+  my %display_queries = %{
+    $AdmissionRequest->convert_to_reporting_display( $saved_queries,
+                                                     \%pending_info )
+    };
+  foreach ( @pending_queries ) {
+    push( @patient_queries, $display_queries{ $_->{ 'mnemonic' } } );
+  }
+  $query_columns = scalar( @patient_queries );
+  $ADM_REQ_DATA{ $adm_req->{ 'ibex' } }->{ 'queries' } =
+    \@patient_queries;
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Pending Admission Requests',
+  'refresh'     => {'query' => '', 'page' => 'ibex6x'},
+  'javascript'  => [
+    '/javascript/trackingboard.js',
+  ],
+);
+print $MP->get_display();
+
+if ($admitted) {
+  print <<'EOA';
+<script type="text/javascript">
+  alert("Admission Request already created by another user");
+  parent.parent.location = "/ibex6x.ibx";
+</script>
+EOA
+exit(1);
+}
+
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'ibex6x.grid';
+my $BASEURL  = "ibex6x.ibx?dogrid=ibex6x";
+
+our $IBEXGRID;
+if ( $DOGRID ) {
+  lib19qs_extract( $GRIDFILE, $params );
+}
+else {
+  $IBEXGRID = IBEX::GRID->new();
+  $IBEXGRID->set_header( \@FLDNAMES, \@column_types );
+
+  {
+    use locale;
+    foreach (
+      sort {
+        $ADM_REQ_DATA{ $a }->{ 'patient_name' }
+          cmp $ADM_REQ_DATA{ $b }->{ 'patient_name' }
+      } keys %ADM_REQ_DATA
+      )
+    {
+      my $new_row;
+      my @FLDS = ( $ADM_REQ_DATA{ $_ }->{ 'patient_name' } );
+      push( @FLDS, $ADM_REQ_DATA{ $_ }->{ 'department' } )
+        if ( $num_act_dept > 1 );
+      push( @FLDS,
+            $ADM_REQ_DATA{ $_ }->{ 'ed_bed' },
+            $ADM_REQ_DATA{ $_ }->{ 'gender' },
+            $ADM_REQ_DATA{ $_ }->{ 'age' },
+            $ADM_REQ_DATA{ $_ }->{ 'final_diagnosis' },
+            $ADM_REQ_DATA{ $_ }->{ 'admitroom' },
+            $ADM_REQ_DATA{ $_ }->{ 'admitarea' } );
+
+      # Add query display values to the list of fields for this patient
+      push( @FLDS,
+            map { $_->{ 'value' } }
+              @{ $ADM_REQ_DATA{ $_ }->{ 'queries' } } );
+
+      push( @FLDS,
+            $ADM_REQ_DATA{ $_ }->{ 'time_req' },
+            $ADM_REQ_DATA{ $_ }->{ 'time_req_assign' },
+            $ADM_REQ_DATA{ $_ }->{ 'time_assign_ready' } );
+
+      $new_row = $IBEXGRID->add_row( @FLDS );
+      $new_row->get_cell( 0 )
+        ->set_html_prefix(
+        qq(<span id="patName_$_" style="display:none">$ADM_REQ_DATA{$_}->{'patient_name'}</span><input onclick="tr_highlight(this);updateCurrentPatient('$_')" type="radio" id="r_$_" name="ibex" value="$_">)
+        );
+      $new_row->get_cell( 0 )
+        ->set_html_href(
+         "ibex6v.ibx?p=$_&u=all\" onclick=\"event.cancelBubble=true;" );
+    }
+  }
+
+  my @FOOTER = ( 'Total Pending:', $IBEXGRID->row_count, '', '', '' );
+  push @FOOTER, '' if ( $num_act_dept > 1 );
+  push @FOOTER, ( map { '' } ( 0 .. $query_columns ) ), 'Avg. Times:', '', '', '';
+
+  my $new_foot = $IBEXGRID->add_footer( @FOOTER );
+  $new_foot->get_cell( @FOOTER - 3 )
+    ->set_calculation( $IBEX::GRID::AVERAGE );
+  $new_foot->get_cell( @FOOTER - 2 )
+    ->set_calculation( $IBEX::GRID::AVERAGE );
+  $new_foot->get_cell( @FOOTER - 1 )
+    ->set_calculation( $IBEX::GRID::AVERAGE );
+}
+
+print '<STYLE TYPE="text/css">',             "\n";
+print 'TD.GRID a:link, TD.GRID a:visited {', "\n";
+print 'color:blue;',                         "\n";
+print 'text-decoration:none;',               "\n";
+print '}',                                   "\n";
+print '</STYLE>',                            "\n";
+print '<!--Output Start-->',                 "\n", '<CENTER>', "\n";
+print '<TABLE ID="mainTable" CLASS="grid" STYLE="WIDTH:0">',       "\n";
+print '<FORM NAME="forma" ACTION="ibex37.mpex" METHOD="POST"><P>', "\n";
+
+lib19html_render( $GRIDFILE, $BASEURL );
+
+print '</P></FORM></TABLE>', "\n";
+
+if (    $IBEXGRID->row_count() > 0
+     && $GRID->get_perm( IBEX::Permission::REPORT_EXTRACT() ) ne 'X' )
+{
+  lib19_form( 'ibex6x.ibx', undef, substr( $ORG->{ 'opts' }, 58, 1 ),
+              'ibex6x' );
+}
+
+print '</CENTER>';
+print $MP->bottom();
+
+##
+##  INPUT: 0 - the href where the button will send you when pressed
+##         1 - the title attribute for the buttton
+##
+sub create_button {
+  my $link  = shift;
+  my $title = shift;
+
+  my $button =
+    '<CENTER><IMG NAME="" SRC="rmi/images/btn_Blank1.gif" STYLE="cursor:hand" ONCLICK="goto_url(\'';
+  $button .= $link;
+  $button .= '\')" ONMOUSEDOWN = "btnMouseDown(this)" TITLE="';
+  $button .= $title . '"></CENTER>' . "\n";
+}
+
+##
+##  INPUT: 0 - the href where the link will send you when clicked
+##         1 - the name attribute for the link
+##         2 - the display text for the link
+##
+sub create_link {
+  my $href = shift;
+  my $name = shift;
+  my $text = shift;
+
+  my $link = '<CENTER><A NAME="' . $name . '" HREF="' . $href . '">';
+  $link .= $text . '</A></CENTER>' . "\n";
+}

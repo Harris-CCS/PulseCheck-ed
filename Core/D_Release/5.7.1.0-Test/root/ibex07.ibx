@@ -1,0 +1,2260 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use feature 'state';
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::AlgMed;
+use IBEX::AlgMed::CurrentMeds;
+use IBEX::DataItems;
+use IBEX::Drug::Rx::TabDisplay;
+use IBEX::Drug::Order;
+use IBEX::Drug::QuickListTab;
+use IBEX::DrugDB;
+use IBEX::DurationOverride::Actions;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::FinalDiagnosis;
+use IBEX::Indication::Actions;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Pharmacy;
+use IBEX::RenderObject::Element;
+use IBEX::Rules;
+use IBEX::Settings::Site;
+use IBEX::SitePreferences;
+use IBEX::SuperSearch;
+use IBEX::Time;
+use IBEX::UserPreferences;
+use IBEX::Utils;
+use IBEX::WS::DDS;
+use IBEX::WS::ERx::update_prescription_events;
+use IBEX::WS::ERx::update_rxchange;
+use IBEX::WS::ERx::update_rxfill;
+use IBEX::WS::ERx::epcs_get_prescriber_status;
+
+use JSON;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex07');
+
+use constant {
+  PRESCRIPTION => 'P',
+
+  ACTION_LABEL            => 'Action',
+  UNIT_LABEL              => 'Unit',
+  SCHEDULE_LABEL          => 'Schedule',
+  NOTES_LABEL             => 'Notes',
+  SHOW_DOSAGE_LABEL       => 'Show dosage information',
+  INACTIVATE_LABEL        => 'Inactivate',
+  INACTIVATE_SHOW_LABEL   => 'Show Inactive',
+  INACTIVATE_HIDE_LABEL   => 'Hide Inactive',
+  INACTIVATE_ACTION_LABEL => 'Make Inactive',
+  ERX_DELETE_LABEL        => 'e-Rx Delete',
+  ERX_CANCEL_LABEL        => 'e-Rx Cancel',
+  LABEL                   => 'Label',
+  REPRINT_LABEL           => 'Reprint',
+  PRESCRIPTION_LABEL      => 'Prescription',
+  SUMMARY_LABEL           => 'Prescription Summary',
+  QUANTITY_LABEL          => 'Quantity',
+  DISPENSE_LABEL          => 'Dispense',
+  WRITE_LABEL             => 'Write',
+  PER_DOSE_LABEL          => 'per dose',
+  TOTAL_LABEL             => 'total',
+  RULES_TITLE             => 'Insight Rules',
+  PHARMACY_RECORD_LABEL   => 'Pharmacy Record',
+  DISP_LABEL              => 'Disp',
+  DOSE_LABEL              => 'Dose',
+  QTY_LABEL               => 'Qty',
+  REFILL_LABEL            => 'Refill',
+  SUB_LABEL               => 'Sub',
+  ENTRY_LABEL             => 'Entry',
+  DATE_LABEL              => 'Date',
+  PRINTER_LABEL           => 'Printer',
+  RE_PRINTER_LABEL        => 'Reprint Printer',
+  NONMED_LABEL            => 'Non-medication',
+  PRE_PRINTED_LABEL       => 'A pre-printed form is being used for prescriptions',
+  DEA_LOOKUP_LABEL        => 'DEA Lookup',
+  DISPLAY_INTS_LABEL      => 'Display Interactions',
+  FORMULARY_STATUS_LABEL  => 'Formulary',
+  CANCEL_LABEL            => 'Cancel ',
+
+  ENTER_LABEL           => 'Enter',
+  ENTERRECON_LABEL      => 'Enter/Reconciliation',
+  ENTERINST_LABEL       => 'Enter/DCI',
+  ENTERMORERX_LABEL     => 'Enter/More Rx',
+
+  ERX_PREPARED          => 'e-Rx Prepared',
+  ERX_FAILED            => 'e-Rx Failed',
+  ERX_ERROR             => 'e-Rx Error',
+  ERX_SENT              => 'e-Rx Sent',
+  ERX_STATUS            => 'e-Rx Status',
+  ERX_AUTH              => 'e-Rx Auth Required',
+  ERX_CHANGE_REQUESTED  => 'e-Rx Change Requested',
+  ERX_CHANGED           => 'e-Rx Changed',
+  ERX_CANCELLED         => 'e-Rx Cancelled',
+  ERX_DELETED           => 'e-Rx Deleted',
+  ERX_NOT_PROCESSED     => 'The Prescription has not yet been submitted for e-Rx processing',
+  ERX_REFILLED           => 'e-Rx Refilled',
+
+  SUPER_SEARCH_LIMIT    => 100,
+};
+
+my ($IBEX, $LIST, $placing_order, $dest,
+    $ACK, $PRN, $PHARMACY, $ERX, $ERX_SEL,
+    $FRM, @DNUM, $DNUM_VAL, $show_inactives,
+    $inactive_count, $erx_failure_count, $erx_changes_count, $change_tab, $erx_failures,
+    $erx_refills_count);
+my $THISCAT = 'all';    # Default to all categories
+our %route_ids = ();
+
+my $rx_order = new IBEX::Drug::Order();
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'c' ) {
+    $THISCAT = substr( $VAL, 0, 4 );
+  }
+  elsif ( $NAM eq 'l' ) {
+    $LIST = $VAL;
+  }
+  elsif ( $NAM eq 'ack' ) {
+    $ACK = 1;
+  }
+  elsif ($NAM eq 'erx') {
+    $ERX_SEL = 1;
+  }
+  elsif ($NAM eq 'frm') {
+    $FRM = $VAL;
+  }
+  elsif ($NAM eq 'dnum') {
+    $DNUM_VAL = $VAL;
+    @DNUM = split(/\^/,$VAL);
+  }
+  elsif ($NAM eq 'show_inactives') {
+    $show_inactives = $VAL;
+  }
+  elsif ($NAM eq 'change_tab') {
+    $change_tab = $VAL;
+  }
+  else {
+    if ($NAM eq 'prn') {
+      $PRN = $VAL;
+    }
+    elsif ($NAM eq 'pharm_val') {
+      $PHARMACY = $VAL;
+    }
+    elsif ($NAM eq 'send_to') {
+      $ERX = $VAL eq 'erx';
+    }
+    elsif ($NAM eq 'dest') {
+      $dest = $VAL;
+    }
+    elsif ($NAM eq 'w' || $NAM =~ /^actionC/ || $NAM =~ /^aql/ || $NAM eq 'ia' || $NAM eq 'rw' || $NAM =~ /^actionR/) {
+      $placing_order = 1;
+    }
+    $rx_order->store_parm($NAM, $VAL);
+  }
+}
+
+my $DRS  = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+my $SHOW = $DRS->{ 'shw' };
+
+my $GRID   = $MP->drs->permissions();
+# Redirect unless the person has write permissions only for Rx
+IBEX::Utils::wlr( 'G' ) unless ( $GRID->is_write( IBEX::Permission::PRESCRIPTIONS() ) );
+
+my $patient = $MP->pat($IBEX);
+
+my $ORG = $MP->org();
+my $ORG_HASH = $ORG->get_all_fields();
+my $ROOT = $ORG->get_field('root');
+my $org_opts = $ORG->org_options();
+
+my $site_settings = IBEX::Settings::Site->new({
+  'site' => $SITE,
+  'db'   => $IDB
+});
+
+my $MSGS;
+foreach my $row ($IDB->select_rows("SELECT type, text FROM msgs WHERE site=?", $SITE)) {
+  $MSGS->{$row->{'type'}} = $row->{'text'};
+}
+
+my $drugdb  = IBEX::DrugDB->new($ORG, $IDB);
+
+my $hx_erx   = $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_HX() ||
+               $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_BOTH();
+my $has_erx  = $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_ORDER() ||
+               $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_BOTH();
+my $can_erx  = $has_erx && $DRS->{'rcopia_username'} && $GRID->is_write(IBEX::Permission::ERX());
+
+my $has_epcs = $ORG->get_setting( 'erx_epcs' ) eq 'Y';
+my $can_epcs = $has_epcs && $DRS->{'epcs_status'} eq 'A';
+
+my $erx_only = $ORG->get_setting( 'erx_only' ) eq 'Y';
+
+my $RXCUSTOMID = $ORG->get_field('rxcustomid');
+my $DEALABEL = $ORG_HASH->{'dealabel'};
+
+if ($PRN && !$ERX) {
+  substr( $SHOW, 9, 1, 'N' );
+  my $tmp;
+  $tmp = "rxprn = $PRN," if( $DRS->{'rxprn'} != $PRN );
+  $IDB->execute("UPDATE drs SET $tmp shw='$SHOW' WHERE num=$USER");
+  $DRS->{'rxprn'} = $PRN;
+}
+elsif ($PHARMACY) {# Make the setting for eRx sticky
+  substr( $SHOW, 9, 1, 'Y' );
+  $IDB->execute("UPDATE drs SET shw='$SHOW' WHERE num=$USER");
+  $patient->set_fields({'pharmacy' => $PHARMACY});
+}
+
+if ($placing_order) {
+  $rx_order->store_parm('insurance', $patient->get_field('insurance'));
+  $rx_order->place_order($IDB, $MP->org(), $DRS, $USER, $patient);
+}
+IBEX::Utils::loc( $dest ) if $dest;
+
+$IBEX = $DRS->{ ibex } if ( $IBEX !~ /\S/ );
+
+$IDB->execute('UPDATE drs SET ibex=? WHERE num=?', $IBEX, $USER) if $IBEX ne $DRS->{'ibex'};
+
+my ( $LABELS, @PNAM, @PNUM );
+my $sql = "SELECT type,descrip,num,pfunction FROM dvc WHERE type IN (?,?,?,?,?) AND status=? AND site=? ORDER BY descrip";
+while ( my $res = $IDB->select_rows( $sql, 'P', 'I', 'W', 'E', 'D', 'Y', $SITE ) ) {
+  if ( $res->{'type'} eq 'E' ) {
+    $LABELS++;
+  }
+  elsif ( $res->{'pfunction'} eq 'P' ) {
+    push( @PNAM, $res->{'descrip'} );
+    push( @PNUM, $res->{'num'} );
+  }
+}
+$LABELS = 0 unless $GRID->is_at_least_read(IBEX::Permission::CHANGE_PATIENT());
+
+if ( $ACK > 0 ) {
+  substr( $SHOW, 33, 1, 'Y') if $ERX_SEL;
+  substr( $SHOW, 12, 1, 'Y' );
+  $IDB->execute( "UPDATE drs SET shw='$SHOW' WHERE num=$USER" );
+}
+elsif ( substr( $SHOW, 12, 1 ) ne 'Y'  || (substr( $SHOW, 33, 1) ne 'Y' && $ERX_SEL)) {
+  require IBEX::HTML::TEMPLATE;
+  my $USERNAME = $DRS->{'first'} . ' ' . $DRS->{'last'};
+  my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex71.tmpl' );
+  $MP->set_all_params('screen_name' => 'Use Acknowledgement');
+  if ($ERX_SEL) {
+    $tmpl->param( 'erx' => 1 );
+    $tmpl->param( 'dnum' => $DNUM_VAL );
+  }
+  $tmpl->param( 'action' => 'ibex07.ibx' );
+  $tmpl->param( 'not_yet_acknowledged' => 1 );
+  $tmpl->param( 'username'             => $USERNAME );
+  $tmpl->param( 'ibex'                 => $IBEX );
+  $tmpl->param( 'agree_msg_start'      => "I," );
+  $tmpl->param( 'agree_msg_end'        => "agree to use the Prescription Writer and/or Medication Services functionality based on these terms and conditions." );
+  $tmpl->param( 'accept_label'         => 'Accept' );
+  $tmpl->param( 'yes_label'            => 'Yes' );
+  $tmpl->param( 'no_label'             => 'No' );
+  my $rx_file = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'rxaccept.txt';
+  open my $fn, '<', $rx_file;
+  my $rx_accept_msg = join( '', <$fn> );
+  close $fn;
+  $tmpl->param( 'rx_accept_msg' => $rx_accept_msg );
+  print $MP->get_display(), $tmpl->output;
+  exit 0;
+}
+
+my @javascript;
+my @onload = (
+  "reauth_settings = {      rx: 'N',"
+                         . " rx_cs: 'N',"
+                         . "   erx: '" . $org_opts->get_option(IBEX::OrgOptions::ERX_AUTHENTICATION()) . "',"
+                         . "erx_cs: 'N'}"
+);
+my $pharmacy;
+if ($can_erx) {
+  # If there's no pharmacy selected, get the last pharmacy for this patient from the previous visit that had a pharmacy assigned.
+  my $current_pharmacy = $patient->get_field('pharmacy');
+  unless ($current_pharmacy =~ /\S/) {
+    my $pharm = new IBEX::Pharmacy('db' => $IDB, 'org' => $ORG);
+    my $last_pharmacy = $pharm->get_last('medrec' => $patient->get_field('medrec'), 'person' => $patient->get_field('person'));
+    if ($last_pharmacy->{'RcopiaID'} =~ /\S/) {
+      $patient->set_fields({ 'pharmacy' => $last_pharmacy->{'RcopiaID'} });
+    }
+  }
+
+  require IBEX::WS::ERx::Helper;
+  $pharmacy = IBEX::WS::ERx::Helper::search_pharmacy($MP, $patient->get_field('pharmacy'));
+}
+
+# Gather the rules/links for the Prescription page
+my $rules = IBEX::Rules->new( $IDB, $ORG_HASH );
+my $rules_table = $rules->get_rule_table( $SITE, $IBEX, 'rxflag', $USER, $DRS, 1 );
+
+my $erx_update_rxchange = IBEX::WS::ERx::update_rxchange->new(  $IDB, { 'org' => IBEX::Org->new(1) } );
+my $rx_change_result = $erx_update_rxchange->send_command('update_rxchange');
+# Update the e-Rx status of any prescriptions submitted but not completed
+# This must be done before list of prescriptions is retreived for the Presctription Record table
+my $erx_process_status;
+my $erx = IBEX::WS::ERx::update_prescription_events->new($IDB, {
+  'org'         => $MP->org(),
+  'patient'     => $patient,
+});
+
+if ( keys %{$rx_change_result} ) {
+  $erx_update_rxchange->store( $rx_change_result );
+} else {
+  $erx_process_status = 'Unable to retrieve e-Rx Rx Change Request information from Dr. First (rcopia) server';
+}
+
+my $erx_update_rxfill = IBEX::WS::ERx::update_rxfill->new(  $IDB, { 'org' => IBEX::Org->new(1) } );
+my $rx_fill_result = $erx_update_rxfill->send_command('update_rxfill');
+if ( keys %{$rx_fill_result} ) {
+  $erx_update_rxfill->store( $rx_fill_result );
+} else {
+  $erx_process_status = 'Unable to retrieve e-Rx Rx Fill information from Dr. First (rcopia) server';
+}
+
+my $epcs_status = IBEX::WS::ERx::epcs_get_prescriber_status->new($IDB, {'org' => $MP->org()});
+
+if ( $erx->get_prescriptions() ) {
+  my $result = $erx->send_command('update_prescription_events');
+  if ($result) {
+    $erx->store($result, $patient);
+  }
+  else {
+    $erx_process_status = 'Unable to retrieve current e-Rx Status';
+  }
+}
+
+# read the prescriptions ordered from the current visit
+# as well as from previous visits when a 'medrec' id exists.
+my ( %PRO, @ibex_rx );
+foreach ($patient->get_field('medrec') =~ /\S/ ? ('pat', 'hst') : ('pat')) {
+  my $sqlwhere =
+    ( $patient->get_field('medrec') =~ /\S/ )
+    ? ",$_ WHERE rx.site=$SITE AND $_.site=$SITE AND $_.medrec='".$patient->get_field('medrec')."' AND rx.ibex=$_.ibex"
+    : "WHERE ibex='$IBEX' AND site=$SITE";
+
+  my $sql = "SELECT rx.*
+             FROM rx $sqlwhere
+             ORDER BY rx.ibex DESC, sysdate DESC, name";
+  while ( my $rx = $IDB->select_rows( $sql ) ) {
+    if ($rx->{'status'} eq 'I') {
+      $inactive_count++;
+      next if $show_inactives ne 'Y';
+    }
+    if ($rx->{'status'} ne 'I' && $rx->{'ibex'} == $IBEX && $rx->{'usr'} == $USER) {
+      if ($rx->{'erx_status'} eq 'E') {
+        $erx_failure_count++;
+      }
+      if ($rx->{'erx_notification_id'} gt '') {
+        $erx_changes_count++;
+      }
+    }
+    $rx->{'trxdate'} = substr($rx->{'sysdate'}, 0, 12);
+    push @ibex_rx, $rx;
+    $PRO{ $rx->{'usr'} || 0 } = 1;
+  }
+  
+  # read the refill requests from the current visit
+  my $sql2 = "SELECT rcopia_refill.*
+             FROM rcopia_refill WHERE ibex='$IBEX' AND site=$SITE
+             ORDER BY rcopia_refill.ibex DESC, timestamp DESC, refill_text";
+  while ( my $refill = $IDB->select_rows( $sql2 ) ) {
+    if ($refill->{'status'} eq 'pending' && $refill->{'drs_num'} == $USER) {
+      $erx_refills_count++;
+    }
+  }
+}
+
+# process the tab information
+my ( @tab_selects, @full_rx_list );
+my %ndcs;
+
+my %DRUG_ARGS = (
+  'db'            => $IDB,
+  'style'         => 'table',
+  'table_width'   => 3,
+  'ibex'          => $IBEX,
+  'org'           => $ORG_HASH,
+  'drs'           => $DRS,
+  'pat'           => $patient->get_all_fields(),
+  'site'          => $SITE,
+  'rx_hold_check' => 1,
+  'target'        => PRESCRIPTION,
+  'medrec'        => $patient->get_field('medrec'),
+  'checklist'     => {},
+);
+
+my (@erx_drug_history, $erx_drug_hist_indicator);
+
+my ($allergy_ovr_list, $medication_ovr_list) = IBEX::AlgMed::get_overrides($IDB, $ORG->get_field('interactcs'));
+my $tab_display = IBEX::Drug::Rx::TabDisplay->new({
+  'allergy_overrides' => $allergy_ovr_list,
+  'db'  => $IDB,
+  'medication_overrides' => $medication_ovr_list,
+  'mp' => $MP,
+  'patient'  => $patient,
+  'has_erx'  => $has_erx,
+  'can_erx'  => $can_erx,
+  'has_epcs' => $has_epcs,
+  'can_epcs' => $can_epcs,
+  'erx_only' => $erx_only,
+  'user' => $USER,
+});
+
+$MP->javascript({'/javascript/popup_iframe.js' => 'load'});
+my $has_erx_consent = $patient->get_field('erx_med_hst_consent') ne 'Y';
+if ($hx_erx) {
+  if ($has_erx_consent) {
+    $MP->javascript({'/javascript/erx/update_drug_history.js' => 'load'});
+    my $AlgMed = IBEX::AlgMed::CurrentMeds->new(\%DRUG_ARGS);
+    if ( $patient->get_field('rcopia_drug_history') eq 'Y' ) {
+      for ( @{ $AlgMed->get_patient_erx_history() } ) {
+        $_->{'ccd_med'}     = 1;
+        $_->{'unit_text'}   = $_->{'unit_sel'}  = $_->{'unit'};
+        $_->{'route_text'}  = $_->{'route_sel'} = $_->{'route'};
+        $_->{'sched_text'}  = $_->{'sched_sel'} = $_->{'schedule'};
+        $_->{'cmt'}         = $_->{'comments'};
+        $_->{'erx_date'}    = $_->{'fill_date'};
+        push @erx_drug_history, $_;
+      }
+    }
+
+    if ($patient->get_field('rcopia_drug_history') ne 'Y' || !@erx_drug_history) { # if pat table claims we have erx history, but none was found, try again
+      my $display = IBEX::RenderObject::Element->new('div', {
+        'id' => 'update_drug_history_update',
+        'text' => 'e-Rx Drug History: ',
+        'children' => [
+          ['img', {
+            'src' => 'rmi/images/progress_indicator.gif', ## set this as the source, even though it will be replaced
+            'id' => 'update_drug_history_indicator',
+          }],
+        ],
+      });
+      $erx_drug_hist_indicator = $display->get_html();
+      $MP->javascript({'/javascript/erx.js' => 'load'});
+      $MP->onload("updateDrugHistory('RX',0)");
+    }
+  }
+  else {
+    $has_erx_consent = 0;
+  }
+}
+if ( $has_erx && $erx_only && ! $can_erx ) {
+  print $MP->get_bottom();
+  exit;
+}
+
+my $TX = 0;
+my ( @ibex_rx_rows, $last_row, $BTNCTR, $HX, $LIMIT, $MAXSIG, %DRSI );
+if (@ibex_rx) {
+  $MAXSIG = $IDB->select_row("SELECT MAX(sysdate) AS maxsigdate FROM trx WHERE ibex=? AND site=? AND type=? AND service=? AND usr=?", $IBEX, $SITE, 'I', 302, $USER)->{'maxsigdate'};
+
+  my @prokeys = keys %PRO;
+  $sql = 'SELECT num,init FROM drs WHERE site=? AND num IN (' . join(',', (('?') x @prokeys)) . ')';
+  while (my $res = $IDB->select_rows($sql, $SITE, @prokeys)) {
+    $DRSI{ $res->{'num'} } = $res->{'init'};
+  }
+}
+
+my $indications = IBEX::Indication::Actions->new($ORG)->get_medication_indication_descriptions();
+my $durations = IBEX::DurationOverride::Actions->new($ORG)->get_duration_override_descriptions();
+my $diagnoses = IBEX::FinalDiagnosis->new('pat' => $IBEX, 'org' => $ORG, 'drs' => $DRS, 'db' => $IDB)->get_diagnoses_options();
+my @cs_indications = map {{'value' => $_->{'code'}, 'text' => $_->{'description'}}} @{$diagnoses};
+my %cs_indications = map { $_->{'value'} => $_->{'text'} } @cs_indications;
+
+my $has_printed_drugs;
+foreach my $row (@ibex_rx) {
+  my %h = (
+    'label_column' => ( $LABELS ) ? 1 : 0,
+    'ibex'         => $IBEX,
+    'losecs'       => $row->{'losecs'},
+    'sysdate'      => $row->{'sysdate'},
+    'status'       => $row->{'status'},
+  );
+  if ( $IBEX eq $row->{'ibex'} && $row->{'ndc'} && ! $row->{'erx_status'} ) {
+    $h{'show_label'} = 1;
+    $has_printed_drugs = 1;
+  }
+  $HX++;
+  my $FROM = $row->{'trxdate'};
+  if ( $HX == 1 ) {
+    $LIMIT = IBEX::Time::subtract_days(91, $FROM); # ~3 months
+  }
+
+  my $DATE = IBEX::Time::date2str( $FROM );
+  if ( $LIST ne 'l' && $FROM lt $LIMIT ) {
+    $h{'last_row'} = 1;
+    $h{'date'}     = $DATE;
+    push( @ibex_rx_rows, \%h );
+    $last_row = \%h;
+    last;
+  }
+
+  my $USR = $DRSI{ $row->{'usr'} };
+
+  $h{'data_row_num'} = ( $TX % 2 );
+  $TX++;
+
+  my $notes = table_cell_display(join("\n", grep { /\S/ } $row->{'short_notes'},
+      ($row->{'indication'} =~ /\S/ ? 'Antimicrobial Indication: ' . ($indications->{($row->{'indication'})} =~ /\S/ ? $indications->{($row->{'indication'})} : $row->{'indication'}) : ''),
+      ($row->{'daily_med_mme'} =~ /\S/ ? 'Daily MED/MME: ' . $row->{'daily_med_mme'} : ''),
+      ($row->{'duration'} =~ /\S/ ? 'Duration Override Reason: ' . ($durations->{$row->{'duration'}} =~ /\S/ ? $durations->{$row->{'duration'}} : $row->{'duration'}) : ''),
+      ($row->{'ctl_sub_indication'} =~ /\S/ ? 'Rx Indication: ' . $cs_indications{$row->{'ctl_sub_indication'}} : ''),
+      $row->{'opt_notes'}, $row->{'notes'}), 'centered'
+  );
+
+  if ($notes->{'text'} =~ /\S/ || $row->{'indication'} =~ /\S/) {
+    $notes->{'text'} = qq[<span class="note-full" title="$notes->{'text'}"></span>];
+  }
+
+  $h{'row_cells'} = [
+    table_cell_display($row->{'name'}),
+    table_cell_display($row->{'dose'}, 'text-right border-no-right'),
+    table_cell_display(IBEX::AlgMed::get_medication_unit_name($row->{'unit'}, $SITE, $IDB), 'text-left border-no-left'),
+    table_cell_display(IBEX::AlgMed::get_prescription_schedule_name($row->{'schedule'}, $SITE, $IDB)),
+    table_cell_display($row->{'dispense'}, 'text-right border-no-right'),
+    table_cell_display(IBEX::AlgMed::get_medication_unit_name($row->{'dispense_unit'}, $SITE, $IDB), 'text-left border-no-left'),
+    table_cell_display($row->{'refills'}, 'centered'),
+    table_cell_display($row->{'substitute'}, 'centered'),
+    $notes,
+    table_cell_display($USR),
+    table_cell_display($DATE, 'text-right'),
+  ];
+
+  my $user_entry = ($row->{'ibex'} == $IBEX && $row->{'usr'} == $USER && $row->{'sysdate'} > $MAXSIG) ? 1 : 0;
+  $h{'action'} = '&nbsp';
+
+  $h{'erx_event'} = $row->{'erx_event'};
+  $h{'rcopia'} = $row->{'rcopia'};
+  $h{'order_number'} = $row->{'order_number'};
+  $h{'epcs_token'} = $row->{'epcs_token'};
+  if ( $row->{'status'} eq 'A' ) {
+    if ( $row->{'erx_status'} eq 'P' ) {
+      $h{'action'} = ERX_PREPARED;
+      $h{'erx_event'} = ERX_NOT_PROCESSED;
+    }
+    elsif ( $row->{'erx_status'} eq 'F' ) {
+      $h{'action'} = ERX_FAILED;
+      $h{'failure_link'} = $row->{'ibex'} == $IBEX;
+      $h{'inactivate'} = 1 if $user_entry;
+    }
+    elsif ( $row->{'erx_status'} eq 'E' ) {
+      $h{'action'} = ERX_ERROR;
+      $h{'failure_link'} = $row->{'ibex'} == $IBEX;
+      $h{'inactivate'} = 1 if $user_entry;
+    }
+    elsif ( $row->{'erx_status'} eq 'C' ) {
+      $h{'action'} = ERX_SENT;
+    }
+    elsif ( $row->{'erx_status'} eq 'S' || $row->{'erx_status'} eq 'V' ) {
+      if ( $row->{'erx_notification_id'} ) {
+        $h{'action'} = ERX_CHANGE_REQUESTED;
+        $h{'change'} = 1 if $user_entry;
+      }
+      elsif ( $row->{'erx_fill'} eq 'filled' || $row->{'erx_fill'} eq 'partialFill') {
+        my $sql = 'SELECT TOP 1 event_date FROM ibex..rcopia_erx_events WHERE action=? AND rcopia=? ORDER by rcopia_erx_events_id DESC';
+        my $res = $IDB->select_row( $sql, $row->{'erx_fill'}, $row->{'rcopia'} );
+        $h{'action'} = "$row->{'erx_fill'} on $res->{'event_date'}";
+      }
+      else {
+        my $sql = 'SELECT TOP 1 event_type FROM ibex..rcopia_erx_events WHERE rcopia=? AND event_code IN (?,?,?) ORDER BY rcopia_erx_events_id DESC';
+        # including event codes from update_prescription_events.pm (cancellation responses) and from our dev Dr. First environment
+        my $res = $IDB->select_row( $sql, $row->{'rcopia'}, 'canstat', 'canresp', 'PCcans' );
+        my $erx_cancel_verified = ($row->{'erx_status'} eq 'V' && $res->{'event_type'} eq 'X') ? 1 : 0;
+        $h{'reason'} = $erx_cancel_verified ? $row->{'erx_event'} : undef;
+        $h{'cancel_event'} = $res->{'event_type'} eq 'X' ? 1 : 0;
+        $h{'action'} = ERX_STATUS;
+        $h{'cancel'} = 1 if $user_entry;
+      }
+    }
+    elsif ( $row->{'erx_status'} eq 'U' ) {
+      $h{'action'} = ERX_CHANGED;
+      $h{'inactivate'} = 1 if $user_entry
+    }
+    elsif ( $row->{'erx_status'} eq 'D' ) {
+      $h{'action'} = ERX_DELETED;
+      $h{'inactivate'} = 1 if $user_entry
+    }
+    elsif ( $row->{'erx_status'} eq 'X' ) {
+      $h{'action'} = ERX_CANCELLED;
+      $h{'inactivate'} = 1 if $user_entry
+    }
+    elsif ( $row->{'erx_status'} eq 'A' ) {
+      $h{'action'} = ERX_AUTH;
+      if ( $user_entry ) {
+        $h{'reauth'} = 1;
+        $h{'delete'} = 1;
+      }
+    }
+    elsif ( $row->{'ibex'} eq $IBEX ) {
+      $BTNCTR++; # identify that a printer seletion is required
+      $h{'action'} = REPRINT_LABEL;
+      if ( $user_entry ) {
+        $h{'link_type'} = 'rw';
+        $h{'inactivate'} = 1;
+      }
+    }
+  }
+  else {
+    if ( $row->{'erx_status'} eq 'F' ) {
+      $h{'action'} = ERX_FAILED;
+    }
+    elsif ( $row->{'erx_status'} eq 'E' ) {
+      $h{'action'} = ERX_ERROR;
+    }
+  }
+
+  push @ibex_rx_rows, \%h;
+}
+$LABELS = 0 unless $has_printed_drugs;
+
+my @printers;
+if ( @PNUM > 1 ) {
+  for ( my $lup = 0; $lup < @PNUM; $lup++ ) {
+    push @printers, {
+      'value'   => $PNUM[$lup],
+      'checked' => $DRS->{'rxprn'} == $PNUM[$lup],
+      'text'    => $PNAM[$lup],
+      'br'      => (($lup + 1) % 5 == 0)
+    };
+  }
+}
+
+my $nonmeds_row = ($TX % 2);
+
+# QuickList label declaration
+my ($ql_label,$ql_abbrev);
+# Prescription Printer Options and their values
+my @XLIST;
+$sql = "SELECT id,name AS label,status,misc,misc2 AS name FROM idx WHERE site=? AND type=? ORDER BY id";
+while ( my $res = $IDB->select_rows( $sql, $SITE, 'X' ) ) {
+  push @XLIST, $res;
+  ($ql_label,$ql_abbrev) = @{$res}{'label','name'} if $res->{'id'} eq '_HARD2';
+}
+
+my $CCNT    = 0;
+my $columns = 3;
+my @checkbox_list;
+my $pre_printed_label;
+my $rxtemplate = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'rxtemplate';
+
+# Display Print Option checkboxes
+if (-e $rxtemplate . '.txt' || -e $rxtemplate . '.pdf') {
+  $pre_printed_label = 1;
+} else {
+  for my $info ( @XLIST ) {
+    my $hard_id = $info->{'id'};
+    my $hard_id_parsed = substr( $hard_id, 0, 6 ); # Used for finding ATT options
+    next if ($info->{'status'} eq 'N' || substr($hard_id, 0, 5) ne '_HARD');
+    my $checkbox_attribute = ( $info->{'misc'} eq 'Y' ) ? 'checked' : '';
+
+    # Attending checkboxes are disabled if no attending doctor was assigned,
+    # or Attending doctor is same as the user
+    if (substr($hard_id, 6, 3) eq 'ATT' && (!$patient->get_field('doctor') || $patient->get_field('doctor') eq $USER)) {
+      $checkbox_attribute = 'disabled';
+    }
+
+    if ( $hard_id_parsed eq '_HARD7' && $RXCUSTOMID =~ /\S/ ) {
+      push @checkbox_list,
+        build_checkbox( $info->{'name'},      $checkbox_attribute,
+                        $RXCUSTOMID,,
+                        $RXCUSTOMID, !($CCNT++ % $columns) );
+    } elsif ($hard_id_parsed ne '_HARD2' && $hard_id ne '_HARD3' && $hard_id ne '_HARD_ATT_DEA') {
+      push @checkbox_list,
+        build_checkbox( $info->{'name'},
+                        $checkbox_attribute, $info->{'label'},
+                        '', !($CCNT++ % $columns) );
+    }
+	if ( $hard_id eq '_HARD3' && $DEALABEL =~ /\S/ ) {
+      push @checkbox_list,
+        build_checkbox( $info->{'name'},      $checkbox_attribute,
+                        IBEX::Escape::html_escape($info->{'label'}.' '.$DEALABEL),
+                        '', !($CCNT++ % $columns) );
+    } elsif ($hard_id eq '_HARD_ATT_DEA' && $DEALABEL =~ /\S/) {
+      push @checkbox_list,
+        build_checkbox( $info->{'name'},
+                        $checkbox_attribute, IBEX::Escape::html_escape($info->{'label'}.' '.$DEALABEL),
+                        '', !($CCNT++ % $columns) );
+    }
+  }
+}
+
+# Display Custom Print Option checkboxes
+for my $info (@XLIST) {
+  if (substr( $info->{'id'}, 0, 5 ) ne '_HARD' && $info->{'status'} eq 'Y') {
+    push @checkbox_list, build_checkbox(
+      'extopts',
+      ($info->{'misc'} eq 'Y' ? 'checked' : ''),
+      $info->{'label'},
+      $info->{'label'}, !($CCNT++ % $columns),
+    );
+  }
+}
+
+## get the category list of drugs
+my @list_cat;
+my $sql = 'SELECT id,name FROM idx WHERE type = ? AND site = ? and status <> ? ORDER BY misc,name';
+while (my $cat = $IDB->select_rows($sql, 'BC', $ORG->get_field('rxcatcs'),'I')) {
+  push @list_cat, $cat;
+}
+
+push @javascript, {
+  'javascript/interactions.js' => 'queue',
+  'client06.js' => 'queue',
+  'javascript/char_filter.js' => 'load',
+  'javascript/drug.js' => 'load',
+  'javascript/erx/epcs_launch.js' => 'load',
+  'javascript/forms.js' => 'queue',
+  'javascript/super_search.js' => 'load',
+  'javascript/displays.js' => 'load',
+  'javascript/reauth_rx.js' => 'load',
+  'javascript/jquery-ui.1.9.2/jquery-ui.1.9.2.min.js' => 'load',
+  'javascript/jquery.qtip.min.js' => 'load',
+#  'res/assets/json3.min.js' => 'queue',
+};
+
+my @stylesheets = ('stylesheet/Charting.css', 'res/stylesheets/form.css', 'res/stylesheets/super-search.css', 'res/stylesheets/rx-modal.css');
+my $hospital_info_missing;
+if ($can_erx) {
+  push @onload,
+    'findCoverage([' . join(',', map { "'$_'" } @{$tab_display->get_ndcs()}) . ']);'; ## don't want to use encode because the quotes get wrong
+  if ($erx_failure_count) {
+    push @onload, "jQuery('#qlTab5').show();";
+  }
+  if ($erx_changes_count) {
+    push @onload, "jQuery('#qlTab6').show();";
+  }
+  if ($erx_refills_count) {
+    push @onload, "jQuery('#qlTab8').show();";
+  }
+  if ($has_epcs) {
+    push @onload, 'has_epcs = true;';
+    push @onload, 'can_epcs = true;' if $can_epcs;
+    push @onload, 'initEpcsDrugPermissions();';
+  }
+
+	my $org_preferences = IBEX::SitePreferences->new($IDB, $SITE)->{'prefs'}->{IBEX::SitePreferences::ORG_PREFERENCES()};
+	my @missing_erx_info;
+	push @missing_erx_info, 'Name'     unless $ORG->get_field('name');
+	push @missing_erx_info, 'Street 1' unless $ORG->get_field('street_1');
+	push @missing_erx_info, 'City'     unless $ORG->get_field('city');
+	push @missing_erx_info, 'State'    unless $ORG->get_field('state');
+	push @missing_erx_info, 'Zip'      unless $ORG->get_field('zip');
+	push @missing_erx_info, 'Phone'    unless $org_preferences->{'phone'};
+	if ( @missing_erx_info ) {
+	  $hospital_info_missing = q[Hospital information for e-Rx is missing (] . join ( ', ', @missing_erx_info ) . q[). See your administrator.];
+  	push @onload, qq[ alert ( '$hospital_info_missing' );];
+		if ( $erx_only ) {
+			push @onload, q[disableForm('rxForm');];
+		}
+		else {
+			push ( @onload,
+				q[$('input[name=send_to][value=print]').prop('checked', true);],
+				q[$('input[name=send_to]').attr('disabled',true);]
+			);
+		}
+	}
+}
+
+if ($change_tab =~ /\S/) {
+  push @onload, "changeTab($change_tab);";
+}
+
+# Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'PRESCRIPTION ACCESSED',
+  'data'     => [],
+}));
+
+$MP->set_all_params(
+  'screen_name'     => 'Prescriptions',
+  'onload'          => \@onload,
+  'javascript'      => \@javascript,
+  'stylesheets'     => \@stylesheets,
+  'current_patient' => {'insurance' => 'insurance'},
+	'doctype'         => IBEX::MasterPage::Constants::DOCTYPE_HTML_5(),
+);
+print $MP->get_display();
+print '<center><table width="100%"><tr><td style="width:25%;vertical-align:top;">';
+## if we have eRx on, we need to check the eligibility demographics data
+if ($has_erx) {
+  require IBEX::WS::ERx::Helper;
+  print IBEX::WS::ERx::Helper::eligibility_check($MP), '<br>';
+  if ( $can_erx && $has_epcs ) {
+    print 'User EPCS: <span title="', $epcs_status->status_description($DRS->{'epcs_enrollment'}), '">',
+          ( $can_epcs ? 'Active' : 'Not available' ), '</span><br>';
+  }
+}
+print '<table class="grid">';
+# Display Rules that have fired and are targeted to display on the Rx Writer page
+if ($rules_table) {
+  print '<tr>',
+    '  <th class="grid_header" colspan="2">',
+    '    ',RULES_TITLE,
+    '  </th></tr>';
+  my $i = 0;
+  for ( @{ $rules_table } ) {
+    print '  <tr class="data_row', ( $i % 1 ), '"><td>',
+      ( $_->{'risk_rule'} ? '<IMG CLASS="icon" SRC="/rmi/images/risk_high.gif"> ' : '' ),
+      '    ',                                   $_->{'rule_name'},
+      '&nbsp;&nbsp;<span class="strong_info">', $_->{'descrip'},
+      '</span>&nbsp;&nbsp;  </td><td>', '    ',
+      (
+        $_->{'href'}
+        ? '<a class="standard_link" href="'
+          . $_->{'href'} . '">'
+          . $_->{'link_name'} . '</a>'
+        : '',
+
+        ( $_->{'href'} && $_->{'group_href'} ) ? '<br>' : '',
+
+        $_->{'group_href'}
+        ? '<a class="standard_link" href="'
+          . $_->{'group_href'} . '">'
+          . $_->{'group_link_name'} . '</a>'
+        : ''
+      );
+    print '</td></tr>';
+  }
+}
+
+my $DRUG_DISPLAY = $tab_display->get_drug_display();
+if (my $ft_alg = $DRUG_DISPLAY->free_text_alerts({'colspan' => 2})) {
+  print $ft_alg;
+}
+print '</table></td><td style="width:75%">';
+# Create a data items object and get the rationale value
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::PRESCRIPTIONS()});
+# rationale comes from med svcs
+my $rationale = $di_obj->get(IBEX::DataItems::RATIONALE(),IBEX::DataItems::MEDICATION_SERVICES()) eq 'R' ? 1 : 0;
+
+my $json = new JSON;
+
+my $pat_address;
+if ( $has_epcs ) {
+  my $sql = 'SELECT addr1,city,state,zip FROM adr WHERE site = ? AND medrec = ?';
+  my $res = $IDB->select_row( $sql, $SITE, $patient->get_field('medrec') );
+  $pat_address = ( $res->{'addr1'} && $res->{'city'} && $res->{'state'} && $res->{'zip'} );
+}
+
+my $has_address;
+if ( $patient->get_field('addr1') && $patient->get_field('city') && $patient->get_field('state') && $patient->get_field('zip') ) {
+   $has_address = 1;
+   }
+
+my ($height_ok, $weight_ok);
+my $age_in_days = IBEX::WS::DDS::calculate_AgeInDays( $patient->get_field('dob'), $IBEX);
+# if patient is 18 years or under (18 + 1 to catch all of 18th year.  Logic taken from DDS.pm) then we need weight and height populated
+if ( $age_in_days <= (365 * (18 + 1))) {
+    if ( $patient->get_field('height') > 0 ) { $height_ok = 1;}
+	# if weight is negative (estimated), make it positive
+	if ( abs($patient->get_field('weight')) > 0) { $weight_ok = 1;}
+} else {
+    # patient is over 18yo so we don't care if ht/wt are present or not
+    $height_ok = 1;
+	$weight_ok = 1;
+}
+
+# Display the patient Allergy/Medication information
+print
+  '<table class="grid" style="width:100%">',
+  '<tr><th colspan="3" style="text-align:left"><label data-for="algList,algRecList,currMedsList,medSvcList" class="expanded-all hand">Medication Profile</label></th></tr>',
+  $DRUG_DISPLAY->hie_confirmation(),
+  '  <tr style="vertical-align:top;">',
+  $DRUG_DISPLAY->alg_hist(),
+  $DRUG_DISPLAY->curr_drug(),
+  $DRUG_DISPLAY->curr_med_serv(),
+  '  </tr>',
+  '</table>',
+  '</td></tr></table>',
+  '<script type="text/javascript">', "\n",
+  '  var rationale = ', $rationale, ';', "\n",
+  '  var med_ovr_items = ', $json->encode($medication_ovr_list), ";\n",
+  '  var alg_ovr_items = ', $json->encode($allergy_ovr_list), ";\n",
+  '  var schdList  = [', IBEX::AlgMed::build_option_list( [IBEX::AlgMed::get_prescription_schedule_options($SITE, $IDB)] ), '];', "\n",
+  '  var unitList  = [', IBEX::AlgMed::build_option_list( [IBEX::AlgMed::get_medication_unit_options($SITE, $IDB)] ), '];', "\n",
+  '  var catList  = [', build_option_list(\@list_cat), '];', "\n",
+  '  var has_erx = ', ( $has_erx ? 'true' : 'false' ), ";\n",
+  '  var can_erx = ', ( $can_erx ? 'true' : 'false' ), ";\n",
+  '  var has_epcs = ', ( $has_epcs ? 'true' : 'false' ), ";\n",
+  '  var can_epcs = ', ( $can_epcs ? 'true' : 'false' ), ";\n",
+  '  var erx_only = ', ( $erx_only ? 'true' : 'false' ), ";\n",
+  '  var erx_ui_url = "', $ORG->get_field('erx_ui_url'), '";', "\n",
+  '  var patientRcopiaID =  "', $patient->get_field('rcopia'), '";', "\n",
+  '  var pharmacyRcopiaID = "', $patient->get_field('pharmacy'), '";', "\n",
+  '  var providerState = "', $DRS->{'state'}, '";', "\n",
+  '  var patientAddress = ', ( $pat_address ? 'true' : 'false' ), ";\n",
+  '  var height_ok = ', ( $height_ok ? 'true' : 'false' ), ";\n",
+  '  var weight_ok = ' , ( $weight_ok ? 'true' : 'false' ), ";\n",
+  '  var has_address = ', ( $has_address ? 'true' : 'false' ), ";\n",
+  '  var has_phone = ', ( $patient->get_field('phone') || $patient->get_field('h_phone') ? 'true' : 'false' ), ";\n",
+  '  var drugdb_vendor = "', $drugdb->vendor_name(), '";', "\n",
+  '  var hospital_info_missing = "', $hospital_info_missing, '";', "\n",
+  '  var amsList  = ', $json->encode(IBEX::Indication::Actions->new($ORG)->get_medication_indication_options()), ';', "\n",
+  '  var medIndReq = ', ($di_obj->get(IBEX::DataItems::INDICATION()) eq 'R' ? 1 : 0), ';', "\n",
+  '  var durOvrList  = ', $json->encode(IBEX::DurationOverride::Actions->new($ORG)->get_duration_override_options()), ';', "\n",
+  '  var durOvrReq = ', ($di_obj->get(IBEX::DataItems::DURATION_OVERRIDE()) eq 'R' ? 1 : 0), ';', "\n",
+  '  var dailyMedMmeReq = ', ($di_obj->get(IBEX::DataItems::DAILY_MED_MME()) eq 'R' ? 1 : 0), ';', "\n",
+  '  var csIndList  = ', $json->encode(\@cs_indications), ';', "\n",
+  '  var csIndReq = ', ($di_obj->get(IBEX::DataItems::CS_INDICATION()) eq 'R' ? 1 : 0), ';', "\n",
+  '</script>',
+  '<br>';
+
+  # Display the table of the Rx orders from the Current visit and recent visits within the previous 3 months
+if (@ibex_rx_rows || $last_row) {
+  my $inactivate_heading = INACTIVATE_LABEL();
+  if ($inactive_count) {
+    if ($show_inactives eq 'Y') {
+      $inactivate_heading = "<a href=\"ibex07.ibx?p=$IBEX&show_inactives=N\">"
+        . INACTIVATE_HIDE_LABEL() . '</a>';
+    }
+    else {
+      $inactivate_heading = "<a href=\"ibex07.ibx?p=$IBEX&show_inactives=Y\">"
+        . INACTIVATE_SHOW_LABEL() . '</a>';
+    }
+  }
+  print
+    q[<form name="formb" id="existingRx" action="ibex07.ibx" method="post" onsubmit="return checkPrinter('existingRx')">],
+    '<input type="hidden" name="p" value="', $IBEX, '">',
+    '<input type="hidden" name="ia" value="">',
+    '<input type="hidden" name="rw" value="">',
+    '<input type="hidden" name="rs" value="">',
+    '<table class="grid" style="clear:both;">',
+    '<thead>',
+    ( $erx_process_status ? '<tr class="grid_header"><th colspan="'.( $LABELS ? 13 : 12 ).'">'.$erx_process_status.'</th></tr>' : '' ),
+    '  <tr class="grid_header">',
+    '    <th>', PHARMACY_RECORD_LABEL, '</th>',
+    '    <th colspan="2">', DOSE_LABEL,'</th>',
+    '    <th>', SCHEDULE_LABEL, '</th>',
+    '    <th colspan="2">', DISP_LABEL,     '</th>',
+    '    <th>', REFILL_LABEL,   '</th>',
+    '    <th>', SUB_LABEL,      '</th>',
+    '    <th>', NOTES_LABEL,    '</th>',
+    '    <th>', ENTRY_LABEL,    '</th>',
+    '    <th>', DATE_LABEL,     '</th>',
+    ( $LABELS ? '    <th>' . LABEL . '</th>' : '' ),
+    '    <th>', ACTION_LABEL,   '</th>',
+    '    <th>', $inactivate_heading, '</th>',
+    '  </tr>',
+    '</thead>',
+    '<tbody>';
+
+  for my $r ( @ibex_rx_rows ) {
+    if ( $r->{'last_row'} ) {
+      print '  <tr class="data_row1">',
+        '    <td class="grid" colspan="14">',
+        '      <a class="standard_link" href="ibex07.ibx?p=', $IBEX, '&l=l">',
+        $last_row->{'date'}, ' ...</a>',
+        '    </td>',
+        '  </tr>';
+    } else {
+      if ($r->{'status'} eq 'I') {
+        print qq[<tr class="data_row_inactive">];
+      }
+      else {
+        print qq[<tr class="data_row$r->{'data_row_num'}">];
+      }
+      for my $c (@{$r->{'row_cells'}}) {
+        print qq[<td class="$c->{'class'}">],
+          ($c->{'text'} =~ /\S/ ? $c->{'text'} : '&nbsp;'), '</td>';
+      }
+      my $rx_action = $r->{'reprint'};
+      if ($LABELS) {
+        if ($r->{'status'} eq 'I' || ! $r->{'show_label'} ) {
+          print '<td class="grid">&nbsp;</td>' . "\n";
+        }
+        else {
+          print '<td class="grid"><a class="standard_link" href="ibex1k.ibx?p='
+                . $IBEX . '&l='
+                . $r->{'losecs'} . '">'
+                . LABEL
+                . '</a></td>' . "\n";
+        }
+      }
+      # Action column
+      print '<td class="grid centered">';
+      if ($r->{'action'} eq ERX_ERROR() || $r->{'action'} eq ERX_FAILED()) {
+        if ($r->{'failure_link'}) {
+          print '<a class="standard_link" title="' . IBEX::Escape::html_escape($r->{'erx_event'})
+                . '" href="#" onclick="changeTab(' . "'5'" . ');">'
+                . $r->{'action'} . '<img src="/rmi/images/error1.gif" style="border:none"></a>';
+        }
+        else {
+          print '<span title="' . IBEX::Escape::html_escape($r->{'erx_event'}) . '">' . $r->{'action'}
+                . '<img src="/rmi/images/error1.gif" style="border:none">' . '</span>';
+        }
+      }
+      elsif ($r->{'reauth'}) {
+        print '<a class="standard_link" title="' . IBEX::Escape::html_escape($r->{'erx_event'})
+              . '" href="#" onclick="epcsReauth(' . "'$r->{'epcs_token'}','$r->{'rcopia'}','$r->{'order_number'}'" . ');">'
+              . $r->{'action'} . '</a>';
+      }
+      elsif ($r->{'change'}) {
+        print '<a class="standard_link" title="' . IBEX::Escape::html_escape($r->{'erx_event'})
+              . '" href="#" onclick="changeTab(' . "'6'" . ');">'
+              . $r->{'action'} . '</a>';
+      }
+      elsif ($r->{'link_type'}) {
+        print '<a class="standard_link" title="' . IBEX::Escape::html_escape($r->{'erx_event'})
+              . '" href="#" onclick="submitform(' . "'$r->{'link_type'}','$r->{'losecs'}'" . ');">'
+              . $r->{'action'} . '</a>';
+      }
+      else {
+        print '<span title="' . ($r->{'cancel_event'} ? CANCEL_LABEL : '') . IBEX::Escape::html_escape($r->{'erx_event'}) . '">' . $r->{'action'}
+              . '</span>';
+      }
+      print '</td>', "\n";
+      # Show Inactive column
+      print '<td class="grid centered">';
+      if ($r->{'inactivate'}) {
+        print '<a class="standard_link" href="#" onclick="submitform(' . "'ia','$r->{'losecs'}'" . ');">'
+              . INACTIVATE_ACTION_LABEL . '</a>';
+      }
+      elsif ($r->{'delete'}) {
+        print '<a class="standard_link" href="#" onclick="epcsDelete(' . "'$r->{'rcopia'}','$r->{'order_number'}'" . ');">'
+              . ERX_DELETE_LABEL . '</a>';
+      }
+      elsif ($r->{'cancel'}) {
+        print '<a class="standard_link" ' . ($r->{'reason'} ? 'title="' . $r->{'reason'} . '"' : '')
+              . ' href="#" onclick="erxCancel(' . "'$DRS->{'rcopia_username'}','$r->{'rcopia'}','$r->{'order_number'}'" . ');">'
+              . ERX_CANCEL_LABEL . '</a>';
+      }
+      else {
+        print '&nbsp;';
+      }
+      print '</td>', "\n", '</tr>', "\n"
+    }
+  }
+
+
+  if ( $BTNCTR > 0 ) {
+    if ( @PNUM > 1 ) {
+      print '  <tr class="data_row0">',
+        '    <th class="centered" colspan="' . ($LABELS ? 14 : 13 ) . '">',
+        '      <span class="title_info">', RE_PRINTER_LABEL, '</span>:';
+      for my $p (@printers) {
+        print '        <input type="radio" name="prn" value="',
+          $p->{'value'}, '"', ( $p->{'checked'} ? ' checked' : '' ),
+          '>', IBEX::Escape::html_escape($p->{'text'}),
+          ( $p->{'br'} ? '&nbsp;<br>' : '&nbsp;' ), "\n",
+      }
+      print '    </th></tr>';
+    }
+    elsif ( @PNUM == 1 ) {
+      print '<input type="hidden" name="prn" value="', $PNUM[0], '">';
+    }
+  }
+  print "</tdboy></table></form>";
+}
+elsif ($inactive_count) {
+  my $label = INACTIVATE_SHOW_LABEL();
+  print <<"END"
+  <table class="grid">
+    <tr>
+      <th><a href="ibex07.ibx?p=$IBEX&show_inactives=Y">$label</a></th>
+    </tr>
+  </table>
+  <br>
+END
+}
+
+if ($hx_erx) {
+  if (!$has_erx_consent) {
+    require IBEX::WS::ERx::Constants;
+    print '<div class="required_field centered">',IBEX::WS::ERx::Constants::WITHDREW_ERX_HX_CONSENT(),'</div>';
+  }
+  elsif (@erx_drug_history || $erx_drug_hist_indicator) {
+    print
+      '<table class="grid" style="clear:both;" id="erx_history"><thead>',
+      '<tr class="grid_header">',
+      '<th>',
+      q[<span data-for="erx_entry" class="accordian-collapsed"></span>e-Rx History<span class="sorter">],
+      ' </th>',
+      '<th>', DOSE_LABEL,     '</th>',
+      '<th>', SCHEDULE_LABEL, '</th>',
+      '<th>', DISP_LABEL,     '</th>',
+      '<th>', REFILL_LABEL,   '</th>',
+      '<th>', SUB_LABEL,      '</th>',
+      '<th>', DATE_LABEL,     '<span class="sorter"></th>',
+      '</tr></thead>';
+
+
+    if ( $erx_drug_hist_indicator ) {
+      print '<tr class="data_row0" id="erx_progress_row"><td colspan="7">', $erx_drug_hist_indicator, '</td></tr>';
+    }
+    print '<tbody class="HIDE" id="erx_entry">';
+    unless ( $erx_drug_hist_indicator ) {
+      my $row = 0;
+      for my $sel ( @erx_drug_history ) {
+        $row = $row ? 0 : 1;
+        print <<"END";
+  <tr class="data_row$row">
+    <td class="grid hand link" title="More Information" onclick="showMedDetails($sel->{'id'});">$sel->{'source_drug_description'}</td>
+    <td class="grid_num">$sel->{'dose'} $sel->{'unit'}</td>
+    <td class="grid">$sel->{'schedule'}</td>
+    <td class="grid_num">$sel->{'quantity'} $sel->{'quantity_unit'}</td>
+    <td class="grid_num">$sel->{'refills'}</td>
+    <td class="grid">$sel->{'substitution_permitted'}</td>
+    <td class="grid_num">$sel->{'fill_date'}</td>
+  </tr>
+END
+      }
+      print '<tr class="grid_header"><th colspan="7">Certain information may not be available or accurate. Independently verify medication history.</th></tr>';
+    }
+    print '</tbody></table>';
+  }
+}
+
+if (exists $MSGS->{'rx_banner'}) {
+  # Make URLs into links. This may need to be tweaked. jrudolph 2017-11-17
+  my $rx_banner = $MSGS->{'rx_banner'};
+  $rx_banner =~ s/(http[s]?\:\S+)/<a href='$1' onclick="window.open('$1','newwindow','scrollbars=yes,resizable=yes,width=800,height=600'); return false;">$1<\/a>/g;
+  $rx_banner =~ s/\n/<BR>/g;
+  # Give the banner a bit of style
+  print "<style>.rx_banner{color:red;font-weight:bold;font-size:12pt;}.rx_banner A{color:#0066CC;font-size:11pt}</style>";
+  # Print the banner
+  print "<br/><div class='rx_banner'>$rx_banner</div><br/>";
+}
+
+# Build a list of information for 'recall' selections
+my @recall_patients;
+if ($org_opts->get_option(IBEX::OrgOptions::HX_LOOKUP()) eq IBEX::OrgOptions::YES()) {
+  @recall_patients = check_for_recall();
+
+  # Display a group of patients with similar charactiristics (Recall)
+  if (@recall_patients) {
+    print '</center>',
+      '<table>',
+      '  <tr>';
+    for my $c ( @recall_patients ) {
+      print qq[    <td style="vertical-align:top;" id="recallCell$c->{'ibex'}">],
+        '      ',
+        ($c->{'use_span'} ? '<span class="moderate_info">' : '' ),
+        qq[      <a class="standard_link" onclick="recall(this, '$c->{'ibex'}')" href="#">],
+        $c->{'gender_age'}, ' ', $c->{'diagnosis'}, ' / ', $c->{'complaint'}, '</a>&nbsp;',
+        ( $c->{'use_span'} ? '</span>' : '' );
+      for my $p ( @{ $c->{'recall_drugs'} } ) {
+        print '<br>', $p->{'name'};
+      }
+      print '    </td>',
+    }
+    print '  </tr></table><center>';
+  }
+}
+
+my $colspan = IBEX::Drug::Rx::TabDisplay::COLSPAN();
+
+# Set up for processing the Submit in 2 stages (1 - generate table entries/charting; 2 - process e-Rx submits)
+my $order_form = IBEX::RenderObject::Element->new('form', {
+  'id' => 'rxForm',
+  'autocomplete' => 'off',
+  'children' => [
+    ['input', {'type' => 'hidden', 'name' => 'p', 'value' => $IBEX}],
+    ['input', {'type' => 'hidden', 'name' => 'dest',             'id' => 'submitDestination'}],
+    ['input', {'type' => 'hidden', 'name' => 'auth_token',       'id' => 'auth_token'       }],
+    ['input', {'type' => 'hidden', 'name' => 'auth_failure',     'id' => 'auth_failure'     }],
+    ['input', {'type' => 'hidden', 'name' => 'auth_wants_mail',  'id' => 'auth_wants_mail'  }],
+    ['input', {'type' => 'hidden', 'name' => 'auth_method_used', 'id' => 'auth_method_used' }],
+    ['a', {'name' => 'cats'}],
+  ],
+});
+
+my $order_table = IBEX::RenderObject::Element->new('table', {
+  'class' => 'grid font-medium',
+  'id'    => 'mainRxTable',
+});
+$order_table->set_style({'padding-bottom' => '2px', 'width' => '100%'});
+
+my $quicklist_row = IBEX::RenderObject::Element->new('tbody');
+
+my @tab_displays;
+my $current_tab_id = $tab_display->get_tab_id();
+foreach my $tab (@{$tab_display->get_tabs()}) {
+  my $tab_id = $tab->{'id'};
+
+  my $tab_span = IBEX::RenderObject::Element->new('span', {
+    'id' => "qlTab$tab_id",
+    'tab' => $tab_id,
+    'class' => $tab->{'class'},
+  });
+
+  my %link_props = (
+    'text' => $tab->{'label'},
+    'href' => '#',
+  );
+
+  if ($tab_id eq $current_tab_id) {
+    $link_props{'style'} = 'color:white;text-decoration:none;';
+  }
+  else {
+    $link_props{'class'} = 'tab tabbed_link2';
+  }
+  $tab_span->append_child('a', \%link_props);
+  if ($tab_id == IBEX::Drug::QuickListTab::FIRST_AVAILABLE_ID()) {
+    push @tab_displays, ['br'];
+  }
+  push @tab_displays, $tab_span;
+}
+
+my @tab_row_children = (['td', {'children' => \@tab_displays}]);
+if ($GRID->is_write(IBEX::Permission::PRESCRIPTIONS())) {
+  push @tab_row_children, ['td', {
+    'children' => [
+      ['img', {
+        'src' => '/rmi/images/cog.gif',
+        'class' => 'hand right icon-small',
+        'style' => 'filter:alpha(opacity=20);opacity:.2;margin-right:3px',
+        'title' => 'Quick List Manager',
+        'onclick' => "window.location='ibex2w.ibx';",
+      }],
+    ],
+  }];
+}
+
+$quicklist_row->append_child('tr', {
+  'children' => [
+    ['td', {
+      'id' => 'quickListTabs',
+      'colspan' => $colspan,
+      'style' => 'text-align:left;background-color:#E5E5E5',
+      'children' => [
+        ['table', {
+          'style' => 'width:100%',
+          'children' => [
+            ['tr', {
+              'children' => \@tab_row_children,
+            }],
+          ],
+        }],
+      ],
+    }],
+  ],
+});
+
+$order_table->append_child($quicklist_row);
+my @search_boxes;
+
+my $search_url = $drugdb->get_search_url('rx');
+
+my @query_params;
+foreach my $filter ('inpat', 'outpat', 'pyxis') {
+  if ($ORG->get_field('rx'.$filter) eq 'Y') {
+    push @query_params, 'filter[]='.$filter;
+  }
+}
+if ($ORG->get_field('rxexactmatch') eq 'Y') {
+  if (!@query_params) {
+    # force all selected when none are see=lected
+    foreach my $filter ('inpat', 'outpat', 'pyxis') {
+      push @query_params, 'filter[]='.$filter;
+    }
+  }
+}
+if (@query_params) {
+  push @query_params, ( $ORG->get_field('rxexactmatch') eq 'Y' ? 'exact=true' : 'exact=false' );
+  $search_url .= '/formulary';
+}
+
+push @query_params, 'resultLimit=100';
+
+push @query_params, 'erx_search=true';
+$search_url .= '?'.join( '&', @query_params );
+
+my $active_brand_search = IBEX::SuperSearch->new({
+  'name'               => 'rxsearch',
+  'id'                 => 'rxsearch',
+  'class'              => 'form-control super-search-searcher',
+  'style'              => {'width' => '350px'},
+  'maxlength'          => 255,
+  'cache_results'      => 1,
+  'results_only'       => 0,
+  'display_additional' => {'name' => {'padding-left' => '10px', 'font-weight' => 'normal'}},
+  'results_class'      => 'pcp_search',
+  'search_param'       => 'name',
+  'search_url'         => $search_url,
+  'select_result'      => 'search',
+});
+
+my $search_all = IBEX::RenderObject::Element->new('td', {
+  'className' => 'centered',
+  'children' => [
+    $active_brand_search->get_display(1),
+  ],
+});
+
+
+my $cat_select = IBEX::RenderObject::Element->new('td', {'className' => 'centered'});
+my $select = $cat_select->append_child('select', {
+  'name'     => 'cat',
+  'className' => 'form-control',
+  'onchange' => 'dropDownChangeUpdate(this)',
+});
+
+my $categories = $drugdb->get_categories( { 'formulary' => 'rx' } );
+foreach my $category (@{$categories}) {
+  ## Add an empty option before each of the categories
+  if ($category->{'is_cat'}) {
+    $select->add_children(
+      ['option', {}],
+      ['option', { 'innerHTML' => uc $category->{'name'} }],
+    );
+  }
+  else {
+    $select->append_child('option', {
+        'value'     => $category->{'combined_cat'} || $category->{'sub_cat'},
+        'innerHTML' => $category->{'name'},
+    });
+  }
+}
+
+my $brand_select = $cat_select->append_child('select', {
+  'id'       => 'brandSelect',
+  'class'    => 'cloaked form-control',
+  'onchange' => 'dropDownChangeAdd(this)',
+});
+$brand_select->append_child('option');
+push @search_boxes, $search_all, $cat_select;
+my $search_tbody = IBEX::RenderObject::Element->new('tbody', {'class' => 'cloaked','name' => 'searchTbody'});
+$search_tbody->add_children(
+  ['tr', {
+    'children' => [
+      ['td', {
+        'colspan' => $colspan,
+        'children' => [
+          ['table', {
+            'width' => '100%',
+            'children' => [
+              ['tr', {
+                'class' => 'grid_header',
+                'children' => [
+                  ['th', {
+                    'text' => 'Search By Active Ingredient/Name',
+                  }],
+                  ['th', {
+                    'text' => 'Search By Category',
+                  }],
+                ],
+              }],
+              ['tr', {
+                'children' => \@search_boxes,
+              }],
+            ]
+          }]
+        ]
+      }]
+    ]
+  }],
+);
+
+if ( $erx_only ) {
+  $order_table->add_children($search_tbody);
+}
+else {
+  my @selection_children = (
+    ['input', {
+      'type'    => 'checkbox',
+      'name'    => 'w',
+      'id'      => 'wnonmedical',
+      'value'   => 'nonmedical',
+    }],
+  );
+  if ( $has_epcs ) {
+    push @selection_children,
+      ['img', {
+        'id' => "epcs_iconnonmedical",
+        'src' => '/rmi/images/progress_indicator.gif',
+        'title' => '',
+        'style' => 'visibility: hidden',
+      }];
+  }
+  push @selection_children,
+    ['img', {
+      'src' => '/rmi/images/Button_Printer.gif',
+      'title' => "This is a free text prescription.\nThis prescription will be printed.",
+      'id' => "printnonmedical",
+    }],
+    IBEX::Drug::Rx::TabDisplay::get_quick_list_adder('nonmedical');
+
+  my $nonmed_tbody = IBEX::RenderObject::Element->new('tbody', {
+    'class' => 'cloaked',
+    'name' => 'nonMedTbody',
+    'id' => 'newNonMed',
+    'children' => [
+      ['tr', {
+        'class' => 'grid_header',
+        'children' => [
+          ['th', {'text' => WRITE_LABEL}],
+          ['th', {'text' => NONMED_LABEL}],
+          ['th', {'text' => NOTES_LABEL}],
+          ['th', {'colspan' => $colspan - 3}],
+        ],
+      }],
+      ['tr', {
+        'class' => 'data_row1',
+        'children' => [
+          ['td', {
+            'class' => 'grid centered',
+            'children' => \@selection_children,
+          }],
+          ['td', {
+            'style' => 'width:1px;',
+            'children' => [
+              ['input', {
+                'id'   => 'namenonmedical',
+                'name' => 'namenonmedical',
+                'type' => 'text',
+                'size' => '40',
+              }],
+            ],
+          }],
+          ['td', {
+            'class' => 'grid centered',
+            'children' => [
+              ['span', {
+                'class' => 'note-blank hand',
+                'drugId' => 'nonmedical',
+                'id' => 'noteIconnonmedical',
+              }],
+              ['div', {
+                'id' => "noteDlgnonmedical",
+                'name' => 'noteDlg',
+                'children' => [
+                  ['textarea', {
+                    'class' => 'cloaked',
+                    'id' => "notesnonmedical",
+                    'name' => "notesnonmedical",
+                    'style' => 'width:100%;height:95%',
+                  }],
+                ],
+              }],
+            ],
+          }],
+          ['td', {
+            'style' => 'width:99%;',
+            'colspan' => $colspan - 3,
+          }],
+        ],
+      }],
+    ],
+  });
+
+  my $non_med_warning_row = ['tbody', {
+    'name' => 'nonMedTbody',
+    'class' => 'cloaked',
+    'children' => [
+      ['tr', {
+        'children' => [
+          ['td', {
+            'class' => 'admin_required',
+            'colspan'   => $colspan,
+            'innerHTML' => 'Non-Medication prescriptions are free text (no allergy or interaction checking). They cannot be sent as electronic prescriptions.',
+          }],
+        ],
+      }]
+    ],
+  }];
+
+  $order_table->add_children($search_tbody, $nonmed_tbody, $non_med_warning_row);
+}
+
+## set up the javascript variables for the drugs
+my @drug_js_setup;
+
+$order_table->append_child('tbody', {
+  'id' => 'labelRow',
+  'children' => [
+    ['tr', {
+      'class' => 'grid_header',
+      'children' => [
+        ['th', {'text' => WRITE_LABEL}],
+        ['th', {'text' => PRESCRIPTION_LABEL}],
+        ['th', {'id' => 'hdr_3',                 'children' => [ ['span' , { 'innerHTML' => FORMULARY_STATUS_LABEL, 'id' => 'col_3_header'}] ]}],
+        ['th', {'id' => 'hdr_4', 'colspan' => 3, 'children' => [ ['span' , { 'innerHTML' => DOSE_LABEL,             'id' => 'col_4_header'}] ]}],
+        ['th', {'id' => 'hdr_5',                 'children' => [ ['span' , { 'innerHTML' => SCHEDULE_LABEL,         'id' => 'col_5_header'}] ]}],
+        ['th', {'id' => 'hdr_6',                 'children' => [ ['span' , { 'innerHTML' => DISPENSE_LABEL,         'id' => 'col_6_header'}] ]}],
+        ['th', {'id' => 'hdr_7',                 'children' => [ ['span' , { 'innerHTML' => NOTES_LABEL,            'id' => 'col_7_header'}] ]}],
+      ],
+    }]
+  ],
+});
+$order_table->append_child($tab_display->get_display());
+
+my @patient_info = (
+  ['div', {'text' => $patient->get_name()}],
+  ['div', {'text' => $patient->get_field('addr1')}],
+);
+
+if (my $street2 = $patient->get_field('addr2')) {
+  push @patient_info, ['div', {'text' => $street2}];
+}
+
+my $pat_csz = $patient->get_field('city') . ', ' . $patient->get_field('state') . ' ' . $patient->get_field('zip');
+if ($pat_csz =~ /[^,\s]/) {
+  push @patient_info, ['div', {'text' => $pat_csz}];
+}
+
+my ($has_phone, $has_phone_ext);
+if (my $phone = ($patient->get_field('phone') || $patient->get_field('h_phone'))) {
+  my ($h_phone, $ext) = remove_phone_extension($phone);
+  push @patient_info, ['span', {'text' => $h_phone}];
+  if ($ext) {
+    push @patient_info, ['span', {'text' => ' [' . $ext . ']', 'class' => 'faded'}];
+    $has_phone_ext = 1;
+  }
+  push @patient_info, ['br'];
+  $has_phone = 1;
+}
+
+if (my $work_phone = $patient->get_field('w_phone')) {
+  my ($w_phone, $ext) = remove_phone_extension($work_phone);
+  push @patient_info, ['span', {'text' => $w_phone}];
+  if ($ext) {
+    push @patient_info, ['span', {'text' => ' [' . $ext . ']', 'class' => 'faded'}];
+    $has_phone_ext = 1;
+  }
+  $has_phone = 1;
+}
+
+if ($has_phone_ext) {
+  push @patient_info, ['br'], ['div', {'class' => 'faded', 'text' => '[Data excluded from e-Rx submission]'}];
+}
+
+my $send_to_td = IBEX::RenderObject::Element->new('td', {'colspan' => 3});
+if ($can_erx) {
+  if ($has_phone && $has_address && $height_ok && $weight_ok) {
+		my $user_prefs = IBEX::UserPreferences->new($IDB, $USER);
+		my $erx_submit_default =  $user_prefs->get( IBEX::UserPreferences::ERX_SUBMIT_DEFAULT() ) || 'erx';
+
+    my $pharmacy_label = IBEX::RenderObject::Element->new('div', {'style' => 'vertical-align:top;display:inline-block;'});
+    if ($erx_only) {
+      $pharmacy_label->add_children(
+        ['input', {
+          'type' => 'hidden',
+          'name' => 'send_to',
+          'value' => 'erx',
+        }],
+      );
+    }
+    else {
+      $pharmacy_label->add_children(
+        ['input', {
+          'type' => 'radio',
+          'name' => 'send_to',
+          'value' => 'erx',
+          'checked' => ( $patient->get_field('pharmacy') && $erx_submit_default eq 'erx' ),
+        }],
+      );
+    }
+
+    $pharmacy_label->add_children(
+      ['input', {
+        'type' => 'hidden',
+        'name' => 'pharmacy_rcopia',
+        'id' => 'pharmacy_rcopia',
+        'value' => $patient->get_field('pharmacy'),
+      }],
+      ['input', {
+        'type' => 'hidden',
+        'name' => 'epcs_pharm',
+        'id' => 'epcs_pharm',
+        'value' => '',
+      }],
+      ['span', {
+        'class' => 'title_info',
+        'style' => 'padding-right:5px',
+        'text' => 'Pharmacy:',
+      }],
+    );
+
+    $send_to_td->add_children($pharmacy_label, $pharmacy);
+
+    unless ( $erx_only ) {
+      $send_to_td->add_children(
+        ['br'],
+        ['input', {
+          'type' => 'radio',
+          'name' => 'send_to',
+          'value' => 'print',
+          'checked' => !( $patient->get_field('pharmacy') && $erx_submit_default eq 'erx' ),
+        }],
+        ['span', {
+          'class' => 'title_info',
+          'style' => 'padding-right:5px',
+          'text' => PRINTER_LABEL,
+        }],
+      );
+    }
+  }
+  else {
+    if( ! $has_phone) { push @patient_info, '<div class="required_field">Phone is required for e-Rx</div>'; }
+    if( ! $has_address) { push @patient_info, '<div class="required_field">Full address is required for e-Rx</div>'; }
+    if( ! $height_ok) { push @patient_info, '<div class="required_field">Height is required for e-Rx</div>'; }
+    if( ! $weight_ok) { push @patient_info, '<div class="required_field">Weight is required for e-Rx</div>'; }
+  }
+}
+
+my @printer_select;
+# Display the printers
+if (@PNUM > 1) {
+  my @printer_inputs;
+  for (@printers) {
+    push(@printer_inputs,
+      ['option', {
+        'value' => $_->{'value'},
+        'selected' => $_->{'checked'} ? IBEX::RenderObject::Element::TRUE() : IBEX::RenderObject::Element::FALSE(),
+        'text' => IBEX::Escape::html_escape($_->{'text'}),
+      }],
+    );
+  }
+  push @printer_select,
+    ['select', {
+      'name' => 'prn',
+      'children' => \@printer_inputs,
+    }];
+}
+elsif ( @PNUM == 1 ) {
+  push @printer_select, (
+    ['input', {
+      'type' => 'hidden',
+      'name' => 'prn',
+      'value' => $PNUM[0],
+    }],
+    $PNAM[0],
+  );
+}
+
+my @prescriber_info = (
+  ['div', {'text' => $MP->drs()->get_name()}],
+  ['div', {'text' => $ORG->get_field('name')}],
+  ['div', {'text' => $ORG->get_field('street_1')}],
+  ['input', {
+    'type'  => 'hidden',
+    'name'  => 'nadean',
+    'id'    => 'nadean',
+    'value' => $DRS->{'nadean'},
+  }],
+);
+
+if ($ORG->get_field('street_2')) {
+  push @prescriber_info, ['div', {'text' => $ORG->get_field('street_2')}];
+}
+
+my $csz = $ORG->get_field('city').', '.$ORG->get_field('state').' '.$ORG->get_field('zip');
+if ($csz =~ /[^,\s]/) {
+  push @prescriber_info, ['div', {'text' => $csz}],
+}
+
+push @prescriber_info, (
+  ['span', {'class' => 'bold', 'text' => 'Tel: '}],
+  ['#text', {'text' => $DRS->{'phone'} . '&nbsp;'}],
+  ['span', {'class' => 'bold', 'text' => 'Fax: '}],
+  ['#text', {'text' => $DRS->{'fax'}}],
+  ['br'],
+  ['span', {'class' => 'bold', 'text' => 'NPI: '}],
+  ['#text', {'text' => $DRS->{'npi'} . '&nbsp;'}],
+);
+
+if ($RXCUSTOMID =~ /\S/) {
+  push @prescriber_info,
+    ['span', {'class' => 'bold', 'text' => "$RXCUSTOMID: "}],
+    ['#text', {'text' => $DRS->{'rxcustom'}  . '&nbsp;'}];
+}
+
+
+push @prescriber_info, (
+  ['span', {'class' => 'bold', 'text' => 'DEA: '}],
+  ['#text', {'text' => $DRS->{'dea'}}],
+);
+
+my @checkbox_display;
+unless ( $erx_only ) {
+  while (my @checkboxes = splice(@checkbox_list, 0, $columns)) {
+    my @checkbox_data;
+    foreach my $checkbox (@checkboxes) {
+      if ($checkbox->{'name'}) {
+        my %input_info = (
+          'type' => 'checkbox',
+          'name' => $checkbox->{'name'},
+          'text' => $checkbox->{'label'},
+        );
+        if ($checkbox->{'value'} =~ /\S/) {
+          $input_info{'value'} = $checkbox->{'value'};
+        }
+        if ($checkbox->{'checkbox_attribute'}) {
+          ## Set the attribute, plus another one so we don't acccidentally change it
+          $input_info{$checkbox->{'checkbox_attribute'}} = $input_info{'orig' . $checkbox->{'checkbox_attribute'}} =  IBEX::RenderObject::Element::TRUE();
+        }
+
+        push @checkbox_data, ['td', {
+          'align' => 'left',
+          'children' => [['input', \%input_info]],
+        }];
+      }
+    }
+    push @checkbox_display, ['tr', {'children' => \@checkbox_data}];
+  }
+}
+
+if ( $GRID->is_at_least_read( IBEX::Permission::DOCTORS() ) ) {
+  my $dealabel = 'DEA Lookup';
+  if($ORG_HASH->{'dealabel'}) {
+    $dealabel = IBEX::Escape::html_escape($ORG_HASH->{'dealabel'} . ' Lookup');
+  }
+  push @checkbox_display, ['tr', {
+    'children' => [
+      ['td', {
+        'colspan' => $columns,
+        'children' => [
+          ['button', {
+            'class' => 'btn size_xlrg Blank_xlrg_normal',
+            'onmousedown' => 'btnMouseDown(this);',
+            'name' => 'dea',
+            'onclick' => 'DEAlookup();',
+            'text' => $dealabel,
+          }],
+        ],
+      }],
+    ],
+  }];
+}
+
+my @print_options_labels = (
+  ['th', {
+    'rowspan' => 1 + scalar @checkbox_display + ($pre_printed_label ? 1 : 0),
+    'children' => [
+      'Printed',
+      ['br'],
+      'Prescription',
+      ['br'],
+      'Options',
+    ],
+  }],
+);
+unshift @printer_select, ['span', {
+  'class' => 'title_info',
+  'style' => 'padding-right:5px',
+  'text' => PRINTER_LABEL . ':',
+}];
+
+if ($pre_printed_label) {
+  unshift @printer_select, ['div', {
+    'text' => PRE_PRINTED_LABEL,
+  }];
+}
+push @print_options_labels, ['td', {
+  'colspan' => $columns,
+  'children' => [
+    @printer_select,
+  ]
+}];
+unshift @checkbox_display, ['tr', {'children' => \@print_options_labels}];
+
+my @allergy_list;
+foreach my $alg (@{$DRUG_DISPLAY->get_allergy_list()}) {
+  state $did_ft;
+  my $title = $alg->{'title'};
+  my $style;
+  if ($alg->{'free_text'}) {
+    $style = 'background-color:#FF6666;';
+    $title = "Free Text Entry\n" . $title;
+    unless ($did_ft) {
+      unshift @allergy_list,
+        ['span', {
+          'style' => $style,
+          'text' => 'Free Text entries (highlighted) are not checked for allergies or interactions. Please review.',
+        }],
+        ['br'];
+      $did_ft = 1;
+    }
+  }
+  push @allergy_list, ['span', {
+    'class' => $alg->{'class'},
+    'text'  => $alg->{'name'},
+    'title' => $title,
+    'style' => $style,
+  }],
+  ', ';
+}
+pop @allergy_list; ## remove the trailing comma
+
+my @summary_rows;
+if ( $can_erx ) {
+  if ($has_phone && $has_address && $height_ok && $weight_ok) {
+    push @summary_rows,
+      ['tr', {
+        'class' => 'data_row0',
+        'children' => [
+          ['th', {
+            'text' => 'Send To',
+          }],
+          $send_to_td,
+        ],
+      }];
+  }
+  push @summary_rows,
+    ['tr', {
+      'id' => 'people_data',
+      'class' => 'data_row1',
+      'children' => [
+        ['th', {
+          'text' => 'Prescriber',
+        }],
+        ['td', {
+          'children' => \@prescriber_info,
+        }],
+        ['th', {
+          'text' => 'Patient',
+        }],
+        ['td', {
+          'children' => \@patient_info,
+        }],
+      ],
+    }];
+}
+
+push @summary_rows,
+  ['tr', {
+    'class' => 'data_row0',
+    'children' => [
+      ['td', {
+        'class' => 'centered',
+        'colSpan' => $colspan,
+        'children' => [
+          ['table', {
+            'id' => 'newRxList',
+            'class' => 'cloaked grid centered',
+            'style' => 'width:100%',
+            'children' => [
+              ['tr', {
+                'class' => 'grid_header',
+                'children' => [
+                  ['th', {'text' => SUMMARY_LABEL, 'colspan' => 3}],
+                  ['th', {'text' => DOSE_LABEL, 'colspan' => 2}],
+                  ['th', {'text' => SCHEDULE_LABEL}],
+                  ['th', {'text' => DISP_LABEL, 'colspan' => 2}],
+                  ['th', {'text' => REFILL_LABEL}],
+                  ['th', {'text' => SUB_LABEL}],
+                  ['th', {'text' => NOTES_LABEL}],
+                ],
+              }],
+            ],
+          }],
+        ],
+      }],
+    ],
+  }];
+
+unless ( $erx_only ) {
+  push @summary_rows,
+    ['tbody', {
+      'class' => 'data_row1',
+      'children' => \@checkbox_display,
+    }];
+}
+
+push @summary_rows,
+  ['tr', {
+    'class' => 'data_row0',
+    'children' => [
+      ['th', {
+        'text' => 'Notes to Pharmacy',
+      }],
+      ['td', {
+        'colspan' => 3,
+        'children' => [
+          ['textarea', {
+            'rows' => 2,
+            'cols' => 60,
+            'wrap' => 'on',
+            'name' => 't',
+            'id'   => 'pharmNotes',
+          }],
+        ],
+      }],
+    ],
+  }],
+  ['tr', {
+    'class' => 'data_row1',
+    'children' => [
+      ['th', {
+        'text' => 'Allergies',
+      }],
+      ['td', {
+        'colspan' => 3,
+        'children' => \@allergy_list,
+      }],
+    ],
+  }];
+
+if ($DRS->{'subord'} eq 'Y' && $can_erx) {
+  my @supervisor_inputs = (
+    ['option', {
+      'value' => '',
+      'text' => '',
+    }]
+  );
+  while ( my $res = $IDB->select_rows(q[SELECT num, last, first FROM drs WHERE site = ? AND npi > '' AND subord = 'N' and status='A' order by last, first], $SITE)) {
+    push @supervisor_inputs,
+      ['option', {
+        'value' => $res->{'num'},
+        'text' => IBEX::Escape::html_escape( $res->{'last'} . ', ' . $res->{'first'} ),
+        'selected' => $res->{'num'} == $patient->get_field('doctor'),
+      }];
+  }
+  my @supervisor_select;
+  if ( @supervisor_inputs ) {
+    push @supervisor_select,
+      ['select', {
+        'name' => 'supervisor',
+        'class' => 'form-control',
+        'children' => \@supervisor_inputs,
+      }];
+  }
+  push @summary_rows,
+    ['tr', {
+      'class' => 'data_row0',
+      'children' => [
+        ['th', {
+          'text' => 'Supervisor',
+        }],
+        ['td', {
+          'colspan' => 3,
+          'children' => [@supervisor_select],
+        }],
+      ],
+    }];
+}
+
+my $summary_table = IBEX::RenderObject::Element->new('table', {
+  'id' => 'rxSummary',
+  'class' => 'grid font-medium',
+  'children' => \@summary_rows,
+});
+
+my @extra_submits;
+if ($GRID->is_at_least_read(IBEX::Permission::MED_RECONCILIATION())) {
+  push(@extra_submits,
+    '&nbsp;',
+    ['input', {
+      'type' => 'button',
+      'id' => 'recon_button',
+      'class' => 'btn size_mlrg Blank_mlrg_normal',
+      'onclick' => "erxSubmit('ibex1s.ibx?aorm=R&p=$IBEX');",
+      'onmousedown' => 'btnMouseDown(this);',
+      'value' => ENTERRECON_LABEL,
+    }],
+  );
+}
+if ($GRID->is_write(IBEX::Permission::INSTRUCTIONS()) && !$patient->get_field('exitdate')) {
+  push(@extra_submits,
+    '&nbsp;',
+    ['input', {
+      'type' => 'button',
+      'id' => 'inst_button',
+      'class' => 'btn size_mlrg Blank_mlrg_normal',
+      'onclick' => "erxSubmit('ibex93.ibx?p=$IBEX');",
+      'onmousedown' => 'btnMouseDown(this);',
+      'value' => ENTERINST_LABEL,
+    }],
+  );
+}
+
+my $home = $DRS->{'home'} . ($DRS->{'home'} =~ /\?/ ? '&' : '?') . "p=$IBEX";
+
+$summary_table->append_child('tr', {
+  'class' => 'entry_row',
+  'children' => [
+    ['td', {
+      'class' => 'grid',
+      'colspan' => $colspan,
+      'children' => [
+        ['input', {
+          'type' => 'button',
+          'id' => 'enter_button',
+          'class' => 'btn size_mlrg Blank_mlrg_normal',
+          'onclick' => "erxSubmit('$home');",
+          'onmousedown' => 'btnMouseDown(this);',
+          'value' => ENTER_LABEL,
+        }],
+        '&nbsp;',
+        ['input', {
+          'type' => 'button',
+          'id'    => 'more_rx_button',
+          'class' => 'btn size_mlrg Blank_mlrg_normal',
+          'onclick' => "erxSubmit('ibex07.ibx?p=$IBEX');",
+          'onmousedown' => 'btnMouseDown(this);',
+          'value' => ENTERMORERX_LABEL,
+        }],
+        @extra_submits,
+      ],
+    }],
+  ],
+});
+
+my $order_table_div = ['div', {
+  'id' => 'mainRxDiv',
+  'children' => [
+    ['div', {
+      'style' => 'text-align:left',
+      'class' => 'SECTION_left',
+      'children' => [
+        ['label', {
+          'class' => 'expanded',
+          'text' => 'New Prescriptions',
+          'for' => 'mainRxTable',
+        }],
+      ],
+    }],
+    $order_table,
+  ],
+}];
+
+my $rxchange_active_brand_search = IBEX::SuperSearch->new({
+  'name'               => 'rxchangesearch',
+  'id'                 => 'rxchangesearch',
+  'class'              => 'form-control super-search-searcher',
+  'style'              => {'width' => '350px'},
+  'maxlength'          => 255,
+  'cache_results'      => 1,
+  'results_only'       => 0,
+  'display_additional' => {'name' => {'padding-left' => '10px', 'font-weight' => 'normal'}},
+  'results_class'      => 'pcp_search',
+  'search_param'       => 'name',
+  'search_url'         => $search_url,
+  'select_result'      => 'search',
+});
+
+my $rxchange_search_all = IBEX::RenderObject::Element->new('td', {
+  'align' => 'center',
+  'children' => [
+    $rxchange_active_brand_search->get_display(1),
+  ],
+});
+
+my $modal_div = ['div', {
+  'id' => 'rxModalContainer',
+  'style' => 'display: none; position: absolute; right:0; bottom:0; left:0; background-color:rgba(0,0,0,.5);',
+  'children' => [
+    ['div', {
+      'id' => 'rxModalContent',
+      'style' => 'margin:60px auto; padding: 20px; height: 35vh; width: 30vw; box-shadow: 0 3px 7px rgba(0, 0, 0, 0.6);position: relative',
+      'class' => 'SECTION_left',
+      'children' => [
+        ['label', {
+          'class' => 'modal-close',
+          'id' => 'rxModalClose',
+          'text' => '&#x2715;',
+        }],
+        ['label', {
+          'text' => 'Rx Search',
+        }],
+        ['table', {
+          'style' => 'width:100%',
+          'children' => [
+            ['tr', {
+              'children' => [$rxchange_search_all],
+            }],
+          ],
+        }],
+      ],
+    }],
+  ],
+}];
+
+$order_form->add_children($order_table_div, $modal_div, $summary_table);
+
+print $order_form->get_html();
+
+print IBEX::WS::DDS::dds_parameters({
+  'pat'            => $patient->get_all_fields(),
+  'drs'            => $DRS,
+  'org'            => $ORG_HASH,
+  'db'             => $IDB,
+  'triggerElem'    => 'w',
+  'DoseAmount'     => 'quan$$uniq$$',
+  'DoseUnit'       => 'unit$$uniq$$_sel',
+  'RouteID'        => 'rteId$$uniq$$',
+  'TermID'         => 'multum$$uniq$$',
+  'StatusCell'     => 'StatusCell$$uniq$$',
+  'medName'        => 'medname$$uniq$$',
+  'formId'         => 'rxForm',
+});
+
+print '</center>'.$MP->get_bottom();
+
+sub build_checkbox {
+  my (
+       $checkbox_name,  $checkbox_attribute, $checkbox_label,
+       $checkbox_value, $new_line
+     ) = @_;
+
+  return {
+    'name'               => $checkbox_name,
+    'checkbox_attribute' => $checkbox_attribute,
+    'label'              => $checkbox_label,
+    'value'              => $checkbox_value,
+    'newline'            => $new_line,
+  };
+}
+
+sub table_cell_display {
+  my $data = shift;
+  my $extra_class = shift;
+
+  if (substr($data, -2) eq '.0') {
+    $data = substr( $data, 0, -2 )
+  }
+
+  return { 'class' => 'grid ' . $extra_class, 'text' => IBEX::Escape::html_escape($data) };
+}
+
+sub build_option_list {
+  my $list = shift;
+  return join(
+    ',',
+    map {
+          '{"label":' . '"'
+        . IBEX::Escape::js_escape( $_->{'name'} )
+        . '","id":"'
+        . IBEX::Escape::js_escape( $_->{'id'})
+        . '"}'
+      } @{ $list }
+  );
+}
+
+sub check_for_recall {
+  my ($DSQL, $CSQL, @optional_params);
+  if ( $patient->get_field('diagnosis') =~ /\S/) {
+    $DSQL = 'hst.diagnosis=?';
+    push(@optional_params, $patient->get_field('diagnosis'));
+  }
+  if ($patient->get_field('complaint') =~ /\S/) {
+    $CSQL = 'hst.complaint=?';
+    push(@optional_params, $patient->get_field('complaint'));
+  }
+
+  my $SQL = $DSQL && $CSQL
+          ? '(' . $DSQL . ' OR ' . $CSQL . ')'
+          : $DSQL || $CSQL;
+
+  my @recalls;
+  if ($SQL) {
+    my $STARTDATE = IBEX::Time::subtract_days( $ORG->get_field('recall_days') );
+    $STARTDATE = $DRS->{'dateadd'} . '00' if ( $DRS->{'dateadd'} gt substr( $STARTDATE, 0, 12 ) );
+    my $COPYPREV = '';
+    my $KENCOUNT = 0;
+    my (@ROWS, %recall_data);
+
+    my $sql =
+      "SELECT hst.ibex,gender,age,ageunits,diagnosis,complaint,rx.name,
+              rx.ndc,rx.drug_id,rx.form_id,rx.schedule,
+              rx.dose,rx.dispense,rx.unit,rx.dispense_unit
+       FROM hst left join rx on hst.ibex=rx.ibex
+       WHERE hst.ibex>=? AND hst.site=? AND
+             $SQL AND
+             rx.usr=? AND rx.status=? AND
+             hst.ibex <> ?
+       ORDER BY rx.ibex desc,rx.name";
+
+    my $diagnosis = $patient->get_field('diagnosis');
+    my $complaint = $patient->get_field('complaint');
+    my $gender = $patient->get_field('gender');
+    my %seen;
+    while (my $res = $IDB->select_rows($sql, $STARTDATE, $SITE, @optional_params, $USER, 'A', $IBEX)) {
+      $res->{'brand'} = $res->{'name'};
+      $res->{'rx_name'} = IBEX::Drug::Rx::TabDisplay::assemble_name($res);
+      next if $seen{$res->{'ibex'}}->{lc $res->{'rx_name'}}++;
+
+      state $recall_count = 0;
+
+      push @{$recall_data{$res->{'ibex'}}->{'drugs'}}, $res;
+
+      unless (exists $recall_data{$res->{'ibex'}}->{'score'}) {
+        require IBEX::Patient;
+        my $pat = IBEX::Patient->new({'ibex' => $res});
+        $recall_data{$res->{'ibex'}}->{'patient_data'} = {
+          'ibex'       => $res->{'ibex'},
+          'gender_age' => $pat->get_gender_age(),
+          'diagnosis'  => $res->{'diagnosis'},
+          'complaint'  => $res->{'complaint'},
+        };
+
+        my $SCORE = 0;
+
+        if ($diagnosis =~ /\S/ && $diagnosis eq $res->{'diagnosis'} ) {
+          $SCORE += 20
+        }
+
+        if ($complaint =~ /\S/ && $complaint eq $res->{'complaint'} ) {
+          $SCORE += 10
+        }
+
+        if ($gender =~ /\S/ && $gender eq $res->{'gender'} ) {
+          $SCORE += 5
+        }
+
+        my $YEARS = $patient->get_field('age');
+        my $UNITS = $patient->get_field('ageunits');
+
+        if ( $UNITS eq 'D' || $UNITS eq 'M' ) {
+          $YEARS = 0;
+        }
+
+        if ($UNITS) {
+          $SCORE -= (abs($YEARS - $res->{'age'}) / 10);
+        }
+
+        $recall_data{$res->{'ibex'}}->{'score'} = $SCORE;
+        last if ++$recall_count > 5;
+      }
+    }
+
+    foreach my $recall_ibex (sort { $recall_data{$b}->{'score'} <=> $recall_data{$a}->{'score'} } keys %recall_data) {
+      state $recall_drug_count = 0;
+      my %patient_recall_data = %{$recall_data{$recall_ibex}->{'patient_data'}};
+      $patient_recall_data{'recall_drugs'} = [map { {'name' => $_->{'name'}} } @{$recall_data{$recall_ibex}->{'drugs'}}];
+        push @recalls, \%patient_recall_data;
+
+        last if ++$recall_drug_count > 5;
+      }
+    }
+  return @recalls;
+}
+
+## Method: remove_phone_extension
+##
+## Purpose: remove the extension for a phone, since DrFirst can't handle it
+##
+## Params: 0 - the phone number
+##
+## Returns: 0 - the main phone number
+##          1 - the phone's extension
+sub remove_phone_extension {
+  my $phone = shift;
+
+  my $ext;
+  ## Get rid of extensions (allow digits, (, ), -, and space)
+  if ($phone =~ m/[^\d\(\)\-\s]/g) {
+    my $extension_pos = pos($phone) - 1;
+    $ext = substr($phone, $extension_pos);
+    $phone = substr($phone, 0, $extension_pos);
+  }
+
+  return ($phone, $ext);
+}

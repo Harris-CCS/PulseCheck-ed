@@ -1,0 +1,2 @@
+javac PulseCheckScannerApplet.java -cp resources\jars\commons-codec-1.6.jar;resources\jars\commons-logging-1.1.3.jar;resources\jars\fluent-hc-4.3.1.jar;resources\jars\httpclient-4.3.1.jar;resources\jars\httpclient-cache-4.3.1.jar;resources\jars\httpclient-cache-4.3.1.jar;resources\jars\httpcore-4.3.jar;resources\jars\httpmime-4.3.1.jar;resources\jars\jia-core.jar;resources\jars\json-simple-1.1.1.jar;resources\jars\JTwain.jar;"C:\Program Files\Java\jdk1.7.0_71\jre\lib\plugin.jar";
+pause

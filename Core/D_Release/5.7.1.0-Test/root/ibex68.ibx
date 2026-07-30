@@ -1,0 +1,2220 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::Interfaces::Settings;
+use IBEX::MasterPage::Constants;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex68', undef, undef, 1);
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+use File::Basename;
+use Socket;
+use Win32::Service;
+use XML::Simple;
+
+use IBEX::OrgOptions;
+
+use constant {
+  ARCHIVE_CHART_CODING   => 'Archive Chart Coding',
+  ARCHIVE_CPT_CODING     => 'Archive CPT Coding',
+  CCD                    => 'Outbound CCD',
+  CHARGES                => 'Facility Billing',
+  CHART_ENTRY            => 'Chart Entry',
+  CHART_SIGNATURE        => 'Chart Signature',
+  DISCRETE_HL7           => 'Discrete HL7',
+  ERX_STATUS_MONITOR     => 'e-Rx Status Monitor',
+  ECODE_OUTBOUND_BILLING => 'E/Code Outbound Billing',
+  MANUAL                 => 'Manual',
+  MD_SIGNATURE           => 'MD Signature',
+  PHYSICIAN_BILLING      => 'Physician Billing',
+  REMOVE_ED              => 'Remove from ED',
+  TEXT                   => 'Text',
+  VITALS                 => 'Vital Signs',
+};
+
+use constant SERVICE_STATUSES => {
+  '1' => 'Stopped',
+  '2' => 'Starting',
+  '3' => 'Stopping',
+  '4' => 'Running',
+  '5' => 'Continue Pending',
+  '6' => 'Pause Pending.',
+  '7' => 'Paused'
+};
+
+our $server_ip;
+{
+  my $server_name = (gethostbyname('localhost'))[0];
+  my $packed_ip = gethostbyname($server_name);
+  $server_ip = inet_ntoa($packed_ip) if (defined $packed_ip);
+}
+
+my $SEL = 's';
+my %notify_param;
+my ( $LOG, $K, %SCED, @DELSCED, $faceval, $showall, $NOTIFY_CLEAR, $NOTIFY_LIST, $AUDITINPUT );
+
+foreach ( IBEX::Utils::get_params() ) {
+
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ( $NAM eq 's' ) {
+    $SEL = $VAL;
+    next;
+  }    # not part of audit
+  elsif ( $NAM eq 'l' ) {
+    $LOG = $VAL;
+    next;
+  }    # not part of audit
+  elsif ( substr( $NAM, 0, 3 ) eq 'sid' ) {
+    if ( $VAL ) {
+      $K = $VAL;
+      $SCED{$VAL} = [];
+    }
+    else {
+      $K = '';
+    }
+  }
+  elsif ( substr( $NAM, 0, 3 ) eq 'stn' ) {
+    if ( $K ) {
+      $SCED{$K}->[0] = int( $VAL);
+    }
+  }
+  elsif ( substr( $NAM, 0, 3 ) eq 'spu' ) {
+    if ( $K ) {
+      $SCED{$K}->[2] = $VAL;
+    }
+  }
+  elsif ( substr( $NAM, 0, 3 ) eq 'spn' ) {
+    if ( $K ) {
+      $SCED{$K}->[1] = int( $VAL);
+    }
+  }
+  elsif ( $NAM eq 'delsced' ) {
+    push( @DELSCED, $VAL);
+  }
+  elsif ( $NAM eq 'f' ) {
+    $faceval = $VAL;
+  }
+  elsif ( $NAM eq 'x' ) {
+    $showall = $VAL;
+  }
+  elsif ( $NAM eq 'admin_list' || $NAM eq 'doctor_list' ) {
+    # This identifies that there is a new list of users to notify (needed if the list is empty)
+    $NOTIFY_CLEAR = 1;
+    $NOTIFY_LIST .= ',' if $NOTIFY_LIST && $VAL;
+    $NOTIFY_LIST .= $VAL;
+  }
+  elsif ( substr ( $NAM, 0, 7 ) eq 'notify_' ) {
+    $notify_param{$NAM} = $VAL;
+  }
+  $AUDITINPUT .= $NAM . '=' . $VAL . '|';
+}
+
+my $ERR;
+my $TRYENTERPRISE;
+if ( $ENV{'IBEX_INTERFACE'} && ! ( %SCED || @DELSCED || $SEL eq 'c' || $SEL eq 't' || $SEL eq 'ied' || $SEL eq 'erx' ) ) {
+  use IBEX::Proxy;
+  my $ERR = IBEX::Proxy::execute('ibex68.ibx', 'Print Queue');
+  $TRYENTERPRISE = 1;
+}
+
+my $DRS  = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+
+# Check Interfaces Permission
+my $interfacePermIsW = $GRID->is_write(IBEX::Permission::INTERFACES());
+my $interfacePermIsR = $GRID->is_read(IBEX::Permission::INTERFACES());
+
+IBEX::Utils::wlr('G') unless $interfacePermIsW || $interfacePermIsR;
+
+my $AUDITDATE = IBEX::Time::timestamp();
+
+chop $AUDITINPUT;
+IBEX::Audit::audit($IDB, $SITE, $AUDITDATE, $USER, $ENV{'REMOTE_ADDR'}, 'ibex68', $SITE, $AUDITINPUT);
+
+my $ORG  = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{'root'};
+my $OPTS = $ORG->{'opts'};
+
+my $org_opts = IBEX::OrgOptions->new( $ORG->{'opts'} );
+
+my $has_erx = $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_ORDER() ||
+              $org_opts->get_option(IBEX::OrgOptions::ERX()) eq IBEX::OrgOptions::ERX_BOTH();
+
+my $med_hsf_trigger = $org_opts->get_option(IBEX::OrgOptions::TRIGGER_MED_HSF());
+
+# gather services info that is site dependent
+if ( $has_erx ) {
+  my $services_info = $IDB->select_row('SELECT erx_notify_email, erx_notify_staff FROM services WHERE site=?', $SITE);
+  for ( keys %{$services_info} ) {
+    $ORG->{$_} = $services_info->{$_};
+  }
+}
+
+# gather services info only maintained on site 1
+my $rules_bio = $ORG;
+if ($ORG->{'site'} != 1) {
+  $rules_bio = $IDB->select_row('SELECT rules_ip, rules_port, bio_ip, bio_port, gotbio FROM org WHERE site=?', 1);
+}
+
+# TODO: These and opts positions should be moved out of ibex68 and ibex69
+# and into some library where both screens can pull them
+my %NME = (
+  'adt'    => 'ADT',
+  'chg'    => CHARGES,
+  'erx'    => ERX_STATUS_MONITOR,
+  'snd'    => 'Order Entry',
+  'txt'    => TEXT,
+  'rad'    => 'Radiology Results',
+  'ord'    => 'Laboratory Results',
+  'itr'    => 'Outbound ADT',
+  'pas'    => 'Indoor Positioning System',
+  'mon'    => 'Patient Monitors',
+  'bil'    => PHYSICIAN_BILLING,
+  'mfu'    => 'Master File Update',
+  'que'    => 'Print Queue',
+  'uat'    => 'Resource View Mailer',
+  'dia'    => 'Diagnostic Monitor',
+  'tri'    => 'Outbound ADT',
+  'cln'    => DISCRETE_HL7,
+  'med'    => 'Medication',
+  'trn'    => 'Transcription',
+  'rul'    => 'Insight',
+  'rcr'    => 'Meditech History',
+  'adm'    => 'Admission Request',
+  'ecd'    => ECODE_OUTBOUND_BILLING,
+  'pie'    => 'Ibex PIE',
+  'pix'    => 'PIX Query Process',
+  'pdq'    => 'PDQ Query Process',
+  'digsig' => 'Digital Signature Process',
+  'omh'    => 'Medication Services HL7',
+  'omi'    => 'Medication Services Image',
+  'sbq'    => 'Service Broker Queue',
+);
+
+my @MONTHS = IBEX::Time::abbrev_months();
+my $NBSP   = '&nbsp;' x 4;
+my $TDTR   = "</TD></TR>\n";
+my $SCED_FILE   = $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'sced.txt';
+my %FSCED;
+
+if ( %SCED || @DELSCED ) {
+  open my $SCED_FP, '<', $SCED_FILE;
+  while ( <$SCED_FP> ) {
+    chomp;
+    next unless /\S/;
+    my @f = split /\|/, $_;
+    $FSCED{$f[0]} = \@f;
+  }
+  close $SCED_FP;
+
+  if ( %SCED ) {
+    my %conv = ('D' => 86400, 'H' => 3600, 'M' => 60, 'S' => 1);
+    foreach ( keys %SCED ) {
+      my $line;
+      if ( $SCED{$_}->[0] ) {
+        $line = 'T' . $SCED{$_}->[0];
+      }
+      elsif ( $SCED{$_}->[1] ) {
+        my $conv = $conv{$SCED{$_}->[2] } || 1;
+        $line = $SCED{$_}->[1] * $conv;
+      }
+      next unless $line;
+
+      $FSCED{$_}->[0] = $_;
+      $FSCED{$_}->[1] = $line;
+    }
+  }
+  delete @FSCED{@DELSCED};
+
+  open $SCED_FP, '>', $SCED_FILE;
+  foreach ( keys %FSCED ) {
+    print $SCED_FP join( '|', @{ $FSCED{$_} } ), "\n";
+  }
+  close $SCED_FP;
+
+  open my $SET, '>', $ROOT . 'link' . $IBEX::DIR . 'prt' . $IBEX::DIR . 'settings.dat';
+  close $SET;
+  if ( $ENV{'IBEX_INTERFACE'} ) {
+    use IBEX::Proxy;
+    my $ERR = IBEX::Proxy::execute('ibex68.ibx', 'Print Queue');
+    $TRYENTERPRISE = 1;
+  }
+}
+
+my $TITLE = 'Interfaces and Services';
+if ( $TRYENTERPRISE ) {
+  $TITLE = 'Enterprise ' . $TITLE;
+}
+$MP->screen_name($TITLE);
+
+print $MP->get_display();
+print <<JS;
+<SCRIPT>
+function ow(parm)
+ {var urltxt='rep42.ibx?f=ibex68&k=' + parm;
+  newWindow=window.open(urltxt,'new','toolbar=0,location=0,status=0,menubar=0,scrollbars=yes,resizable=yes,height=300,width=500,alwaysRaised=yes');}
+</SCRIPT>
+JS
+
+if ($ERR =~ /\S/) {
+  print 'Error: ', $ERR;
+}
+
+print '<CENTER>';
+tab_link('s', 'Status');
+my $XMLPATH = $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'ip.xml';
+my $XML = XMLin(
+  $XMLPATH,
+  'KeyAttr'       => {'face' => 'name', 'set' => 'name'},
+  'ForceArray'    => [ 'face', 'set' ],
+  'SuppressEmpty' => '',
+);
+my %OPTLIST = ();
+my %CMT;
+my @CFG;
+foreach ( sort keys %{$XML->{'options'} } ) {
+  s/^ibex//;
+  $OPTLIST{$_} = 1;
+}
+if ( -e $XMLPATH ) {
+  tab_link('c', 'Configure');
+  my @order = split(/,/, $XML->{'interface'}->{'define'}->{'sort'});
+  foreach my $name ( keys %{$XML->{'interface'}->{'face'}} ) {
+    my @IPTXT;
+    my $face = $name;
+    $face =~ s/^ibex//;
+    next unless ($NME{substr($face, 0, 3)} =~ /\S/);
+    push(@IPTXT, $name);
+    foreach my $item ( @order ) {
+      my $value = '';
+      if ( defined $XML->{'interface'}->{'face'}->{$name}->{$item} ) {
+        $value = $XML->{'interface'}->{'face'}->{$name}->{$item};
+        if ( $item eq 'desc' ) {
+          $CMT{$face} = $value;
+        }
+      }
+      push(@IPTXT, $value);
+    }
+    my $iptxt = join('|', @IPTXT);
+    push(@CFG, $iptxt);
+  }
+  use locale;
+  @CFG = sort {
+    my @a_field = split(/\|/, $a);
+    my @b_field = split(/\|/, $b);
+    $a_field[2] <=> $b_field[2]
+  } @CFG;
+}
+tab_link('t', 'Triggers');
+
+# tab_link for mapping
+my $xml_file = join($IBEX::DIR, $ROOT . 'link', 'pie', 'config', '1.xml');
+if (-e $xml_file) {
+  print $NBSP, '<A HREF="ibex6i.ibx" CLASS="tabbed_link">Mapping</A>', $NBSP, "\n";
+}
+
+my $linkdir = $ROOT . 'link' . $IBEX::DIR;
+opendir(DIR, $linkdir);
+my @ibexfiles = grep { /^[Ii]bex\w+\.ibx$/ } readdir(DIR);
+closedir(DIR);
+
+my %interface = map { lc($_) => 1 } @ibexfiles;
+
+my ($confdir, @xmlfiles, %pathdata, %pieface);
+my $pie_dir = join($IBEX::DIR, $ROOT . 'link', 'pie', '');
+if (-e $pie_dir) {
+  require "${pie_dir}modules${IBEX::DIR}session_core.pm";
+  my $session_info = PIE::SESSIONINFO->new();
+
+  $confdir = join($IBEX::DIR, $pie_dir . 'config', '');
+  opendir(DIR, $confdir);
+  @xmlfiles =  grep { /^\d+\.xml$/ } readdir(DIR);
+  closedir(DIR);
+  foreach (@xmlfiles) {
+    my $inst = ( split /\./, $_ )[0];
+
+    $pathdata{$_} = $session_info->send_request("$inst|info|all");
+  }
+
+  my $modsdir = join($IBEX::DIR, $pie_dir . 'modules', '');
+  opendir(DIR, $modsdir);
+  my @piemodules = grep { /^\w+(core|alternate|custom|transfer)\.pm$/ } readdir(DIR);
+  closedir(DIR);
+  foreach (@piemodules) {
+    $pieface{lc $_} = 1;
+  }
+}
+
+if ( $SEL eq 't' ) {
+  print '<table class="grid" style="background-color:#E5E5E5">',
+    '<TR CLASS="grid_header"><TH>Interface</TH><TH colspan=6>Triggers</TH></TR>', "\n",
+    '<FORM METHOD=POST NAME=forma ACTION="ibex69.ibx">', "\n";
+  if ( $ORG->{'gotchg'} eq 'Y' || $ORG->{'gotord'} eq 'S' ) {
+    trg(CHARGES, 1);
+    chk('chg', IBEX::OrgOptions::CHG_INF_REMOVE_ED(), REMOVE_ED);
+    chk('chg', IBEX::OrgOptions::CHG_INF_BUTTON(), MANUAL);
+    chk('chg', IBEX::OrgOptions::CHG_INF_ARCHIVE_CHT(), ARCHIVE_CHART_CODING);
+    print "</tr>\n";
+  }
+  if ( $ORG->{'gottxt'} eq 'Y' ) {
+    trg(TEXT, 1);
+    chk('txt', IBEX::OrgOptions::TEXT_INF_REMOVE_ED(),  REMOVE_ED);
+    chk('txt', IBEX::OrgOptions::TEXT_INF_BUTTON(),  MANUAL);
+    chk('txt', IBEX::OrgOptions::TEXT_INF_SIGN(),  CHART_SIGNATURE);
+    chk('txt', IBEX::OrgOptions::TEXT_INF_MD_SIGN(), MD_SIGNATURE);
+    chk('txt', IBEX::OrgOptions::TXT_INF_QUE_CHART(), CHART_ENTRY);
+    my @options = ('00', '10', '20', '30', '720', '1440');
+    my $TIMEDELAY =
+      $XML->{'interface'}->{'face'}->{'ibextxt'}->{'delaytrig'};
+    print '<td>';
+    dd('txtdd', 210, \@options, 1, $TIMEDELAY, 'Delay ');
+    print "</td></tr>\n";
+  }
+  if ( $ORG->{'gotbil'} eq 'Y' ) {
+    trg(PHYSICIAN_BILLING, 1);
+    chk('bil', IBEX::OrgOptions::BIL_INF_REMOVE_ED(), REMOVE_ED);
+    chk('bil', IBEX::OrgOptions::BIL_INF_BUTTON(), MANUAL);
+    chk('bil', IBEX::OrgOptions::BILL_INF_QUE_CODING(), ARCHIVE_CHART_CODING);
+    chk('bil', IBEX::OrgOptions::BILL_INF_QUE_SIGN(), CHART_SIGNATURE);
+    chk('bil', IBEX::OrgOptions::BILL_INF_QUE_MD_SIGN(), MD_SIGNATURE, 1);
+    print "</tr>\n";
+  }
+  if ( substr( $OPTS, 185, 1 ) eq 'Y' ) {
+    trg(DISCRETE_HL7, 1);
+    chk('cln', IBEX::OrgOptions::HL7_INF_QUE_DISCHARGE(), REMOVE_ED);
+    chk('cln', IBEX::OrgOptions::HL7_INF_QUE_CHART(), CHART_ENTRY);
+    chk('cln', IBEX::OrgOptions::HL7_QUE_SIGN(), CHART_SIGNATURE);
+    chk('cln', IBEX::OrgOptions::HL7_QUE_MD_SIGN(), MD_SIGNATURE);
+    chk('cln', IBEX::OrgOptions::HL7_INF_QUE_VITALS(), VITALS);
+    print "</tr>\n";
+  }
+  if ( $ORG->{'gotecode'} ne 'N' ) {
+    trg(ECODE_OUTBOUND_BILLING, 1);
+    chk('ecd', IBEX::OrgOptions::ECODE_INF_QUE_REMOVAL(), REMOVE_ED);
+    chk('ecd', IBEX::OrgOptions::ECODE_INF_QUE_MANUAL(), MANUAL);
+    chk('ecd', IBEX::OrgOptions::ECODE_INF_QUE_CODING(), ARCHIVE_CHART_CODING);
+    chk('ecd', IBEX::OrgOptions::ECODE_INF_QUE_SIGN(), CHART_SIGNATURE);
+    chk('ecd', IBEX::OrgOptions::ECODE_INF_QUE_MD_SIGN(), MD_SIGNATURE, 1);
+    print "</tr>\n";
+  }
+  if ( $ORG->{'gothie'} eq 'Y' ) {
+    trg(CCD, 1);
+    chk('ccd', IBEX::OrgOptions::CCD_QUE_REMOVAL(), REMOVE_ED);
+    chk('ccd', IBEX::OrgOptions::CCD_QUE_MANUAL(), MANUAL);
+    chk('ccd', IBEX::OrgOptions::CCD_QUE_CPT_CODING(), ARCHIVE_CPT_CODING);
+    chk('ccd', IBEX::OrgOptions::CCD_QUE_MD_SIGN(), MD_SIGNATURE, 1);
+    print "</tr>\n";
+  }
+  if ( $interfacePermIsW ) {
+    print '<TR CLASS="grid_footer"><TH COLSPAN=7>', "\n";
+    print '<INPUT TYPE=SUBMIT NAME="updttrig" VALUE="Enter"></TH></TR>', "\n";
+  }
+
+  print '</FORM></TABLE>', "\n";
+  end();
+
+}
+
+if ( $SEL eq 'o' ) {
+  buildopts($faceval);
+  end();
+}
+
+if ( $SEL eq 'c' ) {
+  print
+    '<TABLE CLASS="grid">', "\n",
+    '<TR CLASS="grid_header"><TH>Interface</TH><TH>IP</TH><TH>Port</TH>';
+  print '<TH>Action</TH>' if ($interfacePermIsW);
+  print "</TH></TR>\n";
+
+  foreach ( @CFG ) {
+    my ( $face, $ip, $port ) = ( split /\|/, $_ )[0,1,2];
+    next unless exists $interface{"$face.ibx"};
+    $face =~ s/^ibex//;
+    print '<TR CLASS="data_row0"><TD CLASS="rowlabel"><FORM ACTION=ibex69.ibx METHOD=POST>';
+    if ( $OPTLIST{$face} ) {
+      print
+        '<INPUT TYPE=HIDDEN NAME=f VALUE="', $face, '"><A HREF=ibex68.ibx?s=o&f=ibex', $face, '>',
+        $NME{ substr( $face, 0, 3 ) }, ' ', substr( $face, 3 ), '</A></TD>', "\n";
+    }
+    else {
+      print '<INPUT TYPE=HIDDEN NAME=f VALUE="', $face, '">';
+      print $NME{ substr( $face, 0, 3 ) }, ' ', substr( $face, 3 ), '</TD>';
+    }
+    print '<TD CLASS="grid"><INPUT NAME=i VALUE="', $ip, '" SIZE=15 MAXLENGTH=15></TD>';
+    print '<TD CLASS="grid"><INPUT NAME=p VALUE="', $port, '" SIZE=5 MAXLENGTH=5></TD>';
+    if ( $interfacePermIsW ) {
+      print '<TD CLASS="grid"><INPUT TYPE=SUBMIT VALUE=Enter></TD>';
+    }
+    print '</TR></FORM>', "\n";
+  }
+
+  ## Displays inbound listening ports for Touchpoint on config screen
+  ##
+
+  foreach my $xmlfile ( @xmlfiles ) {
+
+    my $currnum = substr( $xmlfile, 0, -4);
+    my $xmlparser = new XML::Simple(
+      'KeyAttr'       => '',
+      'KeepRoot'      => 1,
+      'ForceArray'    => ['rule'],
+      'SuppressEmpty' => 1,
+    );
+    my $tpconfig = $xmlparser->XMLin($confdir . $xmlfile);
+    my $inbound  = $tpconfig->{'instance'}->{'paths'};
+    my $outbound = $tpconfig->{'instance'}->{'outbound'}->{'paths'};
+
+    # All configuration for TransferTool is done through the mapping page
+    next if (is_transfertool($outbound));
+
+
+    ## Are there any listeners for touchpoint interfaces?
+    ## If so display title and list otherwise skip title display
+    ##
+    trg("TouchPoint ED Main Service $currnum");
+    print '</TD><TD CLASS="grid"></TD><TD CLASS="grid"></TD>';
+
+    ## This is for IN/OUT IP and PORT Listings
+
+    ## Inbounds first
+    ##
+    for my $path ( sort keys %{$inbound } ) {
+      next unless ($inbound->{$path}->{'module'}->{'active'}->{'val'} eq 'YES');
+
+      touchpoint_list($confdir, $xmlfile, $path, $inbound);
+
+      my $IP   = $inbound->{$path}->{'listener'}->{'localhost'}->{'val'};
+      my $PORT = $inbound->{$path}->{'listener'}->{'port'};
+      my $TYPE = 'p3'; ## inbound
+
+      if ($IP =~ /^(127.*\.1|localhost)/i ) {
+        print '<TD CLASS="grid">&nbsp;</TD>', "\n";
+      } else {
+        print '<TD CLASS="grid"><INPUT NAME=i2 VALUE="', $IP, '" SIZE=15 MAXLENGTH=15></TD>';
+      }
+      print '<TD CLASS="grid"><INPUT NAME='.$TYPE.' VALUE="',$PORT, '" SIZE=5 MAXLENGTH=5></TD>', "\n";
+      if ( $interfacePermIsW ) {
+        print '<TD CLASS="grid"><INPUT TYPE=SUBMIT VALUE=Enter></TD>', "\n";
+      }
+      print '</TR></FORM>', "\n";
+    }
+
+    ## Outbounds second
+    ##
+    for my $path ( sort keys %{$outbound } ) {
+      next unless ($outbound->{$path}->{'module'}->{'active'}->{'val'} eq 'YES');
+
+      touchpoint_list($confdir, $xmlfile, $path, $outbound);
+
+      my $IP   = $outbound->{$path}->{'module'}->{'options'}->{'hostaddress'}->{'val'};
+      my $PORT = $outbound->{$path}->{'module'}->{'options'}->{'hostport'}->{'val'};
+      my $TYPE = 'p4'; ## outbound
+
+      print '<TD CLASS="grid"><INPUT NAME=i2 VALUE="', $IP, '" SIZE=15 MAXLENGTH=15></TD>';
+      print '<TD CLASS="grid"><INPUT NAME='.$TYPE.' VALUE="',$PORT, '" SIZE=5 MAXLENGTH=5></TD>', "\n";
+      if ( $interfacePermIsW ) {
+        print '<TD CLASS="grid"><INPUT TYPE=SUBMIT VALUE=Enter></TD>', "\n";
+      }
+      print '</TR></FORM>', "\n";
+    }
+  }
+
+  trg('<A HREF="ibex6s.ibx">Results Config</A>');
+  print '&nbsp;</td><td class="grid">&nbsp;</td><td class="grid">&nbsp;</td></tr>';
+
+  if ($med_hsf_trigger ne 'N') {
+    if ($med_hsf_trigger ne 'H') {
+      trg(qq[<a href="ibex68.ibx?s=o&f=ibexomi">$NME{'omi'}</a>]);
+      print '&nbsp;</td><td class="grid">&nbsp;</td><td class="grid">&nbsp;</td></tr>';
+    }
+    if ($med_hsf_trigger ne 'I') {
+      trg(qq[<a href="ibex68.ibx?s=o&f=ibexomh">$NME{'omh'}</a>]);
+      print '&nbsp;</td><td class="grid">&nbsp;</td><td class="grid">&nbsp;</td></tr>';
+    }
+  }
+
+  # New table section for Services
+
+  print
+    '<TR CLASS="grid_header"><TH>Service</TH><TH>IP</TH><TH>Port</TH>',
+    ($interfacePermIsW ?  '<TH>Action</TH>' : ''),
+    "</TH></TR>\n";
+
+  if ( $rules_bio->{'gotbio'} ne 'N' ) {
+    print '<TR CLASS="data_row0"><FORM ACTION=ibex69.ibx METHOD=POST>', "\n",
+      '<TD CLASS="rowlabel">Biometrics</TD>', "\n",
+      '<TD CLASS="grid"><INPUT NAME="bio_ip" VALUE="',
+      $rules_bio->{'bio_ip'}, '" SIZE=15 MAXLENGTH=15></TD>', "\n",
+      '<TD CLASS="grid"><INPUT NAME="bio_port" VALUE="',
+      $rules_bio->{'bio_port'}, '" SIZE=5 MAXLENGTH=5></TD>', "\n",
+      (
+        $interfacePermIsW
+        ? '<TD CLASS="grid"><INPUT TYPE=SUBMIT VALUE=Enter></TD>'
+        : ''
+      ), "\n",
+      '</FORM></TR>', "\n";
+  }
+  if ( $has_erx ) {
+    print '<TR CLASS="data_row0">', "\n",
+      '<TD CLASS="rowlabel"><A HREF="ibex68.ibx?s=erx">e-Rx Status Monitor</A></TD>', "\n",
+      '<TD CLASS="grid">&nbsp;</TD>', "\n",
+      '<TD CLASS="grid">&nbsp;</TD>', "\n",
+      '<TD CLASS="grid">&nbsp;</TD>', "\n",
+      '</TR>', "\n";
+  }
+
+  if ( index( 'ABCDP', substr( $OPTS, 214, 1 ) ) > -1 ) {
+    print '<TR CLASS="data_row0"><FORM ACTION=ibex69.ibx METHOD=POST>', "\n",
+      '<TD CLASS="rowlabel"><A HREF="ibex68.ibx?s=ied">Insight</A></TD>', "\n",
+      '<TD CLASS="grid"><INPUT NAME="rules_ip" VALUE="',
+        $rules_bio->{'rules_ip'}, '" SIZE=15 MAXLENGTH=15></TD>', "\n",
+      '<TD CLASS="grid"><INPUT NAME="rules_port" VALUE="',
+        $rules_bio->{'rules_port'}, '" SIZE=5 MAXLENGTH=5></TD>', "\n",
+      (
+        $interfacePermIsW
+        ? '<TD CLASS="grid"><INPUT TYPE=SUBMIT VALUE=Enter></TD>'
+        : ''
+      ), "\n",
+      '</FORM></TR>', "\n";
+  }
+
+
+  if ( $ORG->{'services_ip'} ) {
+    print
+      '<TR CLASS="grid_header"><TH>Time Zone IPs</TH><TH>IP</TH><TH> </TH>',
+      ($interfacePermIsW ?  '<TH></TH>' : ''),
+      "</TH></TR>\n",
+      '<TR CLASS="data_row0"><TD CLASS="rowlabel">Services Server IP</TD><TD>', $ORG->{'services_ip'}, '<TD> </TD><TD> </TD>',
+      ($interfacePermIsW ? '<TD> </TD>' : ''),
+      '</TR>', "\n",
+      '<TR CLASS="data_row0"><TD CLASS="rowlabel">Interface Server IP</TD><TD>', $server_ip, '<TD> </TD><TD> </TD>',
+      ($interfacePermIsW ? '<TD> </TD>' : ''),
+      '</TR>', "\n";
+  }
+  print '</TABLE>', "\n";
+  end();
+}
+
+my $TBL = '<TABLE CLASS="grid">' . "\n";
+
+if ( $SEL eq 'erx' || $SEL eq 'ied' ) {
+  my $target = $SEL eq 'erx' ? 'erx' : 'rules';
+
+  # Clear all flags when a new list is to be stored
+  if ($NOTIFY_CLEAR) {
+    $IDB->execute("UPDATE drs SET ${target}_notify=? WHERE site=?", 'N', $SITE);
+  }
+
+  # Set the flags based on the new list
+  if ($NOTIFY_LIST) {
+    $IDB->execute("UPDATE drs SET ${target}_notify=? WHERE num in ($NOTIFY_LIST)", 'Y');
+  }
+
+  my $staff_settings = $ORG->{$target.'_notify_staff'};
+  my %save_setting = ( $target.'_notify_email' => $ORG->{$target.'_notify_email'} );
+  if ( keys %notify_param ) {
+    # save the email recipients if the content has changed.
+    if ( $notify_param{'notify_email'} ne $ORG->{$target.'_notify_email'} ) {
+      $save_setting{$target.'_notify_email'} = $notify_param{'notify_email'};
+    }
+    delete  $notify_param{'notify_email'};
+    delete  $notify_param{'notify_email_saved'};
+    # save the staff notification settings if there are any changes
+    $staff_settings =
+        ( $notify_param{'notify_prescriber'} || 'N' )
+      . ( $notify_param{'notify_attending'} || 'N' )
+      . ( $notify_param{'notify_dr_extender'} || 'N' )
+      . ( $notify_param{'notify_resident'} || 'N' )
+      . ( $notify_param{'notify_nurse'} || 'N' )
+      . ( $notify_param{'notify_nurse_extender'} || 'N' );
+    if ( $staff_settings ne $ORG->{$target.'_notify_staff'} ) {
+      $save_setting{$target.'_notify_staff'} = $staff_settings;
+    }
+    if ( keys %save_setting ) {
+      my $table = $SEL eq 'erx' ? 'services' : 'org';
+      $save_setting{'erx_update'} = 'Y';
+      my $sql = 'UPDATE ' . $table . ' SET ' . join ( ',',  map { $_ . '=?' } keys %save_setting ) . ' WHERE site=?';
+      $IDB->execute( $sql, ( values %save_setting ), $SITE );
+    }
+  }
+
+  my %selected;
+  ( $selected{'notify_prescriber'},
+    $selected{'notify_attending'},
+    $selected{'notify_dr_extender'},
+    $selected{'notify_resident'},
+    $selected{'notify_nurse'},
+    $selected{'notify_nurse_extender'} ) = ( map { $_ eq 'Y' ? ' CHECKED' : ''; } split //, $staff_settings );
+
+  my (%user, %notify_user);
+  my $type_sel = '?';
+  my @type_id  = ( 'A' );
+  my $title_name = 'Insight';
+  if ( $SEL eq 'erx' ) {
+    $type_sel = '?,?';
+    push @type_id,  'D';
+    $title_name = ERX_STATUS_MONITOR;
+  }
+  my $sql = "SELECT num,type,last,first,${target}_notify FROM drs WHERE site=? AND type IN ($type_sel) AND ( status=? OR ${target}_notify=? ) ORDER BY last,first";
+  while (my $info = $IDB->select_rows($sql, $SITE, @type_id, 'A', 'Y')) {
+    if ($info->{$target.'_notify'} eq 'Y') {
+      push @{$notify_user{$info->{'type'}}}, $info;
+    } else {
+      push @{$user{$info->{'type'}}}, $info;
+    }
+  }
+
+  print
+    '<SCRIPT TYPE="text/javascript" SRC="client04.js"></SCRIPT>', "\n",
+    '<FORM METHOD=POST NAME='.$SEL.' ACTION="ibex68.ibx">', "\n",
+    '<INPUT TYPE="HIDDEN" NAME="s" VALUE="'.$SEL.'">',      "\n",
+    $TBL,
+    '<TR CLASS="grid_header"><TH COLSPAN=3>'. $title_name .' - Notifications</TH></TR>', "\n";
+
+  if ( $SEL eq 'erx' ) {
+    print
+
+      '<TR CLASS="template_row">', "\n",
+      '<TD CLASS="rowlable" VALIGN="middle" ALIGN="center">Assigned</TD>', "\n",
+      '<TD CLASS="template">', "\n",
+      '<TABLE BORDER="0">', "\n",
+      '<TR>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_prescriber" VALUE="Y"', $selected{'notify_prescriber'}, '> Prescriber</TD>', "\n",
+      '</TR><TR>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_attending" VALUE="Y"', $selected{'notify_attending'}, '> Attending</TD>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_dr_extender" VALUE="Y"', $selected{'notify_dr_extender'}, '> Doctor Extender</TD>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_resident" VALUE="Y"', $selected{'notify_resident'}, '> Resident</TD>', "\n",
+      '</TR><TR>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_nurse" VALUE="Y"', $selected{'notify_nurse'}, '> Nurse</TD>', "\n",
+      '<TD><INPUT TYPE=CHECKBOX NAME="notify_nurse_extender" VALUE="Y"', $selected{'notify_nurse_extender'}, '> Nurse extender</TD>', "\n",
+      '</TR>', "\n",
+      '</TABLE>', "\n",
+      '</TD></TR>', "\n",
+      '<TR><TD></TD></TR>', "\n",
+      '<TR CLASS="template_row">', "\n",
+      '<TD CLASS="rowlable" ALIGN="center">Users</TD>', "\n",
+      '<TD CLASS="template">', "\n",
+      '<TABLE STYLE="width: 100%">', "\n";
+  }
+
+  for my $id_sel ( @type_id ) {
+    my $type_sel = $id_sel eq 'A' ? 'admin' : 'doctor';
+    my $current_list = join(',', map { $_->{'num'} } @{$notify_user{$id_sel}});
+    print
+      qq[<INPUT TYPE="HIDDEN" NAME="${type_sel}_list" ID="${type_sel}_list" VALUE="$current_list">], "\n",
+      '<TR CLASS="grid">', "\n",
+      '<TD CLASS="grid" STYLE="width: 45%">', "\n",
+      '<SELECT SIZE=8 ID="select_'.$type_sel.'" STYLE="width: 100%">', "\n";
+    foreach my $sel ( @{$user{$id_sel}} ) {
+      print
+        qq[<OPTION VALUE="$sel->{'num'}">$sel->{'last'}, $sel->{'first'}</OPTION>\n];
+    }
+    print
+      '</SELECT>', "\n",
+      '</TD>', "\n",
+      '<TD CLASS="grid centered" STYLE="width: 10%">', "\n",
+      ( ucfirst $type_sel ), "<BR>\n",
+      qq[<INPUT TYPE="BUTTON" NAME="add" VALUE="Add -&gt;" STYLE="width:100px;" onClick="addOpt('select_$type_sel','notify_$type_sel');updateOpts('notify_$type_sel','${type_sel}_list');"><BR>], "\n",
+      qq[<INPUT TYPE="BUTTON" NAME="remove" VALUE="&lt;- Remove" STYLE="width:100px;" onClick="addOpt('notify_$type_sel','select_$type_sel');updateOpts('notify_$type_sel','${type_sel}_list');"><BR>], "\n",
+      '</TD>',  "\n",
+      '<TD CLASS="grid" STYLE="width: 45%">', "\n",
+      '<SELECT SIZE=8 ID="notify_'.$type_sel.'" STYLE="width: 100%">', "\n";
+    foreach my $sel ( @{$notify_user{$id_sel}} ) {
+      print
+        qq[<OPTION VALUE="$sel->{'num'}">$sel->{'last'}, $sel->{'first'}</OPTION>\n];
+    }
+    print
+      '</SELECT>', "\n",
+      '</TD></TR>', "\n";
+  }
+
+  if ( $SEL eq 'erx' ) {
+    print
+      '</TABLE></TD></TR>', "\n",
+      '<TR><TD></TD></TR>', "\n",
+      '<TR CLASS="template_row">', "\n",
+      '<TD CLASS="rowlable" VALIGN="middle" ALIGN="center">E-Mail</TD>', "\n",
+      '<TD CLASS="template" VALIGN="top" ALIGN="left">separate addresses with a semi-colon<BR>', "\n",
+      '<INPUT TYPE=HIDDEN NAME="notify_email_saved" VALUE="', $save_setting{$target.'_notify_email'}, '">',
+      qq[<TEXTAREA ROWS="5" COLS="120" MAXLENGTH=1024 NAME="notify_email">$save_setting{$target.'_notify_email'}</TEXTAREA>], "\n",
+      '</TD></TR>', "\n";
+  }
+
+  print
+    q[<TR CLASS="grid_footer" COLSPAN=2><TD></TD><TD ALIGN=CENTER><INPUT TYPE="SUBMIT" VALUE="Enter"></TD><TD></TD></tr>], "\n",
+    '</TABLE>', "\n", '</FORM>', "\n";
+
+  end();
+}
+
+# ADT configuration
+my %IFNAME;
+if ( $ORG->{'gotadt'} eq 'Y' ) {
+  my $adt_file = $ROOT . 'link' . $IBEX::DIR . 'adt.dat';
+  if ( -e $adt_file ) {
+    open my $ADT, '<', $adt_file;
+    while (<$ADT>) {
+      chomp;
+      my ($key, $val) = split(/\|/, $_);
+      $IFNAME{$key} = $val;
+    }
+    close $ADT;
+  }
+}
+
+# Touchpoint Pie entries
+my @touchpoint_interfaces;
+my @service_broker_interfaces;
+my %products;
+my $relaydata = {};
+
+foreach my $xmlfile ( @xmlfiles ) {
+
+  my $xmlparser = new XML::Simple(
+    'KeyAttr'       => '',
+    'KeepRoot'      => 1,
+    'ForceArray'    => ['rule'],
+    'SuppressEmpty' => 1,
+  );
+  my $tpconfig = $xmlparser->XMLin($confdir . $xmlfile);
+  my $inbound  = $tpconfig->{'instance'}->{'paths'};
+  my $outbound = $tpconfig->{'instance'}->{'outbound'}->{'paths'};
+  my $currnum  = substr( $xmlfile, 0, -4);
+
+  my $title = $tpconfig->{'instance'}->{'title'};
+  $CMT{'pie'.$currnum} = $title if ($title);
+
+
+  for my $rpath ( keys %{$inbound} ) {
+
+    next unless ( exists $inbound->{$rpath}->{'product'});
+    if ( !exists $inbound->{$rpath}->{'module'}->{'name'}
+       && exists $inbound->{$rpath}->{'module'}->{'active'}
+       && $inbound->{$rpath}->{'module'}->{'active'}->{'val'} eq 'YES'
+       && exists $inbound->{$rpath}->{'relay'}
+       && $inbound->{$rpath}->{'relay'}->{'val'} =~ /(n|y)/i )
+    {
+      $relaydata->{$xmlfile}->{$rpath} = $inbound->{$rpath};
+      $products{$inbound->{$rpath}->{'product'}} = '';
+    }
+  }
+
+
+  my @sub_services;
+  foreach my $path ( sort keys %{ $pathdata{$xmlfile} } ) {
+    my $file = "$pathdata{$xmlfile}->{$path}->{'module'}.pm";
+
+    next unless exists $pieface{$file};
+
+    if (
+          ( exists $inbound->{$path} || exists $outbound->{$path} )
+       && (    $inbound->{$path}->{'module'}->{'active'}->{'val'} eq 'YES'
+            || $outbound->{$path}->{'module'}->{'active'}->{'val'} eq 'YES' )
+       )
+    {
+
+      push @sub_services, {
+        'path' => $path,
+        'num'  => $currnum,
+        'data' => $pathdata{$xmlfile}->{$path}->{'active_listener'},
+      };
+    }
+  }
+
+  my $interface_type = '';
+
+  if( exists $tpconfig->{'instance'}->{'type'} ){
+    $interface_type = $tpconfig->{'instance'}->{'type'};
+  }
+
+  if( $interface_type eq 'SERVICE_BROKER' ){
+
+    push @service_broker_interfaces, {
+        'prog'    => '',
+        'check'   => 1,
+        'svcname' => 'Service Broker ' . $title,
+        'title'   => $title,
+        'log'     => 'pie' . $currnum,
+        'queue'   => '',
+        'alt'     => '',
+        'sub_svc' => {
+        'status'   => 4,
+        'services' => \@sub_services,
+        },
+     };
+  }
+  else{
+
+    push @touchpoint_interfaces, {
+        'prog'    => '',
+        'check'   => 1,
+        'svcname' => 'Ibex PIE ' . $currnum,
+        'title'   => "TouchPoint Main Service $currnum",
+        'log'     => 'pie' . $currnum,
+        'queue'   => '',
+        'alt'     => '',
+        'sub_svc' => {
+        'status'   => 4,
+        'services' => \@sub_services,
+        },
+     };
+
+  }
+
+}
+
+# Flag for the Scheduled Tasks display
+my $PRTRUNNING;
+
+# NOTE
+#
+# The first parameter on the call to 'sub main_service()' is the name of a sevice and
+# should NOT use language localization. It must exactly match the name in the
+# Windows Registry for the entry used to control the service.
+#
+my @admission_request = (
+  {
+    'prog'    => 'ibexadm.ibx',
+    'check'   => ( substr( $OPTS, 204, 1) =~ /[YIC]/ ),
+    'svcname' => 'Picis ADM Interface',
+    'title'   => 'Admission Request',
+    'log'     => 'adm',
+    'queue'   => '<A HREF=ibex3h.ibx?t=adm>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexadm%d.ibx',
+    'check'   => ( substr( $OPTS, 204, 1) =~ /[YIC]/  ),
+    'svcname' => 'Ibex ADM%d Interface',
+    'title'   => 'Admission Request %d',
+    'log'     => 'adm%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=adm&l=%d>Admission %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @adt = (
+  {
+    'prog'    => 'ibexadt.ibx',
+    'check'   => ( $ORG->{'gotadt'} eq 'Y' ),
+    'svcname' => 'Ibex ADT Interface',
+    'title'   => 'Inbound ADT',
+    'log'     => 'adt',
+    'queue'   => '',
+    'alt'     => $IFNAME{'Ibex ADT Alternate'} || 'Ibex ADT Alternate',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexadt%d.ibx',
+    'check'   => ($ORG->{'gotadt'} eq 'Y'  ),
+    'svcname' => 'Ibex ADT%d Interface',
+    'title'   => 'ADT%d ',
+    'log'     => 'adt%d',
+    'queue'   => '',
+    'alt'     => 'Ibex ADT%d Alternate',
+  },
+);
+
+my @charges = (
+  {
+    'prog'    => 'ibexchg.ibx',
+    'check'   => ( $ORG->{'gotchg'} eq 'Y' || $ORG->{'gotord'} eq 'S' ),
+    'svcname' => 'Ibex CHG Interface',
+    'title'   => CHARGES,
+    'log'     => 'chg',
+    'queue'   => '<A HREF=ibex3h.ibx?t=chg>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'prog'    => 'ibexchg2.ibx',
+    'check'   => ( $ORG->{'gotchg'} eq 'Y' || $ORG->{'gotord'} eq 'S' ),
+    'svcname' => 'Ibex Order Entry Interface',
+    'title'   => 'Charge 2',
+    'log'     => 'chg2',
+    'queue'   => '<A HREF=ibex3h.ibx?t=snd>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 3,
+    'prog'    => 'ibexchg%d.ibx',
+    'check'   => ( $ORG->{'gotchg'} eq 'Y' || $ORG->{'gotord'} eq 'S' ),
+    'svcname' => 'Ibex CHG%d Interface',
+    'title'   => 'Charge %d',
+    'log'     => 'chg%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=chg&l=%d>Charge %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @discrete_hl7 = (
+  {
+    'prog'    => 'ibexcln.ibx',
+    'check'   => ( substr( $OPTS, 185, 1 ) eq 'Y'  ),
+    'svcname' => 'Ibex CLN Interface',
+    'title'   => DISCRETE_HL7,
+    'log'     => 'cln',
+    'queue'   => '<A HREF=ibex3h.ibx?t=cln>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexcln%d.ibx',
+    'check'   => ( substr( $OPTS, 185, 1 ) eq 'Y'  ),
+    'svcname' => 'Ibex CLN%d Interface',
+    'title'   => 'Discrete HL7 %d',
+    'log'     => 'cln%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=cln&l=%d>Discrete HL7 %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @ecode_outbound = (
+  {
+    'prog'    => 'ibexecd.ibx',
+    'check'   => ( $ORG->{'gotecode'} ne 'N' ),
+    'svcname' => 'Ibex Ecode Interface',
+    'title'   => ECODE_OUTBOUND_BILLING,
+    'log'     => 'ecd',
+    'queue'   => '<A HREF=ibex3h.ibx?t=ecd>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexecd%d.ibx',
+    'check'   => ( $ORG->{'gotecode'} ne 'N' ),
+    'svcname' => 'Ibex Ecode%d Interface',
+    'title'   => 'E/Code Outbound Billing %d',
+    'log'     => 'ecd%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=ecd&l=%d>E/Code Outbound Billing %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @indoor_positioning_system = (
+  {
+    'prog'    => 'ibexpas.ibx',
+    'check'   => ( $ORG->{'ptrackip'} =~ /\S/ && $ORG->{'ptrackport'} =~ /\S/ ),
+    'svcname' => 'Ibex PAS Interface',
+    'title'   => 'Indoor Positioning System',
+    'log'     => 'pas',
+    'queue'   => '',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexpas%d.ibx',
+    'check'   => ( $ORG->{'ptrackip'} =~ /\S/ && $ORG->{'ptrackport'} =~ /\S/ ),
+    'svcname' => 'Ibex PAS%d Interface',
+    'title'   => 'Indoor Positioning System %d',
+    'log'     => 'pas%d',
+    'queue'   => '',
+    'alt'     => '',
+  },
+);
+
+my @laboratory_results = (
+  {
+    'prog'    => 'ibexord.ibx',
+    'check'   => ( $ORG->{'gotrad'} eq 'Y' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex ORDER Interface',
+    'title'   => 'Laboratory Results',
+    'log'     => 'ord',
+    'queue'   => '',
+    'alt'     => 'Ibex ORDER Alternate',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexord%d.ibx',
+    'check'   => ( $ORG->{'gotrad'} eq 'Y' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex ORDER%d Interface',
+    'title'   => 'Laboratory Results %d',
+    'log'     => 'ord%d',
+    'queue'   => '',
+    'alt'     => 'Ibex ORDER%d Alternate',
+  },
+);
+
+my @medication = (
+  {
+    'prog'    => 'ibexmed.ibx',
+    'check'   => ( substr( $OPTS, 193, 1 ) eq 'Y' ),
+    'svcname' => 'Ibex Medication Interface',
+    'title'   => 'Medication',
+    'log'     => 'med',
+    'queue'   => '<A HREF=ibex3h.ibx?t=med>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexmed%d.ibx',
+    'check'   => ( substr( $OPTS, 193, 1 ) eq 'Y' ),
+    'svcname' => 'Ibex Medication%d Interface',
+    'title'   => 'Medication %d',
+    'log'     => 'med%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=med&l=%d>Medication %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @master_file_update = (
+  {
+    'prog'    => 'ibexmfu.ibx',
+    'check'   => 1,
+    'svcname' => 'Ibex MFU Interface',
+    'title'   => 'Master File Update',
+    'log'     => 'mfu',
+    'queue'   => '',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexmfu%d.ibx',
+    'check'   => 1,
+    'svcname' => 'Ibex MFU%d Interface',
+    'title'   => 'Master File Update %d',
+    'log'     => 'mfu%d',
+    'queue'   => '',
+    'alt'     => '',
+  },
+);
+
+my @meditech_history = (
+  {
+    'prog'    => 'ibexrcr.ibx',
+    'check'   => ( substr( $OPTS, 220, 1 ) eq 'M' ),
+    'svcname' => 'Ibex RCR Interface',
+    'title'   => 'Meditech History',
+    'log'     => 'rcr',
+    'queue'   => '',
+    'alt'     => 'Ibex RCR Alternate',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexrcr%d.ibx',
+    'check'   => ( substr( $OPTS, 220, 1 ) eq 'M' ),
+    'svcname' => 'Ibex RCR%d Interface',
+    'title'   => 'Meditech History %d',
+    'log'     => 'rcr%d',
+    'queue'   => '',
+    'alt'     => 'Ibex RCR%d Alternate',
+  },
+);
+
+my @order_entry =(
+  {
+    'prog'    => 'ibexsnd.ibx',
+    'check'   => ( $ORG->{'gotord'} eq 'S' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex SND Interface',
+    'title'   => 'Order Entry',
+    'log'     => 'snd',
+    'queue'   => '<A HREF=ibex3h.ibx?t=snd>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexsnd%d.ibx',
+    'check'   => ( $ORG->{'gotord'} eq 'S' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex SND%d Interface',
+    'title'   => 'SND %d',
+    'log'     => 'snd%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=snd&l=%d>Order Entry %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @outbound_adt = (
+  {
+    'prog'    => 'ibextri.ibx',
+    'check'   => ( $ORG->{'gottriadt'} eq 'Y' ),
+    'svcname' => 'Ibex TRI Interface',
+    'title'   => 'Outbound ADT',
+    'log'     => 'tri',
+    'queue'   => '<A HREF=ibex3h.ibx?t=tri>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibextri%d.ibx',
+    'check'   => ( $ORG->{'gottriadt'} eq 'Y' ),
+    'svcname' => 'Ibex TRI%d Interface',
+    'title'   => 'Outbound ADT %d',
+    'log'     => 'tri%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=tri&l=%d>Outbound ADT %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @patient_monitors = (
+  {
+    'prog'    => 'ibexmon.ibx',
+    'check'   => ( $ORG->{'gotmon'} eq 'Y' ),
+    'svcname' => 'Ibex MON Interface',
+    'title'   => 'Patient Monitors',
+    'log'     => 'mon',
+    'queue'   => '',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexmon%d.ibx',
+    'check'   => ( $ORG->{'gotmon'} eq 'Y' ),
+    'svcname' => 'Ibex MON%d Interface',
+    'title'   => 'Patient Monitors %d',
+    'log'     => 'mon%d',
+    'queue'   => '',
+    'alt'     => '',
+  },
+);
+
+my @pdq_query = (
+  {
+    'prog'    => 'ibexpdq.ibx',
+    'check'   => ( $ORG->{'gothie'} eq 'Y' ),
+    'svcname' => 'Ibex PDQ Interface',
+    'title'   => 'PDQ Query',
+    'log'     => 'pdq',
+    'queue'   => '<A HREF=ibex3h.ibx?t=pdq>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexpdq.ibx',  # All services share the same source
+    'check'   => ( $ORG->{'gothie'} eq 'Y' ),
+    'svcname' => 'Ibex PDQ%d Interface',
+    'title'   => 'PDQ Query%d',
+    'log'     => 'pdq%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=pdq&l=%d>PDQ Query%d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @physician_billing = (
+  {
+    'prog'    => 'ibexbil.ibx',
+    'check'   => ( $ORG->{'gotbil'} eq 'Y' ),
+    'svcname' => 'Ibex BIL Interface',
+    'title'   => PHYSICIAN_BILLING,
+    'log'     => 'bil',
+    'queue'   => '<A HREF=ibex3h.ibx?t=bil>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexbil%d.ibx',
+    'check'   => ( $ORG->{'gotbil'} eq 'Y' ),
+    'svcname' => 'Ibex BIL%d Interface',
+    'title'   => 'Physician Billing Interface %d',
+    'log'     => 'bil%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=bil&l=%d>Physician Billing%d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @pix_query = (
+  {
+    'prog'    => 'ibexpix.ibx',
+    'check'   => ( $ORG->{'gothie'} eq 'Y' ),
+    'svcname' => 'Ibex PIX Interface',
+    'title'   => 'PIX Query',
+    'log'     => 'pix',
+    'queue'   => '<A HREF=ibex3h.ibx?t=pix>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexpix.ibx',  # All services share the same source
+    'check'   => ( $ORG->{'gothie'} eq 'Y' ),
+    'svcname' => 'Ibex PIX%d Interface',
+    'title'   => 'PIX Query%d',
+    'log'     => 'pix%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=pix&l=%d>PIX Query%d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @radiology_results = (
+  {
+    'prog'    => 'ibexrad.ibx',
+    'check'   => ( $ORG->{'gotrad'} eq 'Y' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex RAD Interface',
+    'title'   => 'Radiology Results',
+    'log'     => 'rad',
+    'queue'   => '',
+    'alt'     => 'Ibex RAD Alternate',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibexrad%d.ibx',
+    'check'   => ( $ORG->{'gotrad'} eq 'Y' || $ORG->{'gotrad'} eq 'S' ),
+    'svcname' => 'Ibex RAD%d Interface',
+    'title'   => 'RAD %d',
+    'log'     => 'rad%d',
+    'queue'   => '',
+    'alt'     => 'Ibex RAD%d Alternate',
+  },
+);
+
+my @text = (
+  {
+    'prog'    => 'ibextxt.ibx',
+    'check'   => ( $ORG->{'gottxt'} eq 'Y' ),
+    'svcname' => 'Ibex TEXT Interface',
+    'title'   => TEXT,
+    'log'     => 'txt',
+    'queue'   => '<A HREF=ibex3h.ibx?t=txt>Queue</A>',
+    'alt'     => '',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibextxt%d.ibx',
+    'check'   => ( $ORG->{'gottxt'} eq 'Y' ),
+    'svcname' => 'Ibex TEXT%d Interface',
+    'title'   => 'Text %d',
+    'log'     => 'txt%d',
+    'queue'   => '<A HREF=ibex3h.ibx?t=txt&l=%d>Text %d Queue</A>',
+    'alt'     => '',
+  },
+);
+
+my @transcription = (
+  {
+    'prog'    => 'ibextrn.ibx',
+    'check'   => ( substr( $OPTS, 202, 1 ) eq 'Y' ),
+    'svcname' => 'Ibex Transcription Interface',
+    'title'   => 'Transcription',
+    'log'     => 'trn',
+    'queue'   => '',
+    'alt'     => 'Ibex Transcription Alternate',
+  },
+  {
+    'index'   => 2,
+    'prog'    => 'ibextrn%d.ibx',
+    'check'   => ( substr( $OPTS, 202, 1 ) eq 'Y' ),
+    'svcname' => 'Ibex Transcription%d Interface',
+    'title'   => 'Transcription %d',
+    'log'     => 'trn%d',
+    'queue'   => '',
+    'alt'     => 'Ibex Transcription$d Alternate',
+  },
+);
+
+my @interfaces = (
+
+  {
+    'header'  => 'Interface',
+  },
+
+  @admission_request,
+  @adt,
+  @charges,
+  @discrete_hl7,
+  @ecode_outbound,
+  @indoor_positioning_system,
+  @laboratory_results,
+  @medication,
+  @master_file_update,
+  @meditech_history,
+  @order_entry,
+  @outbound_adt,
+  @patient_monitors,
+  @pdq_query,
+  @physician_billing,
+  @pix_query,
+  @radiology_results,
+  @text,
+  @touchpoint_interfaces,
+  @transcription,
+
+  {
+    'header'  => 'HSF Service Broker',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( -d $ROOT . 'link\\ServiceBroker' ),
+    'svcname' => 'ServiceBrokerQueue',
+    'title'   => 'Service Broker Queue',
+    'log'     => 'sbq',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  @service_broker_interfaces,
+
+  {
+    'header'  => 'Service',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( -e $ROOT . 'idx\\textindex.log' ),
+    'svcname' => '',
+    'title'   => 'Chart Index Engine',
+    'log'     => 'txtidx',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => 1,
+    'svcname' => 'Ibex DIAG Interface',
+    'title'   => 'Diagnostic Monitor',
+    'log'     => 'dia',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => 1,
+    'svcname' => 'Picis Digital Signature',
+    'title'   => 'Digital Signature Process',
+    'log'     => 'digsig',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( $has_erx ),
+    'svcname' => ERX_STATUS_MONITOR,
+    'title'   => ERX_STATUS_MONITOR,
+    'log'     => 'erx',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( index( 'ABCDP', substr( $OPTS, 214, 1 ) ) > -1 ),
+    'svcname' => 'InSight ED Rules Engine',
+    'title'   => 'Insight',
+    'log'     => 'rul',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( substr( $OPTS, 118, 1 ) eq 'Y' ),
+    'svcname' => 'Ibex PRT',
+    'title'   => 'Print Queue',
+    'log'     => 'que',
+    'queue'   =>  '<A HREF=ibex3x.ibx?t=p>Queue</A>',
+    'alt'     => '',
+    'perms'   => {
+       'logs'       => {'pos' => 80, 'perm' => ['R', 'W']},
+       'queue'      => {'pos' => 80, 'perm' => ['R', 'W']},
+       'start_stop' => {'pos' => 80, 'perm' =>       'W' },
+    },
+    'status'  => \$PRTRUNNING,
+  },
+
+  {
+    'prog'    => '',
+    'check'   => ( substr( $OPTS, 132, 1 ) eq 'Y' ),
+    'svcname' => 'Picis UAT',
+    'title'   => 'Resource View Mailer',
+    'log'     => 'uat',
+    'queue'   => '',
+    'alt'     => '',
+  },
+
+);
+
+# start the table display
+
+print $TBL;
+
+
+for my $iface ( @interfaces ) {
+
+  if ( $iface->{'header'} ) {
+
+    if ( $iface->{'header'} eq 'HSF Service Broker' ){
+
+      unless( -d $ROOT . 'link\\ServiceBroker' ){
+        next;
+      }
+    }
+
+    print
+      '<TR CLASS="grid_header"><TH>',
+      $iface->{'header'},
+      '</TH><TH>State</TH><TH>Logs</TH><TH>Queue</TH><TH>Comment</TH></TR>', "\n";
+    next;
+  }
+
+  next unless $iface->{'check'};
+
+  if ( $iface->{'prog'} ) {
+    next unless exists $interface{$iface->{'prog'}} || $iface->{'index'};
+  }
+
+  # create rows for the specified Windows service(s)
+  my $status;
+  if ( $iface->{'index'} ) {
+
+    for my $index ( $iface->{'index'} .. 9 ) {
+      my $prog = sprintf ( $iface->{'prog'}, $index );
+      next unless exists $interface{$prog};
+      main_service(
+        sprintf ( $iface->{'svcname'}, $index ),
+        sprintf ( $iface->{'title'}, $index ),
+        sprintf ( $iface->{'log'}, $index ),
+        sprintf ( $iface->{'queue'}, $index, $index ),
+        $iface->{'perms'},
+        sprintf ( $iface->{'alt'}, $index )
+      );
+    }
+  } else {
+
+
+    $status = main_service(
+      $iface->{'svcname'},
+      $iface->{'title'},
+      $iface->{'log'},
+      $iface->{'queue'},
+      $iface->{'perms'},
+      $iface->{'alt'});
+    if ( $iface->{'status'} ) {
+      ${$iface->{'status'}} = $status;
+    }
+  }
+
+  # start rows for any sub-services
+  if ( $iface->{'sub_svc'} ) {
+    my $sub_service = $iface->{'sub_svc'};
+    if ( $sub_service->{'status'} == $status ) {
+      for my $sel ( @{$sub_service->{'services'}} ) {
+        sub_service( $sel->{'path'}, $sel->{'num'}, $sel->{'data'} );
+      }
+    }
+  }
+}
+
+print '</TABLE>';
+
+for my $xmlfile ( keys %{$relaydata} ) {
+
+  my %status;
+  my $num = substr( $xmlfile, 0, 1);
+  Win32::Service::GetStatus( '', "ibex pie $num", \%status);
+  if ( $status{'CurrentState'} =~ /(2|4)/ ) {
+    print
+      '<BR><BR><TABLE CLASS="grid">', "\n",
+      '<TR CLASS="grid_header"><TH>Relay Product Interface ', $num, '</TH>', "\n",
+      '<TH>State</TH><TH>Logs</TH><TH>Description</TH>', "\n";
+    for my $prod ( sort keys %products ) {
+      next if lc( $prod ) eq 'pulsecheck';
+      relay_table( undef, undef, undef, undef, $prod);    ## title
+      for my $path ( keys %{$relaydata->{$xmlfile}} ) {
+        next unless $relaydata->{$xmlfile}->{$path}->{'product'} eq $prod;
+        my ( $enable, $description, $product);
+        if ( exists $relaydata->{$xmlfile}->{$path}->{'relay'} ) {
+          $enable = (
+            $relaydata->{$xmlfile}->{$path}->{'relay'}->{'val'} eq
+              'Y' ? 'Y' : '');
+        }
+
+        if ( exists $relaydata->{$xmlfile}->{$path}->{'description'} ) {
+          $description = $relaydata->{$xmlfile}->{$path}->{'description'};
+        }
+
+        relay_table( $num, $path, $enable, $description, $product);
+      }
+    }
+    print '</TABLE>';
+  }
+}
+
+## Build table of log files
+if ( $LOG ) {
+  my $AX;
+  my $currnum = substr( $LOG, 3);
+  my $dir = $ROOT . ( $LOG eq 'dia' ? 'utils' : 'link');
+  opendir DR, $dir;
+  my @files = grep { !/^\.\.?$/ } readdir DR;
+  closedir DR;
+  print '<a name="#logs"></a>', $TBL, '<TR CLASS="grid_header">', "\n", '<TH>',
+    (
+      substr( $LOG, 0, 3 ) eq 'pie'
+      ? $NME{'pie'} . ' ' . $currnum
+      : $NME{$LOG}
+    ),
+    ' Logs</TH></TR>', "\n";
+  if ( $LOG eq 'dia' ) {
+    my @diagfiles = grep { /\.log$/ } @files;
+    if ( @diagfiles ) {
+      print '<TR CLASS="data_row0">', "\n", '<TD CLASS="grid">';
+      for my $dfil ( sort @diagfiles ) {
+        print '<BR>' if $AX and $AX % 5 == 0;
+        $AX++;
+        log_link(substr($dfil, 9, 8) . 'dia');
+      }
+      print $TDTR;
+    }
+  }
+  elsif ( $LOG eq 'digsig' ) {
+    my @digsigfiles = grep { /^digsig_\d{8}\.log$/ } @files;
+    if ( @digsigfiles ) {
+      print '<TR CLASS="data_row0">', "\n", '<TD CLASS="grid">';
+      for my $dfil ( sort @digsigfiles ) {
+        print '<BR>' if $AX and $AX % 5 == 0;
+        $AX++;
+        my $logfile = ( fileparse( $dfil, qr/\.[^.]*/ ) )[0];
+        log_link($logfile);
+      }
+      print $TDTR;
+    }
+  }
+  else {
+    # Convert outbound ADT code to itr from tri.  Log files are named with 'itr'
+    $LOG =~ s/tri/itr/;
+    my @logfiles = grep { /$LOG\.txt$/ } @files;
+    if ( @logfiles ) {
+      print '<TR CLASS="data_row0">', "\n", '<TD CLASS="grid">';
+      for my $lfil ( sort @logfiles ) {
+        print '<BR>' if $AX and $AX % 5 == 0;
+        $AX++;
+        log_link(substr($lfil, 0, -4));
+      }
+      print $TDTR;
+    }
+
+    # Now look for HL7 files
+    $AX = 0;
+    if ( $LOG =~ /adt(\d+)?/ ) {
+      @logfiles = grep { /^\d+cpy$1\.txt/ } @files;
+    }
+    elsif ( $LOG =~ /itr(\d+)?/ ) {
+      @logfiles = grep { /^\d+tricpy$1\.txt/ } @files;
+    }
+    else {
+      $LOG =~ /(\D+)(\d+)?/;
+      my $LOGNAME = $1;
+      @logfiles = grep { /\d+${LOGNAME}cpy$2\.txt/ } @files;
+    }
+    if ( @logfiles ) {
+      print '<TR CLASS="grid_header">', "\n",
+        '<TD CLASS="grid">HL7 ', $NME{$LOG}, ' Logs', $TDTR,
+        '<TR CLASS="data_row0">', "\n",
+        '<TD CLASS="grid">';
+      for my $lfil ( sort @logfiles ) {
+        print '<BR>' if $AX and $AX % 5 == 0;
+        $AX++;
+        log_link(substr($lfil, 0, -4));
+      }
+      print $TDTR;
+    }
+  }
+  print '</TABLE>';
+}
+
+open my $scheduled_tasks, '<', $SCED_FILE;
+my @SCED = <$scheduled_tasks>;
+close $scheduled_tasks;
+
+if ($PRTRUNNING && ((@SCED && $interfacePermIsR) || $interfacePermIsW)) {
+  print
+    '<FORM METHOD=POST ACTION="ibex68.ibx">', "\n",
+    '<TABLE CLASS="grid">', "\n",
+    '<TR CLASS="grid_header"><TH>Scheduled Tasks</TH><TH>Last Run</TH><TH>Time of day/Periodic</TH><TH>Action</TH></TR>',"\n";
+  my $loop = 0;
+  ##do this to have the option to add new tasks, but this whole part should be cleaned up
+  push @SCED, '';
+  foreach (@SCED) {
+    chomp;
+    my ( $p, $t, $n ) = split /\|/, $_;
+    next if ($interfacePermIsR && !$p);
+    my ($tp, $tt);
+    if ( substr( $t, 0, 1 ) eq 'T' ) {
+      $tt = substr($t, 1);
+    } else {
+      $tp = $t;
+    }
+    my $color = 'data_row' . ($loop++ % 2);
+    $color = 'grid_header' unless $p;
+
+    my $read_only = $interfacePermIsR ? ' readonly="readonly"' : '';
+    print '<TR CLASS="', $color, '">', "\n";
+
+    # Scheduled Task data
+    print '<TD CLASS="grid"><INPUT TYPE=TEXT SIZE="30" NAME="sid', $p,
+      '" VALUE="', $p, '"', $read_only, '></TD>', "\n";
+
+    # Last Run data
+    print '<TD CLASS="grid">',
+      $n ? IBEX::Time::datetime_str( $n ) : '&nbsp;', '</TD>', "\n";
+
+    # Time of day/Periodic data
+    print '<TD CLASS="grid">', "\n";
+
+    # check if interface permission is write
+    if ( !$interfacePermIsR ) {
+      print '<SELECT NAME="stn', $p, '"><OPTION VALUE="0">Off</OPTION>', "\n";
+      for my $h ( 0 .. 23 ) {
+        my $m;
+        for ( $m = 0; $m < 46; $m += 15 ) {
+          my $val = ( $h * 3600 ) + ( $m * 60 ) + 1;
+          print
+            '<OPTION VALUE="', $val, '" ',
+            (( $val <= $tt && ( $val + 900 ) > $tt ) ? 'SELECTED' : ''), '>',
+            sprintf('%02d', $h), ':', sprintf('%02d', $m), '</OPTION>', "\n";
+        }
+      }
+      print '</SELECT>';
+
+    # interface permission is read - does time value exist?
+    } elsif ( $tt ) {
+      # calculate hour and minute values
+      my $h = int(($tt - 1) / 3600);
+      my $m = int((($tt - 1) - $h * 3600) / 900) * 15;
+      my $hm = sprintf('%02d:%02d', $h, $m);
+      print '<INPUT TYPE=TEXT SIZE="5" NAME="sid" VALUE="', $hm, '"', $read_only, '>';
+
+    # no time value - use 'Off' as value
+    } else {
+      print '<INPUT TYPE=TEXT SIZE="5" NAME="sid" VALUE="Off"', $read_only, '>';
+    }
+
+    print ' / Every <INPUT TYPE=TEXT SIZE="5" NAME="spn', $p,
+      '" VALUE="', $tp, '"', $read_only, '>', "\n";
+
+    if ( !$interfacePermIsR ) {
+      print
+        '<SELECT NAME="spu', $p, '">', "\n",
+        '<OPTION VALUE="D">Days</OPTION><OPTION VALUE="H">Hours</OPTION>',
+        '<OPTION VALUE="M">Min</OPTION><OPTION VALUE="S" SELECTED>Sec</OPTION>',  "\n",
+        '</SELECT>', "\n";
+    } else {
+      print '<INPUT TYPE=TEXT SIZE="3" NAME="spu" VALUE="Sec"', $read_only, '>', "\n";
+    }
+
+    # Action data - checkbox if necessary
+    print '</TD><TD CLASS="grid">', "\n";
+    if ( $p ) {
+      my $chkbox = $interfacePermIsR ? '' : '<INPUT TYPE=CHECKBOX NAME="delsced" VALUE="' . $p . '">';
+      print 'Delete?', $chkbox, "\n";
+    } else {
+      print '<INPUT TYPE=SUBMIT VALUE="Enter">', "\n";
+    }
+    print '</TD></TR>', "\n";
+  }
+  print '</FORM></TABLE>', "\n";
+}
+
+if ( $GRID->is_at_least_read(IBEX::Permission::RECORD_CHANGES()) ) {
+  my $res = $IDB->select_row(
+    "SELECT num FROM aud WHERE site=$SITE AND prog='ibex68' AND audkey='$SITE' AND dte>'0'"
+  );
+  if ($res->{'num'}) {
+    print '<A HREF="javascript:ow(' . "'" . $SITE . "'" . ');">Record Change</A>';
+  }
+}
+
+end();
+
+sub main_service {
+  my ($service_name, $cell_title, $LOG, $queue_link, $perms, $alt) = @_;
+
+  my $SVCIX;
+  my $cell_class = 'grid';
+  my $cell_link  = '&nbsp;';
+  my $TYPE       = '';
+  my $handler    = '69';
+
+  my $can_view_logs      = check_perm($perms, 'logs');
+  my $can_view_queue     = check_perm($perms, 'queue');
+  my $can_start_and_stop = check_perm($perms, 'start_stop');
+
+
+  $NME{$LOG} = $cell_title;
+
+  my %service_broker_interfaces_hash = (
+    'Service Broker Outbound Facility Billing'   => 1,
+    'Service Broker Outbound EMR Text'           => 1,
+    'Service Broker Outbound Physician Billing'  => 1,
+    'Service Broker Outbound Medication Service' => 1,
+  );
+
+
+  if ( $service_name eq 'ServiceBrokerQueue' ) {
+
+    my $status = get_service_broker_queue_status();
+
+    if ( $status ){
+      $cell_class = 'grid';
+      $cell_link = $interfacePermIsW ? '<A HREF=ibex69.ibx?t=' . $LOG . '&stop=y>Stop</A>' : 'Stop';
+    }
+    else{
+
+      $cell_class = 'grid_inactive';
+      $cell_link = $interfacePermIsW ? '&nbsp<A HREF=ibex69.ibx?t=' . $LOG . '&start=y>Start</A>' : 'Start';
+    }
+
+    $TYPE = 's=' . $SEL . '&';
+    $handler  = '68';
+
+  }
+  elsif( defined $service_broker_interfaces_hash{ $service_name } ) {
+
+      # Start / Stop functionality for Service Broker Interface is on the HSF side
+      # Cell is blank
+      $cell_link = '';
+  }
+  elsif ($service_name =~ /\S/) {
+
+    if ($ORG->{'services_ip'} && $server_ip ne $ORG->{'services_ip'} &&
+         ($LOG eq 'digsig' || $LOG eq 'rul' || $LOG eq 'que' || $LOG eq 'uat')) {
+
+      my %pmt;
+      while (my $res = $IDB->select_rows('SELECT * FROM pmt')) {
+        $pmt{$res->{'process_name'}} = $res;
+      }
+
+      # When there is a separate 'services server' the running/stopped status
+      # of these services are shown in place of the start/stop links
+      if ( exists $pmt{$cell_title} ) {
+        $cell_link = ( $pmt{$cell_title}->{'retry'} == 0 )
+          ? 'Running'
+          : '<SPAN CLASS="strong_info">Stopped</SPAN>';
+      }
+      $service_name = '' ;
+    }
+    else {
+      my %NTSVC;
+
+      unless ( Win32::Service::GetStatus( '', $service_name, \%NTSVC ) ) {
+        return;
+      }
+
+      $SVCIX = $NTSVC{'CurrentState'};
+
+      if ( $SVCIX == 1 && $alt ) {
+        if ( Win32::Service::GetStatus( '', $alt, \%NTSVC ) ) {
+          $SVCIX = $NTSVC{'CurrentState'} if (exists $NTSVC{'CurrentState'});
+        }
+      }
+
+      if ($can_start_and_stop) {
+
+
+        if ( $SVCIX == 4 ) {
+          $cell_class = 'grid';
+          $cell_link = $interfacePermIsW ?
+            '<A HREF=ibex69.ibx?t=' . $LOG . '&stop=y>Stop</A>' : 'Stop';
+        }
+        else {
+          $cell_class = 'grid_inactive';
+          if ( $SVCIX == 1 ) {
+            $cell_link = $interfacePermIsW ?
+              '&nbsp<A HREF=ibex69.ibx?t=' . $LOG . '&start=y>Start</A>' : 'Start';
+          }
+          else {
+            # Display service statuse
+            $cell_link = SERVICE_STATUSES()->{ $SVCIX };
+          }
+        }
+      }
+    }
+    $TYPE = 's=' . $SEL . '&';
+    $handler  = '68';
+  }
+
+  if (substr($LOG, 0, 3) eq 'pie') {
+    $TYPE = 'r=pl&';
+    $handler  = '6m';
+  }
+
+  print '<TR CLASS="data_row0">', "\n",
+    '<TD CLASS="rowlabel">', $cell_title, '</TD>', "\n",
+    '<TD CLASS="', $cell_class, '">', $cell_link, '</TD>', "\n",
+    '<TD CLASS="grid">',
+    ($can_view_logs ? '<A HREF=ibex' . $handler . '.ibx?' . $TYPE . 'l=' . $LOG . '#logs>Logs</A>' : ''), '</TD>';
+
+  fts($can_view_queue ? $queue_link : undef);
+  fts($CMT{$LOG});
+  print '</TR>', "\n";
+
+  return $SVCIX;
+}
+
+sub sub_service {
+  my ($PATH, $NUM, $is_listening) = @_;
+
+  my $xmlfile = "$NUM.xml";
+  my $current_state = $pathdata{$xmlfile}->{$PATH}->{'state'};
+  my %states = (0 => 'start', 1 => 'stop');
+
+  my $CLR     = ($current_state == 1) ? 'grid' : 'grid_inactive';
+  my $LINK    = '&nbsp';
+  my $QUEUE;
+
+  if ( $interfacePermIsW ) {
+    $LINK = $current_state;
+    if (exists $states{$current_state}) {
+      $LINK = '<A HREF=ibex69.ibx?t=pp' . $PATH . '&n=' . $NUM . '&' .
+              $states{$current_state} . '=y&pq>' .
+              ucfirst($states{$current_state}) . '</A>';
+    }
+  }
+
+  if(!$is_listening && $pathdata{$xmlfile}->{$PATH}->{'type'} eq 'inbound') {
+    $LINK = '&nbsp;';
+    $CLR  = 'grid';
+  }
+
+  if ($pathdata{$xmlfile}->{$PATH}->{'type'} eq 'outbound') {
+    $QUEUE = '<A HREF=ibex3h.ibx?tp='.$PATH.'&l='.$NUM.'>Queue</A>';
+  }
+
+  print '<TR CLASS="data_row0">', "\n",
+    '<TD CLASS="rowlabel">&nbsp;&nbsp;',
+    $pathdata{$xmlfile}->{$PATH}->{'description'}, '</TD>', "\n",
+    '<TD CLASS="', $CLR, '">', $LINK, '</TD>', "\n",
+    '<TD CLASS="grid"><A HREF=ibex6m.ibx?t=pp' . $PATH . '&r=pl&l=pie',
+    $NUM, '>Logs</A></TD>';
+  fts($QUEUE);
+  fts($pathdata{$xmlfile}->{$PATH}->{'active_description'});
+  print '</TR>', "\n";
+
+  return;
+}
+
+sub relay_table {
+  my ($num, $path, $enabled, $description, $product) = @_;
+
+  my ($action, $grid, $LINK, $display);
+  if ($product) {
+    $display = 'Product - ' . $product;
+  } else {
+    $display = $NBSP . $description;
+    $grid    = ( $enabled ? 'grid'    : 'grid_inactive');
+    $action  = ( $enabled ? 'Disable' : 'Enable');
+    $LINK    = '<A HREF=ibex69.ibx?t=pp' . $path . '&n=' . $num . '&' .
+               lc( $action ) . '=y&pq&relay>' . $action . '</A>';
+  }
+
+  print '<TR CLASS="data_row0">', "\n",
+    '<TD CLASS="rowlabel">', $display, '</TD>', "\n";
+
+  if ( $display !~ /^product/i ) {
+    print '<TD class="' . $grid . '">', $LINK, '</TD>', "\n",
+      '<TD CLASS="grid"><A HREF=ibex6m.ibx?r=pl&l=pie', $num,
+      '>Logs</A></TD>',                                 "\n",
+      '<TD>', $description, '</TD>', "\n";
+  }
+  else {
+    print '<TD></TD><TD></TD><TD></TD>', "\n",
+  }
+
+  print '</TR>', "\n";
+
+  return;
+}
+
+sub buildopts {
+  my $name = shift;
+
+  my $num = substr($name, 7);
+  $num = ' ' . $num if ($num =~ /\S/);
+
+  my $face = $name;
+  $face =~ s/^ibex//;
+  if ($NME{substr($face, 0, 3)} !~ /\S/) {
+    return;
+  }
+  print
+    '<form method="POST" action="ibex69.ibx">',
+    '<table class="template" border=0>',
+    qq[<input type="hidden" name="fopts" value="$name">],
+    qq[<tr class="template_header"><td class="template_header" colspan="2"><input type="hidden" name="f" value="$face">$NME{substr($face,0,3)}$num Options</td></tr>];
+  if (exists IBEX::Interfaces::Settings::SETTINGS()->{$face}) {
+    foreach my $setting (@{IBEX::Interfaces::Settings::get_settings($SITE, $face, $IDB)}) {
+      print qq[<tr class="template_row"><td class="rowlabel">$setting->{'label'}</td>],
+            qq[<td class="template">$setting->{'display'}</td></tr>];
+    }
+  }
+  else {
+    my @xmloptsort;
+    if ( defined $showall ) {
+      @xmloptsort = (sort keys %{$XML->{'options'}->{$name}->{'set'}});
+    }
+    else {
+      @xmloptsort = split( /,/,
+                   $XML->{'options'}->{$name}->{'define'}->{'sort'});
+    }
+    foreach my $setname ( @xmloptsort ) {
+      my $setval = $XML->{'options'}->{$name}->{'set'}->{$setname};
+
+      my $label =
+        ( defined $showall )
+        ? "$setval->{label} ( $setname )"
+        : $setval->{ label };
+      if ( defined $setval->{'size'} ) {
+        txt(1, $setname, $label, $setval->{'val'}, $setval->{'size'});
+      }
+      elsif ( defined $setval->{'select'} ) {
+        my $opts = $setval->{'select'};
+        $opts =~ s/,/|/;
+        dtl('', $setname, $label, $setval->{'val'}, $setval->{'select'}, 1);
+      }
+      else {
+        next;
+      }
+    }
+  }
+  if ( $interfacePermIsW ) {
+    print '<TR class="template_footer"><TD class="template_footer" colspan="2"><INPUT TYPE=SUBMIT VALUE=Enter></TD></TR>';
+  }
+  print '</table></form>';
+
+  return;
+}
+
+sub check_perm {
+  my ($perms, $type) = @_;
+
+  return 1 unless $perms && ref $perms eq ref {} && exists $perms->{$type};
+
+  my $req_perms = $perms->{$type}->{'perm'};
+  $req_perms = [$req_perms] unless ref $req_perms eq ref [];
+  my $user_perm = $GRID->get_perm($perms->{$type}->{'pos'});
+
+  foreach(@{$req_perms}) {
+    return 1 if ($user_perm eq $_);
+  }
+
+  return 0;
+}
+
+sub chk {
+  my ($name, $opts_pos, $link_text, $no_whitespace) = @_;
+
+  my $REV = 'Y';
+
+  print '<td><INPUT TYPE=CHECKBOX NAME="o', $name, $opts_pos, '"';
+  if ( substr($OPTS, $opts_pos, 1) eq 'Y') {
+    print ' CHECKED';
+    $REV = 'N';
+  }
+
+  # Checkbox SHOULD ALWAYS have value "Y" (unlike a link) otherwise option
+  # update will not work
+  print ' VALUE="Y">';
+  if ($interfacePermIsW) {
+    print '<A HREF=ibex69.ibx?q', $name, $opts_pos, '=', $REV, '>', $link_text, '</A>', "\n";
+  } else {
+    print $link_text, "\n";
+  }
+  print $NBSP unless $no_whitespace;
+  print '</td>';
+
+  return;
+}
+
+sub dd {
+  my ($name, $opt_pos, $options, $no_whitespace, $selected_value, $label) = @_;
+
+  return unless (substr($OPTS, $opt_pos, 1) eq 'Y');
+
+  print
+    $label,
+    '<select name=', $name, ' onchange="javascript:document.forma.submit();">';
+
+  foreach my $val ( @{$options} ) {
+    my $selected_attribute = ($val eq $selected_value) ? ' SELECTED' : undef;
+    my $val1;
+    if ($val eq '00') {
+      $val1 = '0'
+    } else {
+      $val1 = $val . ' mins';
+      if ($val == 720) {
+        $val1 = '12 hrs';
+      } elsif ($val == 1440) {
+        $val1 = '24 hrs';
+      }
+    }
+    print qq[<option value="$val"$selected_attribute>$val1</option>];
+  }
+  print '</select>', "\n";
+  print $NBSP unless $no_whitespace;
+
+  return;
+}
+
+sub dtl {
+  my ( $num, $nam, $text, $compare, $extra, $only ) = @_;
+
+  my ($choices, $numstr, @choices);
+
+  push(@choices, 'N', 'Y') unless $only;
+  push(@choices, split /\|/, $extra) if $extra =~ /\S/;
+
+  print
+    '<TR class="template_row"><TD class="rowlabel">', $text,
+    '</TD><TD class="template">';
+  if ( $num ) {
+    $compare = substr $OPTS, $num, 1;
+    $numstr = 'opts' . $num;
+  }
+  else {
+    $numstr = $nam;
+  }
+  print qq[<SELECT name="fv$numstr">];
+  foreach my $choices ( @choices ) {
+    my ( $value, $label ) = ( $choices, $choices);
+    if ( $choices =~ /:/ ) {
+      ( $value, $label ) = split /:/, $choices;
+    }
+    print qq[<OPTION VALUE="$value" ],
+      ( $compare eq $value ) ? 'SELECTED' : '', qq[>$label</OPTION>]
+  }
+  print '</SELECT></TD></TR>', "\n";
+
+  return;
+}
+
+sub end {
+  print $MP->bottom();
+  exit(0);
+}
+
+sub fts {
+  my $label = shift;
+
+  $label = '&nbsp;' unless $label =~ /\S/;
+  print '<TD CLASS="grid">', $label, '</TD>';
+
+  return;
+}
+
+sub log_link {
+  my $logfile = shift;
+
+  my ($date) = ($logfile =~ /(\d{8})/);
+  my ($year, $month, $day) = unpack('A4A2A2', $date);
+
+  print "<A HREF=ibex69.ibx?l=$logfile>", $MONTHS[$month - 1], ' ', $day, ' ', $year, '</A>&nbsp;&nbsp;';
+
+  return;
+}
+
+sub tab_link {
+  my ($selection, $label) = @_;
+
+  if ( $SEL ne $selection ) {
+    print $NBSP, '<A HREF="ibex68.ibx?s=', $selection,
+      '" CLASS="tabbed_link">', $label, '</A>', $NBSP, "\n";
+  }
+  else {
+    print $NBSP, '<SPAN CLASS="tabbed_link_select">', $label, '</SPAN>',
+      $NBSP, "\n";
+  }
+
+  return;
+}
+
+sub touchpoint_list {
+  my ($confdir, $xmlfile, $path, $data) = @_;
+
+  print
+    '<TR CLASS="data_row0">', "\n", '<TD CLASS="rowlabel">', "\n",
+    '<FORM ACTION=ibex69.ibx METHOD=POST>',  "\n",
+    '<INPUT TYPE="hidden" name="f" value="', $confdir, $xmlfile, '">', "\n",
+    '<INPUT TYPE="hidden" name="t" value="', $path, '">', $NBSP,
+    $data->{$path}->{'description'}, "\n",
+    '</TD>', "\n",
+    '<INPUT TYPE=HIDDEN NAME=action VALUE=update>',"\n";
+
+  return;
+}
+
+sub trg {
+  my $label = shift;
+  my $skip_td = shift;
+
+  print
+    '<TR CLASS="data_row0"><TD CLASS="rowlabel">',
+    $label,
+    '</TD>';
+
+  print '<TD CLASS="grid">' unless $skip_td;
+
+  return;
+}
+
+sub txt {
+  my ( $edit, $nam, $text, $compare, $size ) = @_;
+
+  print
+    '<TR class="template_row"><TD class="rowlabel">', $text, '</TD>',
+    '<TD class="template">', "\n";
+
+  $size ||= 40;
+  if ($edit) {
+    print
+      qq[<INPUT TYPE=TEXT NAME="fv$nam" VALUE="$compare" SIZE="$size" MAXLENGTH="$size">];
+  } else {
+    print $compare;
+  }
+  print '</TD></TR>';
+
+  return;
+}
+
+# Method: is_transfertool
+# Purpose: Checks to see if TouchPoint configuration is
+#          for a TransferTool (module name ends with _transfer)
+#
+# Params:  outbound XML::Simple hashref
+# Returns: boolean
+sub is_transfertool {
+  my $outbound = shift;
+
+  for my $path ( sort keys %{ $outbound } ) {
+    if ($outbound->{$path}->{'module'}->{'name'} =~ /_transfer$/) {
+      return 1;
+    }
+  }
+
+  return;
+
+}
+
+## Method: get_service_broker_queue_status
+##
+## Purpose: Get the current status of the service broker queue
+##
+## Parameters: 0
+##
+## Returns: 1 - Status 1 / 0
+##
+sub get_service_broker_queue_status {
+
+    my $status = 0;
+
+    my $sql = 'SELECT is_enqueue_enabled FROM sys.service_queues WHERE name = ?';
+
+    my $result = $IDB->select_row( $sql, 'EDPCEventTargetQueue' );
+
+    $status = $result->{ 'is_enqueue_enabled' };
+
+    return $status;
+}

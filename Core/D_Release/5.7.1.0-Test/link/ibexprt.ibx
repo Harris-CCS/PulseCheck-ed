@@ -1,0 +1,668 @@
+#IBEX HealthData Printer Queue
+#Copyright 2003 IBEX HEALTHDATA SYSTEMS
+
+use strict;
+
+use DBI;
+use File::Copy;
+use Config;
+use Fcntl qw(:DEFAULT :flock :seek);
+
+use constant IBEXPRT_PROC => 'Print Queue';
+
+my $LOCALROOT;
+BEGIN {
+  use Win32::TieRegistry( TiedHash => '%reg' );
+  my $ai = 'Ibex PRT';
+  my $key = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\';
+  $LOCALROOT = $reg{$key.$ai.'\\Parameters\\AppParameters'};
+  $LOCALROOT =~ s{(\\|/)+}{\\}g; # All / and \ multiples converted to 1 \
+  $LOCALROOT =~ s{^\\}{\\\\};    # conversion for UNC path
+  $LOCALROOT =~ s{(root\\)?link\\ibexprt.*}{}; # local version of 'root' in the org table
+  push @INC, $LOCALROOT . 'root/';
+}
+
+#
+# This is the section of code that executes the actual print operation for
+# the multi-threaded print oprerations. 
+#
+# It calls i_print with the command line arguments which must match the parameter list.
+# The i_print subroutine can call logit and print_done.
+# The print_done subroutine calls logit
+# None of these subroutines use any PulseCheck core libraries.
+#  
+# In order to minimize network and file activity when compiling/processing the require
+# of PulseCheck libraries, the above listed subroutines cannot be modified where requires
+# of PulseCheck libraries and necessary and that this code is executed before the require
+# statements would be processed.
+#
+my $JOB = 0;
+my $LOG;
+if ( scalar @ARGV > 0 ) {
+	my $log_file = pop @ARGV;
+	$JOB = pop @ARGV ;
+	while ( ! open $LOG, '>>'.$log_file ) {
+	  sleep 1;
+  };
+	&i_print ( @ARGV );
+	close ( $LOG );
+	exit 0;
+}
+
+# start the execution for the base operation of the Print Queue
+
+use constant STDERR_FILE => 'ibexprt.err';
+open STDERR, '>>' . STDERR_FILE;
+
+# These values are set by 'read_settings' here and in the queue loop in case they change during processing
+# The 'read_settings' routine will wait for a Sql Database connection and STDERR log failures.
+my ( $ROOT, $MAILROOT, %PRT );
+my ( $PRTINTERVAL, $PURGEINTERVAL, $STUCKINTERVAL, $SETTINGFILE, $QUEDIR, $LOCK_FILE );
+my ( %SCED, $SCED_FILE, $PERL, $THIS );
+
+require 'lib02.ibx';
+require 'lib03.ibx';
+require 'lib24.ibx';
+require 'lib40.pm';
+use IBEX::Time;
+
+my $root_checked;
+read_settings();
+while ( ! $ROOT ) {
+  read_settings();
+  print STDERR "Sql Database did not contain a 'root' value\n" unless $root_checked; 
+  $root_checked = 1;
+}
+
+my %PROGS = &lib24progs;
+
+my $UNIX = ( index ( $ENV{'OS'}, 'unix' ) > -1 ) ? 1 : 0;
+my $EAGAIN;
+if ( $UNIX ) {
+  eval { use Errno qw(EAGAIN); $EAGAIN = EAGAIN; }; 
+} else {
+  eval { use Win32::Process; };
+}
+my $LOGFILE = '';
+my $USEMT = 1;
+my $LARGEJOB = 512 * 1024;
+my $DEBUG = 0;	
+my $LCK;
+my ( $pmt, $pmt_info );
+while ( 1 ) {
+
+  # Database and logging can use remote system access.
+  # The Database and the File server for logging can be separate remote servers.
+  # Do not attempt to process queue operations unless the remote servers can be accessed.
+  # The checking for Sql Server access in done in read_settings.
+  my $logfile;
+  read_settings() if -e $SETTINGFILE || ! $ROOT; # identifies that the settings have changed
+  next unless $ROOT;
+  $logfile =  $ROOT . 'link/' . get_fmtdate() . 'que.txt';
+  close $LOG if $LOG;
+  unless ( open $LOG, '>>'.$logfile ) {
+    print STDERR "No communication with Data File server\n";
+    while ( ! open $LOG, '>>'.$logfile ) {
+      sleep $PRTINTERVAL;
+    }
+    print STDERR "Communication with Data File server restored\n";
+  }
+  select $LOG;
+  $| = 1;
+  select STDOUT;
+
+  # Once the actual log file is available, copy any STDERR output from the previous operations to the
+  # log and then clear the stderr output. The stderr file has to be cleared, not deleted, since it is
+  # opened at the start of execution which places a lock on an unlink operation.
+  if ( -e STDERR_FILE && -s STDERR_FILE ) {
+    logit ( 'STDERR Output:' );
+    open my $fp, STDERR_FILE;
+    while ( <$fp> ) {
+      chomp;
+      logit ( $_ );
+    }
+    logit ( 'STDERR End Output ' );
+    close $fp;
+    open $fp, '>'.STDERR_FILE; 
+    close $fp;
+    sleep 1;
+  }
+
+	if ( $JOB == 0 ) {
+		logit ( 'PulseCheck print queue started (' . $$ . ')' ); 
+		open $LCK, '>>' . $LOCK_FILE;
+		unless ( flock ( $LCK, LOCK_EX | LOCK_NB ) ) {
+		  logit( 'Print Queue already running. Only one instance is allowed. Exiting.(' . $$ . ')' );
+		  exit 1;
+		}
+    $LOGFILE = $logfile; # don't do a 'continuing' since it just started.
+	} elsif ( $logfile ne $LOGFILE ) {
+		logit ( 'PulseCheck print queue log continuing (' . $$ . ')'  ); # the date changed for a new log file
+    $LOGFILE = $logfile;
+  }
+	
+	$JOB = $JOB || 1;
+	my $COUNTER++;
+	
+	my $qdir_fh;
+	opendir $qdir_fh, $QUEDIR;
+	my @files = grep !/^\./, readdir ( $qdir_fh );
+	closedir $qdir_fh;
+	my $new_count = 0;
+	my %printing = ();
+	foreach my $file ( @files ) {
+		if ( index ( $file, 'multiprint.dat.' ) > -1 ) {
+			my $ifile = $QUEDIR . $file;
+			logit ( "Processing multi-chart print $ifile" ) if $DEBUG;
+			my $multi_fh;
+			if ( open $multi_fh, $ifile ) {
+				local $/ = undef;
+				my $m = <$multi_fh>;
+				close $multi_fh;
+				unlink $ifile;
+				$file = undef;
+  			my $f = $ROOT . 'temp/multifq' . IBEX::LIB40::crand(8);
+  			my $prog = $ROOT . 'root\\ibex4h.mpex'; # must use '\\', a '/' will fail
+  			my $tmp_fh;
+  			open $tmp_fh, '>' . $f;
+  			print $tmp_fh $m;
+  			close($tmp_fh);
+  			logit ( "process_data: $m" ) if $DEBUG;
+  			thread_launch ( $prog . ' ' . $f . ' ' . $ROOT.'root' );
+			}
+		}
+		my $found= &find_data($file);
+		my @parts = split /\_/, $found;
+		if ( $parts[2] eq 'P' ) {
+		  #which printers are known to be printing
+			if ( ! $printing{$parts[1]} || $parts[4] < $printing{$parts[1]} ) {
+			  $printing{$parts[1]} = $parts[4];
+			}
+		} elsif ( $parts[2] eq 'N' ) {
+		  #count new jobs
+		  $new_count++;
+		} elsif ( $parts[2] eq 'F' && ( $COUNTER % 3 ) == 0 && time() - $parts[4] < $PURGEINTERVAL ) {
+		  #resubmit failed jobs every 3 iterations until their time expires
+			my $new_name = $QUEDIR.$file; $new_name =~ s/\_F\_/\_N\_/;
+			rename $QUEDIR.$file, $new_name; 
+			logit ( 'Resubmitting failed job: '.$file) if $DEBUG;
+			$new_count++; 
+		}
+	}
+	
+	foreach my $file ( grep { defined $_; } @files ) {
+		my $qfile = $QUEDIR.$file;
+		my $usemt = $USEMT || 0;
+		my $found = &find_data($file);
+		unless( $found ) {
+		  logit ( $file.' does not appear to be a valid print queue file... deleting' );
+		  unlink $qfile;
+		  next;
+		}
+		my @parts = split /\_/, $found;
+		if ( ( $parts[2] ne 'P' && time() - $parts[4] > $PURGEINTERVAL ) ||
+		     ( $parts[2] eq 'P' && time() - $parts[4] > $STUCKINTERVAL ) ) {
+		  logit ( 'Purging queue of '.$file ) if$DEBUG;
+		  unlink $qfile;
+		}
+		next if $parts[2] ne 'N';
+		unless ( exists $PRT{$parts[1]} ) {
+		  logit ( 'Invalid device: '.$parts[1].' ('.$file.')' );
+		  unlink $qfile;
+		  next;
+		}
+		unless ( open(F, $qfile) ) {
+		  logit ( 'Can not open print file ('.$file.')... deleting');
+		  unlink $qfile;
+		  next;
+		}
+		if ( index ( $PRT{$parts[1]}{'vdevice'}, ',' ) != -1 ) {
+		  #handle virtual print devices by un-rolling them
+			my $dev = $parts[1];
+			my $count=0;
+			foreach ( split /\,/, $PRT{$dev}{'vdevice'} ) {  
+				my ( $rand, $data ) = split /\./, $file;
+				$parts[1] = $_;
+				$data = $rand .'.'.join('_',@parts);
+				push @files, $data;
+				open V, '>'.$QUEDIR.$data;
+				while ( <F> ){
+				  print V $_;
+				}
+				close(V);
+				seek(F,0,0);
+				$count++;
+			}
+			$new_count += $count - 1;
+			close(F);
+			unlink $qfile;
+			next;
+		}
+		my $size = (stat(F))[7];
+		close F;
+		$parts[3] = $parts[3] || 1;
+		#if using multi-thread, don't try to send a print job to a printer known to be printing 
+		#(with a 10 minute catch in case the P status gets stuck)
+		if ( exists $printing{$parts[1]} && time() - $printing{$parts[1]} < 600 ) {
+		  logit ( 'Device:'.$PRT{$parts[1]}{'descrip'}.' ('.$parts[1].') is busy... skipping print job for now' );
+		  next;
+		}
+		my $i;
+		logit ( 'Printing '.$parts[3].' copies of '.$file.' for user '.$parts[0].' to device '.$PRT{$parts[1]}{'descrip'}.' ('.$parts[1].') submitted at '.scalar localtime($parts[4]). ' '. $usemt );
+		$file =~ s/\_N\_/\_P\_/; my $qfile2 = $QUEDIR.$file; rename $qfile, $qfile2; $qfile = $qfile2;
+		&s_print($parts[3],\%{ $PRT{$parts[1]} },$qfile,$usemt,$parts[0],$parts[4],$parts[5]);
+		$JOB++;
+		#if we knowingly just printed a document...add this printer to the skip device list 
+		#(will only effect anything if we have other jobs to print to that same device in this foreach(@files) loop - 
+		#they will have to wait until the next iteration or until the device status changes from P)
+		if ( $usemt && ! exists $printing{$parts[1]} ) {
+		  $printing{$parts[1]} = time();
+		}
+	}	#end @files
+	
+	
+	open POLL, '>', $ROOT.'link/ibexprt.dat';
+	print POLL time(),'|',time() + $PRTINTERVAL,'|',$PURGEINTERVAL;
+	close POLL;
+	#each key of %SCED is a program to run
+	#$SCED{$_}->[0] = time at which to run the program
+	#$SCED{$_}->[1] = time at which the scheduled process last ran
+	foreach ( keys %SCED ) {
+		logit ( "prog to maybe launch: $_") if $DEBUG;
+		if ( substr($SCED{$_}->[0],0,1) eq 'T' ) {
+  		my $timerun = int(substr($SCED{$_}->[0],1));
+  		#$timerun = number of seconds into the day to run the schedule
+  		if($DEBUG){ logit("time of day scedule: $timerun"); }
+  		if ( ! $SCED{$_}->[1] || ( $SCED{$_}->[1] && get_fmtdate() ne get_fmtdate($SCED{$_}->[1]) ) ) {
+  		  # if never run, run. If already run today don't run
+  			my @nowsec = (localtime(time()))[0..2];
+  			$nowsec[0] += $nowsec[1] * 60;
+  			$nowsec[0] += $nowsec[2] * 3600;
+  			logit ( 'prog:' . $_ . ' $nowsec[0]:' . $nowsec[0] . ' $timerun:' . $timerun ) if $DEBUG;
+  			&do_sced ( $_ ) if $nowsec[0] >= $timerun;
+  		}
+		} else {
+		  &do_sced ( $_ ) if int($SCED{$_}->[0]) && (time() - $SCED{$_}->[1]) > $SCED{$_}->[0]; 
+		}
+	}
+	
+
+	my $pmt_check = (localtime())[1]; # update the PMT info at 1 minute intervals
+	if ( $pmt_check ne $pmt ) {
+	  my $ibexprt_svr = $ENV{'COMPUTERNAME'} || '';
+	  if ( my $DB = DBI->connect('dbi:ODBC:ibex') ) {
+	    unless ( $pmt_info && $pmt_info->{'process_name'} ) {
+        $pmt_info = sql_hash ( $DB, 'SELECT process_name FROM pmt WHERE process_name=?', IBEXPRT_PROC );
+	    }
+	    if ( $pmt_info->{'process_name'} ) {
+        sql_execute ( $DB, 'UPDATE pmt SET pid=?, server=?, status=? WHERE process_name=?',
+            $$, $ibexprt_svr, 'A', IBEXPRT_PROC );
+	    } else {
+        sql_execute ( $DB, 'INSERT INTO pmt (process_name, pid, server, status, retry) VALUES (?,?,?,?,?)',
+            IBEXPRT_PROC, $$, $ibexprt_svr, 'A', 0 );
+      }
+  	  $pmt = $pmt_check;
+  	}
+	}
+	
+	sleep ( $PRTINTERVAL );
+	
+}
+
+END { close $LCK; }
+
+
+sub read_settings{
+  my $DB;
+  unless ( $DB = DBI->connect('dbi:ODBC:ibex') ) {
+    print STDERR "No communication with SQL Database server\n";
+    while ( ! ( $DB = DBI->connect('dbi:ODBC:ibex') ) ) {
+      sleep 3;
+    }
+    print STDERR "Communication with SQL Database server restored\n";
+  }
+
+  
+  my $org = sql_hash ( $DB, 'SELECT root,prtinterval,mailroot FROM org WHERE site=1' );
+  $ROOT = $org->{'root'};
+  $PRTINTERVAL = $org->{'prtinterval'};
+  $PRTINTERVAL = 15 if $PRTINTERVAL < 15 || ! $PRTINTERVAL;
+  open ( STDERR, '>>', $ROOT . 'link/' . STDERR_FILE );
+  $PURGEINTERVAL = ($PRTINTERVAL*3) * 60;
+  $STUCKINTERVAL = $PURGEINTERVAL * 3;
+  $LOCK_FILE = $ROOT . 'link/ibexprt.lck';
+  $MAILROOT = $org->{'mailroot'};
+  %PRT = ();
+  my $dvc_list = sql_list ( $DB, "SELECT num,site,address,dname,debug,type,descrip,vdevice FROM dvc WHERE type IN ('I','P','W','L','A','D','2')" );
+  foreach my $dvc ( @{$dvc_list} ) {
+  	$PRT{$dvc->{'num'}} = $dvc;
+  }
+  $DB->disconnect;
+  $QUEDIR = $ROOT.'link/prt/';
+  mkdir($QUEDIR,0777);
+  @{IBEX::Time::site_org} = (); # force the site_time/site_localtime requests to reload the org info
+  $SETTINGFILE = $QUEDIR.'settings.dat';
+  $SCED_FILE = $ROOT.'inc/1/sced.txt';
+  unlink $SETTINGFILE;
+  my $prefix;
+  $PERL = $Config{'perlpath'};
+  $THIS = $ROOT.'link/ibexprt.ibx';
+  %SCED = ();
+  if ( open SCED, $SCED_FILE ) {
+    while ( <SCED> ) {
+    	next if index ($_ , '|' ) == -1;
+    	chomp;
+    	my  ( $prog, $int, $last ) = split /\|/, $_;
+    	next if $prog !~ /\S/ || $int !~ /\S/;
+    	$SCED{$prog} = [$int,$last];
+    } 
+    close(SCED);
+  }
+  sleep 1;
+  &logit ( 'Updated settings' ) if $LOG; 
+}
+
+sub do_sced {
+  my ($prog) = @_;
+  my $p = $prog;
+  $p =~ s/\$ROOT/$ROOT/ if index ( $p, '$ROOT' ) > -1;
+  &thread_launch($p);
+  $SCED{$prog}->[1] = time();
+  open SCED, '>'.$SCED_FILE;
+  foreach ( keys %SCED ) {
+    print SCED join('|', $_,@{ $SCED{$_} }),"\n";
+  }
+  close SCED;
+}
+
+# asynchronously spawn process 
+# i.e. spawn myself to print, spawn other scheduled Perl processes
+sub thread_launch {
+  my ($p) = @_;
+  my $success_code;
+  my $P; 
+  my $root = $ROOT . 'root';
+  my $entire_command_line = $PERL .' -I ' . $root . ' ' .$p;
+  if ( $UNIX ) {
+    # UNIX uses fork()
+  	logit ( "Using UNIX fork()" ) if $DEBUG;
+  	FORK: {
+  	  my $pid;
+  		if ( $pid = fork ) {
+  		  # parent return, continue executing print queue code
+  		  return;
+  		} elsif ( defined $pid ) {
+  		  #child 
+  			my $ret = system($entire_command_line);
+  			$ret = int ( $ret / 256 );
+  			if ( $ret ) {
+          logit ( "Failed execution of scheduled process: $p" );
+  			} else {
+          logit ( "Success launch of $p" );
+  			}
+  			exit(0);
+  		} elsif ( $! == $EAGAIN ) {
+  		  sleep 5;
+  		  redo FORK;
+  		} else {
+        logit ( "Failed launch of scheduled process: $p" );
+  		}
+  	}
+  } else {
+    # Windows uses CreateProcess
+  	logit( "Using Win32::Process::Create" ) if $DEBUG;
+  	if ( Win32::Process::Create ( $P, $PERL, 'perl -I '.$root.' '.$p, 0, CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS,'.' ) ) {
+      logit ( "Success launch of $p" );
+    } else {
+      logit ( "Failed launch of scheduled process: $p" );
+    }
+  }
+}
+
+sub logit {
+  my $line = '['.scalar localtime(). '] '.$JOB.' '.$_[0]."\n";
+  print $LOG $line;
+}
+
+sub print_done {
+	my $qfile = $_[1];
+	my $newstatus='C';
+	my $oldstatus = qr/\_P\_/;
+	my $qfile2;
+	if ( $_[0] ) {
+	  logit('SUCCESS');
+	} else {
+	  logit('FAIL');
+	  $oldstatus = qr/\_(C|P)\_/;
+	  $newstatus='F';
+	}
+	$qfile2 = $qfile;
+	$qfile =~ s/$oldstatus/\_$newstatus\_/;
+	for ( 1 .. 3 ) { 
+		last if rename ( $qfile2, $qfile );
+		sleep 1; 
+	}
+}
+
+sub s_print {
+  my @args = @_;
+  my %prt = %{$args[1]};
+
+		if ( $prt{'type'} eq 'P' ) {
+			system "print $args[2] 2>&1>NUL";
+			&print_done ( 1, $args[2] );
+		} elsif($prt{'type'} eq 'W'){
+			&print_done ( copy ( $args[2], $prt{'address'} ), $args[2] );
+		} elsif ( $prt{'type'} eq 'D' ) {
+			my $prog = $UNIX ? 'gs' : 'gswin32c';
+			my $file_sig;
+			open PSTEST, $args[2];
+			my $goodps=0;
+			while ( <PSTEST> ) {
+			  $file_sig = $file_sig || substr($_,0,4);
+			  if ( /showpage/i ) {
+			    $goodps = 1;
+			    last;
+			  }
+			}
+			close PSTEST;
+			my $is_pdf = 0;
+			if ( $file_sig eq '%PDF' ) {
+			  $goodps = 1;
+			  $is_pdf=1;
+			}
+			# the input MAY already be PDF retry failure of PDF IP send
+			if ( ! $goodps ){ logit('File does not appear to be a postscript file. PDF output needs postscript input.'); unlink($args[2]); return; }	
+			my $rand = IBEX::LIB40::crand(8);
+			my $userfile = $ROOT . 'temp/' . $args[4] . $rand . '.pdf';
+			unless ( $is_pdf ) {
+  			opendir TEMPPDF, $ROOT . 'temp';
+  			foreach ( grep{ /\.pdf$/ && -M > 7 } readdir(TEMPPDF) ) {
+  			  unlink $ROOT . 'temp/' . $_;
+  			}
+  			closedir(TEMPPDF);
+  			unlink($userfile);
+  			$prog = $ROOT . 'utils/gs/bin/' . $prog . $IBEX::PRINT::LIB03_GS . $userfile.' '. $args[2];
+  			my $retval;
+  			eval { $retval = system ( $prog ); };
+  			$retval = ( $retval >> 8 );
+  			$goodps = 1;
+  			if ( $retval != 0 ) {
+  			  $goodps = 0;
+  			  logit ( 'Failed to convert to PDF file' );
+  			  logit ( "CMD: $prog" );
+  			}
+			}
+
+			my $do_print_done = 1;
+			if ( $goodps ) {
+        if ( -d $prt{'address'} ) {
+          # Copy file to directory
+          copy ( $userfile, "$prt{'address'}/$args[4]$rand.pdf" ) or logit ( "Copy of PDF file to directory failed: $!" );
+        } elsif ( index ($prt{'address'},"." ) > 1 ) {
+          # Send file to printer
+          my $copy_succ = 0;
+          if ( $is_pdf ) {
+            $copy_succ = 1;
+          } else {
+            # copy pdf to queue file so as to maintain queue status on file
+            # (i.e. always send print job from the queue)
+            $copy_succ = copy ( $userfile, $args[2] );
+          } 
+          if ( $copy_succ ) {
+            $do_print_done=0;
+            &print_file ( \%prt, $args[0], $args[2], $args[3] );
+          } else {
+            $goodps=0;
+            logit ( "Failed to copy PDF to sending location" );
+          }
+        }
+        elsif ( ! &prt_send_mail ( $args[4], $prt{'site'}, $args[5], $args[6], $rand ) ) {
+          # Default behavior - send it as pulsemail
+          logit("Send of Mail failed"); 
+        } 
+      }
+		if( $do_print_done ) {
+		  &print_done($goodps,$args[2]);
+		}
+	} else {
+    &print_file ( \%prt, $args[0], $args[2], $args[3] );
+	}
+}
+
+sub print_file {
+  my ($prt, $copies, $file, $trythreaded) = @_;
+  my $port = $prt->{'dname'} || 'raw';
+  my $prog = "lpr -S $prt->{'address'} -P $port $file -o l 2>&1 |";
+  if ($trythreaded) {
+    #try multi-thread
+    my $P; 
+    my $arg = qq($THIS "$prt->{'address'}" "$port" $file $copies $JOB $LOGFILE);
+    my $failcode = sub { logit("Failed to launch print job: $JOB"); 
+                         logit("PERL: $PERL; arg: $arg"); 
+                         my $n = $file; 
+                         $n =~ s/\_P\_/\_N\_/; 
+                         rename $file, $n; 
+                       };
+    if ($UNIX) {
+      FORK: {
+        my $pid;
+        if($pid = fork){	#parent
+                                  
+        } elsif(defined $pid) {	#child
+          &i_print($prt->{'address'},$port,$file,$copies);
+          exit(0);
+        } elsif($! == $EAGAIN) { 
+          sleep 5; 
+          redo FORK;
+        } else { &$failcode; }
+      }
+    } else {
+      if(! Win32::Process::Create(
+          $P,
+          $PERL,
+          $PERL.' '.$arg,
+          0,
+          CREATE_NO_WINDOW,
+          '.'
+          ))
+      { &$failcode; }
+    }
+  } else {	#single thread
+    &i_print($prt->{'address'},$port,$file,$copies);
+  }
+}
+
+sub i_print {
+  my $prog = 'lpr -S '.$_[0].' -P '.$_[1].' '.$_[2].' -o l 2>&1 |';
+  if ( $UNIX ) {
+    my $portaddr = $_[1].'@'.$_[0];
+    $prog = 'lpr.LPRng -Y -h -P' . $portaddr.' '.$_[2].' 2>&1 |';
+  }
+  my $proc = '';
+  my $good = 1;
+  my $ix;
+  my $count = $_[3] || 1;
+  for ( $ix = 0; $ix < $count; $ix++ ) {
+    open my $PROC, $prog;
+    while ( <$PROC> ) {
+      $proc .= $_;
+    }
+    close $PROC;
+    if ( $proc ) {
+      $proc =~ s/\n//g;
+      $good = 0;
+      logit ( 'Unexpected return from printer: ['.$proc.']');
+      logit ( 'CMD:'.$prog ) if $DEBUG;
+      last;
+    }
+    sleep ( 2 ) if $count > 1;
+  }
+  &print_done ( $good, $_[2] );
+}
+
+sub find_data {
+  my $parts;
+  my $found='';
+  foreach $parts (split /\./, $_[0]){
+		if($parts =~ /^\d+/ && index($parts,'_') != -1){
+		  $found = $parts;
+		  last;
+		}
+	}
+  $found;
+}
+
+# Send mail.  This routine takes the same parameters as the send_mail routine
+# in lib03, and passes them directly to that routine in lib03.
+sub prt_send_mail {
+	my ($success, $errors) = IBEX::PRINT::send_mail(@_);
+	if ($success) {
+		return 1;
+	} else {
+		logit($errors);
+		return 0;
+	}
+}
+
+sub get_fmtdate {
+	my ($SS,$MN,$HH,$DD,$MM,$YY,$TRXDAY)=(localtime($_[0] || time()))[0 .. 6];
+	sprintf "%4d%02d%02d", $YY + 1900, $MM + 1, $DD;
+}
+
+sub sql_execute {
+	my ( $db, $cmd, @parms ) = @_;
+	if ( my $sth = $db->prepare( $cmd ) ) {
+		if ( $sth->execute(@parms) ) {
+			$sth->finish();
+		}
+	}
+}
+
+sub sql_hash {
+	my ( $db, $cmd, @parms ) = @_;
+	my $res;
+	if ( my $sth = $db->prepare( $cmd ) ) {
+		$sth->{ChopBlanks} = 1;
+		if ( $sth->execute(@parms) ) {
+			$res = $sth->fetchrow_hashref();
+			$sth->finish();
+		}
+	}
+	return $res;
+}
+
+sub sql_list {
+	my ( $db, $cmd, @parms ) = @_;
+	my @list;
+	if ( my $sth = $db->prepare( $cmd ) ) {
+		$sth->{ChopBlanks} = 1;
+		if ( $sth->execute(@parms) ) {
+			while ( my $res = $sth->fetchrow_hashref() ) {
+				push @list, $res;
+			}
+			$sth->finish();
+		}
+	}
+	return \@list;
+}

@@ -1,0 +1,2165 @@
+my $VERSION = '5.7';
+################################################################################
+################################################################################
+#################  T E X T   I N D E X I N G   S C R I P T  ####################
+################################################################################
+################################################################################
+
+# This script performs the basic text indexing functions necessary for maintain-
+# ing the indices used to search for words/phrases in archived patient's charts.
+# The typical use is to perform daily incremental updates to the word indices.
+# Other functionality includes being able to delete indices, perform a simple
+# level of verification of index data, and audit the index data.
+#
+# The word indices are stored in SQLite DBs where the DB name represents the
+# starting letter index for which it is storing data. The path is as follows:
+#
+#   idxroot\site\year\type\*.db ( *.db is the index of all words that
+#                                 begin with the letter * )
+#
+# The record layout for these indices is defined in libtextindex.ibx with a
+# single header per site\year\type.
+#
+# Additionally, there are filelist DBs (one per site\year) which maintain the
+# latest chart data for determining whether or not a chart has changed at:
+#
+#   idxroot\site\year\filelist.db
+#
+# The record layout for these filelists is defined in libtextindex.ibx with a
+# single header per site\year.
+#
+# Functions: main
+#            changed_charts
+#            clean_up_data
+#            command_line_config
+#            commit_to_db
+#            display_usage
+#            file_lock
+#            get_active_pats
+#            get_delete_list
+#            get_last_run
+#            get_sites
+#            get_sql_data
+#            ibex_range_check
+#            idx_all
+#            idx_years
+#            init_launch
+#            make_dirs
+#            open_log_file
+#            parse_ibex_file
+#            process_clear_op
+#            process_config_file
+#            process_ibex_file
+#            process_inc_op
+#            process_init_op
+#            process_stopwords
+#            process_verify_op
+#            read_audit_file
+#            scan
+#            text_low_high
+#            update_filelist
+#            update_indexes
+#            validate_options
+#            write_audit_file
+#            write_words
+#
+# Tests:     textindex.t
+
+### Copyright 2002 IBEX HealthData Systems
+### ibex text index engine
+### 3.x Chart version
+
+use strict;
+use DBI;
+use Fcntl qw(:DEFAULT :flock);
+use Getopt::Long;
+
+BEGIN {
+  our $STARTTIME = time();
+  my $dbh = DBI->connect("dbi:ODBC:ibex", undef, undef, { PrintError => 0 , AutoCommit => 1})
+              or die "Cannot get database handle: $DBI::errstr, $!\n";
+  my $sth = $dbh->prepare( 'SELECT root,idxroot FROM org WHERE status=?' )
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute('A') or die "Cannot execute prepare: $DBI::errstr, $!\n";
+  my $row = $sth->fetchrow_hashref();
+  $sth->finish;
+  our $root = $row->{ 'root' };
+  $root =~ s/\s+$//;
+  our $idx_root = $row->{ 'idxroot' };
+  $dbh->disconnect;
+}
+
+require $main::idx_root . 'libtextindex.ibx';
+
+my ( $SITES, %STOPWORDS, $TOT, $DEBUG );
+our ($LOCKFILE, %DEL_IBEX_LIST);
+our %CONFIG = (
+  'engine'            => 1, # Controls search engine when no op args supplied
+  'process_stopwords' => 0, # Defines whether or not to look in skiplist files
+                            # for words which are not to be indexed. Files are
+                            # defined on a per site basis.
+  'verify_in_db'      => 0, # check if changed charts have an entry in hst table
+  'root'              => $main::root, # full path to root directory
+  'idxroot'           => $main::idx_root, # full path to index root directory
+  'logfile'           => $main::idx_root . LOG_FILE_NAME(), # full path to log file
+  'debug'             => 0, # maximum logging threshold level
+  'dump_threshold'    => 100000, # total word count threshold necessary to call
+                                 # the write_words function
+  'write_threshold'   => 50, # word count threshold necessary for a single ibex
+                             # to force a write to the index 
+  'audit_file'        => 0, # Activates auditing functionality which counts
+                            # indexed words based upon site, year, and type
+                            # criteria.
+              );
+
+END {
+  close $LOCKFILE if ( $LOCKFILE );
+  my $runtime = time() - $main::STARTTIME;
+  if ( $CONFIG{ 'logfilehandle' } ) {
+    logit( 'Engine complete', 0, 0 );
+    logit( $TOT . " files done in $runtime seconds", 0, 0 ) if ( $TOT );
+    close $CONFIG{ 'logfilehandle' };
+  }
+}
+
+###################### Optional Configuration Arguments ########################
+#
+# Configuration arguments can be defined in a file which is checked when no 
+# operation arguments (see below) are provided. This file is defined at :
+#
+#   root\inc\1\textindex.cfg
+#
+# In addition to the default configuration arguments defined above in %CONFIG,
+# the following arguments can be set "manually" at the command line:
+#
+#   verifyonly  - Set automatically by -v operation argument
+#                 Validates an index file
+#   clear_index - Set automatically by -d operation argument
+#                 Deletes index files
+#   start_ibex  - starting ibex value for a range
+#   end_ibex    - ending ibex value for a range
+#   append_log  - append to the current log file if set
+#
+################################################################################
+
+################################################################################
+#################### Command Line Option Argument Usage ########################
+################################################################################
+#
+# If no command line args are provided, the script will retrieve the changed
+#   charts (since last run) and update the indices accordingly.
+#   To perform a different operation, a single operation arg is provided along
+#   with its required and/or optional args.
+#
+# The following are the operation arguments (and their related args):
+#
+#     -v    => verify a specific index file
+#              -index => required arg for fully qualified index file
+#     -d    => delete index data
+#     -init => create named window process and process half month at a time
+#     -f    => perform an incremental update using an ibex file
+#              -file  => optional arg for fully qualified ibex file 
+#
+# In addition, other args can be entered on the command line. For instance,
+#   one or both of start_ibex and end_ibex can be included with either the '-d'
+#   operation or with normal text index processing to limit the range of the
+#   processing (otherwise defaults to full range).   
+#
+# Examples:
+#           perl textindex.ibx
+#           perl textindex.ibx start_ibex=20100705000000
+#           perl textindex.ibx end_ibex=20100705000000
+#           perl textindex.ibx start_ibex=20100705000000 end_ibex=20100707235959
+#           perl textindex.ibx clear_index=1
+#           perl textindex.ibx append_log=1
+#           perl textindex.ibx -d
+#           perl textindex.ibx -d end_ibex=20050101000000
+#           perl textindex.ibx -v -index=c:/ibex/idx/1/2010/filelist.db
+#           perl textindex.ibx -v -index=c:/ibex/idx/1/2010/n/a.db
+#           perl textindex.ibx -init
+#           perl textindex.ibx -f
+#           perl textindex.ibx -f -file=c:/ibex/idx/updatelist.txt
+#
+################################################################################
+
+main() if ( $0 eq __FILE__ );
+
+############################# B E G I N   M A I N ##############################
+
+sub main {
+  my ( $verify, $delete, $init, $incfile, $index_name, $file_name );
+
+  my $result = GetOptions( "v"       => \$verify,
+                           "d"       => \$delete,
+                           "init"    => \$init,
+                           "f"       => \$incfile,
+                           "index=s" => \$index_name,
+                           "file=s"  => \$file_name
+                         );
+  die "GetOptions failed!\n" unless $result;
+
+  # validate the command line arguments
+  validate_options( {'verify' => $verify, 'delete' => $delete, 'init' => $init,
+                     'incfile' => $incfile, 'index_name' => $index_name,
+                     'file_name' => $file_name} );
+
+  # set debug scalar after all command line processing finished
+  $DEBUG = $CONFIG{ 'debug' };
+
+  # open the lock file to restrict access
+  $LOCKFILE = file_lock( $CONFIG{ 'idxroot' } . 'textindex.lck',
+                         O_WRONLY | O_CREAT );
+
+  # open the log file
+  open_log_file();
+
+  # start_ibex and end_ibex checks and conversions
+  ibex_range_check();
+
+  # Send out log message to note process start
+  logit( "ibex textindex engine $VERSION started" );
+  logit( join( "\n", 'Settings:', 
+               map { $_ . '=' . $CONFIG{ $_ } } keys %CONFIG ), 0, 1 );
+
+  # Process verify request
+  if ( $CONFIG{ 'verifyonly' } ) {
+    process_verify_op( $index_name );
+    exit;
+  }
+
+  # Get the site data based upon the existence of a directory under inc
+  $SITES = get_sites();
+
+  # Process the clear index request
+  if ( $CONFIG{ 'clear_index' } ) {
+    process_clear_op( $SITES );
+    exit;
+  }
+
+  # Add any words to be skipped based upon the skiplist files
+  if ( $CONFIG{ 'process_stopwords' } ) {
+    process_stopwords();
+  }
+
+  # create all possible directories
+  make_dirs();
+
+  # store the file audit data in a hash
+  my $raudit = read_audit_file();
+
+  # get the root and db data
+  my ( $root, $idxroot, $dbh ) = get_roots( 0 );
+
+  # process as an incremental update
+  process_inc_op( $SITES, $dbh, \$TOT, $raudit );
+
+  # write the audit data to the file 
+  write_audit_file( $raudit );
+
+  # If the ibex db is still connected, disconnect
+  if ( $dbh ) {
+    $dbh->disconnect;
+  }
+
+  # delete the ibex file if it was defined
+  if ( $incfile ) {
+    unlink $CONFIG{ 'ibex_file' };
+  }
+
+  # Save the time in a dat file for display on the Chart Archive Search page
+  open my $stat, '>' . $CONFIG{ 'idxroot' } . 'textindex.dat';
+  print $stat $main::STARTTIME;
+  close $stat;
+
+  return;
+}
+
+############################### E N D   M A I N ################################
+
+################################################################################
+#
+# Function: changed_charts
+# Purpose:  This function determines which charts have changed since the last
+#           time textindexing ran. Specifically, it starts by looking at the
+#           first month (within a given year) that has a recent modification
+#           date and starts the file size checking from there.
+# Params:   rpat - hash ref of list of active patients
+#           rdir - hash ref of directory path up to year level
+#           rfilelist - hash ref of list of ibexes
+#           rdo - array ref of changed chart data
+# Returns:  Total number of charts scanned
+#
+################################################################################
+sub changed_charts {
+  my ( $rpat, $rdir, $rfilelist, $rdo ) = @_;
+
+  my $totscan = 0;
+  my $month = sprintf("%02s", $rdir->{'month'});
+  my $year_month = $rdir->{'year'} . $month;
+  if ( $CONFIG{ 'start_ibex' } ) {
+    next if ( $year_month lt substr( $CONFIG{ 'start_ibex' }, 0, YEAR_MONTH_LEN() ) );
+  }
+  if ( $CONFIG{ 'end_ibex' } ) {
+    return $totscan if ( $year_month gt substr( $CONFIG{ 'end_ibex' }, 0, YEAR_MONTH_LEN() ) );
+  }
+  my $month_dir = $rdir->{'startdir'} . $month;
+  # open the month directory
+  return unless (opendir my $modir, $month_dir);
+  # get each chart file in the folder
+  my @files = grep { /^\d{${\IBEX_STRING_LEN()}}${\TXT_EXT()}$/ } readdir $modir;
+  foreach my $file ( @files ) {
+    # get the ibex from the file name
+    my $ibex = substr( $file, 0, IBEX_STRING_LEN() );
+    # skip over any active patients
+    next if ( $rpat->{ $ibex } );
+    # skip over any charts that don't fall within expected date range
+    if ( $CONFIG{ 'start_ibex' } ) {
+      next if ( $ibex lt $CONFIG{ 'start_ibex' } );
+    }
+    if ( $CONFIG{ 'end_ibex' } ) {
+      next if ( $ibex gt $CONFIG{ 'end_ibex' } );
+    }
+    # get file size
+    my $size = ( stat $month_dir . '/' . $file )[7];
+    # set exists flag accordingly
+    if ( exists $rfilelist->{ $ibex } ) {
+      # check if current size is greater than previous
+      if ( $size > $rfilelist->{ $ibex }->{ 'size' } ) {
+        # file has changed so store relevant data in array ref
+        # [0]:ibex, [1]:old size, [2]:current size
+        push @{ $rdo }, [ $ibex, $rfilelist->{ $ibex }->{ 'size' }, $size ];
+      }
+    } else {
+      # new file/chart so add all necessary data
+      logit( "sub changed_charts { size:$size }", 0, 3 );
+      # add current size of new ibex to filelist
+      $rfilelist->{ $ibex }->{ 'size' } = $size;
+      # store data in array ref
+      push @{ $rdo }, [ $ibex, 0, $size ];
+    }
+    # increment total scan counter
+    $totscan++;
+    if ( ( $totscan % 5000 ) == 0 ) {
+      logit( "Examined $totscan (" . scalar @{ $rdo } . " found)", 0, 0 );
+    }
+  } # foreach $file
+  closedir $modir;
+
+  return $totscan;
+}
+
+################################################################################
+#
+# Function: clean_up_data
+# Purpose:  Delete already processed data to reduce memory consumption
+# Params:   rsqldata - hash ref of sql related \site\year\type\ data 
+#           last_type - type of data to be removed
+#           last_letter - first letter of word type data to remove
+# Returns:  None
+#
+################################################################################
+sub clean_up_data {
+  my $rsqldata = shift;
+  my $last_type = shift;
+  my $last_letter = shift;
+
+  foreach my $word ( sort keys %{$rsqldata->{ $last_type }->{ HEADER() } } ) {
+    next if substr($word, 0, 1) ne $last_letter;
+    delete $rsqldata->{ $last_type }->{ HEADER() }->{ $word };
+    delete $rsqldata->{ $last_type }->{ $word };
+  }
+  if ( $rsqldata->{ $last_type }->{ $last_letter }->{ COUNT() } ) {
+    $rsqldata->{ $last_type }->{ $last_letter }->{ DB_HANDLE() }->do('COMMIT');
+    delete $rsqldata->{ $last_type }->{ $last_letter }->{ COUNT() };
+  }
+  if ( $rsqldata->{ $last_type }->{ $last_letter }->{ DB_HANDLE() } ) {
+    $rsqldata->{ $last_type }->{ $last_letter }->{ DB_HANDLE() }->disconnect();
+    delete $rsqldata->{ $last_type }->{ $last_letter }->{ DB_HANDLE() };
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: command_line_config
+# Purpose:  Add configuration settings from command line
+# Params:   Command line args - @ARGV
+# Returns:  None
+#
+################################################################################
+sub command_line_config {
+  foreach ( @ARGV ) {
+    # '-' check shouldn't be necessary but keeping just in case
+    next if ( substr( $_, 0, 1 ) eq '-' );
+    $_ =~ s/\s+$//;
+    my ( $nam, $val ) = split /\=/;
+    $CONFIG{ $nam } = $val;
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: commit_to_db
+# Purpose:  Commit any uncommitted transactions for the data and header tables
+# Params:   rsqldata - hash ref of sql related \site\year\type\ data 
+# Returns:  None
+#
+################################################################################
+sub commit_to_db {
+  my $rsqldata = shift;
+
+  foreach my $type ( @{ TYPES() } ) {
+    if ( $rsqldata->{ $type }->{ COUNT() } ) {
+      $rsqldata->{ $type }->{ DB_HANDLE() }->do('COMMIT');
+    }
+    if ( $rsqldata->{ $type }->{ DB_HANDLE() } ) {
+      $rsqldata->{ $type }->{ DB_HANDLE() }->disconnect();
+    }
+
+    foreach my $letter ( 'a' .. 'z' ) {
+      if ( $rsqldata->{ $type }->{ $letter }->{ COUNT() } ) {
+        $rsqldata->{ $type }->{ $letter }->{ DB_HANDLE() }->do('COMMIT');
+      }
+      if ( $rsqldata->{ $type }->{ $letter }->{ DB_HANDLE() } ) {
+        $rsqldata->{ $type }->{ $letter }->{ DB_HANDLE() }->disconnect();
+      }
+    }
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: display_usage
+# Purpose:  This function displays the proper usage of the textindex command
+#           line args
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub display_usage {
+  my $head         = 'Usage: ';
+  my $head_len     = length( $head );
+  my $head_len_str = ' ' x $head_len;
+  my $indent_str   = ' ' x ($head_len + 7);
+  print STDERR "\n", $head, $0, ' -[v|d|init] [required arg(s)]', "\n", $head_len_str,
+    "blank  perform normal indexing\n", $head_len_str,
+    "-v     verify an index file\n", $indent_str,
+    "-index=<index>    REQUIRED full path of index file\n", $head_len_str,
+    "-d     clear the entire(default) index\n", $head_len_str,
+    "-init  create new named indexing process\n\n";
+  exit;
+}
+
+################################################################################
+#
+# Function: file_lock
+# Purpose:  This function will lock a given file
+# Params:   file_name - full path to file to be locked
+#           oflag - open flag
+# Returns:  lockfile - handle to locked file 
+#
+################################################################################
+sub file_lock {
+  my $file_name = shift;
+  my $oflag     = shift;
+
+  my $lock_open = sysopen( my $lockfile,
+                           $file_name,
+                           $oflag );
+  my $lockit = flock( $lockfile, LOCK_EX | LOCK_NB );
+  unless ( $lock_open && $lockit ) {
+    die "Another instance of textindex is already running.\n";
+  }
+
+  return $lockfile;
+}
+
+################################################################################
+#
+# Function: get_active_pats
+# Purpose:  This function is used to create a hash ref of the active patients.
+#           This is then used to determine whether or not a chart should be
+#           skipped. 
+# Params:   dbh - database handle
+#           site - site number
+# Returns:  hash ref of list of active patients
+#
+################################################################################
+sub get_active_pats {
+  my $dbh = shift;
+  my $site = shift;
+
+  my %pats = ();
+  my $sth = $dbh->prepare( "SELECT ibex FROM pat WHERE site=?" )
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute( $site ) or die "Cannot execute prepare: $DBI::errstr, $!\n";
+  while ( my $patRef = $sth->fetchrow_hashref ) {
+    $pats{ $patRef->{ 'ibex' } } = 1;
+  }
+  $sth->finish();
+
+  return \%pats;
+}
+
+################################################################################
+#
+# Function: get_delete_list
+# Purpose:  During a clear operation, get the list of ibexes that are within
+#           a specified range (if applicable).
+# Params:   site - site
+#           year - year
+#           list - hash ref of site/year/ibex values
+# Returns:  None
+#
+################################################################################
+sub get_delete_list {
+  my $site = shift;
+  my $year = shift;
+  my $list = shift;
+
+  my $dir = $CONFIG{ 'idxroot' } . $site . '/' . $year . '/';
+  my $filelist = $dir . FILELIST_DB_FILENAME();
+  return unless ( -e $filelist && ( stat $filelist )[7] );
+
+  my ( @ibex_clause, @vals );
+  if ( $CONFIG{ 'start_ibex' } && $CONFIG{ 'start_ibex' } gt $year . '0101000000' ) {
+    push @ibex_clause, 'ibex >= ?';
+    push @vals, $CONFIG{ 'start_ibex' };
+  }
+  if ( $CONFIG{ 'end_ibex' } && $CONFIG{ 'end_ibex' } lt $year . '1231235959' ) {
+    push @ibex_clause, 'ibex <= ?';
+    push @vals, $CONFIG{ 'end_ibex' };
+  }
+
+  return unless ( @vals );
+
+  # Get the ibexes that are within the range
+  my $sql = 'SELECT ibex FROM filelist';
+  $sql .= ( @ibex_clause ? (' WHERE ' . join( ' AND ', @ibex_clause ) ) : '' );
+
+  my $dbh = connect_db( $filelist, { 'PrintError' => 0, 'AutoCommit' => 1, } );
+  my $sth = $dbh->prepare( $sql )
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute( @vals ) or die "Cannot execute select: $DBI::errstr, $!\n";
+  my @data;
+  while ( my $row = $sth->fetchrow_hashref() ) {
+    push @data, $row;
+  }
+  $sth->finish;
+
+  # Get the total count of ibexes
+	# Could also get this from the filelist header but since we already are
+	# connected to filelist, it is quicker to just do a count(*)
+  $sql = "SELECT count(*) AS 'count' FROM filelist";
+  my $sth2 = $dbh->prepare( $sql )
+               or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth2->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+  my $count = $sth2->fetchrow_hashref()->{ 'count' };
+  $sth2->finish;
+  # disconnect here caused error, so code removed - $dbh->disconnect;
+
+  foreach my $row ( @data ) {
+    $list->{ $site }->{ $year }->{ $row->{ 'ibex' } } = 1;
+  }
+  $list->{ $site }->{ $year }->{ 'all' } = 1 if ( @data == $count );
+
+  return;
+}
+
+################################################################################
+#
+# Function: get_last_run
+# Purpose:  Retrieve the last (epoch) time text indexing was run
+# Params:   None
+# Returns:  last run time (epoch)
+#
+################################################################################
+sub get_last_run {
+  my $ret = open my $dat, '<' . $CONFIG{ 'idxroot' } . 'textindex.dat';
+  return 0 unless $ret;
+ 
+  my $last_run = <$dat>;
+  close $dat;
+
+  return $last_run;
+}
+
+################################################################################
+#
+# Function: get_sites
+# Purpose:  Retrieve the sites which have charts 
+# Params:   None
+# Returns:  sites - site number
+#
+################################################################################
+sub get_sites {
+  my @sites;
+
+  my $inc_dir = $CONFIG{ 'root' } . 'inc/';
+  opendir my $sdir, $inc_dir;
+  foreach ( grep { !/\D/ && -d $inc_dir . $_ . '/nct'  } readdir $sdir )
+  {
+    push @sites, $_;
+  }
+  closedir $sdir;
+
+  return \@sites;
+}
+
+################################################################################
+#
+# Function: get_sql_data
+# Purpose:  Get the \site\year\type\ data. If the db(s) don't exist, create them
+# Params:   hash - hash ref of site, year, type data
+#           word - word to find
+#           list - hash ref of data structure to maintain data
+# Returns:  None
+#
+################################################################################
+sub get_sql_data {
+  my $hash = shift;
+  my $word = shift;
+  my $list = shift;
+
+  my $dir = $CONFIG{ 'idxroot' } . $hash->{ 'site' } . '/' . $hash->{ 'year' } . '/' . $hash->{ 'type' } . '/';
+  my $file = $dir . HEADER_FILENAME();
+  my $created_hdr = 0;
+  unless ( -e $file ) {
+    my $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 0,
+                                   'sqlite_see_if_its_a_number' => 1, } );
+    create_db( 'data_hdr', $dbh, 1, 1 );
+    $dbh->do('BEGIN');
+    $list->{ $hash->{ 'type' } }->{ DB_HANDLE() } = $dbh;
+    $list->{ $hash->{ 'type' } }->{ COUNT() } = 0;
+    $created_hdr = 1;
+  } elsif ( !exists $list->{ $hash->{ 'type' } }->{ DB_HANDLE() } ) {
+    my $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 0,
+                                   'sqlite_see_if_its_a_number' => 1, } );
+    $list->{ $hash->{ 'type' } }->{ DB_HANDLE() } = $dbh;
+    $list->{ $hash->{ 'type' } }->{ COUNT() } = 0;
+    $dbh->do('BEGIN');
+  }
+
+  my $letter = substr($word, 0, 1);
+  unless ( $created_hdr || keys %{$list->{ $hash->{ 'type' } }->{ HEADER() }} ) {
+    my $sql = 'SELECT word,unique_ibex,total_words FROM header WHERE word LIKE ?';
+    my $sth = $list->{ $hash->{ 'type' } }->{ DB_HANDLE() }->prepare( $sql )
+                or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth->execute( "$letter%" ) or die "Cannot execute select: $DBI::errstr, $!\n";
+    while ( my $row = $sth->fetchrow_hashref() ) {
+      $list->{ $hash->{ 'type' } }->{ HEADER() }->{ $row->{ 'word' } } = {'unique_ibex' => $row->{'unique_ibex'}, 'total_words' => $row->{'total_words'}};
+    }
+    $sth->finish;
+  }
+
+  $file = $dir . $letter . DB_EXT();
+  unless ( -e $file ) {
+    my $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 0,
+                                   'sqlite_see_if_its_a_number' => 1, } );
+    create_db( 'data', $dbh, 1 );
+    $list->{ $hash->{ 'type' } }->{ $letter }->{ DB_HANDLE() } = $dbh;
+    $list->{ $hash->{ 'type' } }->{ $letter }->{ COUNT() } = 0;
+
+    return;
+  } elsif ( !exists $list->{ $hash->{ 'type' } }->{ $letter }->{ DB_HANDLE() } ) {
+    my $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 0,
+                                   'sqlite_see_if_its_a_number' => 1, } );
+    $list->{ $hash->{ 'type' } }->{ $letter }->{ DB_HANDLE() } = $dbh;
+    $list->{ $hash->{ 'type' } }->{ $letter }->{ COUNT() } = 0;
+    $dbh->do('BEGIN');
+  }
+
+  unless ( $created_hdr || exists $list->{ $hash->{ 'type' } }->{ $word } ) {
+    # Get the ibexes that are within the range
+    my $sql = 'SELECT ibex,count FROM data WHERE word=?';
+    my $sth = $list->{ $hash->{ 'type' } }->{ $letter }->{ DB_HANDLE() }->prepare( $sql )
+                or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth->execute( $word ) or die "Cannot execute select: $DBI::errstr, $!\n";
+    while ( my $row = $sth->fetchrow_hashref() ) {
+      $list->{ $hash->{ 'type' } }->{ $word }->{ $row->{ 'ibex' } } = $row->{ 'count' };
+    }
+    $sth->finish;
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: ibex_range_check
+# Purpose:  This function will validate the start_ibex and end_ibex 
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub ibex_range_check {
+  if ( $CONFIG{ 'start_ibex' } && $CONFIG{ 'end_ibex' } &&
+       ( $CONFIG{ 'start_ibex' } > $CONFIG{ 'end_ibex' } ) ) {
+    ( $CONFIG{ 'start_ibex' }, $CONFIG{ 'end_ibex' } ) =
+      ( $CONFIG{ 'end_ibex' }, $CONFIG{ 'start_ibex' } );
+  }
+  if ( $CONFIG{ 'start_ibex' } &&
+       ( length( $CONFIG{ 'start_ibex' } ) != IBEX_STRING_LEN()
+       || $CONFIG{ 'start_ibex' } !~ /^\d{${\IBEX_STRING_LEN()}}$/ ) ) {
+    delete $CONFIG{ 'start_ibex' };
+  }
+  if ( $CONFIG{ 'end_ibex' } &&
+       ( length( $CONFIG{ 'end_ibex' } ) != IBEX_STRING_LEN()
+       || $CONFIG{ 'end_ibex' } !~ /^\d{${\IBEX_STRING_LEN()}}$/ ) ) {
+    delete $CONFIG{ 'end_ibex' };
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: idx_all
+# Purpose:  This function finds the list of files to be deleted in a clear
+#           index request
+# Params:   None
+# Returns:  array ref to list of files
+#
+################################################################################
+sub idx_all {
+  my @file;
+  foreach my $site ( @{$SITES} ) {
+    foreach my $year ( @{ idx_years( $site ) } ) {
+      get_delete_list( $site, $year, \%DEL_IBEX_LIST );
+      foreach my $type ( @{ TYPES() } ) {
+        my $dir =
+            $CONFIG{ 'idxroot' } 
+          . $site . '/' 
+          . $year . '/' 
+          . $type . '/';
+        opendir my $idxs, $dir;
+        my @temp_idxs = grep { !-d $dir . $_ } readdir $idxs;
+        closedir $idxs;
+        foreach my $temp ( @temp_idxs ) {
+          next if ( update_indexes( $site, $year, $type, $temp ) );
+          push @file, $dir . $temp;
+        }
+      }
+    }
+  }
+
+  return \@file;
+}
+
+################################################################################
+#
+# Function: idx_years
+# Purpose:  This function finds the list of years included - based upon the
+#           given start and/or end dates (ibexes).
+# Params:   site - site number
+# Returns:  Array ref to list of years
+#
+################################################################################
+sub idx_years {
+  my $site = shift;
+
+  my $dir = $CONFIG{ 'idxroot' } . $site;
+  opendir my $sited, $dir;
+  my @year =
+    grep { -d $dir . '/' . $_ && /^\d{${\YEAR_LEN()}}$/ }
+      readdir $sited;
+  closedir $sited;
+
+  my ( $start, $end, @yrs );
+  if ( $CONFIG{ 'start_ibex' } ) {
+    $start = substr( $CONFIG{ 'start_ibex' }, 0, YEAR_LEN() );
+  } else {
+    $start = '0000';
+  }
+  if ( $CONFIG{ 'end_ibex' } ) {
+    $end   = substr( $CONFIG{ 'end_ibex' }, 0, YEAR_LEN() );
+  } else {
+    $end = '9999';
+  }
+  foreach ( @year ) {
+    next if ( $_ lt $start || $_ gt $end );
+    push @yrs, $_;
+  }
+
+  return \@yrs;
+}
+
+################################################################################
+#
+# Function: init_launch
+# Purpose:  This function starts a windows textindex process with the given
+#           arguments
+# Params:   perl - path to perl executable
+#           prog - program to be run in perl - this script
+#           start - starting ibex of range
+#           end - ending ibex of range
+# Returns:  None
+#
+################################################################################
+sub init_launch {
+  my ( $perl, $prog, $start, $end ) = @_;
+
+  $prog =
+      'start "ibex textindex" /MIN /LOW /WAIT ' 
+    . $perl . ' ' 
+    . $prog
+    . ' debug=1 append_log=1 start_ibex='
+    . $start
+    . ' end_ibex='
+    . $end . ' ';
+  foreach my $arg ( @ARGV ) {
+    next if ( index( $arg, '=' ) == -1 );
+    $prog .= $arg . ' ';
+  }
+  logit( 'Working on init: ' . $start . ' through ' . $end );
+
+  system $prog;
+}
+
+################################################################################
+#
+# Function: make_dirs
+# Purpose:  This function will make all the necessary directories for the
+#           indices.
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub make_dirs {
+  logit( 'Setting up index directories...', 0, 1 );
+  my $curr_yr = ( localtime( time() ) )[5] + 1900;
+  foreach my $s ( @{$SITES} ) {
+    my $dir = $CONFIG{ 'idxroot' } . $s;
+    mkdir $dir unless ( -d $dir );
+    for my $y ( FIRST_YEAR_TO_INDEX() .. $curr_yr ) {
+      my $dir = $CONFIG{ 'idxroot' } . $s . '/' . $y;
+      mkdir $dir unless ( -d $dir );
+      foreach my $t ( @{ TYPES() } ) {
+        my $dir = $CONFIG{ 'idxroot' } . $s . '/' . $y . '/' . $t;
+        mkdir $dir unless ( -d $dir );
+      }
+    }
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: open_log_file
+# Purpose:  This function will redirect the logfile to stdout
+# Params:   None 
+# Returns:  None 
+#
+################################################################################
+sub open_log_file {
+  my $open_mode = ( $CONFIG{ 'append_log' } ) ? '>>' : '>';
+  $open_mode .= $CONFIG{ 'logfile' };
+  my $ret = open my $logfile, $open_mode;
+  if ( $CONFIG{ 'debug' } && !$ret ) {
+    print STDERR "Can't open logfile $open_mode\n";
+  }
+
+  select( $logfile );
+  $| = 1;
+  select STDOUT;
+
+  $CONFIG{ 'logfilehandle' } = $logfile;
+
+  return;
+}
+
+################################################################################
+#
+# Function: parse_ibex_file
+# Purpose:  Parse the site|ibex data from the ibexlist file into a hash
+# Params:   None 
+# Returns:  Hash ref of parsed site and ibex data
+#
+################################################################################
+sub parse_ibex_file {
+  my $results;
+
+  # verify the ibex file exists
+  return unless ( -e $CONFIG{ 'ibex_file' } );
+
+  open my $ibexlist, '<', $CONFIG{ 'ibex_file' };
+  # read each line in the file
+  while ( <$ibexlist> ) {
+    chomp;
+    # skip any invalid lines
+    next unless ( /^(\d{1,3})\|(\d{${\IBEX_STRING_LEN()}})$/ );
+    # validate the site value
+    next if ( $1 < MIN_SITE() || $1 > MAX_SITE() );
+    # save the ibex under the site and year
+    push @{ $results->{ $1 }->{ substr( $2, 0, YEAR_LEN() ) } }, $2;
+  }
+  close $ibexlist;
+
+  return $results;
+}
+
+################################################################################
+#
+# Function: process_clear_op
+# Purpose:  This function will perform a clear index operation.
+# Params:   sites - array ref of site numbers
+# Returns:  None
+#
+################################################################################
+sub process_clear_op {
+  my $sites = shift;
+
+  print 'Clearing index', "\n";
+  my $count = 0;
+  # Store the file data in an array
+  my @tot   = @{ idx_all() };
+  foreach ( @tot ) {
+    # Delete the file
+    unlink;
+    if ( ( ++$count % 500 ) == 0 ) {
+      print 'Cleared ', $count, ' of ', scalar @tot, "\n";
+    }
+  }
+
+  print 'Clearing filelists', "\n";
+  # Repeat for each site
+  foreach my $site ( @{$sites} ) {
+    # Repeat for each year
+    foreach ( @{ idx_years( $site ) } ) {
+      my $raw = $CONFIG{ 'idxroot' } . $site . '/' . $_ . '/'
+                . FILELIST_RAW_FILENAME();
+      # Delete the file if it exists
+      unlink( $raw ) if ( -e $raw ); # keep for initial deletion
+      # Update the filelist db to reflect the deletions
+      update_filelist( $site, $_ );
+    }
+  }
+  # clear audit file
+  unlink $CONFIG{ 'idxroot' } . 'audit.idx';
+  print 'Done', "\n";
+
+  return;
+}
+
+################################################################################
+#
+# Function: process_config_file
+# Purpose:  This function will add any configuration parameters to the
+#           CONFIG hash that are included in the cfg file. 
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub process_config_file {
+  my $config_file = $CONFIG{ 'root' } . 'inc/1/textindex.cfg';
+  if ( -e $config_file ) {
+    open my $config, '<', $config_file;
+    while ( <$config> ) {
+      next if ( index( $_, '=' ) == -1 );
+      chomp;
+      s/\s//g;
+      my ( $key, $val ) = split /\=/, lc $_;
+      $CONFIG{ $key } = $val;
+    }
+    close $config;
+    command_line_config();
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: process_ibex_file
+# Purpose:  This function processes the charts which were included in the
+#           given (or default) ibexlist file. Its functionality is similar to 
+#           changed_charts.
+# Params:   rpat - hash ref of list of active patients
+#           rdir - hash ref of directory path up to year level
+#           ribex - hash ref of parsed ibexlist file data
+#           rfilelist - hash ref of list of ibexes
+#           rdo - array ref to changed chart data
+# Returns:  Total number of charts scanned
+#
+################################################################################
+sub process_ibex_file {
+  my ( $rpat, $rdir, $ribex, $rfilelist, $rdo ) = @_;
+
+  my $totscan = 0;
+  my $month = sprintf( "%02s", $rdir->{ 'month' } );
+  # Repeat for each ibex in site, year
+  foreach my $ibex ( @{ $ribex->{ $rdir->{ 'site' } }->{ $rdir->{ 'year' } } } )
+  {
+    # skip over any ibexes from incorrect month
+    next if ( $month ne substr( $ibex, YEAR_LEN(), MONTH_LEN() ) );
+    # skip over any active patients
+    next if ( $rpat->{ $ibex } );
+    # skip over any charts that don't fall within expected date range
+    if ( $CONFIG{ 'start_ibex' } ) {
+      next if ( $ibex lt $CONFIG{ 'start_ibex' } );
+    }
+    if ( $CONFIG{ 'end_ibex' } ) {
+      next if ( $ibex gt $CONFIG{ 'end_ibex' } );
+    }
+    my $file_path = $rdir->{'startdir'} . substr( $ibex, YEAR_LEN(), MONTH_LEN() ) . '/' . $ibex . TXT_EXT();
+    # get file size
+    my $size   = ( stat $file_path )[7];
+    # Check if ibex exists in filelist
+    if ( exists $rfilelist->{ $ibex } ) {
+      # check if current size is greater than previous
+      if ( $size > $rfilelist->{ $ibex }->{ 'size' } ) {
+        # file has changed so store relevant data in array ref
+        # [0]:ibex, [1]:old size, [2]:current size
+        push @{ $rdo }, [ $ibex, $rfilelist->{ $ibex }->{ 'size' }, $size ];
+      }
+    } else {
+      # new file/chart so add all necessary data
+      logit( "sub process_ibex_file { size:$size }", 0, 3 );
+      # add current size of new ibex to filelist
+      $rfilelist->{ $ibex }->{ 'size' } = $size;
+      # store data in array ref
+      push @{ $rdo }, [ $ibex, 0, $size ];
+    }
+    # increment total scan counter
+    $totscan++;
+    if ( ( $totscan % 5000 ) == 0 ) {
+      logit( "Examined $totscan (" . scalar @{ $rdo } . " found)", 0, 0 );
+    }
+  } # foreach $ibex
+
+  return $totscan;
+}
+
+################################################################################
+#
+# Function: process_inc_op
+# Purpose:  This function will perform an incremental update of the text index
+#           indices. First the charts that have changed are found. Next these
+#           charts are scanned and the words to be indexed are saved in a hash.
+#           Finally, the words in the hash are written to the proper SQLite
+#           DBs and the filelists are updated accordingly.
+# Params:   rsites - array ref of site numbers
+#           dbh - database handle
+#           rtot - ref to total number of words from charts that have changed
+#           raudit - hash ref of audit data
+# Returns:  None
+#
+################################################################################
+sub process_inc_op {
+  my ( $rsites, $dbh, $rtot, $raudit ) = @_;
+
+  my ( $print_count, $num_to_dump, $totcharts ) = ( 0, 0, 0 );
+  my ( $ribex, $start_yr, $end_yr, $start_mo, $end_mo );
+
+  # Get the start and end years
+  if ( $CONFIG{ 'start_ibex' } ) {
+    $start_yr = substr( $CONFIG{ 'start_ibex' }, 0, YEAR_LEN() );
+    $start_mo = substr( $CONFIG{ 'start_ibex' }, YEAR_LEN(), MONTH_LEN() );
+  } else {
+    $start_yr = '0000';
+    $start_mo = 1;
+  }
+  if ( $CONFIG{ 'end_ibex' } ) {
+    $end_yr = substr( $CONFIG{ 'end_ibex' }, 0, YEAR_LEN() );
+    $end_mo = substr( $CONFIG{ 'end_ibex' }, YEAR_LEN(), MONTH_LEN() );
+  } else {
+    $end_yr = '9999';
+    $end_mo = 12;
+  }
+
+  if ( $CONFIG{ 'ibex_file' } ) { 
+    $ribex = parse_ibex_file();
+    $rsites = [];
+    push @{ $rsites }, sort { $a <=> $b } keys %{ $ribex };
+  }
+
+  # Repeat for each site
+  foreach my $site ( @{$rsites} ) {
+    # check if site out of range to prevent an ugly SQL error
+    next if ( $site < MIN_SITE() || $site > MAX_SITE() );
+    my $dir = $CONFIG{ 'root' } . 'inc/' . $site . '/nct/';
+    my @years;
+
+    if ( $ribex ) {
+      push @years, sort { $a <=> $b } keys %{ $ribex->{ $site } }; 
+    } else {
+      opendir my $yeard, $dir;
+      @years = grep { -d "$dir$_" && /^\d{${\YEAR_LEN()}}$/ && $_ >= FIRST_YEAR_TO_INDEX() } readdir $yeard;
+      closedir $yeard;
+    }
+
+    # Currently the only stopword (i.e., word to not index) is 'filelist'
+    foreach my $stop (  @{STOPWORDS()} ) {
+      $STOPWORDS{ $site }{ $stop } = 1;
+    }
+    # Get the active patient list - shouldn't be included in search charts
+    my $pats = get_active_pats( $dbh, $site );
+
+    # Repeat for each year
+    foreach my $year ( @years ) {
+      # Skip over years not in range
+      next if ( $year lt $start_yr || $year gt $end_yr );
+      my $log = "Examining site $site $year charts for changes ";
+      if ( $CONFIG{ 'debug' } > 1 ) {
+        $log .= "($dir)";
+      }
+      logit( $log, 0, 1 );
+
+      my $fdir = $CONFIG{ 'idxroot' } . $site . '/' . $year . '/';
+      # Check if directory exists to prevent nasty sql error
+      next unless (-d $fdir );
+
+      for my $month (1..12) {
+        # Skip over months not in range
+        next if ( ( $year eq $start_yr && $month < $start_mo ) || ( $year eq $end_yr && $month > $end_mo ) );
+        my %filelist = ();  # hash to keep filelist data
+        my %tmpwords = ();  # hash to keep temporary data to be written
+        my %sqldata = ();   # hash to keep sql related data
+        my @cc_data = ();   # array of changed chart data
+
+        # Read the filelist into the filelist hash
+        read_filelist( $fdir, \%filelist );
+
+        my $dir_yr = $dir . $year . '/';
+        # Was an ibex file included?
+        if ( $ribex ) {
+          # Search for charts that have changed based upon file size
+          $totcharts += process_ibex_file( $pats, { 'startdir' => $dir_yr, 'site' => $site, 'year' => $year, 'month' => $month },
+                                           $ribex, \%filelist, \@cc_data );
+        } else {
+          # Search for charts that have changed based upon file size
+          $totcharts += changed_charts( $pats, {'startdir' => $dir_yr, 'year' => $year, 'month' => $month},
+                                        \%filelist, \@cc_data );
+        }
+
+        logit( scalar( @cc_data ) . ' to process site:' . $site . ' year:' . $year . ' month:' . $month,  
+               0, 0 );
+
+        logit( 'dump_threshold=' . $CONFIG{ 'dump_threshold' }, 0, 2 );
+        logit( 'Scanning Files site:' . $site . ' year:' . $year . ' month:' . $month, 0, 1 );
+
+        # Define a prepare for use if verify_in_db operation requested
+        my $sth = $dbh->prepare( "SELECT site FROM hst WHERE ibex=?" )
+                    or die "Cannot prepare select: $DBI::errstr, $!\n";
+
+        # Process each changed chart found
+        foreach my $ado ( @cc_data ) {
+          my $ibex = $ado->[0];
+          
+          # If necessary, determine if charts are still valid according to ibex db
+          if ( $CONFIG{ 'verify_in_db' } ) {
+            $sth->execute( $ibex ) or die "Cannot execute prepare: $DBI::errstr, $!\n";
+            my $hstRef = $sth->fetchrow_hashref();
+            if ( !$hstRef || $hstRef->{ 'site' } < MIN_SITE() ) {
+              delete $filelist{ $ibex };
+              next;
+            }
+          }
+
+          # index documents on todo (%cc_data) list
+          ${ $rtot }++;
+          my $sfile =
+            $CONFIG{ 'root' } . 'inc/' 
+            . $site . '/nct/' 
+            . $year . '/'
+            . substr( $ibex, YEAR_LEN(), MONTH_LEN() ) . '/'
+            . $ibex . TXT_EXT();
+
+          # Perform a scan of the chart to parse out terms
+          if (
+             scan( { 'file'       => $sfile,    'site'       => $site,         'ibex' => $ibex,
+                     'start_byte' => $ado->[1], 'dump_count' => \$num_to_dump, 'size' => $ado->[2] },
+                   \%filelist, \%tmpwords, $raudit, \%sqldata )
+             )
+          {
+            $filelist{ $ibex }->{ 'size' } = $ado->[2];
+            if ( $CONFIG{ 'audit_file' } ) {
+              $raudit->{ $site . ':::' }++;
+              $raudit->{ $site . ':' . $year . '::' }++;
+            }
+          }
+
+          if ( ++$print_count % 100 == 0 ) {
+            logit( 'Scanned ' . $print_count . ' charts', 0, 0 );
+          }
+        }
+        $sth->finish;
+        
+        # If there is leftover unwritten data (from scan), write all of it out now
+        if ( keys %tmpwords ) {
+          write_words( { 'site' => $site, 'year' => $year, 'forcedump' => 1 },
+                        \%tmpwords, \%filelist, \%sqldata );
+          # Reset dump counter
+          $num_to_dump = 0;
+        }
+        # Update the filelist data accordingly
+        if ( @cc_data ) {
+          write_filelist_header( $site, $year, \%filelist );
+        } else {
+          $filelist{ DB_HANDLE() }->disconnect();
+        }
+        # Commit all uncommitted transactions
+        commit_to_db(\%sqldata);
+      }
+    }
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: process_init_op
+# Purpose:  This function will kick off the init operation
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub process_init_op {
+  $CONFIG{ 'debug' } = 0;
+  unlink $CONFIG{ 'logfile' };
+  ( my $perl = $^X ) =~ tr#\\#/#s;
+  die "Cannot find perl: $!" unless -e $perl;
+
+  command_line_config();
+  my ( $start, $stop, $start_month, $stop_month ) = text_low_high();
+  for my $year ( $start .. $stop ) {
+    foreach my $month ( 1 .. 12 ) {
+      # skip months before start month and after stop month
+      next if ( $year == $start && $month < $start_month );
+      next if ( $year == $stop && $month > $stop_month );
+      my $yrmo = $year . sprintf( "%02s", $month );
+      # divide the month in half
+      my $start = $yrmo . '00000000';
+      my $stop  = $yrmo . '15999999';
+      # start process for first half of month
+      init_launch( $perl, $0, $start, $stop );
+      $start = $yrmo . '16000000';
+      $stop  = $yrmo . '99999999';
+      # start process for second half of month
+      init_launch( $perl, $0, $start, $stop );
+    }
+  }
+
+  exit;
+}
+
+################################################################################
+#
+# Function: process_stopwords
+# Purpose:  This function will get the stopwords from all skiplist files.
+# Params:   None
+# Returns:  None
+#
+################################################################################
+sub process_stopwords {
+  logit( "Reading stop word list..." );
+  opendir my $skipd, $CONFIG{ 'idxroot' };
+  # read the idxroot directory for skiplist files
+  foreach ( grep /^${\SKIPLIST()}/, readdir $skipd ) {
+    my $site;
+    # validate the file name
+    if ( /^${\SKIPLIST()}(\d{1,3})${\RAW_EXT()}$/ ) {
+      # do not iclude invalid site values
+      next if ( $1 < MIN_SITE() || $1 > MAX_SITE() );
+      $site = $1;
+    } else {
+      next;
+    }
+    # open the file for reading
+    open my $skip, '<', $CONFIG{ 'idxroot' } . SKIPLIST() . $site . RAW_EXT();
+    while ( <$skip> ) {
+      chomp;
+      # add the skiplist word to the proper site
+      $STOPWORDS{ $site }{ $_ } = 1;
+    }
+    close $skip;
+  }
+  closedir $skipd;
+
+  return;
+}
+
+################################################################################
+#
+# Function: process_verify_op
+# Purpose:  This function will perform a verify operation on an index file.  
+# Params:   index_name - fully qualified file name for index file to verify 
+# Returns:  None
+#
+################################################################################
+sub process_verify_op {
+  my $index_name = shift;
+
+  logit( 'Running in VERIFY mode', 0, 0 );
+  logit( 'Validating ' . $index_name, 0, 0 );
+  my $err_count;
+  # Check if the file/db to be verified is a filelist type
+  if ( $index_name =~ /${\FILELIST_DB_FILENAME()}/ ) {
+    logit( "Analyzing a db filelist file" );
+    unless ( -e $index_name ) {
+      logit( "FAIL: $index_name is missing" );
+      exit;
+    }
+
+    # Get the header data
+    my $sql = 'SELECT total_files FROM header';
+    my $header = substr($index_name, 0, length($index_name) - length(FILELIST_DB_FILENAME())) . HEADER_FILENAME();
+    my $dbh_h = connect_db($header, {'PrintError' => 0, 'AutoCommit' => 1,});
+    my $sth_h = $dbh_h->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_h->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+    my $row = $sth_h->fetchrow_hashref();
+    my $total_files = $row->{'total_files'};
+    $sth_h->finish();
+    logit('HEADER: # of docs: ' . $total_files, 0, 0);
+
+    # Get the filelist data
+    $sql = 'SELECT * FROM filelist';
+    my $dbh_f = connect_db($index_name, {'PrintError' => 0, 'AutoCommit' => 1,});
+    my $sth_f = $dbh_f->prepare($sql)
+                  or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth_f->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+    my %filelist;
+    while (my $row = $sth_f->fetchrow_hashref()) {
+      $filelist{$row->{'ibex'}} = $row;
+    }
+    $sth_f->finish();
+
+    # Compare the ibex counts
+    if ( $total_files != keys %filelist ) {
+      $err_count++;
+      logit(   'Number of ibexes found ('
+             . scalar (keys %filelist)
+             . ') does not match header count ('
+             . $total_files
+             . ')' );
+    }
+    # TODO? : compare file sizes, compare word counts
+  }
+  # else an index file
+  elsif ( $index_name =~ /${\DB_EXT()}$/ ) {
+    logit( "Analyzing a db letter index file" );
+    unless ( -e $index_name ) {
+      logit( "FAIL: $index_name is missing" );
+      exit;
+    }
+
+    my $header = substr($index_name, 0, length($index_name) - length(DB_EXT()) - 1) . HEADER_FILENAME();
+    my $dbh = connect_db( $header, { 'PrintError' => 0, 'AutoCommit' => 1,
+                                     'sqlite_see_if_its_a_number' => 1, } );
+    my $sql = 'SELECT word,unique_ibex,total_words FROM header WHERE word LIKE ?';
+    my $letter = substr($index_name, length($index_name) - length(DB_EXT()) - 1, 1);
+    my %word;
+    my $sth = $dbh->prepare( $sql )
+                or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth->execute( "$letter%" ) or die "Cannot execute select: $DBI::errstr, $!\n";
+    while ( my $row = $sth->fetchrow_hashref() ) {
+      $word{$row->{'word'}} = $row;
+    }
+    $sth->finish;
+
+    my $dbh = connect_db( $index_name, { 'PrintError' => 0, 'AutoCommit' => 1,
+                                         'sqlite_see_if_its_a_number' => 1, } );
+    my $sql = 'SELECT word,ibex,count FROM data';
+    my %data;
+    my $sth = $dbh->prepare( $sql )
+                or die "Cannot prepare select: $DBI::errstr, $!\n";
+    $sth->execute() or die "Cannot execute select: $DBI::errstr, $!\n";
+    while ( my $row = $sth->fetchrow_hashref() ) {
+      push @{$data{$row->{'word'}}}, $row;
+    }
+    $sth->finish;
+
+    # Compare word counts
+    foreach my $key ( keys %word ) {
+      if ( $word{$key}->{'unique_ibex'} != @{$data{$key}} ) {
+        $err_count++;
+        logit(   'Number of ibexes found ('
+               . scalar @{$data{$key}}
+               . ') does not match header count ('
+               . $word{$key}->{'unique_ibex'}
+               . ')' );
+      }
+    }
+    # TODO? : compare word counts
+  }
+
+  if ( $err_count ) {
+    logit(
+           'File appears to have '
+             . $err_count
+             . ' INVALID ENTRIES',
+           0,
+           0
+         );
+  } else {
+    logit( 'File appears VALID', 0, 0 );
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: read_audit_file
+# Purpose:  This function will read the audit data from a given file 
+# Params:   None 
+# Returns:  hash ref of audit data
+#
+################################################################################
+sub read_audit_file {
+  my %audit;
+  my $audit_file = $CONFIG{ 'idxroot' } . 'audit.idx';
+  if ( $CONFIG{ 'audit_file' } && open my $audith, '<', $audit_file ) {
+    while ( <$audith> ) {
+      chomp;
+      my ( $key, $val ) = split /\|/, $_;    #$site:$year:$type|$val
+      $audit{ $key } = $val;
+    }
+    close $audith;
+  }
+
+  return \%audit;
+}
+
+################################################################################
+#
+# Function: scan
+# Purpose:  The scan function will search through a given chart file for words
+#           to add to the SQLite DBs. When a word is found, it will be written
+#           out to the SQLite DB if the dump threshold has been exceeded.
+#           Otherwise, it is saved in a hash to be written out later.
+# Params:   rdata - hash ref including site, ibex, start byte, file, and dumps
+#           rfilelist - hash ref of list of ibexes
+#           rtmpwords - hash ref of list of type|word entries to be written
+#           raudit - hash ref of list of site:year:type counters
+#           rsqldata - hash ref of
+# Returns:  position (if non-zero otherwise one) or empty string if error
+#
+################################################################################
+sub scan {
+  my ( $rdata, $rfilelist, $rtmpwords, $raudit, $rsqldata ) = @_;
+
+  my $ibex    = $rdata->{ 'ibex' };
+  my $year    = substr( $ibex, 0, YEAR_LEN() );
+  my $pos     = 0;
+  my $fl_data = $rfilelist->{ $ibex };
+
+  # set the position value based upon the last word count
+  if ( $fl_data ) {
+    $pos = $rfilelist->{ $ibex }->{ 'size' };
+  }
+  if ( $DEBUG ) {
+    logit( "Scanning file: $rdata->{'file'}; start_byte:" . $rdata->{'start_byte'}, 0, 2 );
+  }
+  # open the chart file and point to the previous end of the file
+  open my $rec, '<', $rdata->{ 'file' };
+  if ( $rdata->{ 'start_byte' } ) {
+    unless ( sysseek( $rec, $rdata->{ 'start_byte' } - 2, 0 ) ) {
+      logit( "File seek ($rdata->{'start_byte'}) FAIL on $rdata->{'file'}" );
+      return '';
+    }
+  }
+  if ( $DEBUG ) {
+    logit( ' file size:' . ( stat( $rec ) )[7], 0, 3 );
+  }
+  
+  # Search each line for potential words.
+  # When one is found, remove the '|'s and push to @temp_lines.
+  # Only look in the chart title, subsection, and data sections of the charts.
+  # Do not include CHART_EXCLUDES but do include CHART_INCLUDES
+  my @dats = ();
+  while (my $line = <$rec>) {
+    my @temp_lines = ();
+    if ( ( index($line, '=') > 16 && $line !~ /${\CHART_EXCLUDES()}/ ) || $line =~ /${\CHART_INCLUDES()}/ ) {
+      push @temp_lines, $line;
+    }
+    @temp_lines = map { join '&', ( split /\|/, $_ )[ 2, 3, 4 ]; } @temp_lines;
+    push @dats, @temp_lines;
+  }
+
+  close $rec;
+  if ( $DEBUG ) {
+    logit( 'sub scan: read from file ~' . @dats, 0, 4 );
+  }
+
+  # Check if chart was changed but no indexable words were found (e.g., only chart view took place since last index)
+  unless (scalar @dats) {
+    # Update the size column only to prevent detecting this change again when no actual chart changes occur
+    my $sql = 'UPDATE filelist SET size = ? WHERE ibex = ?';
+    my $upd_sth = $rfilelist->{ DB_HANDLE() }->prepare( $sql )
+                    or die "Cannot prepare update: $DBI::errstr, $!\n";
+    $upd_sth->execute( $rdata->{ 'size' }, $ibex )
+                or die "Cannot execute update: $DBI::errstr, $!\n";
+
+    return 0;
+  }
+
+  my %utype;
+  for my $part (@dats) {
+    my @pairs = split /&/, $part;
+    my $cnt;
+    foreach my $pair ( @pairs ) {
+      # If it is a markup line, there will be at least 3 pairs. If the second
+      #  pair has an '=', split on it and process the words.
+      # If not a markup line (like allergies), sometimes there are only 2 pairs
+      #  in which case we must process the words knowing there is no '='.
+      # In all cases, any third pair onward must have an '=' to split on otherwise skip the pair.
+      if (index( $pair, '=' ) < 0 && $cnt++ > 1) {
+        next;
+      }    
+      # default the type to normal
+      my $type = NORMAL_TYPE();
+      my $first_two = substr( $pair, 0, 2 );
+      # Check if part starts with abnormal indicator
+      my $entry_type = $first_two eq '^U' ? 'U' : '';
+      if ( $first_two eq '^m' ) {
+        next if ( $pair =~ /^\^m(?:=|\^)/ );
+      }
+      my ( $nam, $val ) = split /=/, $pair;
+      # split name side on carat ('^') and only use the two leftmost words
+      my @name = ( split( /\^/, $nam ) )[ 0, 1 ];
+      # if second position has value (typical, as in markup of '^sTRANSPORT:')
+      #  then skip first markup letter ('s') and use remainder
+      $nam = $name[1] ? substr( $name[1], 1 ) : $name[0];
+      # keep only the necessary pieces from the markup
+      # need to check for abnormal (e.g., 'Schizophrenia^^U')
+      my @val = ( split( /\^/, $val ) )[ 0, 2 ];
+      chomp $val[1];
+      # set type to abnormal if any abnormal indicator is set
+      if ( $val[1] eq 'U' || $entry_type eq 'U') {
+        $type = ABNORMAL_TYPE();
+      }
+      # add a space separator for later parsing
+      $part = $nam . ' ' . $val[0];
+
+      if ( $DEBUG ) {
+        logit( 'sub scan: parsing words ~' . $part . '~', 0, 4 );
+      }
+      $part =~ s/\<LF\>/ /g;
+      $part = lc $part;
+      $part =~ s/${\BADCHAR()}/ /go;
+      # split the parts on the spaces and process a word at a time
+      foreach my $word (
+        grep { /^[a-z]+$/
+            && good_word_in_pattern( $_ )
+            && !exists $STOPWORDS{ $rdata->{ 'site' } }{ $_ }
+        } split /\s+/,
+        $part
+                     )
+      {
+        # increment position value
+        $pos++;
+        # put a value in the type hash
+        $utype{ $type } = 1;
+        # skip special words
+        next if ( $word eq 'con' || $word eq 'prn' || $word eq 'aux' );
+
+        if ( $DEBUG ) {
+          logit( 'sub scan (' . $pos . ').: ~' . $word . '~ in ~' . $part . '~', 0, 4 );
+        }
+        # put each word in an array ref inside the temp words hash ref
+        push @{ $rtmpwords->{ $type . '|' . $word } }, { 'ibex' => $ibex, 'pos' => $pos };
+        # increment dump words counter
+        ${ $rdata->{ 'dump_count' } }++;
+      }
+    }
+  }
+  # check if dump threshold exceeded
+  if ( ${ $rdata->{ 'dump_count' } } > $CONFIG{ 'dump_threshold' } ) {
+    logit( 'dump threshold exceeded', 0, 2 );
+    # write out the words
+    write_words( { 'site' => $rdata->{ 'site' }, 'year' => $year },
+                  $rtmpwords, $rfilelist, $rsqldata );
+    # reset the dump words counter
+    ${ $rdata->{ 'dump_count' } } = 0;
+  }
+  # if audit file is set then increment the counter for each type
+  if ( $CONFIG{ 'audit_file' } ) {
+    foreach ( keys %utype ) {
+      $raudit->{ $rdata->{ 'site' } . ':' . $year . ':' . $_ }++;
+    }
+  }
+
+  return $pos || 1;
+}
+
+################################################################################
+#
+# Function: text_low_high
+# Purpose:  This function is used to determine the beginning and ending years
+#           (and months) for an init request.
+# Params:   None
+# Returns:  lowest year
+#           highest year
+#           lowest month in lowest year
+#           highest month in highest year
+#
+################################################################################
+sub text_low_high {
+  opendir my $nct, $CONFIG{ 'root' } . 'inc/';
+  my @sites = grep !/\D/, readdir $nct;
+  closedir $nct;
+
+  my $low_year = 9999;
+  my $high_year  = 0;
+  my $low_month  = 99;
+  my $high_month = 0;
+  foreach my $site ( @sites ) {
+    my $nct = $CONFIG{ 'root' } . 'inc/' . $site . '/nct/';
+    opendir my $nctd, $nct;
+    my @years = grep !/\D/, readdir $nctd;
+    closedir $nctd;
+
+    next unless ( @years );
+    my $t_low_year = ( sort( { $a <=> $b } @years ) )[0];
+    if ( $t_low_year ) {
+      if ( $t_low_year < $low_year ) {
+        $low_year = $t_low_year;
+      }
+    }
+    my $t_high_year = ( sort { $b <=> $a } @years )[0];
+    if ( $t_high_year ) {
+      if ( $t_high_year > $high_year ) {
+        $high_year = $t_high_year;
+      }
+    }
+  }
+  if ( $low_year == 9999 ) {
+    $low_year = $high_year;
+  }
+
+  foreach my $site ( @sites ) {
+    my $nct =
+      $CONFIG{ 'root' } . 'inc/' . $site . '/nct/' . $low_year . '/';
+    opendir my $nctd, $nct;
+    my @months = grep !/\D/, readdir $nctd;
+    closedir $nctd;
+
+    next unless ( @months );
+    my $t_low_month = ( sort( { $a <=> $b } @months ) )[0];
+    if ( int( $t_low_month ) < $low_month ) {
+      $low_month = $t_low_month;
+    }
+  }
+  if ( $low_month == 99 ) {
+    $low_month = 1;
+  }
+
+  foreach my $site ( @sites ) {
+    my $nct =
+      $CONFIG{ 'root' } . 'inc/' . $site . '/nct/' . $high_year . '/';
+    opendir my $nctd, $nct;
+    my @months = grep !/\D/, readdir $nctd;
+    closedir $nctd;
+
+    next unless ( @months );
+    my $t_high_month = ( sort( { $b <=> $a } @months ) )[0];
+    if ( int( $t_high_month ) > $high_month ) {
+      $high_month = $t_high_month;
+    }
+  }
+  unless ( $high_month ) {
+    $high_month = 12;
+  }
+
+  return ( $low_year, $high_year, $low_month, $high_month );
+}
+
+################################################################################
+#
+# Function: update_filelist
+# Purpose:  This function updates/deletes the filelist for a particular site
+#           and year during a clear index request.
+# Params:   site - site number
+#           year - year to be updated/deleted
+# Returns:  None
+#
+################################################################################
+sub update_filelist {
+  my ( $site, $year ) = @_;
+
+  my $dir = $CONFIG{ 'idxroot' } . $site . '/' . $year . '/';
+  my $filelist = $dir . FILELIST_DB_FILENAME();
+  my $header = $dir . HEADER_FILENAME();
+
+  # Delete files and return if there is no need to process this year's data
+  # Can occur three possible ways: no range specified, the range specified
+  #  includes the full year, or all the data in the year is included in clear
+  unless ( $CONFIG{ 'start_ibex' } || $CONFIG{ 'end_ibex' } ) {
+    unlink $filelist;
+    unlink $header;
+    return;
+  }
+  my ( $start_yr, $end_yr ) = ( substr( $CONFIG{ 'start_ibex' }, 0, YEAR_LEN() ),
+                                substr( $CONFIG{ 'end_ibex' }, 0, YEAR_LEN() ) );
+  if ( ( $start_yr && !$end_yr && $year gt $start_yr) ||
+       (!$start_yr &&  $end_yr && $year lt $end_yr  ) ||
+       ( $start_yr &&  $end_yr && $year gt $start_yr && $year lt $end_yr) ) {
+    unlink $filelist;
+    unlink $header;
+    return;
+  }
+
+  if ( $DEL_IBEX_LIST{ $site }->{ $year }->{ 'all' } == 1 ) {
+    unlink $filelist;
+    unlink $header;
+    return;
+  }
+
+  return unless ( ref $DEL_IBEX_LIST{ $site } eq ref {} && 
+                  ref $DEL_IBEX_LIST{ $site }->{ $year} eq ref {} &&
+                  %{ $DEL_IBEX_LIST{ $site }->{ $year } } );
+
+  my $dbh_f = connect_db( $filelist, { 'PrintError' => 0, 'AutoCommit' => 1, } );
+  my $sql = 'DELETE FROM filelist WHERE ibex IN (' . join( ',', ( ('?') x keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) ) . ')';
+  my $sth_f = $dbh_f->prepare( $sql )
+                or die "Cannot prepare delete: $DBI::errstr, $!\n";
+  $sth_f->execute( keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) or die "Cannot execute delete: $DBI::errstr, $!\n";
+  undef $sth_f;
+  $dbh_f->disconnect;
+
+  my $dbh_h = connect_db( $header, { 'PrintError' => 0, 'AutoCommit' => 1, 'sqlite_see_if_its_a_number' => 1 } );
+  $sql = 'UPDATE header SET total_files = total_files - ?';
+  my $sth_h = $dbh_h->prepare( $sql )
+                or die "Cannot prepare update: $DBI::errstr, $!\n";
+  $sth_h->execute( scalar keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) or die "Cannot execute update: $DBI::errstr, $!\n";
+  undef $sth_h;
+  $dbh_h->disconnect;
+
+  return;
+}
+
+################################################################################
+#
+# Function: update_indexes
+# Purpose:  This function updates an index file/db during a clear index request
+# Params:   site - site number
+#           year - year to be updated
+#           type - word type ('n', 'u')
+#           idx_file - char ibex with db extension
+# Returns:  0 - delete, 1 - keep
+#
+################################################################################
+sub update_indexes {
+  my ( $site, $year, $type, $idx_file ) = @_;
+
+  # return zero if there is no need to process this year's data
+  # in this case, the file is added to an array used for deletion
+  # return one if processing is finished
+  # in this case, there are no existing ibexes that are within the range
+  return 0 unless ( $CONFIG{ 'start_ibex' } || $CONFIG{ 'end_ibex' } );
+  if ( %DEL_IBEX_LIST && ref $DEL_IBEX_LIST{ $site }->{ $year } eq ref {} ) {
+    return 0 if ( $DEL_IBEX_LIST{ $site }->{ $year }->{ 'all' } );	
+  } else {
+    return 1;
+  }
+
+  my ( $start_yr, $end_yr ) = ( substr( $CONFIG{ 'start_ibex' }, 0, YEAR_LEN() ),
+                                substr( $CONFIG{ 'end_ibex' }, 0, YEAR_LEN() ) );
+  if ( $start_yr && !$end_yr ) {
+    return 0 if ( $year gt $start_yr );
+  } elsif ( !$start_yr && $end_yr ) {
+    return 0 if ( $year lt $end_yr );
+  } else {
+    return 0 if ( $year gt $start_yr && $year lt $end_yr );
+  }
+  # delete all non-DB files
+  return 0 if ( substr( $idx_file, -(length(DB_EXT())) ) ne DB_EXT() );
+  # if we get to this point with a header, keep it
+  return 1 if ( $idx_file eq HEADER_FILENAME() );
+
+  # define the directory
+  my $dir = $CONFIG{ 'idxroot' } . $site . '/' . $year . '/' . $type . '/';
+
+  # define the file to be examined
+  my $file = $dir . $idx_file;
+
+  my @data;
+  my $sql = "SELECT word,count(CASE WHEN ibex IN (" . join( ',', ( ('?') x keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) ) . ") THEN ibex ELSE null END) AS 'count',count(ibex) AS 'total_count',sum(CASE WHEN ibex IN (" . join( ',', ( ('?') x keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) ) . ") THEN count ELSE 0 END) AS 'sum',sum(count) AS 'total_sum' FROM data GROUP BY word";
+
+  my $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 1, } );
+  my $sth = $dbh->prepare( $sql )
+              or die "Cannot prepare select: $DBI::errstr, $!\n";
+  $sth->execute( keys %{ $DEL_IBEX_LIST{ $site }->{ $year } }, keys %{ $DEL_IBEX_LIST{ $site }->{ $year } } ) or die "Cannot execute select: $DBI::errstr, $!\n";
+  while ( my $row = $sth->fetchrow_hashref() ) {
+    push @data, $row;
+  }
+  $sth->finish;
+
+  my $more_to_do;
+  foreach ( @data ) {
+    if ( $_->{ 'total_count' } - $_->{ 'count' } ) {
+      $more_to_do = 1;
+      last;
+    }
+  }
+  return 0 unless ( $more_to_do );
+
+  # Delete the data that exists within the range
+  $sql = 'DELETE FROM data';
+  my ( @ibex_clause, @vals );
+  if ( $CONFIG{ 'start_ibex' } ) {
+    push @ibex_clause, 'ibex >= ?';
+    push @vals, $CONFIG{ 'start_ibex' };
+  }
+  if ( $CONFIG{ 'end_ibex' } ) {
+    push @ibex_clause, 'ibex <= ?';
+    push @vals, $CONFIG{ 'end_ibex' };
+  }
+  $sql .= ( @ibex_clause ? ' WHERE ' . join( ' AND ', @ibex_clause ) : '' );
+
+  my $sth_d = $dbh->prepare( $sql )
+                or die "Cannot prepare delete: $DBI::errstr, $!\n";
+  $sth_d->execute( @vals ) or die "Cannot execute delete: $DBI::errstr, $!\n";
+  undef $sth;
+  undef $sth_d;
+  $dbh->disconnect;
+
+  # define the header to be examined
+  $file = $dir . HEADER_FILENAME();
+  $dbh = connect_db( $file, { 'PrintError' => 0, 'AutoCommit' => 0,
+                              'sqlite_see_if_its_a_number' => 1, 'ChopBlanks' => 1 } );
+
+  my $sql_upd = 'UPDATE header SET unique_ibex = ?,total_words = ? WHERE word = ?';
+  my $sql_del = 'DELETE FROM header WHERE word = ?';
+  my $sth_upd = $dbh->prepare( $sql_upd )
+                  or die "Cannot prepare update: $DBI::errstr, $!\n";
+  my $sth_del = $dbh->prepare( $sql_del )
+                  or die "Cannot prepare delete: $DBI::errstr, $!\n";
+  $dbh->do( 'BEGIN' );
+  my $row_count;
+  foreach my $row ( @data ) {
+    my $remainder = $row->{ 'total_count' } - $row->{ 'count' };
+    if ( $remainder && $row->{ 'count' } ) {
+      $sth_upd->execute( $remainder, $row->{ 'total_sum' } - $row->{ 'sum' }, $row->{ 'word' } ) or die "Cannot execute update: $DBI::errstr, $!\n";
+    } elsif ( !$remainder ) {
+      $sth_del->execute( $row->{ 'word' } ) or die "Cannot execute delete: $DBI::errstr, $!\n";
+    }
+    unless ( ++$row_count % MAX_BULK_ROWS() ) {
+      $dbh->do( 'COMMIT' );
+      $dbh->do( 'BEGIN' );
+      $row_count = 0;
+    }
+  }
+  $dbh->do( 'COMMIT' ) if $row_count;
+  undef $sth_upd;
+  undef $sth_del;
+  $dbh->disconnect;
+
+  return 1;
+}
+
+################################################################################
+#
+# Function: validate_options
+# Purpose:  This function will validate the command line options
+# Params:   Hashref containing the following keys -
+#             verify - verify flag
+#             delete - clear index flag
+#             init - initiate flag for new windows process
+#             incfile - incremental update ibex file flag
+#             index_name - fully qualified file name for index file to verify
+#             file_name - full path of file to be used in incr upd file op
+# Returns:  None
+#
+################################################################################
+sub validate_options {
+  my $opt_hash = shift;
+
+  # Check for multiple operation arguments
+  if ( $opt_hash->{ 'verify' } && ( $opt_hash->{ 'delete' } || $opt_hash->{ 'init' }      || $opt_hash->{ 'incfile' } ) ||
+       $opt_hash->{ 'delete' } && ( $opt_hash->{ 'init' }   || $opt_hash->{ 'incfile' } ) ||
+       $opt_hash->{ 'init' }   &&   $opt_hash->{ 'incfile' } ) {
+    display_usage();
+  }
+
+  # Is the verify flag set?
+  if ( $opt_hash->{ 'verify' } && $opt_hash->{ 'index_name' } ) {
+    $CONFIG{ 'debug' }      = 3;
+    $CONFIG{ 'verifyonly' } = 1;
+    command_line_config();
+  }
+  # Is the delete index flag set?
+  elsif ( $opt_hash->{ 'delete' } ) {
+    $CONFIG{ 'clear_index' } = 1;
+    $CONFIG{ 'debug' }       = 3;
+    command_line_config();
+  }
+  # Is the init flag set?
+  elsif ( $opt_hash->{ 'init' } ) {
+    process_init_op();
+  }
+  elsif ( $opt_hash->{ 'incfile' } ) {
+    $CONFIG{ 'ibex_file' } = $CONFIG{ 'idxroot' } . IBEX_FILE_NAME();
+    if ( -e $opt_hash->{ 'file_name' } ) {
+      $CONFIG{ 'ibex_file' } = $opt_hash->{ 'file_name' };
+    } elsif ( $opt_hash->{ 'file_name' } || !-e $CONFIG{ 'ibex_file' } ) {
+      print STDERR "Invalid ibex file specified\n";
+      exit;
+    }
+    command_line_config();
+  }
+  # If none of the flags are set, then proceed as an incremental index update
+  elsif ( !$opt_hash->{ 'verify' } && !$opt_hash->{ 'delete' } && !$opt_hash->{ 'init' } && !$opt_hash->{ 'incfile' } ) {
+    command_line_config();
+    process_config_file();
+    unless ( $CONFIG{ 'engine' } ) {
+      print STDERR "ERR: Text index engine disabled in configuration\n";
+      exit( 1 );
+    }
+  }
+  # else an improper use of at least one of the above flags
+  else {
+    display_usage();
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: write_audit_file
+# Purpose:  This function will write out the audit data to the audit file 
+# Params:   raudit - hash ref of the audit data
+# Returns:  None
+#
+################################################################################
+sub write_audit_file {
+  my $raudit = shift;
+
+  if ( $CONFIG{ 'audit_file' } ) {
+    open my $audith, '>' . $CONFIG{ 'idxroot' } . 'audit.idx';
+    foreach ( keys %{ $raudit } ) {
+      print $audith $_, '|', $raudit->{ $_ }, "\n";
+    }
+    close $audith;
+  }
+
+  return;
+}
+
+################################################################################
+#
+# Function: write_words
+# Purpose:  This function will write out word data to the appropriate SQLite
+#           DB. Each word in the rtmpwords hash ref will be processed and 
+#           written out (if the forcedump flag is set, otherwise if the write
+#           threshold is exceeded).
+  
+# Params:   rdata - hash ref including site, year, and force dump
+#           rtmpwords - hash ref of list of type|word entries to be written
+#           rfilelist - hash ref of filelist data
+#           rsqldata - hash ref of ibex data
+# Returns:  None
+#
+################################################################################
+sub write_words {
+  my ( $rdata, $rtmpwords, $rfilelist, $rsqldata ) = @_;
+
+  # get the total number of type|word pairs
+  my @type_words = (sort keys %{ $rtmpwords });
+  my $totwords = scalar @type_words;
+
+  logit( $totwords . ' unique words remain to be written to disk...' );
+
+  my ( %fl, %flt, $skip_words, $sql, $sth, $last_letter, $last_type );
+  my ( $counter, $last_percent, $written ) = ( 0, 0, 0 );
+
+  # Repeat for each type|word pair
+  foreach my $i ( @type_words ) {
+    $counter++;
+
+    # set up a temporary hash to be used to store the ibex counts
+    my %ibex_hash;
+    foreach ( @{ $rtmpwords->{ $i } } ) {
+      $ibex_hash{ $_->{ 'ibex' } }++;
+    }
+    # set $cnt to the total number of unique ibexes
+    my $cnt = keys %ibex_hash;
+
+    # check if the forcedump flag is not set
+    unless ( $rdata->{ 'forcedump' } ) {
+      # check if $cnt is less than write threshold
+      if ( $cnt < $CONFIG{ 'write_threshold' } )
+      {
+        # if so, increment counter and go to next type|word pair
+        $skip_words++;
+        next;
+      }
+    }
+
+    # separate the type and word from the pair
+    my ( $type, $word ) = ( substr( $i, 0, 1 ), substr( $i, 2 ) );
+    # Get the word's first letter
+    my $first_letter =  substr( $word, 0, 1 );
+    # Declare and default vars for the total and unique number of ibexes
+    my $num_rewrite = 0;
+    my $unique = 0;
+    $rdata->{ 'type' } = $type;
+
+    # clean up memory from already processed data
+    # first case is where we have passed through the @type_words foreach loop at least once
+    #  and the type or first letter of the current word is different than the previous word
+    if ( $last_letter && ( $first_letter ne $last_letter || $type ne $last_type ) ) {
+      clean_up_data( $rsqldata, $last_type, $last_letter );
+    # second case is where this is the first pass through the loop from a previous call
+    # we look at the rsqldata hash ref to find the type and first letter of a word
+    } elsif ( !$last_letter ) {
+      if ( my @norm_words = keys %{$rsqldata->{ NORMAL_TYPE() }->{ HEADER() }} ) {
+        clean_up_data( $rsqldata, NORMAL_TYPE(), substr($norm_words[0],0,1) );
+      } elsif ( my @abnorm_words = keys %{$rsqldata->{ ABNORMAL_TYPE() }->{ HEADER() }} ) {
+        clean_up_data( $rsqldata, ABNORMAL_TYPE(), substr($abnorm_words[0],0,1) );
+      }
+    }
+
+    get_sql_data($rdata, $word, $rsqldata);
+
+    $sql = 'UPDATE data SET count = count + ? WHERE word = ? AND ibex = ?';
+    my $sth_upd = $rsqldata->{ $type }->{ $first_letter }->{ DB_HANDLE() }->prepare( $sql )
+                    or die "Cannot prepare update: $DBI::errstr, $!\n";
+    # Insert using placeholders was causing ibex to be connverted to decimal value
+    # Changed from prepare + execute calls into a do call w/o placeholders
+    $sql = 'INSERT INTO data (word, ibex, count) VALUES (';
+    # process each ibex one at a time
+    foreach my $ibex ( keys %ibex_hash ) {
+      if ( $DEBUG ) {
+        logit(
+               "sub write_words { tmpword: $i    word_pair: "
+                 . $ibex . "-"
+                 . $ibex_hash{ $ibex } . " }",
+               0,
+               4
+             );
+      }
+      # increment index total counter by the number of counts for each ibex
+      $num_rewrite += $ibex_hash{ $ibex };
+      # increment file total counter by the number of counts for each ibex
+      $fl{ $ibex } += $ibex_hash{ $ibex };
+      # increment file total type counter by the number of counts for each ibex
+      $flt{ $ibex }{ $type } += $ibex_hash{ $ibex };
+
+      if ( ref $rsqldata->{ $type }->{ $word } eq ref {} &&
+           $rsqldata->{ $type }->{ $word }->{ $ibex } ) {
+        $sth_upd->execute( $ibex_hash{ $ibex }, $word, $ibex ) or die "Cannot execute update: $DBI::errstr, $!\n";
+      } else {
+        my $sql_ins = $sql . "'" . $word . "','" . $ibex . "'," . $ibex_hash{ $ibex } . ')';
+        $rsqldata->{ $type }->{ $first_letter }->{ DB_HANDLE() }->do( $sql_ins ) or die "Cannot execute insert: $DBI::errstr, $!\n";
+        $unique++;
+      }
+      $written++;
+      $rsqldata->{ $type }->{ $first_letter }->{ COUNT() }++;
+      if ( ( $rsqldata->{ $type }->{ $first_letter }->{ COUNT() } % MAX_BULK_ROWS() ) == 0 ) {
+        my $result = $rsqldata->{ $type }->{ $first_letter }->{ DB_HANDLE() }->do('COMMIT');
+        $result = $rsqldata->{ $type }->{ $first_letter }->{ DB_HANDLE() }->do('BEGIN');
+        $rsqldata->{ $type }->{ $first_letter }->{ COUNT() } = 0;
+      }
+    }
+
+    # increment unique and total counters
+    $unique += $rsqldata->{ $type }->{ HEADER() }->{ $word }->{ 'unique_ibex' } if ( ref $rsqldata->{ $type }->{ HEADER() }->{ $word } eq ref {} );
+    $num_rewrite += $rsqldata->{ $type }->{ HEADER() }->{ $word }->{ 'total_words' } if ( ref $rsqldata->{ $type }->{ HEADER() }->{ $word } eq ref {} );
+
+    if ( $DEBUG ) {
+      logit(
+        "Writing idx file header $unique $rdata->{'site'} $rdata->{'year'} $type $num_rewrite",
+        0, 4
+      );
+    }
+
+    if ( $rsqldata->{ $type }->{ HEADER() }->{ $word } ) {
+      $sql = 'UPDATE header SET unique_ibex = ?, total_words = ? WHERE word = ?';
+      $sth = $rsqldata->{ $type }->{ DB_HANDLE() }->prepare( $sql )
+               or die "Cannot prepare update: $DBI::errstr, $!\n";
+      $sth->execute( $unique, $num_rewrite, $word ) or die "Cannot execute update: $DBI::errstr, $!\n";
+    } else {
+      $sql = 'INSERT INTO header (word,unique_ibex,site,year,type,total_words) VALUES (?,?,?,?,?,?)';
+      $sth = $rsqldata->{ $type }->{ DB_HANDLE() }->prepare( $sql )
+               or die "Cannot prepare insert: $DBI::errstr, $!\n";
+      $sth->execute( $word,$unique,$rdata->{ 'site' },$rdata->{ 'year' },$type,$num_rewrite ) or die "Cannot execute insert: $DBI::errstr, $!\n";
+    }
+    
+    $rsqldata->{ $type }->{ HEADER() }->{ $word }->{ 'unique_ibex' } = $unique;
+    $rsqldata->{ $type }->{ HEADER() }->{ $word }->{ 'total_words' } = $num_rewrite;
+
+    $rsqldata->{ $type }->{ COUNT() }++;
+    if ( ( $rsqldata->{ $type }->{ COUNT() } % MAX_BULK_ROWS() ) == 0 ) {
+      my $result = $rsqldata->{ $type }->{ DB_HANDLE() }->do('COMMIT');
+      $result = $rsqldata->{ $type }->{ DB_HANDLE() }->do('BEGIN');
+      $rsqldata->{ $type }->{ COUNT() } = 0;
+    }
+
+    # delete the type|word pair
+    delete $rtmpwords->{ $i };
+    if ( $DEBUG ) {
+      logit( "sub write_words{ done key write }", 0, 3 );
+    }
+
+    # save last type and last first letter for comparison purposes
+    $last_letter = $first_letter;
+    $last_type   = $type;
+    clean_up_data( $rsqldata, $type, $first_letter ) if ($counter == $totwords || (substr($type_words[$counter],2,1) ne $first_letter && substr($type_words[$counter],0,1) ne $type));
+    
+    # add percent info to log file
+    my $percent = int( ( $counter / $totwords ) * 100 );
+    if ( $last_percent != $percent && ( $percent % 5 ) == 0 ) {
+      logit( "$percent% processed ($written total writes)", 0, 0 );
+    }
+    $last_percent = $percent;
+  }    #end foreach keys %{ $rtmpwords }
+
+  my $remain = keys %{ $rtmpwords };
+  logit( "Wrote " . ( $totwords - $remain ) . " unique words and " . $remain
+         . " words remain", 0, 0 );
+  if ( $DEBUG ) {
+    logit( "Updating filelist...", 0, 2 );
+  }
+
+  $sql = 'UPDATE filelist SET size = ?,total_words = ?,normal_words = ?,abnormal_words = ? WHERE ibex = ?';
+  my $upd_sth = $rfilelist->{ DB_HANDLE() }->prepare( $sql )
+                  or die "Cannot prepare update: $DBI::errstr, $!\n";
+  # Insert using placeholders was causing ibex to be converted to decimal value
+  # Changed from prepare + execute calls into a do call w/o placeholders
+  $sql = 'INSERT INTO filelist (ibex,size,total_words,normal_words,abnormal_words) VALUES (';
+  # Repeat for each affected file/ibex in the fl hash
+  foreach my $ibex ( keys %fl ) {
+    my $size = $rfilelist->{ $ibex }->{ 'size' };
+    # get the current value of the filelist
+    my $val = $rfilelist->{ $ibex };
+    my ( $total, $normal, $abnormal );
+    if ( $val->{ 'total_words' } =~ /\S/ || $rfilelist->{ 'found' }->{ $ibex } ) {
+      $total = $val->{ 'total_words' };
+      $normal = $val->{ 'normal_words' };
+      $abnormal = $val->{ 'abnormal_words' };
+      $upd_sth->execute( $size, $fl{ $ibex } + $total, $flt{ $ibex }{ NORMAL_TYPE() } + $normal, $flt{ $ibex }{ ABNORMAL_TYPE() } + $abnormal, $ibex )
+                  or die "Cannot execute update: $DBI::errstr, $!\n";
+    } else {
+      my $sql_ins = $sql . "'" . $ibex . "'," . $size . ',' . $fl{ $ibex } . ','
+                  . ($flt{ $ibex }{ NORMAL_TYPE() } || 0) . ',' . ($flt{ $ibex }{ ABNORMAL_TYPE() } || 0) . ')'; 
+      $rfilelist->{ DB_HANDLE() }->do( $sql_ins )
+                  or die "Cannot execute insert: $DBI::errstr, $!\n";
+      $rfilelist->{ 'found' }->{ $ibex } = 1;
+    }
+    $rfilelist->{ COUNT() }++;
+    if ( ( $rfilelist->{ COUNT() } % MAX_BULK_ROWS() ) == 0 ) {
+      my $result = $rfilelist->{ DB_HANDLE() }->do('COMMIT');
+      $result = $rfilelist->{ DB_HANDLE() }->do('BEGIN');
+      $rfilelist->{ COUNT() } = 0;
+    }
+  }
+
+  if ( $DEBUG ) {
+    logit( "done sub write_words. " . $skip_words . " / $totwords skipped", 0, 2 );
+  }
+
+  return;
+}
+
+1;

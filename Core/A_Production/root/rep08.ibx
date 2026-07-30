@@ -1,0 +1,1261 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use DBI qw{:sql_types};
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Drs;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+use lib54;
+
+use constant {
+  DOCTOR => 'D',
+  NURSE  => 'N',
+  ASSOC  => 'S',
+  ADMIN  => 'A',
+  OTHER  => 'S', ##admins get set to 'S'
+
+  INCLUDE => 'inc',
+  EXCLUDE => 'exc',
+  IGNORE  => 'ign',
+
+  SCRIBE    => 'Scribe',
+  CHART     => 'Chart',
+  SIGN      => 'Sign',
+  ATTSIGN   => 'AttSign',
+  USERSIGN  => 'UserSign',
+  MDNOTE    => 'Note',
+  ATTNOTE   => 'AttNote',
+  DIAGNOSIS => 'Final',
+  RNSIGN    => 'RNSign',
+  LAB       => 'Lab',
+  XRAY      => 'XRay',
+  EKG       => 'EKG',
+  RNNOTE    => 'RNNote',
+  DICTATION => 'Dict',
+
+  ## set the hrefs for the links in the table
+  CHART_LINK          => 'ibex70.mpex?f=d&p=',
+  DOC_NOTE_LINK       => 'ibex70.mpex?f=d&n=d&n2=202&p=',
+  ATTENDING_NOTE_LINK => 'ibex70.mpex?f=d&n=d&n2=212&p=',
+  DIAGNOSIS_LINK      => 'ibex4d.ibx?p=',
+  LAB_LINK            => 'ibex70.mpex?f=d&n=l&n2=203&p=',
+  XRAY_LINK           => 'ibex70.mpex?f=d&n=x&n2=204&p=',
+  EKG_LINK            => 'ibex70.mpex?f=d&n=e&n2=201&p=',
+  DICTATION_LINK      => 'ibex70.mpex?f=d&p=',
+  RN_NOTE_LINK        => 'ibex70.mpex?f=d&n=n&n2=206&p=',
+  SCRIBE_LINK         => 'ibex70.mpex?f=d&w=scribe&p=',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep08');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS = $MP->drs;
+my $SITE = $DRS->get_field('site');
+my $permission = $DRS->permissions();
+IBEX::Utils::wlr('G') if $permission->is_exclude(IBEX::Permission::DOC_STATUS_RPTS());
+
+our $PROXYERROR;
+# Need to clean up use of globals
+my ($DOCTOR, $NURSE, $OTHER, $DRILL, $FROMDATE, $THRUDATE, $REPTYPE, $MOVE, %FILTER);
+my ($LIMIT, $WHO, $WHAT, $PERM, $TRXDOC, $TRXRES, $TRXDREXT, $TRXNUR, $TRXEXT, $TRXUSR);
+my ($NAME, $COMPLAINT, $DIAG_TEXT, $AGE, $PHONE, $CHART, $MINS, $EKG, $PREV, $MATCH);
+my ($LAB, $XRAY, $NOTE, $ATTNOTE, $SIGN, $DIAG, $DICT, $firstdoc, $RNNOTE, $hstdoc, $scribe);
+my ($scribe_status, $ROWSC, $CHARTCOUNT, $SIGNCOUNT, $NOTECOUNT, $ATTNOTECOUNT, $DIAGCOUNT);
+my ($LABCOUNT, $XRAYCOUNT, $EKGCOUNT, $DICTCOUNT, $RNNOTECOUNT, @labels, $CC_NUM);
+
+my $AUTOSCROLL = ($DRS->get_field('autoscroll') eq 'Y') ? q[ onClick="reportLocationEnd()"] : '';
+my $TYPE = $DRS->is_administrator() ? OTHER : $DRS->get_field('type');
+my $ORG = $MP->org;
+my $OPTS = $ORG->org_options;
+my $ORGYEAR = substr($ORG->get_field('dateadd'), 0, 4) || '1998';
+
+if ($ORG->get_field('gotord') eq 'N' && $ORG->get_field('gotrad') eq 'N') {
+  $permission->set_index(IBEX::Permission::ORDERS(), IBEX::Permission::EXCLUDE_PERM());
+}
+
+my $GOTTRANS = $OPTS->is_YES(IBEX::OrgOptions::TRANSCRIPTION_INF());
+my $XT = $ORG->get_field('root') . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'rep08$' . $USER . '.txt';
+
+my $params = IBEX::Utils::get_params();
+unless ($params) {
+  # This should mean they are doing My Charts
+  if (open my $LST, '<', $XT) {
+    $params = <$LST>;
+    $params =~ s/&?dogrid=.?//g;
+    close $LST;
+  }
+  else {
+    if ($TYPE eq DOCTOR) {
+      $DOCTOR = $USER;
+    }
+    elsif ($TYPE eq NURSE) {
+      $NURSE = $USER;
+    }
+    else {
+      $OTHER = $USER;
+    }
+  }
+}
+if (length($params) > 3) {
+  open my $LST, '>', $XT;
+  print $LST $params;
+  close $LST;
+}
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if    ($NAM eq 'doctor') { $DOCTOR = $VAL; }
+  elsif ($NAM eq 'nurse')  { $NURSE  = $VAL; }
+  elsif ($NAM eq 'other')  { $OTHER  = $VAL; }
+  elsif ($NAM eq 'dr')     { $TYPE   = $VAL; }
+  elsif ($NAM eq 'drill')  { $DRILL  = $VAL; }
+  elsif ($NAM eq 'adfrom1_val' || $NAM eq 'adfrom_val') { $FROMDATE = $VAL; }
+  elsif ($NAM eq 'adthru1_val' || $NAM eq 'adthru_val') { $THRUDATE = $VAL; }
+  elsif ($NAM eq 'reporttype') { $REPTYPE = $VAL; }
+  elsif ($NAM eq 'next')       { $MOVE    = 'n'; }
+  elsif ($NAM eq 'prev')       { $MOVE    = 'p'; }
+  elsif ($NAM =~ /^filter_(.+)/) { $FILTER{$1} = substr($VAL, 0, 3); }
+}
+
+my $doctor_or_other = $TYPE eq DOCTOR || $TYPE eq OTHER;
+my $nurse_or_other = $TYPE eq NURSE || $TYPE eq OTHER;
+$REPTYPE ||= 'R';
+
+# This should only happen if doing My Charts and user doesn't have a My Charts
+# file, which means they haven't come to this report in a long time
+if (length($FROMDATE) != 14 || length($THRUDATE) != 14) {
+  my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+  my $start = $YY . $MM . $DD;
+
+  $THRUDATE = $start . '235959';
+  $FROMDATE = IBEX::Time::subtract_days(2, $start . '0000');
+}
+
+if ($FROMDATE gt $THRUDATE) {
+  my $thru_temp_date = $THRUDATE;
+  my $hour = sprintf "%02d", (substr($thru_temp_date, 8, 2) + 1);
+  if ($hour == 24) {
+    $thru_temp_date = IBEX::Time::add_hours(1, $thru_temp_date);
+    $thru_temp_date =~ s/\d{4}$/0000/;
+  } else {
+    $thru_temp_date =~ s/\d{6}$/${hour}0000/;
+  }
+
+  my $from_temp_date = $FROMDATE;
+  $from_temp_date =~ s/\d{4}$/5959/;
+
+  $THRUDATE = $from_temp_date;
+  $FROMDATE = $thru_temp_date;
+}
+
+my ($ADFROMYY, $ADFROMMM, $ADFROMDD, $ADFROMHH) = unpack("A4A2A2A2", $FROMDATE);
+my ($ADTHRUYY, $ADTHRUMM, $ADTHRUDD, $ADTHRUHH) = unpack("A4A2A2A2", $THRUDATE);
+
+# Report limit
+my $daysdiff = IBEX::Time::diff_minutes($FROMDATE, $THRUDATE, 1); ## 1 = round results
+
+my $repdaylimit = $ORG->get_field('repdaylimit') > 10 ? 10 : $ORG->get_field('repdaylimit');
+
+my $maxdays = $repdaylimit * 24 * 60;##convert to minutes
+my $DO_PROXY;
+
+if ($MOVE eq 'p' || $MOVE eq 'n') {
+  $LIMIT = "This is a $repdaylimit day report<BR>";
+
+  if ($MOVE eq 'p') {
+    # Previous $ORG->{'repdaylimit'}
+    # Seconds are preserved when subtracting minutes or days
+    ($THRUDATE = IBEX::Time::subtract_minutes(1, $FROMDATE)) =~ s/00$/59/;
+    $FROMDATE = IBEX::Time::subtract_days($repdaylimit, $FROMDATE);
+  }
+  else {
+    # Next $ORG->{'repdaylimit'}
+    # Seconds are preserved when adding minutes or days
+    ($FROMDATE = IBEX::Time::add_minutes(1, $THRUDATE)) =~ s/59$/00/;
+    $THRUDATE = IBEX::Time::add_days($repdaylimit, $THRUDATE);
+  }
+
+  ($ADFROMYY, $ADFROMMM, $ADFROMDD, $ADFROMHH) = IBEX::Time::parse_time_info($FROMDATE);
+  ($ADTHRUYY, $ADTHRUMM, $ADTHRUDD, $ADTHRUHH) = IBEX::Time::parse_time_info($THRUDATE);
+}
+elsif ($daysdiff > $maxdays) {
+  # Allow greater than limit to be run on off loaded a report if a larger time
+  # period is asked for than $ORD{'repdaylimit'} is asked for.
+  if ($ORG->get_field('altrepdb')) {
+    $LIMIT = "Report time span is longer than the $repdaylimit day limit. Off-loading report.";
+    $DO_PROXY = 1;    # Only off load the reporting if the time period is too long
+  }
+  else {
+    # Not off-loading, limit report to org.repdaylimit limit
+    # Adding the full repdaylimit would give one day more than it should
+    my $range_days = $ADTHRUDD - $ADFROMDD;
+    if ($range_days < 0) {
+      my $diff_from_days = IBEX::Time::days_in_month($ADTHRUMM - 1) - $ADFROMDD;
+      $range_days = $diff_from_days + $ADTHRUDD;
+    }
+
+    $THRUDATE = IBEX::Time::add_days($repdaylimit - 1, $FROMDATE);
+
+    ($ADTHRUYY, $ADTHRUMM, $ADTHRUDD) = IBEX::Time::parse_time_info($THRUDATE);
+
+    $LIMIT = "This is a $repdaylimit day report<BR>";
+
+    if ($ADFROMHH - 1 < 0) {
+      $ADTHRUHH = sprintf "%02d", 23;
+    }
+    elsif ($ADFROMHH - 1 == 0) {
+      $ADTHRUHH = sprintf "%02d", 0;
+    }
+    else {
+      $ADTHRUHH = sprintf "%02d", $ADFROMHH - 1;
+    }
+
+    $THRUDATE = $ADTHRUYY . $ADTHRUMM . $ADTHRUDD . $ADTHRUHH . '5959';
+    $FROMDATE = $ADFROMYY . $ADFROMMM . $ADFROMDD . $ADFROMHH . '0000';
+  }
+}
+
+if ($DRS->get_field('home') ne 'rep08.ibx') {
+  $IDB->execute("UPDATE drs SET home = 'rep08.ibx' WHERE num = $USER");
+}
+$MP->set_all_params(
+  'screen_name' => 'Documentation Status ' . ($TYPE eq DOCTOR ? 'MD' : $TYPE eq NURSE ? 'RN' : 'Other'),
+  'calendar'    => 1,
+  'javascript'  => '/javascript/reports.js',
+);
+
+##each of the reports needs at least the info for the type it is (e.g. Doc Status MD needs the doctors)
+my @drstype = ($TYPE);
+if ($TYPE eq NURSE) {
+  ##Doc Status RN also needs associates
+  push @drstype, ASSOC;
+}
+elsif ($TYPE eq OTHER) {
+  ##Doc Status other needs info on doctors, associates, and admins
+  push @drstype, DOCTOR, ADMIN;
+}
+
+my %drsinfo;
+my $sql = "SELECT num,init,last,first,status,type FROM drs WHERE site = $SITE AND type in("
+  . (join ',', map { "'$_'" } @drstype) . ")";
+while (my $res = $IDB->select_rows($sql)) {
+  $drsinfo{$res->{'num'}} = $res;
+}
+
+# Get initials of all users who have write permissions to scribe and who are not already pulled through based on the type
+if ($doctor_or_other) {
+  my $sql = "SELECT num,init,last,first,status,type FROM drs WHERE site=1 AND substring(grid, " . (IBEX::Permission::SCRIBE() + 1) . ", 1) = '" . IBEX::Permission::WRITE_PERM() . "'";
+  while (my $res = $IDB->select_rows($sql)) {
+    $drsinfo{$res->{'num'}} = $res if (!exists $drsinfo{$res->{'num'}});
+  }
+}
+
+# check if there is at least one care coordinator to be displayed
+# this does not utilize all the 'where' conditions in the main query due to performance reasons,
+#  effort necessary to implement it, and minimal side effects if it grabs too many
+my $sql_str = 'SELECT TOP 1 care_coordinator FROM hst JOIN drs ON hst.care_coordinator=drs.num '
+            . 'WHERE hst.site=? AND hst.ibex BETWEEN ? AND ? AND care_coordinator > 0';
+my @sql_vals = ($SITE, $FROMDATE, $THRUDATE);
+if ($TYPE eq DOCTOR && $DOCTOR > 0) {
+  $sql_str .= ' AND (hst.doctor = ? OR hst.resident = ? OR hst.drextender = ?)';
+  push @sql_vals, $DOCTOR, $DOCTOR, $DOCTOR;
+}
+elsif ($TYPE eq NURSE && $NURSE > 0) {
+  $sql_str .= ' AND (hst.extender = ? OR hst.primarynurse = ?)';
+  push @sql_vals, $NURSE, $NURSE;
+}
+my $care_coordinator = $IDB->select_row($sql_str, @sql_vals)->{'care_coordinator'};
+
+print $MP->get_display();
+print <<JS;
+<script type="text/javascript">
+  function noClick() {
+    return false;
+  }
+
+  function disableLinks(clickedLink) {
+    var allLinks = document.getElementsByName(clickedLink.name);
+    for (var i = 0; i < allLinks.length; i++) {
+      if (allLinks[i] != clickedLink) {
+        allLinks[i].onclick = noClick;
+        allLinks[i].className = "inactive_link";
+      }
+    }
+  }
+
+  var _setupList = new Object();
+  function cSetup(calPrefix,minYear,maxYear,showsTime) {
+    if (_setupList[calPrefix]) {
+      return true;
+    }
+    else {
+      _setupList[calPrefix] = true;
+      Calendar.setup({
+          inputField    : calPrefix + "_val",
+          ifFormat      : "%Y%m%d%H%M%S",
+          button        : calPrefix + "_calpic",
+          weekNumbers   : true,
+          range         : new Array(minYear,maxYear),
+          showsTime     : showsTime,
+          showBackTimes : showsTime,
+          timeFormat    : 24,
+          singleClick   : !showsTime,
+          onClose       : onNewCalExit
+      });
+    }
+  }
+
+JS
+
+if ($DRILL eq 'Y' && $REPTYPE eq 'C') {
+  print <<JS;
+  function SelectPatient(place) {
+    var gcheck=false;
+    var df=document.forms["forma"].elements;
+    for(var i = 0; i < df.length; i++) {
+      if (df[i].name=="i" || df[i].name=="ibex") {
+        if (df[i].checked) {
+          gcheck=true;
+        }
+      }
+    }
+    if (gcheck) {
+      return true;
+    }
+    else {
+      alert("Please select a patient");
+      return false;
+    }
+  }
+
+  function SelectAll() {
+    var i;
+    var j = 0;
+    var df=document.forms["forma"].elements;
+    for(i = 0; i < df.length; i++) {
+      if(df[i].name=="i") {
+        df[i].checked=true;
+        j++;
+      }
+      if(j > 199) {
+        break;
+      }
+    }
+  }
+
+  function SelectNone() {
+    var i;
+    var df = document.forms["forma"].elements;
+    for(i = 0; i < df.length; i++) {
+      if(df[i].name=="i") {
+        df[i].checked=false;
+      }
+    }
+  }
+JS
+}
+print '</script>';
+
+if ($TYPE eq DOCTOR) {
+  $WHO   = $DOCTOR;
+  $WHAT  = 'Doctor';
+  $NURSE = 0;
+  $OTHER = 0;
+}
+elsif ($TYPE eq NURSE) {
+  $WHO    = $NURSE;
+  $WHAT   = 'Nurse';
+  $DOCTOR = 0;
+  $OTHER  = 0;
+}
+else {
+  $WHO    = $OTHER;
+  $WHAT   = 'Other';
+  $DOCTOR = 0;
+  $NURSE  = 0;
+}
+my $ALL = 'N';
+
+my $person;
+if ($WHO eq 'all') {
+  $ALL    = 'Y';
+  $person = 'All ' . $WHAT . 's';
+}
+elsif ($WHO == 0) {
+  $person = 'not assigned';
+}
+else {
+  $person = "$drsinfo{$WHO}->{'first'} $drsinfo{$WHO}->{'last'}";
+}
+
+print "<center>$WHAT is $person<br>\n";
+
+print  IBEX::Time::date2str($FROMDATE), ' - ',
+  IBEX::Time::date2str($THRUDATE), "\n",
+  '<TABLE CLASS="grid highlightable"><TR CLASS="grid_header">';
+if ($DRILL eq 'Y') {
+  print '<FORM METHOD="POST" NAME="forma" ACTION="'
+    . (($REPTYPE eq 'R' ) ? 'ibex37.ibx' : 'ibex4h.mpex') . '">';
+  if ($REPTYPE eq 'C') {
+    print '<input type="hidden" name="adfrom_val" value="'
+      . $FROMDATE . '">',
+      '<input type="hidden" name="adthru_val" value="'
+      . $THRUDATE
+      . '">', "\n";
+  }
+}
+
+print "<!--Output Start-->\n";
+
+if ($REPTYPE eq 'C') {
+  print qq[<INPUT TYPE="HIDDEN" NAME="fromrep08">\n];
+}
+
+print '<TD>Ibex</TD>' if $ARGV[0];
+print '<TH>Patient</TH><TH>Age</TH><TH>Complaint</TH><TH>Phone</TH>';
+print '<th>First MD</th><th>Last MD</th><th>Scribe</th>' if $doctor_or_other;
+print '<th>Care Coordinator</th>' if $care_coordinator;
+print '<th>Chart</th><TH>Sign</TH>';
+
+if ($doctor_or_other) {
+  print '<TH>Doctor Note</TH><TH>Attending Note</TH><TH>Final Diag</TH><TH>Lab</TH><TH>XRay</TH><TH>EKG</TH>';
+}
+
+print '<TH>Dictation</TH>' if $GOTTRANS;
+print '<TH>Nursing Note</TH>' if $nurse_or_other;
+
+my $LOS_heading = 'LOS';
+if ($OPTS->is_YES(IBEX::OrgOptions::GREET_TIME_IN_LOS())) {
+  $LOS_heading .= '+greet';
+}
+print "<TH>Triage</TH><TH>$LOS_heading</TD></TR>\n";
+if ($TYPE eq DOCTOR) {
+  $PERM = $permission->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART());
+}
+elsif ($TYPE eq NURSE) {
+  $PERM = $permission->is_at_least_read(IBEX::Permission::NURSE_CHART());;
+}
+
+my $SGNNCT = $OPTS->is_YES(IBEX::OrgOptions::SIGNATURE_PIN()) ? 'ibex70.mpex?f=d&w=s&p=' : 'ibex5a.mpex?w=G&fr=rep08&p=';
+
+if ($DO_PROXY) {
+  require 'lib25.ibx';
+  altrepdb($ORG->get_field('altrepdb'));
+  print $PROXYERROR;
+}
+
+# Store the info for unsigned chart information
+my %needsig;
+$sql = "SELECT ibex,usr FROM sigaud where site = $SITE and ibex between ? and ?";
+while (my $res = $IDB->select_rows($sql, $FROMDATE, $THRUDATE)) {
+  $needsig{ $res->{'ibex'} }{ $res->{'usr'} } = 1;
+}
+
+my %signed_charts;
+if (($DOCTOR || $NURSE || $OTHER) != 0) {
+  $sql = "select ibex,usr from trx where type = 'I' and service = 302 and ibex between ? and ?";
+  while (my $res = $IDB->select_rows($sql, $FROMDATE, $THRUDATE)) {
+    $signed_charts{ $res->{'ibex'} }->{ $res->{'usr'} } = 1;
+  }
+}
+
+my @report_data = get_report_data();
+
+
+##basically, while looping thru the trx data, call aex or pex and add it to the appropriate column variable
+##  (i.e. the $EKG variable coordinates with the EKG column that is displayed, so call [ap]ex for the proper display)
+
+our $link_class = $OPTS->is_YES(IBEX::OrgOptions::DISABLE_MASS_SIGN()) ? 'd_link' : '';
+our $sign_perm = $permission->is_write(IBEX::Permission::SIGNATURES());
+our $diagnosis_perm = $permission->is_at_least_read(IBEX::Permission::FINAL_DIAGNOSIS());
+for my $data (@report_data) {
+  my $IBEX     = $data->{'ibex'};
+  my $TRXSERV  = $data->{'service'};
+  my $TRXTYPE  = $data->{'type'};
+  $TRXDOC   = $data->{'trxdoctor'};
+  $TRXRES   = $data->{'trxres'};
+  $TRXDREXT = $data->{'trxdrext'};
+  $TRXNUR   = $data->{'nurse'};
+  $TRXEXT   = $data->{'trxext'};
+  $TRXUSR   = $data->{'usr'};
+  my $HSTDOC   = $data->{'hstdoc'};
+  my $HSTRES   = $data->{'hstres'};
+  my $HSTNUR   = $data->{'primarynurse'};
+  my $hstdrext = $data->{'hstdrext'};
+  my $hstrnext = $data->{'hstrnext'};
+  my $TKEY     = $data->{'alienkey'};
+  my $drstype  = $data->{'drstype'};
+  my $chartval;
+
+
+  if ($IBEX ne $PREV) {
+    if ($PREV) {
+      fmt();
+    }
+    my $patient = IBEX::Patient->new('ibex' => $data);
+
+    $NAME      = $patient->get_name();
+    $COMPLAINT = $patient->get_field('complaint');
+    $DIAG_TEXT = $patient->get_field('diagnosis');
+    $AGE   = $patient->get_gender_age();
+    $PHONE = $patient->get_field('phone');
+    $CHART = ($patient->get_field('cms') > 0 ? $patient->get_field('cms') : '');
+    $MINS  = $data->{'mins'};
+    $EKG   = $LAB = $XRAY = $NOTE = $ATTNOTE = $SIGN = $DIAG = $DICT = $firstdoc = $RNNOTE = '';
+    $PREV  = $IBEX;
+    $MATCH = 'N';
+    $CC_NUM = $data->{'care_coordinator'};
+  }
+
+
+  if ($TYPE eq DOCTOR) {
+    # For order info lets get the correct user
+    $TRXUSR = get_correct_trx_user($DOCTOR, $data);
+    my $NEEDSIG = $needsig{$IBEX}{$TRXUSR};
+
+    ## Show the patient if the user is the attending, resident, or doctor extender for the patient,
+    ##   the user was the one who triaged the patient, did charting, or removed from ED and chose a value (such as Disposition Transport).
+    ##   Or, if they were the first attending or resident.
+    $MATCH = 'Y' if ($ALL eq 'N' && $MATCH eq 'N') &&
+                    ($HSTDOC == $DOCTOR ||
+                     (($HSTRES == $DOCTOR or $hstdrext == $DOCTOR) && $DOCTOR > 0) ||
+                     ($TRXUSR == $DOCTOR &&
+                      ($TRXTYPE eq 'I' || $TRXTYPE eq 'Q' ||
+                       ($TRXTYPE eq 'B' && ($TRXSERV == 10 || ($TRXSERV == 30 && $NEEDSIG)))
+                      ) ||
+                      ($TRXTYPE eq 'S' && ($TRXDOC == $DOCTOR && $TRXSERV == 20) ||
+                       ($TRXRES == $DOCTOR && $TRXSERV == 22)
+                      )
+                     )
+                    );
+
+    if ($TRXTYPE eq 'I') {
+      if ($TRXSERV > 399 && $TRXSERV < 1000) {
+        aex($CHART, $DOCTOR);
+      }
+      elsif (($TRXSERV == 300 || $TRXSERV == 302)
+         && ($drstype eq DOCTOR || $DOCTOR eq 'all' || $DOCTOR eq '0')
+         && !$NEEDSIG)
+      {
+        aex($SIGN, $DOCTOR); #capture 'X' and/or 'U' and/or 'A' in sign column
+      }
+      elsif ($TRXSERV == 201) {
+        aex($EKG, $DOCTOR);
+      }
+      elsif ($TRXSERV == 202) {
+        aex($NOTE, $DOCTOR);
+      }
+      elsif ($TRXSERV == 212) {
+        aex($ATTNOTE, $DOCTOR);
+      }
+      elsif ($TRXSERV == 213) {
+        aex($DICT, $DOCTOR);
+      }
+      elsif ($TRXSERV == 203) {
+        aex($LAB, $DOCTOR);
+      }
+      elsif ($TRXSERV == 204) {
+        aex($XRAY, $DOCTOR);
+      }
+    }
+    elsif ($TRXTYPE eq 'Q' && ($TRXSERV == 200 || $TRXSERV == 201)) {
+      aex($DIAG, $DOCTOR);
+    }
+
+    $firstdoc = $data->{'firstdoctor'};
+    $hstdoc   = $HSTDOC;
+    $scribe   = $data->{'scribe'};
+    $scribe_status = $data->{'scribe_status'};
+  }
+  elsif ($TYPE eq NURSE) {
+    # For order info lets get the correct user
+    $TRXUSR = get_correct_trx_user($NURSE, $data);
+    my $NEEDSIG = $needsig{$IBEX}{$TRXUSR};
+    ## Show the patient if the user is the nurse or nurse extender for the patient,
+    ##   the user was the one who triaged the patient, did charting, or removed from ED and chose a value (such as Disposition Transport).
+    ##   Or, if they were the first primary nurse.
+    $MATCH = 'Y'
+      if ($ALL eq 'N' && $MATCH eq 'N')
+      && (
+            ($HSTNUR == $NURSE)
+         || ($hstrnext == $NURSE && $NURSE > 0)
+         || (
+           $TRXUSR == $NURSE
+           && (
+                $TRXTYPE eq 'I'
+             || ($TRXTYPE eq 'S' && $TRXSERV == 24)
+             || ($TRXTYPE eq 'B'
+               && ($TRXSERV == 10 || ($TRXSERV == 30 && $NEEDSIG)))
+             )
+           )
+        );
+
+    if ($TRXTYPE eq 'I') {
+      if ($TRXSERV >= 1000 && $TRXSERV < 2000) {
+        $chartval = ($TKEY eq 'A' or $TKEY eq 'R') ? $TKEY : 'P';
+        $CHART .= $chartval unless $CHART =~ /$chartval/;
+      }
+      elsif (!$NEEDSIG && ($TRXSERV == 301 || $TRXSERV == 302)) {
+        if ($drstype eq NURSE) {
+          pex($SIGN, $NURSE); #capture 'X' and/or 'U' and/or 'P' in sign column
+        }
+        elsif ($TRXSERV == 302) {
+          aex($SIGN, $NURSE); #capture 'A' in sign column
+        }
+      }
+      elsif ($TRXSERV == 206) {
+        pex($RNNOTE, $NURSE);
+      }
+    }
+  }
+  elsif ($TYPE eq OTHER) {
+    # For order info lets get the correct user
+    $TRXUSR = get_correct_trx_user($OTHER, $data);
+    my $NEEDSIG = $needsig{$IBEX}{$TRXUSR};
+
+    ## Show the patient if the user is the attending, nurse, dr extender, nurse extender, or resident for the patient,
+    ##   the user was the one who triaged the patient, did charting, or removed from ED and chose a value (such as Disposition Transport),
+    ##   or did the final diagnosis.  Or, if they were the first attending, first resident, or first primary nurse.
+    $MATCH = 'Y'
+      if ($ALL eq 'N' and $MATCH eq 'N')
+      && (
+         ($HSTDOC == $OTHER)
+      || ($HSTNUR == $OTHER)
+      || (($HSTRES == $OTHER or $hstdrext == $OTHER) and $OTHER > 0)
+      || (
+           $TRXUSR == $OTHER
+           and (
+               (
+                 $TRXTYPE eq 'B'
+                 && ($TRXSERV == 10 || ($TRXSERV == 30 && $NEEDSIG))
+              )
+               || $TRXTYPE eq 'I'
+               || $TRXTYPE eq 'Q'
+          )
+        )
+      || (
+           $TRXTYPE eq 'S'
+           && (   ($TRXDOC == $OTHER and $TRXSERV == 20)
+                || ($TRXRES == $OTHER and $TRXSERV == 22)
+                || ($TRXNUR == $OTHER and $TRXSERV == 24))
+        )
+      || ($hstrnext == $OTHER and $OTHER > 0)
+     );
+    if ($TRXTYPE eq 'I') {
+      if ($TRXSERV > 399 and $TRXSERV < 1000) {
+        aex($CHART, $OTHER);
+      }
+      elsif ($TRXSERV >= 1000 && $TRXSERV < 2000) {
+        $chartval =
+          ($TKEY eq 'A' or $TKEY eq 'R' or $TKEY eq 'P')
+          ? $TKEY
+          : 'P';
+        $CHART .= $chartval unless $CHART =~ /$chartval/;
+      }
+      elsif (($TRXSERV == 300 or $TRXSERV == 301 or $TRXSERV == 302)) {
+        if (!$NEEDSIG && ($TRXUSR == $OTHER || $TRXSERV == 302)) {
+          aex($SIGN, $OTHER); #capture the 'X' and/or 'U' in the sign column
+          pex($SIGN, $OTHER);
+        }
+      }
+      elsif ($TRXSERV == 201) {
+        aex($EKG, $OTHER);
+      }
+      elsif ($TRXSERV == 202) {
+        aex($NOTE, $OTHER);
+      }
+      elsif ($TRXSERV == 212) {
+        aex($ATTNOTE, $OTHER);
+      }
+      elsif ($TRXSERV == 213) {
+        aex($DICT, $OTHER);
+      }
+      elsif ($TRXSERV == 203) {
+        aex($LAB, $OTHER);
+      }
+      elsif ($TRXSERV == 204) {
+        aex($XRAY, $OTHER);
+      }
+      elsif ($TRXSERV == 206) {
+        pex($RNNOTE, $OTHER);
+      }
+    }
+    elsif ($TRXTYPE eq 'Q' && ($TRXSERV == 200 || $TRXSERV == 201) ) {
+      aex($DIAG, $OTHER);
+    }
+    $firstdoc = $data->{'firstdoctor'};
+    $hstdoc   = $HSTDOC;
+    $scribe   = $data->{'scribe'};
+    $scribe_status = $data->{'scribe_status'};
+  }
+}
+
+fmt() if $PREV;
+print '<TR CLASS="grid_footer">';
+print '<TD class="grid">Totals: ', $ROWSC, '</TD>', ('<td class="grid"></td>' x 3);
+
+if ($doctor_or_other) {
+  print '<td class="grid"></td>' x 3;
+}
+print '<td class="grid"></td>' if $care_coordinator;
+
+fst($CHARTCOUNT, 1);
+fst($SIGNCOUNT,  1);
+
+if ($doctor_or_other) {
+  fst($NOTECOUNT,    1);
+  fst($ATTNOTECOUNT, 1);
+  fst($DIAGCOUNT,    1);
+  fst($LABCOUNT,     1);
+  fst($XRAYCOUNT,    1);
+  fst($EKGCOUNT,     1);
+}
+
+fst($DICTCOUNT, 1) if $GOTTRANS;
+fst($RNNOTECOUNT, 1) if $nurse_or_other;
+
+print '<td class="grid"></td>' x 2, '</tr><!--Output Stop-->';
+
+##We need to figure out if we have some multi chart printers enabled,
+## because the print buttons shouldn't display if they aren't
+my $have_multi_chart;
+if ($REPTYPE eq 'C') {
+  require IBEX::Print_settings;
+  my $print_settings;
+  if ($ORG->get_field('nctcs') == $SITE) {
+    $print_settings = $ORG->print_settings();
+  }
+  else {
+    my $nctcs_org = $IDB->select_row('select prtset from org where site=?', $ORG->get_field('nctcs'));
+    $print_settings = IBEX::Print_settings->new($nctcs_org->{'prtset'});
+  }
+
+  $have_multi_chart = $print_settings->is_selected(IBEX::Print_settings::PRINT1_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT2_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT3_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT4_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT5_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT6_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT7_EN_MULTI())
+                   || $print_settings->is_selected(IBEX::Print_settings::PRINT8_EN_MULTI());
+}
+if ($DRILL eq 'Y' && $REPTYPE eq 'R' && $ROWSC > 0) {
+  print '<TR CLASS="entry_row"><TD CLASS="grid" COLSPAN="20">'."\n";
+  print IBEX::Report::enter_and_display_dropdowns($permission->get_string(), $ORG->get_all_fields()) . "</TD></TR></form></table>\n";
+  print_legend();
+  print "<br>\n";
+}
+elsif (   $DRILL eq 'Y'
+        && $REPTYPE eq 'C'
+        && ($permission->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART()) ||
+            $permission->is_at_least_read(IBEX::Permission::NURSE_CHART()))
+        && $have_multi_chart)
+{
+  print '<TR CLASS="entry_row"><TD COLSPAN=20 CLASS="grid">', "\n",
+    '<INPUT TYPE = SUBMIT VALUE=Print onClick="return SelectPatient();">',
+    "\n";
+  if ($ROWSC > 1) {
+    print '<INPUT TYPE=BUTTON NAME = selall VALUE="Select ',
+      ($ROWSC > 199) ? 'first 200' : 'All',
+      '" onClick="SelectAll();">', "\n",
+      '<INPUT TYPE=BUTTON NAME = selnone VALUE="Select None" onClick="SelectNone();">',
+      "\n";
+  }
+  print "</TD></TR>\n";
+  print "</FORM></TABLE>\n";
+  print_legend();
+}
+else {
+
+print "</FORM></TABLE>\n";
+print_legend();
+}
+print '<TABLE CLASS="template">', "\n",
+  '<FORM METHOD="POST" ACTION="rep08.ibx" NAME="formb">', "\n",
+  '<INPUT TYPE="HIDDEN" NAME=drill VALUE="Y">',
+  "\n", '<TR CLASS="info_row"><TD CLASS="grid">', $LIMIT, "\n",
+  '<INPUT TYPE=HIDDEN NAME=dr VALUE = ', $TYPE, '>', "\n";
+
+if ($TYPE eq DOCTOR) {
+  $WHO = $DOCTOR;
+  print '<SELECT NAME=doctor>', "\n",
+    '<OPTION VALUE=0>Not assigned</OPTION>', "\n", '<OPTION VALUE=all',
+    ($WHO eq 'all') ? ' SELECTED' : '',
+    '>All Doctors</OPTION>', "\n";
+}
+elsif ($TYPE eq NURSE) {
+  $WHO = $NURSE;
+  print '<SELECT NAME="nurse">', "\n",
+    '<OPTION VALUE="0">Not assigned</OPTION>', "\n",
+    '<OPTION VALUE="all"', ($WHO eq 'all') ? ' SELECTED' : '',
+    '>All Nurses</OPTION>', "\n";
+}
+else {
+  $WHO = $OTHER;
+  print '<SELECT NAME="other">', "\n";
+}
+
+##for Doc Status Other, we don't want the doctors as options in the dropdown
+my @ddlist = $TYPE eq OTHER
+           ? (grep { $drsinfo{$_}->{'type'} ne DOCTOR } keys %drsinfo)
+           : (keys %drsinfo);
+
+foreach my $provider (sort ddsort @ddlist) {
+  print qq[<OPTION VALUE="$drsinfo{$provider}->{'num'}"]
+    . ($WHO eq $drsinfo{$provider}->{'num'} ? ' SELECTED' : '')
+    . '>';
+  print '*' if $drsinfo{$provider}->{'status'} eq 'I';
+  print "$drsinfo{$provider}->{'last'} $drsinfo{$provider}->{'first'}</OPTION>\n";
+}
+
+print '</SELECT>', "\n",
+  IBEX::LocalizedDateTimeEntry::long_widget(
+           {
+             'prefix'   => 'adfrom1',
+             'datetime' => "$ADFROMYY$ADFROMMM$ADFROMDD${ADFROMHH}0000",
+             'type'     => 'S',
+             'beg_year' => $ORGYEAR,
+             'custom_setup' => 1
+           }
+  ),
+  ' through ', "\n",
+  IBEX::LocalizedDateTimeEntry::long_widget(
+           {
+             'prefix'   => 'adthru1',
+             'datetime' => "$ADTHRUYY$ADTHRUMM$ADTHRUDD${ADTHRUHH}5959",
+             'type'     => 'S',
+             'beg_year' => $ORGYEAR,
+             'custom_setup' => 1
+           }
+  ),
+  '</TD></TR>', "\n", '<TR CLASS="template_footer"><TD CLASS="grid">', "\n",
+  '<CENTER><TABLE><TR><TD>Filter</TD>';
+
+get_filter_header(CHART);
+get_filter_header(SIGN);
+
+if ($TYPE eq DOCTOR) {
+  get_filter_header(ATTSIGN,  'Attending Signature');
+  get_filter_header(USERSIGN, "User Signature");
+  get_filter_header(MDNOTE);
+  get_filter_header(ATTNOTE, "Attending Note");
+  get_filter_header(DIAGNOSIS);
+  get_filter_header(LAB);
+  get_filter_header(XRAY);
+  get_filter_header(EKG);
+}
+elsif ($TYPE eq NURSE) {
+  get_filter_header(RNSIGN,   "Primary Nurse Signature");
+  get_filter_header(USERSIGN, "User Signature");
+  get_filter_header(RNNOTE);
+}
+else {
+  get_filter_header(ATTSIGN,  "Attending Signature");
+  get_filter_header(USERSIGN, "User Signature");
+  get_filter_header(MDNOTE,   'DR Note');
+  get_filter_header(ATTNOTE,  "Attending Note");
+  get_filter_header(DIAGNOSIS);
+  get_filter_header(LAB);
+  get_filter_header(XRAY);
+  get_filter_header(EKG);
+  get_filter_header(RNSIGN, "Primary Nurse Signature");
+  get_filter_header(RNNOTE);
+}
+
+if ($GOTTRANS) {
+  get_filter_header(DICTATION, "Dictation");
+}
+get_filter_header(SCRIBE) if $doctor_or_other;
+
+print '</TR>';
+
+rad('Require (only show patients with):', INCLUDE);
+rad('Exclude (omit patients with):', EXCLUDE);
+rad('Ignore (ignore the status of):', IGNORE);
+
+print '</TABLE>', "\n";
+print '<INPUT TYPE="RADIO" NAME="reporttype" VALUE="R"',
+     ($REPTYPE eq 'R') ? ' CHECKED' : '', '>Navigation', "\n",
+     '<INPUT TYPE="RADIO" NAME="reporttype" VALUE="C"',
+     ($REPTYPE eq 'C') ? ' CHECKED' : '', '>Chart print ', "<BR><BR>\n",
+     qq[<INPUT TYPE="SUBMIT" NAME="prev" VALUE="&lt;- Previous $repdaylimit Days">&nbsp;],
+     '<INPUT TYPE="SUBMIT" VALUE="Enter">&nbsp;',
+     qq[<INPUT TYPE="SUBMIT" NAME="next" VALUE="Next $repdaylimit Days -&gt;">],
+     '</TD></TR></FORM></TABLE>', "\n";
+if ($ROWSC > 0 && $permission->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep08.ibx', $params, $OPTS->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()));
+}
+
+print '</CENTER>',"\n";
+print $MP->bottom();
+
+sub rad {
+  my ($text, $val) = @_;
+  print "<TR><TD>$text</TD>";
+  foreach my $label (@labels) {
+    print qq[<td align="center"><input type="radio" name="filter_$label" value="$val"];
+    if ($FILTER{$label} eq $val || ($val eq IGNORE && !$FILTER{$label})) {
+      print ' CHECKED';
+    }
+    print '></TD>';
+  }
+  print "</TR>\n";
+
+  return;
+}
+
+sub fst {
+  my ($inval, $right_justify) = @_;
+  print '<TD CLASS="'
+    . (($right_justify && $inval =~ /\S/) ? 'grid_num' : 'grid')
+    . '">'
+    . $inval . '</TD>';
+
+  return;
+}
+
+sub lnk {
+  my ($inval, $has_perm, $href, $title, $disable_name) = @_;
+
+  print q[<td class="grid_entry_link">];
+  if ($has_perm) {
+    print '<a ';
+
+    if ($inval !~ /\S/) {
+      $inval = '...';
+    }
+    elsif ($title) {
+      print 'title="' . IBEX::Escape::html_escape($title) . '" ';
+    }
+
+    print $disable_name ? qq[name="$disable_name" onclick="disableLinks(this);event.cancelBubble=true;" ] : 'onclick="event.cancelBubble=true;"',
+          qq[href="$href">$inval</a>];
+  }
+  else {
+    print $inval;
+  }
+  print q[</td>];
+
+  return;
+}
+
+sub get_filter_header {
+  my ($label, $title) = @_;
+  print qq[<td title="$title">$label</TD>];
+  push @labels, $label;
+
+  return;
+}
+
+#does the filter match the filter setting with the value
+#true = based upon this value evaluation row should be skipped
+#false = based upon this value evaluation row should not be skipped (yet)
+sub filter {
+  my $fval = $FILTER{$_[0]};
+
+  #filter set to ignore, filter didn't match, don't skip
+  return if $fval ne INCLUDE && $fval ne EXCLUDE;
+
+  if ($_[2]) {
+    # Look for a particular value
+    #filter set to require, value does NOT match, skip
+    #filter set to exclude, value DOES match, skip
+    return $fval eq EXCLUDE && index($_[1], $_[2]) > -1 || $fval eq INCLUDE && index($_[1], $_[2]) == -1;
+  }
+  else {
+    # Check for existence of a value
+    #filter set to require, value does NOT exist, skip
+    #filter set to exclude, value DOES exist, skip
+    return $fval eq INCLUDE && !$_[1] || $fval eq EXCLUDE && $_[1];
+  }
+  return;
+}
+
+#what letter to assign to a cell (for doctors), modifies $_[0]
+sub aex {
+  my $letter;
+  if ($TRXUSR == $TRXDOC) {
+    $letter = 'A';
+  }
+  elsif ($TRXUSR == $TRXRES || $TRXUSR == $TRXDREXT) {
+    $letter = 'E';
+  }
+  elsif ($TRXUSR != $TRXNUR) {# Make sure not to accidentally mark a nurse's signature
+    $letter = 'X';
+  }
+  unless ($_[0] =~ /$letter/) {
+    $_[0] .= $letter;
+  }
+  if ($_[1] && $TRXUSR == $_[1]) {
+    unless ($_[0] =~ /U/) {
+      $_[0] =~ s/$letter/${letter}U/;
+    }
+  }
+
+  return;
+}
+
+#what letter to assign to a cell (for nurses), modifies $_[0]
+sub pex {
+  my $letter;
+  if ($TRXUSR == $TRXNUR) {
+    $letter = 'P';
+  }
+  elsif ($TRXUSR == $TRXEXT) {
+    $letter = 'E';
+  }
+  elsif ($TRXUSR != $TRXDOC) {# Make sure not to accidentally mark a doctor's signature
+    $letter = 'X';
+  }
+  unless ($_[0] =~ /$letter/) {
+    $_[0] .= $letter;
+  }
+  if ($_[1] && $TRXUSR == $_[1] && $_[1] ne 'all') {
+    unless ($_[0] =~ /U/) {
+      $_[0] =~ s/$letter/${letter}U/;
+    }
+  }
+
+  return;
+}
+
+sub fmt {
+  return
+    if (
+            ($ALL eq 'N' && $MATCH eq 'N')
+         || filter(CHART, $CHART)
+         || filter(SIGN,  $SIGN)
+         || filter(ATTSIGN,  $SIGN, 'A')
+         || filter(USERSIGN, $SIGN, 'U')
+         || filter(RNSIGN,   $SIGN, 'P')
+         || (
+              $doctor_or_other
+              && (   filter(MDNOTE, $NOTE)
+                   || filter(ATTNOTE,   $ATTNOTE)
+                   || filter(DIAGNOSIS, $DIAG)
+                   || filter(LAB,       $LAB)
+                   || filter(XRAY,      $XRAY)
+                   || filter(EKG,       $EKG)
+                   || filter(SCRIBE,    $scribe))
+           )
+         || ($nurse_or_other && filter(RNNOTE, $NOTE))
+         || ($GOTTRANS && filter(DICTATION, $DICT))
+      );
+
+  if ($CHART   =~ /\S/) { $CHARTCOUNT++; }
+  if ($SIGN    =~ /\S/) { $SIGNCOUNT++; }
+  if ($EKG     =~ /\S/) { $EKGCOUNT++; }
+  if ($NOTE    =~ /\S/) { $NOTECOUNT++; }
+  if ($ATTNOTE =~ /\S/) { $ATTNOTECOUNT++; }
+  if ($LAB     =~ /\S/) { $LABCOUNT++; }
+  if ($XRAY    =~ /\S/) { $XRAYCOUNT++; }
+  if ($DIAG    =~ /\S/) { $DIAGCOUNT++; }
+  if ($DICT    =~ /\S/) { $DICTCOUNT++; }
+  if ($RNNOTE  =~ /\S/) { $RNNOTECOUNT++; }
+  print '<TR id="tr_', $PREV, '" CLASS="data_row', (($ROWSC++ % 2) == 0) ? '0' : '1', '"><TD CLASS="grid">';
+  print $PREV, '</TD><TD>' if ($ARGV[0]);
+
+  if ($DRILL eq 'Y') {
+    if ($REPTYPE eq 'C') {
+      print qq[<INPUT TYPE="CHECKBOX" NAME="i" VALUE="$PREV">];
+    }
+    else {
+      print qq[<INPUT TYPE="RADIO" NAME="ibex" VALUE="$PREV"],
+        ($DRS->get_field('ibex') eq $PREV) ? ' CHECKED ' : '', "$AUTOSCROLL>";
+    }
+  }
+  print IBEX::Escape::html_escape($NAME), '</TD>';
+  fst($AGE, 1);
+  fst(IBEX::Escape::html_escape($COMPLAINT));
+  fst($PHONE);
+  if ($doctor_or_other) {
+    fst($drsinfo{$firstdoc}->{'init'});
+    my $lastmd = $firstdoc == $hstdoc ? ($hstdoc ? '---' : '')
+                                      : $drsinfo{$hstdoc }->{'init'};
+    fst($lastmd);
+
+    my $pat_scribe;
+    if ($scribe =~ /\S+/) {
+      my ($img, $img_title);
+      if ($scribe_status eq 'E') {
+        $img = 'note_blank.gif';
+        $img_title = 'Scribe documentation entered';
+      } elsif ($scribe_status eq 'D') {
+        $img = 'note_done.png';
+        $img_title = 'Scribe documentation ready for review';
+      }
+
+      $pat_scribe = $drsinfo{$scribe}->{'init'} || ($scribe ? $scribe : '');
+      if ($img) {
+        my $scribe_link = '&nbsp;<a';
+        $scribe_link .= ' href="' . SCRIBE_LINK() . $PREV . '" onclick="event.cancelBubble=true;"' if($TYPE eq DOCTOR);
+        $scribe_link .= '><img class="icon" src="/rmi/images/' . $img . '" title="' . $img_title . '"</a>';
+        $pat_scribe .= $scribe_link;
+      } else {
+        $pat_scribe .= '<span>&nbsp;</span>';
+      }
+    }
+    fst($pat_scribe);
+  }
+
+  if ($care_coordinator && $CC_NUM =~ /^\d+$/) {
+    my $inits = IBEX::Drs->new( $CC_NUM )->get_field('init');
+    fst($inits);
+  }
+  elsif ($care_coordinator) {
+    fst('');
+  }
+
+  lnk($CHART, $PERM, CHART_LINK() . $PREV);
+  lnk($SIGN, $sign_perm, $SGNNCT . $PREV, undef, $link_class);
+  if ($doctor_or_other) {
+    lnk($NOTE,    $PERM, DOC_NOTE_LINK() . $PREV);
+    lnk($ATTNOTE, $PERM, ATTENDING_NOTE_LINK() . $PREV);
+    lnk($DIAG, $diagnosis_perm, DIAGNOSIS_LINK() . $PREV, $DIAG_TEXT);
+    lnk($LAB,  $PERM, LAB_LINK() . $PREV);
+    lnk($XRAY, $PERM, XRAY_LINK() . $PREV);
+    lnk($EKG,  $PERM, EKG_LINK() . $PREV);
+  }
+
+  if ($GOTTRANS) {
+    lnk($DICT, $PERM, DICTATION_LINK() . $PREV);
+  }
+
+  if ($nurse_or_other) {
+    lnk($RNNOTE, $PERM, RN_NOTE_LINK() . $PREV);
+  }
+
+  print '<TD CLASS="grid_num">', IBEX::Time::date2str($PREV), '</TD>';
+
+  my $TCOLOR = $MINS >= $ORG->get_field('staylong') ? 'staylong' :
+               $MINS >= $ORG->get_field('staymed')  ? 'staymed' :
+                                                      'num';
+
+  print qq[<TD CLASS="grid_$TCOLOR">] . IBEX::Time::minutes_to_los($MINS) . "</TD></TR>\n";
+
+  return;
+}
+
+sub ddsort {
+  ##if we get users of the same type, we want to sort them alphabetically by name, otherwise we want $TYPE users first
+  if ($drsinfo{ $a }->{'type'} eq $drsinfo{ $b }->{'type'}) {
+    unless ($drsinfo{$a}->{'status'} eq $drsinfo{$b}->{'status'}) {
+      ##Active users before inactive ones
+      return $drsinfo{$a}->{'status'}  cmp $drsinfo{$b}->{'status'};
+    }
+    my $cmpresult = lc($drsinfo{$a}->{'last'}) cmp lc($drsinfo{$b}->{'last'});
+    return $cmpresult == 0 ? lc($drsinfo{$a}->{'first'}) cmp lc($drsinfo{$b}->{'first'})
+                           : $cmpresult;
+  }
+  ##The users main type of the report are supposed to appear first in the list
+  return $drsinfo{$a}->{'type'} eq $TYPE ? -1 : 1;
+}
+
+sub print_legend {
+  if ($TYPE eq NURSE) {
+    print
+      'Nursing chart legend: P = Procedure, A = Assessment, R = Re-assessment<BR>',
+      "\n",
+      'Signature/Note legend: P = primary nurse, A = attending physician',
+      "\n";
+  }
+  elsif ($TYPE eq DOCTOR) {
+    print
+      'Chart/Signature/Note/AttNote/Lab/XRay/EKG legend: A = attending physician',
+      "\n";
+  }
+  else {
+    print
+      'Nursing chart legend: P = Procedure, A = Assessment, R = Re-assessment<BR>',
+      "\n",
+      'DR Note/AttNote/Lab/XRay/EKG legend: A = attending physician, E = assistant, X = other person, U = selected person<br>',
+      "\n",
+      'Signature/Note legend: A = attending physician, P = primary nurse',
+      "\n";
+  }
+  print ', E = assistant, X = other person, U = selected person<br>', "\n";
+  return;
+}
+
+
+
+# Get the correct trx user when dealing with orders
+sub get_correct_trx_user {
+  my $user = shift;
+  my $data = shift;
+
+  # This is multi-user, just return the trx.usr
+  if ($user eq 'all' || $user == 0 || !($data->{'type'} eq 'Q' && $data->{'service'} == 210 && ($data->{'face'} ne 'S' || $data->{'face'} ne ''))) {
+    return $data->{'usr'};
+  }
+
+  # For order info lets get the correct user
+  if ($user eq $data->{'usr'}) {
+    return $data->{'usr'};
+  }
+  elsif ($user eq $data->{'trxdoctor'}) {
+    return $data->{'trxdoctor'};
+  }
+  elsif ($user eq $data->{'usrchg'}) {
+    return $data->{'usrchg'};
+  }
+
+  return $data->{'usr'};
+}
+
+sub get_report_data {
+  my @parameters;
+
+  my $user_sign_clause;
+  if ($FILTER{USERSIGN()} eq INCLUDE) {
+    my @needsigs;
+    foreach my $sig (keys %needsig) {
+      next unless $needsig{$sig}{$WHO};
+      push @needsigs, IBEX::Time::sql_datetime($sig);
+    }
+    $user_sign_clause = 'AND trx.ibex_dt not in(' . (join ',', map { "'$_'" } @needsigs) . ')' if @needsigs;
+  }
+
+  my $FROMDATE_DT = IBEX::Time::sql_datetime($FROMDATE);
+  my $THRUDATE_DT = IBEX::Time::sql_datetime($THRUDATE);
+  my $time_col = ($OPTS->is_YES(IBEX::OrgOptions::GREET_TIME_IN_LOS()) ? 'hst.gtime' : 'hst.losmins') . ' AS mins';
+
+  my @results;
+  my $is_all = $ALL eq 'Y';
+  my @parms = (
+    {'name' => 'SITE', 'value' => $SITE, 'type' => SQL_TINYINT},
+    {'name' => 'FROMDATE_DT', 'value' => $FROMDATE_DT, 'type' => SQL_VARCHAR},
+    {'name' => 'THRUDATE_DT', 'value' => $THRUDATE_DT, 'type' => SQL_VARCHAR},
+    {'name' => 'ALL', 'value'              => $ALL, 'type' => SQL_CHAR},
+    {'name' => 'TYPE', 'value'             => $TYPE, 'type' => SQL_CHAR},
+    {'name' => 'DOCTOR', 'value'           => $is_all ? 0 : $DOCTOR, 'type' => SQL_INTEGER},
+    {'name' => 'NURSE', 'value'            => $is_all ? 0 : $NURSE, 'type' => SQL_INTEGER},
+    {'name' => 'OTHER', 'value'            => $is_all ? 0 : $OTHER, 'type' => SQL_INTEGER},
+    {'name' => 'USER_SIGNCLAUSE', 'value'  => $user_sign_clause, 'type' => SQL_VARCHAR},
+    {'name' => 'TIME_COL', 'value'         => $time_col, 'type' => SQL_VARCHAR},
+  );
+
+  while (my $result = $IDB->select_rows_sp('pc_get_document_status_data', \@parms)) {
+    push @results, $result;
+    unless (exists $signed_charts{$result->{'ibex'}}->{$result->{'trxdoctor'}}) {
+      $needsig{$result->{'ibex'}}->{$result->{'trxdoctor'}} = 1;
+    }
+  }
+
+  return @results;
+}

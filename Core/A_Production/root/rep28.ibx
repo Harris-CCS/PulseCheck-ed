@@ -1,0 +1,502 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($FROMDATE, $THRUDATE, $GROUP, $drill_down);
+my ($FROMDATE_DT, $THRUDATE_DT);
+my ($ADHOUR, $ADMONTH, $ADTIMEDAY);
+my ($ADDRS, $SORT, $AGE, $AGEUNITS, $AGEFILTER, $FILTER);
+my ($DOGRID, $DOGRID1, $LEGEND, @FLDS);
+my (%RP, @RS, $ADSQL, $res, %doc, $DRSSEL, $DRILLSQL, $drsField);
+my (%dept, %ward, %PAT, %times, %match, %showdeptwards);
+my ($BASEURL);
+my ($REPORT);
+my (@CDENUM, @CDENAM, @CDETYP, %TOTALS, %TOTALSCOUNT, $ROWSC);
+my ($ag, $id, @rec, $offset, $groupsel);
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep28');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val') { $FROMDATE   = $VAL; }
+  elsif ($NAM eq 'adthru_val') { $THRUDATE   = $VAL; }
+  elsif ($NAM eq 'adfrom_dt')  { $FROMDATE_DT= $VAL; }
+  elsif ($NAM eq 'adthru_dt')  { $THRUDATE_DT= $VAL; }
+  elsif ($NAM eq 'group')      { $GROUP      = $VAL; }
+  elsif ($NAM eq 'drillb')     { $drill_down = $VAL; }
+  elsif ($NAM eq 'adhour')     { $ADHOUR     = $VAL; }
+  elsif ($NAM eq 'admonth')    { $ADMONTH    = $VAL; }
+  elsif ($NAM eq 'adtimeday')  { $ADTIMEDAY  = $VAL; }
+  elsif ($NAM eq 'addrs')      { $ADDRS      = $VAL; }
+  elsif ($NAM eq 'sort')       { $SORT       = $VAL; }
+  elsif ($NAM eq 'age')        { $AGE        = $VAL; }
+  elsif ($NAM eq 'ageunits')   { $AGEUNITS   = $VAL; }
+  elsif ($NAM eq 'filterage')  { $AGEFILTER  = $VAL; }
+  elsif ($NAM eq 'dogrid')     { $DOGRID     = 1; }
+  elsif ($NAM eq 'dogrid1')    { $DOGRID1    = 1; }
+  elsif ($NAM eq 'legend')     { $LEGEND     = $VAL; }
+  elsif ($NAM eq 'deptward' && $VAL =~ /\S/) {
+    my ($dept, $ward) = split /\|/, $VAL;
+    push @{ $showdeptwards{$dept} }, $ward;
+  }
+  elsif (substr($NAM, -2) eq 'rp') {
+    $RP{ substr($NAM, 0, -2) } = 1;
+  }
+}
+
+my ($ADFROMYY, $ADFROMMM, $ADFROMDD, $ADFROMHH) = unpack("A4A2A2A2", $FROMDATE);
+my ($ADTHRUYY, $ADTHRUMM, $ADTHRUDD, $ADTHRUHH) = unpack("A4A2A2A2", $THRUDATE);
+
+our $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+
+my $GRID = IBEX::Permission->new($DRS->{'grid'});
+IBEX::Utils::wlr('G') if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+
+our $AUTOSCROLL = ($DRS->{'autoscroll'} eq 'Y') ? 'onClick="reportLocationEnd()"' : '';
+our $ORG = $MP->org()->get_all_fields();
+our $ROOT = $ORG->{'root'};
+my $EXTF = substr($ORG->{'opts'}, 58, 1);
+
+my %groups = (
+  'M'  => [ 'Month',        'admonth' ],
+  'MD' => [ 'Attending MD', 'addrs' ],
+  'D'  => [ 'Day',          'adtimeday' ],
+  'ME' => [ 'MD Extender',  'addrs' ],
+  'H'  => [ 'Hour',         'adhour' ],
+  'MR' => [ 'Resident',     'addrs' ],
+  'RN' => [ 'Primary RN',   'addrs' ],
+  'RE' => [ 'RN Extender',  'addrs' ],
+);
+
+my ($HEADING, $RADIO) = @{ $groups{$GROUP} } if $GROUP;
+my ($GSTART, $GSTOP);
+
+if ($GROUP eq 'M') {
+  ($GSTART, $GSTOP) = (0, 6);
+} elsif ($GROUP eq 'H') {
+  ($GSTART, $GSTOP) = (8, 2);
+} elsif ($GROUP eq 'D') {
+  ($GSTART, $GSTOP) = (0, 8);
+} elsif ($GROUP eq 'MD') {
+  if ($drill_down) {
+    $ADSQL = ',hst.firstdoctor' if !$RP{'firstdoctor'};
+  } else {
+    $ADSQL = ',hst.doctor,hst.firstdoctor';
+  }
+  $drsField = 'doctor';
+} elsif ($GROUP eq 'ME') {
+  $ADSQL = ',hst.drextender' if !$drill_down;
+  $drsField = 'drextender';
+} elsif ($GROUP eq 'MR') {
+  $ADSQL = ',hst.resident' if !$drill_down;
+  $drsField = 'resident';
+} elsif ($GROUP eq 'RN') {
+  $ADSQL = ',hst.primarynurse' if !$drill_down;
+  $drsField = 'primarynurse';
+} elsif ($GROUP eq 'RE') {
+  $ADSQL = ',hst.extender' if !$drill_down;
+  $drsField = 'extender';
+}
+
+if ($drill_down || $ADSQL) {
+  my $sql = "select num,last,first from drs where site=$SITE and ordonly<>'Y'";
+  while ($res = $IDB->select_rows($sql)) {
+    $doc{ $res->{'num'} } = $res->{'last'} . ', ' . $res->{'first'};
+  }
+  $doc{0} = '';
+}
+
+if ($drill_down) {
+  if ($ADTIMEDAY) {
+    my $temp_FROMDATE = $ADTIMEDAY . '000000';
+    my $temp_THRUDATE = $ADTIMEDAY . '235959';
+    if ( $FROMDATE lt $temp_FROMDATE ) {
+      $FROMDATE = $temp_FROMDATE;
+      $FROMDATE_DT = substr($ADTIMEDAY,0,4) . '-' . substr($ADTIMEDAY,4,2) . '-'
+                     . substr($ADTIMEDAY,6,2) . ' 00:00:00';
+    }
+    if ( $THRUDATE gt $temp_THRUDATE ) {
+      $THRUDATE = $temp_THRUDATE;
+      $THRUDATE_DT = substr($ADTIMEDAY,0,4) . '-' . substr($ADTIMEDAY,4,2) . '-'
+                     . substr($ADTIMEDAY,6,2) . ' 23:59:59';
+    }
+  } elsif ($ADHOUR) {
+    my $temp_FROMDATE = $ADFROMYY . $ADFROMMM . $ADFROMDD . $ADHOUR . '0000';
+    my $temp_THRUDATE = $ADTHRUYY . $ADTHRUMM . $ADTHRUDD . $ADHOUR . '5959';
+    if ( $FROMDATE lt $temp_FROMDATE ) {
+      $FROMDATE = $temp_FROMDATE;
+      $FROMDATE_DT = $ADFROMYY . '-' . $ADFROMMM . '-' . $ADFROMDD . ' '
+                     . $ADHOUR . ':00:00';
+    }
+    if ( $THRUDATE gt $temp_THRUDATE ) {
+      $THRUDATE = $temp_THRUDATE;
+      $THRUDATE_DT = $ADTHRUYY . '-' . $ADTHRUMM . '-' . $ADTHRUDD . ' '
+                     . $ADHOUR . ':59:59';
+    }
+  } elsif ($ADMONTH) {
+    my $temp_FROMDATE = $ADMONTH . '01000000';
+    my ($YEAR, $MONTH) = unpack("A4A2", $ADMONTH);
+    my $temp_THRUDATE = $ADMONTH . IBEX::Time::days_in_month($MONTH - 1, $YEAR) . '235959';
+    if ($FROMDATE lt $temp_FROMDATE) {
+      $FROMDATE = $temp_FROMDATE;
+      $FROMDATE_DT = substr($temp_FROMDATE,0,4) . '-' . substr($temp_FROMDATE,4,2)
+                     . '-' . substr($temp_FROMDATE,6,2) . ' ' . substr($temp_FROMDATE,8,2)
+                     . ':' . substr($temp_FROMDATE,10,2) . ':' . substr($temp_FROMDATE,12,2);
+    }
+    if ($THRUDATE gt $temp_THRUDATE) {
+      $THRUDATE = $temp_THRUDATE;
+      $THRUDATE_DT = substr($temp_THRUDATE,0,4) . '-' . substr($temp_THRUDATE,4,2)
+                     . '-' . substr($temp_THRUDATE,6,2) . ' ' . substr($temp_THRUDATE,8,2)
+                     . ':' . substr($temp_THRUDATE,10,2) . ':' . substr($temp_THRUDATE,12,2);
+    }
+  } else {
+    $DRSSEL = 'AND (hst.';
+    if ($GROUP eq 'MD') {
+      if ($ADDRS) {## don't get it when firstdoctor is not assigned
+        $DRSSEL .= 'firstdoctor=' . $ADDRS . ' OR hst.';
+      }
+      $DRSSEL .= 'doctor=';
+    } elsif ($GROUP eq 'ME') {
+      $DRSSEL .= 'drextender=';
+    } elsif ($GROUP eq 'MR') {
+      $DRSSEL .= 'resident=';
+    } elsif ($GROUP eq 'RN') {
+      $DRSSEL .= 'primarynurse=';
+    } elsif ($GROUP eq 'RE') {
+      $DRSSEL .= 'extender=';
+    }
+    $DRSSEL .= $ADDRS . ')';
+  }
+  $RP{'bilstatusnotes'}  = 1 if ($RP{'bilstatus'});
+  $RP{'bilstatusnotes2'} = 1 if ($RP{'bilstatus2'});
+  if ($RP{'fname'} && $RP{'lname'}) {
+    $RP{'mname'}  = 1;
+    $RP{'suffix'} = 1;
+  }
+
+  foreach (keys %RP) {
+  	# Skip dept and ward here if showing departments/wards because dept and
+  	# ward are always pulled, and adding them again leads to SQL errors.  Don't
+  	# just delete them from %RP, because they are needed later on to actually
+  	# display the columns in the drill down results screen.
+  	next if ( $_ eq 'dept' || $_ eq 'ward' || $_ eq 'losmins'
+                  || $_ eq 'gtime' || $_ eq 'ibex' );
+    push @RS, 'hst.' . $_;
+  }
+  push(@RS, 'hst.ageunits');
+  $DRILLSQL = join ',', @RS;
+  $DRILLSQL = ',' . $DRILLSQL if ($DRILLSQL =~ /\S/);
+}
+
+if ($AGE =~ /\S/) {
+  require 'lib20.ibx';
+  $FILTER = IBEX::Age::agesql($AGE, $AGEUNITS, $AGEFILTER eq 'less' ? '<' : '>') . ' AND ';
+}
+
+$MP->screen_name('TimeLine Report');
+print $MP->get_display();
+
+if ($ORG->{'altrepdb'} =~ /\S/) {
+  our $PROXYERROR;    # to be assigned in altrepdb if errors occur
+  require 'lib25.ibx';
+  &altrepdb($ORG->{'altrepdb'});
+  print "$PROXYERROR\n";
+}
+
+my $SQL = "SELECT trx.ibex,trx.type,trx.service,hst.dept,hst.ward,trx.mins,hst.losmins,hst.gtime $DRILLSQL$ADSQL
+    FROM hst,trx
+  WHERE hst.ibex_dt=trx.ibex_dt AND $FILTER trx.status='A' $DRSSEL
+    AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT' AND hst.site=$SITE AND trx.site=$SITE
+    AND ((trx.type='S' AND trx.service IN (0,1,10,24,20,30,50,51,52) AND trx.mins>0) OR trx.type='B')";
+
+unless (($DOGRID1 && !$drill_down) || ($drill_down && $DOGRID)) {
+  while ($res = $IDB->select_rows($SQL)) {
+    next if %showdeptwards &&
+            (! exists $showdeptwards{$res->{'dept'}} ||
+             ! grep { $_ eq $res->{'ward'} } @{$showdeptwards{$res->{'dept'}}}
+            );
+
+    unless ($times{ $res->{'ibex'} }) {
+      $times{ $res->{'ibex'} }->{'data'} = $res;
+    }
+    $times{ $res->{'ibex'} }->{99} = $res->{'losmins'};
+    $times{ $res->{'ibex'} }->{100} = $res->{$drsField} || 0 if ( $drsField );
+    if ($res->{'type'} eq 'S') {
+      $times{ $res->{'ibex'} }->{ $res->{'service'} } = $res->{'mins'};
+      if ($drsField) {
+        $times{ $res->{'ibex'} }->{101} = $res->{'firstdoctor'} || 0;
+      }
+    }
+    else {
+      $match{ $res->{'ibex'} } = 1;
+    }
+  }
+
+  tot($_) foreach keys(%match);
+}
+
+print '<CENTER>';
+
+unless ($drill_down) {
+  print IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), '<BR>';
+  if ($GROUP eq 'MD') {
+    print
+      '<BR>Because this report takes into consideration the first and last attending MD,<BR>',
+      'the total # of patients might be greater than the actual # of patients for the time period.<BR>';
+  }
+} else {
+  if ($ADMONTH) {
+    $ADFROMYY = substr($ADMONTH, 0, 4);
+    $ADFROMMM = substr($ADMONTH, 4, 2);
+    print IBEX::Time::full_months($ADFROMMM - 1), ' ', $ADFROMYY;
+  } elsif ($ADTIMEDAY) {
+    print IBEX::Time::date2str($ADTIMEDAY);
+  } elsif ($ADHOUR) {
+    print IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), '<BR>', $ADHOUR, ':00 hours';
+  } else {
+    print "for $HEADING - ", ($ADDRS) ? $doc{$ADDRS} : '&lt;unassigned&gt;', '<BR>', IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE), '<BR>';
+  }
+}
+
+$BASEURL =
+  'rep28.ibx?dogrid1=rep28&adfrom_val=' . $FROMDATE . '&adthru_val=' . $THRUDATE
+ . '&group=' . $GROUP . '&age=' . $AGE . '&ageunits=' . $AGEUNITS
+ . '&filterage=' . $AGEFILTER . '&admonth=' . $ADMONTH . '&adtimeday='
+ .  $ADTIMEDAY . '&adhour=' . $ADHOUR . '&addrs=' . $ADDRS
+ . '&adfrom_dt=' . $FROMDATE_DT .'&adthru_dt=' . $THRUDATE_DT;
+if (%showdeptwards) {
+  require IBEX::Department;
+  require IBEX::Ward;
+
+  my $dept = IBEX::Department::get_dept({'site' => $SITE});
+  my $ward = IBEX::Ward::get_ward({'site' => $SITE, 'inactive_dept' => 1});
+
+  my @deptwards_desc;
+  foreach my $department (sort { lc $dept->{$a}->{'name'} cmp lc $dept->{$b}->{'name'} } keys %{$dept}) {
+    next unless exists $showdeptwards{$department};
+    my @wards = map { "$department|$_" } @{$showdeptwards{$department}};
+    push(@deptwards_desc, $dept->{$department}->{'name'} . ': ' . join(', ', map { $ward->{$_}->{'name'} } sort { lc $ward->{$a}->{'name'} cmp lc $ward->{$b}->{'name'} } @wards));
+    $BASEURL .= '&deptward=' . join('&deptward=', map { IBEX::Escape::url_escape($_) } @wards);
+  }
+
+  print '<br>', join(('&nbsp;' x 5), @deptwards_desc);
+}
+
+print '<TABLE class="grid highlightable">', "\n";
+print '<!--Output Start-->',  "\n";
+
+if ($drill_down) {
+  print
+    '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST onSubmit="return window.CheckPatient ? CheckPatient() : true;"><P>',
+    "\n";
+} else {
+  print '<form name="forma" method="POST" action="rep28.ibx">', "\n";
+}
+
+if ($drill_down) {
+  my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep28drill.grid';
+
+  if ($DOGRID) {
+    $REPORT = IBEX::Report->new($GRIDFILE);
+    $REPORT->extract($params);
+  } else {
+    $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+    print '<!--Output Start-->', "\n";
+    my $columns = [
+      'Time to Triage', 'Time to Registration', 'Time to Room',
+      'Time to Nurse', 'Time to Doctor',
+      'Seen by Attending', 'Seen by Resident' ];
+    push @{$columns}, 'Seen by Doctor Extender' if $ORG->{'drextender'} eq 'Y';
+    push @{$columns}, 'Time to Disposition';
+    $REPORT->drill_header($IDB, \%RP, $SITE, \$LEGEND, 'Y', $columns, 'rep28');
+    for ( @{$columns} ) {
+      $REPORT->set_column_type ( $_, &IBEX::Report::NUMERIC() );
+    }
+
+
+    foreach my $ibex (sort { $a <=> $b } keys(%match)) {
+      if ($ADHOUR) {
+        if (substr($ibex, 8, 2) == $ADHOUR) {
+          drilltot($ibex, $columns);
+        }
+      } else {
+        drilltot($ibex, $columns);
+      }
+    }
+  }
+
+  $BASEURL =~ s/dogrid1=/dogrid=/;
+  $BASEURL .= '&drillb=y';
+  $BASEURL .= '&legend=' . $LEGEND if $LEGEND =~ /\S/;
+  $REPORT->html_render($BASEURL);
+
+  print '<!--Output Stop-->', "\n";
+  if ($REPORT && $REPORT->row_count() > 0) {
+    print '<TR class="entry_row"><TD COLSPAN=33 class="grid">', "\n";
+    IBEX::Report::enter_and_display_dropdowns($DRS->{'grid'}, $ORG);
+    print "</TD></TR>\n";
+  }
+  print
+    "</FORM></TR></TABLE>\n",
+    'This report always adds greet time to the auto timers<BR>', "\n",
+    ($LEGEND =~ /\S/ ? "<BR>$LEGEND<BR>\n" : ''),
+    $REPORT->row_count(), ' entries<BR>', "\n";
+} else {
+  my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep28.grid';
+  if ($DOGRID1) {
+    $REPORT = IBEX::Report->new($GRIDFILE);
+    $REPORT->extract($params);
+  } else {
+    my @FLDNAMES = ($HEADING, 'Cases', 'Triage', 'Registration', 'Room', 'Nurse', 'Doctor', 'Disposition', 'LOS');
+    $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+    $REPORT->set_header(\@FLDNAMES);
+
+    if (%match) {
+      my @LIST;
+      if ($ADSQL) {
+        my %LIST1;
+
+        # create the array  in the order based on alphabetizing by name
+        foreach (keys %TOTALS) {
+          $LIST1{ $doc{$_} } = $_;
+        }
+        foreach (sort { lc($a) cmp lc($b) } keys %LIST1) {
+          push(@LIST, $LIST1{$_});
+        }
+      } else {
+        @LIST = sort keys %TOTALS;
+      }
+      foreach $ag (@LIST) {
+        $ROWSC++;
+        my $checked = ($ROWSC == 1) ? ' CHECKED' : '';
+        if ($ADSQL) {
+          $id = ($ag == 0) ? '&lt;unassigned&gt;' : $doc{$ag};
+        } else {
+          $id = $ag;
+        }
+        my @FLDS = ($id, $TOTALS{$ag}{98});
+        foreach (1, 0, 10, 24, 20, 30, 99) {
+          push @FLDS, (($TOTALSCOUNT{$ag}{$_} > 0) ? int($TOTALS{$ag}{$_} / $TOTALSCOUNT{$ag}{$_}) : 0);
+        }
+        my $LOS = $FLDS[-1];
+        $FLDS[-1] = IBEX::Time::minutes_to_los($LOS);
+        my $new_row = $REPORT->add_row(@FLDS);
+        $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME=' . $RADIO . ' VALUE=' . $ag . $checked . ' ' . $AUTOSCROLL . '>');
+        $new_row->get_cell_by_name("LOS")->set_html_class(get_style($LOS));
+      }
+      my $new_foot = $REPORT->add_footer('Totals', '', '', '', '', '', '', '', '');
+      $new_foot->get_cell(1)->set_calculation(IBEX::Report::SUM);
+      for (my $x = 2; $x <= $#FLDNAMES; $x++) {
+        $new_foot->get_cell($x)->set_calculation(IBEX::Report::AVERAGE);
+      }
+      $REPORT->add_submit("Drill Down", $RADIO);
+    }
+  }
+
+  $REPORT->html_render($BASEURL);
+  print '</TR></TABLE>', "\n", 'This report always adds greet time to the auto timers and LOS<BR>', "\n";
+  if ($REPORT->row_count() > 0) {
+    print '<TR class="entry_row"><TD class="grid" COLSPAN=33>', "\n";
+    $REPORT->drill_selects('rep28', $USER, $ORG);
+  }
+  print
+    '</FORM>',
+    '<!--Output Stop-->', "\n";
+}
+
+my $GRIDTMP = ($drill_down) ? 'rep28drill' : 'rep28';
+if ($REPORT->row_count() > 0 && $GRID->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep28.ibx', undef, substr($ORG->{'opts'}, 58, 1), $GRIDTMP);
+}
+print $MP->bottom();
+
+sub drilltot {
+  my ($ibex, $columns) = @_;
+  if ($match{$ibex}) {
+    @rec = split(/\|/, $PAT{$ibex});
+    push(@FLDS, $AGE, @rec);
+    my %OD = %{ $times{$ibex}->{'data'} };
+    $OD{'Time to Triage'}          = $rec[1] || 0;
+    $OD{'Time to Registration'}    = $rec[2] || 0;
+    $OD{'Time to Room'}            = $rec[3] || 0;
+    $OD{'Time to Nurse'}           = $rec[4] || 0;
+    $OD{'Time to Doctor'}          = $rec[5] || 0;
+    $OD{'Time to Disposition'}     = $rec[6] || 0;
+    $OD{'Seen by Attending'}       = $rec[7] || 0;
+    $OD{'Seen by Resident'}        = $rec[8] || 0;
+    $OD{'Seen by Doctor Extender'} = $rec[9] || 0;
+
+    $REPORT->drill_output(\%OD, \%RP, $DRS, 'Y', undef, $columns, 'rep28');
+  }
+}
+
+sub get_style {
+  my $MINS = shift;
+  if ($MINS >= $ORG->{'staylong'}) {
+    return 'grid_staylong';
+  } elsif ($MINS >= $ORG->{'staymed'}) {
+    return 'grid_staymed';
+  }
+  return 'grid_num';
+}
+
+sub tot {
+  my $ibex = shift;
+
+  if ($match{$ibex}) {
+    my $pat_times = $times{$ibex};
+    $offset = $pat_times->{1} || 0;
+    if ($drill_down) {
+      $PAT{$ibex} = join('|',
+                         $ibex, $offset,
+                         ($pat_times->{0})  ? $pat_times->{0} + $offset  : 0,
+                         ($pat_times->{10}) ? $pat_times->{10} + $offset : 0,
+                         ($pat_times->{24}) ? $pat_times->{24} + $offset : 0,
+                         ($pat_times->{20}) ? $pat_times->{20} + $offset : 0,
+                         ($pat_times->{30}) ? $pat_times->{30} + $offset : 0,
+                         ($pat_times->{50}) ? $pat_times->{50} + $offset : 0,
+                         ($pat_times->{51}) ? $pat_times->{51} + $offset : 0,
+                         ($pat_times->{52}) ? $pat_times->{52} + $offset : 0,
+      );
+    } else {
+      my @grouplist = ($ADSQL ? $pat_times->{100} : substr($ibex, $GSTART, $GSTOP));
+      if ($GROUP eq 'MD' && $pat_times->{101} && ($pat_times->{100} != $pat_times->{101})) {
+        push @grouplist, $pat_times->{101};
+      }
+
+      foreach $groupsel (@grouplist) {
+        $groupsel ||= 0 if $ADSQL;    # Default to caregiver number 0
+        foreach (0, 10, 24, 20, 30) {
+          if (exists $pat_times->{$_}) {
+            $TOTALS{$groupsel}{$_} += ($pat_times->{$_} + $offset);
+            $TOTALSCOUNT{$groupsel}{$_}++;
+          }
+        }
+        if (exists $pat_times->{1}) {
+          $TOTALS{$groupsel}{1} += $pat_times->{1};
+          $TOTALSCOUNT{$groupsel}{1}++;
+        }
+        $TOTALS{$groupsel}{98}++;
+        $TOTALS{$groupsel}{99} += ($pat_times->{99} + $offset);
+        $TOTALSCOUNT{$groupsel}{99}++;
+      }
+    }
+  }
+}

@@ -1,0 +1,511 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::DrugDB;
+use IBEX::Medication;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Patient::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Indication::Actions;
+
+require 'lib24.ibx';
+
+use constant {
+  ## Column headers
+  PATIENT     => 'Patient',
+  DOB         => 'DOB',
+  AGE         => 'Age',
+  MRN         => 'Medical Record',
+  ACCTNUM     => 'Account',
+  COMPLAINT   => 'Complaint',
+  DIAGNOSIS   => 'Diagnosis',
+  MED_CAT     => 'Medication Category',
+  MED_CLASS   => 'Medication Class',
+  MED         => 'Medication Name',
+  DOSE        => 'Dose/Unit',
+  ROUTE       => 'Route',
+  SCHED       => 'Schedule',
+  INDICATION  => 'Antimicrobial Indication',
+  RXNORM      => 'RxNorm Code',
+  TYPE        => 'Type',
+  ORD_TIME    => 'Order Date/Time',
+  MED_STATUS  => 'Medication Status',
+  ENTER_BY    => 'Entered By',
+  ORD_DOCTOR  => 'Ordering Physician',
+  MD          => 'MD',
+  RS          => 'RS',
+  DOC_EXTEND  => 'DE',
+  RN          => 'RN',
+  GIVE_TIME   => 'Give Date/Time',
+  TRIAGE      => 'Triage',
+  SITE        => 'Site',
+  DEPT        => 'Department',
+  AREA        => 'Area',
+#  LOS         => 'LOS + Greet',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('repAMS');
+
+my ($FROMDATE, $THRUDATE, $dogrid, %patients, %meds, $REP_USER, $IBEX, $TYPE);
+
+my $params = IBEX::Utils::get_params();
+foreach my $param ( IBEX::Utils::parse_params($params) ) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+  if ($name eq 'adfrom_val') {
+    $FROMDATE = $value;
+  }
+  elsif ($name eq 'adthru_val') {
+    $THRUDATE = $value;
+  }
+  elsif ($name eq 'dogrid') {
+    $dogrid = $param->{'val'};
+  }
+  elsif ($name eq 'person') {
+    $REP_USER = $value;
+  }
+  elsif ($name eq 'p') {
+    $IBEX = $value;
+    $MP->pat($IBEX);
+  }
+  elsif ($name eq 'amsreptype') {
+    $TYPE = $value;
+  }
+}
+
+my $SITE = $MP->site;
+my $drs = $MP->drs;
+my $org = $MP->org;
+
+my $sqllimit = $org->get_field('sqllimit');
+my $limit = $sqllimit;
+$limit =~ tr/0-9//dc;
+
+IBEX::Utils::wlr('U') if $drs->is_invalid_user();
+
+my $grid = $drs->permissions();
+IBEX::Utils::wlr('G') if    $grid->is_exclude(IBEX::Permission::USAGE_RPTS())
+                         && $grid->is_exclude(IBEX::Permission::MEDICATION_SVC())
+                         && $grid->is_exclude(IBEX::Permission::PRESCRIPTIONS());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+$MP->screen_name(_get_report_type() . IBEX::PROGRAMS::program_name('repAMS'));
+my $gridfile = $org->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'repAMS.grid';
+my $baseurl  = "repAMS.ibx?dogrid=repAMS&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&p=$IBEX&person=$REP_USER";
+
+my $rep_user_name;
+if ($REP_USER) {
+  my $sql = 'select first + \' \' + last as name from drs where num = ?';
+  $rep_user_name = $IDB->select_row($sql, $REP_USER)->{'name'};
+}
+
+my $med_ind_obj = IBEX::Indication::Actions->new($org);
+my $med_ind_list = $med_ind_obj->get_medication_indication_list();
+
+my $report = IBEX::Report->new($gridfile);
+my @header;
+if ($dogrid) {
+  $report->extract($params);
+}
+else {
+  unless ($IBEX) {
+    push @header, PATIENT;
+  }
+  # get LOS info
+  my $los_greet = $org->org_options->is_YES(IBEX::OrgOptions::GREET_TIME_IN_LOS());
+  my $losgreet_hdr = 'LOS' . ($los_greet ? ' + Greet' : '');
+  my $losgreet_col = $los_greet ? 'gtime' : 'losmins';
+  # set headers
+  push @header,$gender_system_label,DOB,AGE,MRN,ACCTNUM,COMPLAINT,DIAGNOSIS,MED_CAT,MED_CLASS,MED,DOSE,ROUTE,SCHED,
+               INDICATION,RXNORM,TYPE,ORD_TIME,MED_STATUS,ENTER_BY,ORD_DOCTOR,MD,RS,DOC_EXTEND,RN,
+               GIVE_TIME,TRIAGE,SITE,DEPT,AREA,$losgreet_hdr;
+
+  $report->set_header(\@header);
+  $report->set_column_type(MRN, IBEX::Report::CHAR());
+  $report->set_column_type(ACCTNUM, IBEX::Report::CHAR());
+  $report->set_column_type(ORD_TIME, IBEX::Report::DATE());
+  $report->set_column_type(GIVE_TIME, IBEX::Report::DATE());
+  $report->set_column_type(TRIAGE, IBEX::Report::DATE());
+
+  # get hashes for display translations
+  my $cs_site = IBEX::CodeShare->new($IDB, $SITE);
+  my %ind_hash;
+  my $sql_indication = 'SELECT code,description FROM medication_indication WHERE site=?';
+  my $indcs = $cs_site->get_cs_site(IBEX::CodeShare::MED_INDICATION());
+  while (my $res = $IDB->select_rows($sql_indication, $indcs)) {
+    $ind_hash{$res->{'code'}} = $res->{'description'};
+  }
+  my %drs_hash;
+  my $sql_drs = "SELECT num,init FROM drs WHERE site=?";
+  while (my $res = $IDB->select_rows($sql_drs, $SITE)) {
+    $drs_hash{$res->{'num'}} = $res->{'init'};
+  }
+  my %dept_hash;
+  my $sql_dept = "SELECT dept,name FROM dept WHERE site=?";
+  while (my $res = $IDB->select_rows($sql_dept, $SITE)) {
+    $dept_hash{$res->{'dept'}} = $res->{'name'};
+  }
+  my %ward_hash;
+  my $sql_ward = "SELECT ward,dept,name FROM ward WHERE site=?";
+  while (my $res = $IDB->select_rows($sql_ward, $SITE)) {
+    $ward_hash{$res->{'dept'}}->{$res->{'ward'}} = $res->{'name'};
+  }
+  my %unit_hash;
+  my $sql_unit = "SELECT id,name FROM idx WHERE site=? AND type=?";
+  my $unitcs = $cs_site->get_cs_site(IBEX::CodeShare::MEDICATION_UNIT());
+  while (my $res = $IDB->select_rows($sql_unit, $unitcs, 'BE')) {
+    $unit_hash{$res->{'id'}} = $res->{'name'};
+  }
+  my %rx_sched_hash;
+  my $sql_sched = "SELECT id,name FROM idx WHERE site=? AND type=?";
+  my $schedcs = $cs_site->get_cs_site(IBEX::CodeShare::RX_SCHEDULE());
+  while (my $res = $IDB->select_rows($sql_sched, $schedcs, 'S')) {
+    $rx_sched_hash{$res->{'id'}} = $res->{'name'};
+  }
+
+  my ($sql, @sql_params);
+  if ($TYPE ne 'all' ) {
+    my ($table, $user);
+    if ($TYPE eq 'medsvc') {
+      $table = 'med';
+      $user = 't.order_usr';
+    } elsif ($TYPE eq 'rx') {
+      $table = 'rx';
+      $user = 't.usr';
+    }
+
+    $sql = "SELECT $sqllimit h.ibex, h.doctor, h.resident, h.drextender, h.primarynurse, h.dept, h.ward, h.gtime, "
+         . "h.losmins, $user AS usr, t.indication, t.losecs, '$TYPE' AS type "
+         . "FROM hst h JOIN $table t ON h.ibex=t.ibex "
+         . "WHERE h.site = ? AND t.indication IS NOT NULL";
+    push @sql_params, $SITE;
+
+    if ($REP_USER) {
+      push @sql_params, $REP_USER;
+      $sql .= " AND $user = ?";
+    }
+    ##specific patient
+    if ($IBEX) {
+      push @sql_params, $IBEX;
+      $sql .= ' AND h.ibex = ?';
+      IBEX::Utils::wlr('K') unless $REP_USER;
+    }
+    ## regular from/thru dates
+    else {
+      push @sql_params, $FROMDATE, $THRUDATE;
+      $sql .= ' AND h.ibex BETWEEN ? and ?'
+    }
+  } else {
+    $sql = "SELECT $sqllimit h.ibex, h.doctor, h.resident, h.drextender, h.primarynurse, h.dept, h.ward, h.gtime, "
+         . "h.losmins, t.order_usr AS usr, t.indication, t.losecs, 'medsvc' AS type "
+         . "FROM hst h JOIN med t ON h.ibex=t.ibex "
+         . "WHERE h.site = ? AND t.indication IS NOT NULL";
+    push @sql_params, $SITE;
+    if ($REP_USER) {
+      push @sql_params, $REP_USER;
+      $sql .= " AND t.order_usr = ?";
+    }
+    ##specific patient
+    if ($IBEX) {
+      push @sql_params, $IBEX;
+      $sql .= ' AND h.ibex = ? ';
+      IBEX::Utils::wlr('K') unless $REP_USER;
+    }
+    ## regular from/thru dates
+    else {
+      push @sql_params, $FROMDATE, $THRUDATE;
+      $sql .= ' AND h.ibex BETWEEN ? and ? '
+    }
+    $sql .= 'UNION ';
+    $sql .= "SELECT $sqllimit h.ibex, h.doctor, h.resident, h.drextender, h.primarynurse, h.dept, h.ward, h.gtime, "
+         . "h.losmins, t.usr AS usr, t.indication, t.losecs, 'rx' AS type "
+         . "FROM hst h JOIN rx t ON h.ibex=t.ibex "
+         . "WHERE h.site = ? AND t.indication IS NOT NULL";
+    push @sql_params, $SITE;
+    if ($REP_USER) {
+      push @sql_params, $REP_USER;
+      $sql .= " AND t.usr = ?";
+    }
+    ##specific patient
+    if ($IBEX) {
+      push @sql_params, $IBEX;
+      $sql .= ' AND h.ibex = ? ';
+      IBEX::Utils::wlr('K') unless $REP_USER;
+    }
+    ## regular from/thru dates
+    else {
+      push @sql_params, $FROMDATE, $THRUDATE;
+      $sql .= ' AND h.ibex BETWEEN ? and ? '
+    }
+  }
+
+  # execute sql statement and retrieve data
+  my %results;
+  while (my $res = $IDB->select_rows($sql, @sql_params)) {
+    push @{ $results{ $res->{'ibex'} }->{'results'} }, $res;
+  }
+
+  # For future consideration, consider adding name fields (plus other %patients fields) to main query
+  #  so that an IBEX::Patient object isn't created for each pat. Also investigate consolidating sub_cat_sql.
+  foreach my $ibex (keys %results) {
+    $results{$ibex}->{'name'} = get_patient_name($ibex);
+    my $sub_cat_sql;
+    foreach my $res (@{$results{$ibex}->{'results'}}) {
+      if ( $res->{'type'} eq 'medsvc' ) {
+        $sub_cat_sql = 'SELECT drug_category_id AS drug_cat FROM med_details WHERE ibex=? AND losecs=?';
+      }
+      elsif ( $res->{'type'} eq 'rx' ) {
+        $sub_cat_sql = 'SELECT drug_cat FROM rx WHERE ibex=? AND losecs=?';
+      }
+      if ($sub_cat_sql) {
+        my $rx_sub_cat = $IDB->select_row($sub_cat_sql, $ibex, $res->{'losecs'})->{'drug_cat'};
+        $res->{'indication_list'} = exists $med_ind_list->{$rx_sub_cat} ? 1 : 0;
+      }
+    }
+  }
+
+  # make hashes for converting cats and subcats to names
+  my $drugDBObj = IBEX::DrugDB->new($org, $IDB);
+  my $cat_info = $drugDBObj->get_categories();
+  my ($cat, %cat_map, %subcat_map);
+  foreach my $hash (@{$cat_info}) {
+    if ($hash->{'is_cat'}) {
+      $cat = $hash->{'name'};
+    } else {
+      $cat_map{$hash->{'cat'}} = $cat;
+      $cat_map{$hash->{'sub_cat'}} = $hash->{'name'};
+      $subcat_map{$hash->{'sub_cat'}} = $cat;
+    }
+  }
+
+  my ($i, @rows, $count);
+  foreach my $ibex (sort { $results{$a}->{'name'} cmp $results{$b}->{'name'} } keys %results) {
+    # Process each row
+    foreach my $res (sort { $a->{'losecs'} <=> $b->{'losecs'} } @{$results{$ibex}->{'results'}}) {
+      last if $count++ >= $limit;
+      next unless $res->{'indication_list'};
+      my $style = 'data_row' . ((++$i % 2) ? '0' : '1');
+      my @row_data;
+      unless ($IBEX) {
+        push @row_data, $results{$ibex}->{'name'};
+      }
+
+      push @row_data, ucfirst $patients{$ibex}->get_gender(1);
+      push @row_data, $patients{$ibex}->get_field(IBEX::Patient::Constants::DOB());
+      push @row_data, $patients{$ibex}->get_age(1);
+      push @row_data, $patients{$ibex}->get_field(IBEX::Patient::Constants::MEDREC());
+      push @row_data, $patients{$ibex}->get_field(IBEX::Patient::Constants::ACCTNUM());
+      push @row_data, $patients{$ibex}->get_field(IBEX::Patient::Constants::COMPLAINT());
+      push @row_data, $patients{$ibex}->get_field(IBEX::Patient::Constants::DIAGNOSIS());
+      if ( $res->{'type'} eq 'medsvc' ) {
+        my $med_data = get_medication_data($res->{'ibex'}, $res->{'losecs'});
+        my @catByDrugId = $drugDBObj->get_categories_by_subcat($med_data->{'drug_category_id'});
+        push @row_data, @catByDrugId ? $cat_map{$catByDrugId[0]->{'cat'}} : '';
+        push @row_data, @catByDrugId ? $cat_map{$catByDrugId[0]->{'subcat'}} : ''; # or $med_data->get_drug_category_id()
+        push @row_data, $med_data->get_name;
+        push @row_data, $med_data->get_dose_unit_description;
+        push @row_data, $med_data->get_route_description;
+        push @row_data, $med_data->get_med_time_description;
+        push @row_data, $ind_hash{$res->{'indication'}} || $res->{'indication'};
+        my $args = {'ndc'=>$med_data->{'packaging_id'}};
+        $drugDBObj->set_rxcui($args) unless $args->{'rxcui'};
+        push @row_data, $args->{'rxcui'};
+        push @row_data, 'Med Svc';
+        push @row_data, $med_data->get_order_date();
+        push @row_data, get_med_status($ibex, $med_data);
+        push @row_data, $drs_hash{$res->{'usr'}};
+        my $order_for_usr = $med_data->get_order_for_usr();
+        push @row_data, $drs_hash{$order_for_usr};
+        push @row_data, $drs_hash{$res->{'doctor'}};
+        push @row_data, $drs_hash{$res->{'resident'}};
+        push @row_data, $drs_hash{$res->{'drextender'}};
+        push @row_data, $drs_hash{$res->{'primarynurse'}};
+        push @row_data, $med_data->get_give_date();
+      }
+      elsif ( $res->{'type'} eq 'rx' ) {
+        # Potential performance fix: remove the following sql and add the 8 rx
+        #   columns used below to the three sql statements above. For the med table sql,
+        #   these columns would just be empty ('').
+        my $sql_rx = 'SELECT name,drug_cat,dose,unit,schedule,ndc,sysdate,status FROM rx WHERE ibex=? AND site=? AND losecs=?';
+        my $results_rx = $IDB->select_row($sql_rx, $ibex, $SITE, $res->{'losecs'});
+        my ( $rx_name, $form, $strength, $route, $dose ) = split / : /, $results_rx->{'name'};
+
+        push @row_data, $subcat_map{$results_rx->{'drug_cat'}};
+        push @row_data, $cat_map{$results_rx->{'drug_cat'}};
+        push @row_data, $rx_name;
+        push @row_data, $results_rx->{'dose'} . ' ' . $unit_hash{$results_rx->{'unit'}};
+        push @row_data, $route;
+        push @row_data, $rx_sched_hash{$results_rx->{'schedule'}};
+        push @row_data, $ind_hash{$res->{'indication'}} || $res->{'indication'};
+        my $args = {'ndc'=>$results_rx->{'ndc'}};
+        $drugDBObj->set_rxcui($args) unless $args->{'rxcui'};
+        push @row_data, $args->{'rxcui'};
+        push @row_data, 'Rx';
+        push @row_data, $results_rx->{'sysdate'};
+        push @row_data, $results_rx->{'status'} eq 'A' ? 'Ordered' : 'Inactivated';
+        push @row_data, $drs_hash{$res->{'usr'}};
+        push @row_data, $drs_hash{$res->{'usr'}};
+        push @row_data, $drs_hash{$res->{'doctor'}};
+        push @row_data, $drs_hash{$res->{'resident'}};
+        push @row_data, $drs_hash{$res->{'drextender'}};
+        push @row_data, $drs_hash{$res->{'primarynurse'}};
+        push @row_data, '';
+      }
+      push @row_data, $ibex;
+      push @row_data, $org->get_field('name');
+      push @row_data, $dept_hash{$res->{'dept'}};
+      push @row_data, $ward_hash{$res->{'dept'}}->{$res->{'ward'}};
+      push @row_data, IBEX::Time::minutes_to_los($res->{$losgreet_col});
+
+      # Add a row to the report table
+      my $row = $report->add_row(@row_data);
+
+      unless ($IBEX) {
+        $row->get_cell(0)->set_html_prefix(qq[<input type="radio" name="ibex" value="$ibex">]);
+      }
+
+      $row->set_class($style);
+    }
+    last if $count > $limit;
+  }
+}
+
+my $row_count = $report && $report->row_count() ? $report->row_count() : 0;
+
+print $MP->get_display(), '<center>';
+
+unless ($IBEX) {
+  print IBEX::Time::date2str($FROMDATE), ' - ', IBEX::Time::date2str($THRUDATE);
+}
+
+print '<br>';
+
+if ($REP_USER) {
+  print 'User: ', $rep_user_name;
+}
+
+print "\n<!--Output Start-->\n",
+      '<form id="rep_form" action="repAMS.ibx" method="POST">',
+      '<table class="grid highlightable">';
+
+# The rows should display in pajama style if $dogrid exists or if filtering is applied on the results
+if ($dogrid || $report->has_filters()) {
+  foreach my $cnt (0 .. $row_count-1) {
+    my $row = $report->fetch_row($cnt);
+    my $style = 'data_row' . (($cnt % 2) ? '1' : '0');
+    $row ->set_class($style);
+  }
+}
+
+$report->html_render($baseurl);
+
+print "<!--Output Stop-->\n</table>\n";
+
+print '</form>';
+
+if ($row_count) {
+  print 'MD=Attending RS=Resident DE=Doctor Extender RN=Primary Nurse<BR>';
+  print 'Total Cases ' . $row_count;
+
+  if ($limit == $row_count) {
+    print qq[<br><span class="moderate_info">Only $sqllimit rows are displayed</span>];
+  }
+  if ($grid->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('repAMS.ibx', undef, $org->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT()), 'repAMS');
+  }
+}
+elsif ($report->has_filters()) {
+  print 'No Cases';
+}
+
+print '</center>';
+print $MP->get_bottom();
+
+## Method: get_medication_data
+##
+## Purpose: Get all data for a patient's medication
+##
+## Parameters: 0 - the patient's ibex number
+##             1 - the losecs for the medication entry
+##
+## Returns: The medication data plus the drug_category_id and packaging_id
+sub get_medication_data {
+  my $ibex = shift;
+  my $losecs = shift;
+
+  unless (exists $meds{$ibex}->{$losecs}) {
+    $meds{$ibex}->{$losecs} = IBEX::Medication->load_from_patient($IDB, $USER, $ibex, $SITE, $losecs);
+    my $res = $IDB->select_row('SELECT packaging_id, drug_category_id FROM med_details WHERE ibex=? AND losecs=?',$ibex,$losecs);
+    $meds{$ibex}->{$losecs}->{'drug_category_id'} = $res->{'drug_category_id'};
+    $meds{$ibex}->{$losecs}->{'packaging_id'} = $res->{'packaging_id'};
+  }
+  return $meds{$ibex}->{$losecs};
+}
+
+## Method: get_med_status
+##
+## Purpose: Get the medication status for a patient
+##
+## Parameters: 0 - the patient's ibex number
+##             1 - the patient's med data
+##
+## Returns: The medication status
+sub get_med_status {
+  my $ibex = shift;
+  my $med_data = shift;
+
+  my $status = 'Ordered';
+  my $last = IBEX::Time::diff_seconds($ibex, $med_data->get_order_date());
+  if ($last <= $med_data->get_give_time()) {
+    $status = 'Given';
+    $last = $med_data->get_give_time();
+  }
+  if ($last <= $med_data->get_cancel_time()) {
+    $status = 'Canceled';
+    $last = $med_data->get_cancel_time();
+  }
+  if ($last <= $med_data->get_delete_time()) {
+    $status = 'Deleted';
+  }
+
+  return $status;
+}
+
+## Method: get_patient_name
+##
+## Purpose: Get a patient's name
+##
+## Parameters: 0 - the patient's ibex number
+##
+## Returns: The patient's name
+sub get_patient_name {
+  my $ibex = shift;
+
+  unless (exists $patients{$ibex}) {
+    $patients{$ibex} = IBEX::Patient->new({'ibex' => $ibex});
+  }
+
+  return $patients{$ibex}->get_name();
+}
+
+sub _get_report_type {
+  if ($TYPE eq 'all') {
+    return 'All ';
+  } elsif ($TYPE eq 'medsvc') {
+    return 'Medication Services ';
+  } elsif ($TYPE eq 'rx') {
+    return 'Prescriptions ';
+  }
+}

@@ -1,0 +1,1 @@
+UPDATE org SET opts = STUFF(opts, 72, 1, 'N')

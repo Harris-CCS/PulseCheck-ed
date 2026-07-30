@@ -1,0 +1,51 @@
+use strict;
+
+use Test::More qw/no_plan/;
+
+use_ok('IBEX::PDF');
+use_ok('IBEX::Utils');
+use TestMethods;
+
+# Create some variables with which to test the IBEX::PDF objects' methods
+# Note: give these some reasonable values.  Then try unreasonable values :)
+my $output_type   = '';
+my $output_file   = '';
+my $root          = '';
+my $input_file    = '';
+
+# And now to test the methods/subroutines.
+ok( IBEX::PDF::_gs_call(), 'can call _gs_call() without params' );
+
+$root = IBEX::Utils::get_root();
+
+ok(! IBEX::PDF::write_base64_pdf(),
+    'write_base64_pdf() without params does nothing' );
+
+my $pdf_file = $root . '\\temp\\IBEX_PDF_test.pdf';
+
+IBEX::PDF::write_base64_pdf($pdf_file);
+
+ok(! -s $pdf_file, 'pdf test file is empty when no string is passed');
+
+##using one of the Summary of Care PDF strings to test
+
+my $err = redirect_stderr();
+my $out = redirect_stdout();
+my $base64_string = 'JVBERi0xLjQKJeLjz9MKNSAwIG9iaiA8PC9GaWx0ZXIvRmxhdGVEZWNvZGUvV2lkdGggMTIvTWFzayBbNjYgNjYgXS9IZWlnaHQgMTIvQml0c1BlckNvbXBvbmVudCA4L1N1YnR5cGUvSW1hZ2UvTGVuZ3RoIDEwMi9Db2xvclNwYWNlWy9JbmRleGVkL0RldmljZVJHQiAyNTUoAAAABFxcggRgjwJqhwFtkxR4nAB0pFxucKELeq8Bd7QAfr4Pe7wleIoGgKUAiLEAir8Cj70ThqM4h5Q9mrs4orwAhcAAjsEBj89cdIXBAZHYBpXbBJrXAp7bAZzeBpnfC5fVAJvgAJ3rBKXcC6XZGKDSAKjmXHKl6ACj/AGp8gat8Qa28QW09wCy/wC3+QC5+gC+/BWl7C2dyyeiwSGu2zSy2Di02kS75kvG53XS4Yvf94bk/5Pl863q76Tn96Pk+tX//uf///X//wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACldL1R5cGUvWE9iamVjdD4+c3RyZWFtCnicc3JCBUIihqxQprCNvbUpC5jJY+XgaGsmwAxkMgla2Fmaq4jxMTk5cfIamRgry8jKczo5cYlLiMupqWoacDk5sUmIKmho6+tJswE1SPAraenqqHODDWLkkFKUZMe0Cw4As2IaqAplbmRzdHJlYW0KZW5kb2JqCjYgMCBvYmogPDwvRmlsdGVyL0ZsYXRlRGVjb2RlL0xlbmd0aCA4NDY+PnN0cmVhbQp4nO1W62+bMBD/zl9xH1tpJbYBA/mWFtpmakIayLRKlSYGbsKUQAO0Xf/7nZ1HgT5UTZ20SQPJr7v73cP2ndfaWluDBQR/C0wCnJuQrKCXreYEvAIuteNIo4pOd/RopUmJKNWOtr0faZf4ryUzMtmMyVUCR4zKQe/UAIpyN9oBHEY/nggHXlbdFlVWZ0UuCRQplG9EKOBMikwWj1WWZHEOoViKpBYpNMT6EHyvRHkf7zCOKNkY9Q71wxwx4iUMqkpU1UrkdYveO2UvGJHN87i+K8X1QXV92MGDRXwvoBT3mXhAO+tFVkFaJHcSGuI8hbiuRVUjIZaNqAQkRZ4qTyqISwG3JS7mtd4G7tj97eO+N/UM0Fq0Lp/Dk//v+Ly4Fr0oW4m/wokTDOtxmaVzATM8Ke9x4HUnXj9Lk7KY495VMC5wi187R3/M6f/A/zCwPG5ZlSzici7SPnwcbnt6XlS3WR0vM8xA+zT2prrGNWjzSWCV9THjq1xtyeNNdOpy4kC3L+f7GsK4rVtg27YsIwe+B+HdahWXj1tAotiQf63qCYPPuHSGI6JG6A1KP6g1WWg4120LVprBXN0xd/OlFu5WuGvqTHLI2rUZS6pJ5MjmtqLIMRIV5fJFXW18rH/caiqT072mtuYN2ZScG3XbyZO+dolFNovI2KikwWRUsSnRFhNt2W9hf7u1SKFy3eLcEG4qWEIINagqpg1Iw5GQTaBBmsps1W/BNEUYVzuk9Pxm+6lrBjW7ZkwWRS7aRuApaL05HN15OyYTrP1YMrshOV0+5vknOM6Wy8e2Ia7OXgzJXHQxXFctNLlC8bPLNWrBO84ueE2xLxm+V+RleiXihq3zlwI0EulUJF2NtuMa1LRsq6V5g0HYM8eSpLh7HiBumSZlJtldPd1wGb6+uj1exu0ld2TkG49B3FJ5RCYxllYKxQ1skdawY7K5btqST74pv97Q/ZPyOZzBdHuHeFKKWL7zghzsHrV6jBAXeN8gfWbCQIVbFuIWAMPGUNLRuR/6MLg4C6bD6HwU9s5mnn8x9kMYTH2IAjj2YRZi6sHhYOiBF5zMRv44GkTDYAzB+OJKB8S4UuzjIOqIeH7kT0fDsQ/eMJwE4VCKbT3/BezkAmMKZW5kc3RyZWFtCmVuZG9iago4IDAgb2JqPDwvUmVzb3VyY2VzPDwvWE9iamVjdDw8L1hmMSAxIDAgUi9pbWcwIDUgMCBSPj4vRm9udDw8L0YyIDMgMCBSL0YxIDIgMCBSL0YzIDQgMCBSPj4vUHJvY1NldCBbL1BERiAvVGV4dCAvSW1hZ2VCIC9JbWFnZUMgL0ltYWdlSV0+Pi9QYXJlbnQgNyAwIFIvTWVkaWFCb3hbMCAwIDU5NSA4NDJdL0NvbnRlbnRzIDYgMCBSL1R5cGUvUGFnZT4+CmVuZG9iagoyIDAgb2JqPDwvU3VidHlwZS9UeXBlMS9FbmNvZGluZy9XaW5BbnNpRW5jb2RpbmcvQmFzZUZvbnQvSGVsdmV0aWNhL1R5cGUvRm9udD4+CmVuZG9iagozIDAgb2JqPDwvU3VidHlwZS9UeXBlMS9FbmNvZGluZy9XaW5BbnNpRW5jb2RpbmcvQmFzZUZvbnQvQ291cmllci9UeXBlL0ZvbnQ+PgplbmRvYmoKNCAwIG9iajw8L1N1YnR5cGUvVHlwZTEvRW5jb2RpbmcvV2luQW5zaUVuY29kaW5nL0Jhc2VGb250L0hlbHZldGljYS1Cb2xkL1R5cGUvRm9udD4+CmVuZG9iagoxIDAgb2JqIDw8L0ZpbHRlci9GbGF0ZURlY29kZS9CQm94WzAgMCA1MCA1MF0vTWF0cml4IFsxIDAgMCAxIDAgMF0vRm9ybVR5cGUgMS9SZXNvdXJjZXM8PC9Gb250PDwvRjEgMiAwIFI+Pi9Qcm9jU2V0IFsvUERGIC9UZXh0IC9JbWFnZUIgL0ltYWdlQyAvSW1hZ2VJXT4+L1N1YnR5cGUvRm9ybS9MZW5ndGggMzgvVHlwZS9YT2JqZWN0Pj5zdHJlYW0KeJxzCuHSdzNUsFAISeMyVDAAQggZksulYagZksXlGsIFAIKTBx0KZW5kc3RyZWFtCmVuZG9iago3IDAgb2JqPDwvS2lkc1s4IDAgUl0vQ291bnQgMS9UeXBlL1BhZ2VzPj4KZW5kb2JqCjkgMCBvYmo8PC9QYWdlcyA3IDAgUi9QYWdlTW9kZS9Vc2VPdXRsaW5lcy9UeXBlL0NhdGFsb2c+PgplbmRvYmoKMTAgMCBvYmo8PC9BdXRob3IoKS9Qcm9kdWNlcihDYXJlQnJpZGdlIFVzZXIpL01vZERhdGUoRDoyMDA5MDcxNTA2MzAyNC0wNycwMCcpL0tleXdvcmRzKENhcmVCcmlkZ2UsIFN1bW1hcnkgSW5mb3JtYXRpb24pL0NyZWF0b3IoKS9UaXRsZShDYXJlQnJpZGdlIFN1bW1hcnkgSW5mb3JtYXRpb24pL1N1YmplY3QoQ2FyZUJyaWRnZSBTdW1tYXJ5IEluZm9ybWF0aW9uKS9DcmVhdGlvbkRhdGUoRDoyMDA5MDcxNTA2MzAyNC0wNycwMCcpPj4KZW5kb2JqCnhyZWYKMCAxMQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDI0NTYgMDAwMDAgbiAKMDAwMDAwMjE5MiAwMDAwMCBuIAowMDAwMDAyMjc5IDAwMDAwIG4gCjAwMDAwMDIzNjQgMDAwMDAgbiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAxMDcyIDAwMDAwIG4gCjAwMDAwMDI3MTEgMDAwMDAgbiAKMDAwMDAwMTk4NSAwMDAwMCBuIAowMDAwMDAyNzYxIDAwMDAwIG4gCjAwMDAwMDI4MjYgMDAwMDAgbiAKdHJhaWxlcgo8PC9JbmZvIDEwIDAgUi9Sb290IDkgMCBSL1NpemUgMTEvSUQgWzxiYTQzN2UzODY4N2U3YzFiNjhmOGE0OTFmZTU2ZTg2OT48MGEyOTY3OTZmMTM4NDA2ZDkzMTc1YTJkNWY1ZmU5ZDI+XT4+CnN0YXJ0eHJlZgozMDgyCiUlRU9GCg=='; 
+    
+ok( IBEX::PDF::write_base64_pdf( $pdf_file, $base64_string ) && -s $pdf_file,
+    'write_base64_pdf() writes pdf file' );
+
+ok(! IBEX::PDF::display_pdf(), 'display_pdf() without params does not work' );
+ok( IBEX::PDF::display_pdf($pdf_file), 'display_pdf() displays the test file' );
+
+ok(! IBEX::PDF::pdf_to_ps(), 'pdf_to_ps() without params does not work' );
+ok(! IBEX::PDF::pdf_to_ps( $pdf_file, '' ), 'pdf_to_ps() without $root does not work' );
+ok(! IBEX::PDF::pdf_to_ps( '', $root ), 'pdf_to_ps() without $pdf_file does not work' );
+ok(! @{IBEX::PDF::pdf_to_ps( $root . '\\this_is_a_fake_pdf_file.pdf', $root)}, 'pdf_to_ps returns nothing with a fake file');
+ok(! @{IBEX::PDF::pdf_to_ps( $root . '\\t\\IBEX_PDF.t', $root)}, 'pdf_to_ps returns nothing with a non-pdf file');
+ok(@{IBEX::PDF::pdf_to_ps($pdf_file, $root)}, 'the pdf file is converted to ps' );
+
+$IBEX::AUTH::USER = ' & '; # Making the pdf_to_ps call fail because of an invalid path
+ok(!@{IBEX::PDF::pdf_to_ps($pdf_file, $root)}, 'the pdf file is not converted to ps');
+

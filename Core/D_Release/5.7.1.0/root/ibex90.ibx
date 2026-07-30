@@ -1,0 +1,566 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Ward;
+
+use constant {
+  COLUMNS_PER_TABLE => 4,
+};
+
+my ($USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex90');
+
+my ($WHAT, $DEPT, $IBEX, $PATBED, $OLDDEPT, $OLDWARD, $OLDBED);
+foreach ( IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'f') { $WHAT = $VAL }
+  if ($NAM eq 'd') { $DEPT = $VAL }
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+    $PATBED = substr($VAL, 14);
+    ($OLDDEPT, $OLDWARD, $OLDBED) = split(/\|/, $PATBED);
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr( 'U') if $DRS->is_invalid_user();
+my $GRID = $DRS->permissions();
+my $change_dept_perm = $GRID->get_perm( IBEX::Permission::CHANGE_DEPT());
+my $bed_control_perm = $GRID->get_perm( IBEX::Permission::BED_CONTROL());
+my $cannot_view_pat_name = $GRID->is_exclude( IBEX::Permission::VIEW_PAT_NAME());
+
+IBEX::Utils::wlr( 'G')
+  if (
+       (
+         $GRID->get_perm( IBEX::Permission::TRANSFER() ) ne
+         IBEX::Permission::WRITE_PERM()
+         && (
+              $WHAT eq 's'
+              || ($WHAT eq 't'
+                && $change_dept_perm ne IBEX::Permission::WRITE_PERM() )
+            )
+       )
+       || ($bed_control_perm eq IBEX::Permission::EXCLUDE_PERM()
+            && ($WHAT eq 'c' || $WHAT eq 'u') )
+    );
+
+my $SITE = $DRS->get_field('site');
+
+my $ORG = $MP->org();
+
+my $bed_info = IBEX::Bed::get_bed({site => $SITE});
+my $occupied_bed_info = IBEX::Bed::get_occupied_beds_areas( { site => $SITE });
+my $ward_info = IBEX::Ward::get_ward(       { site => $SITE, 'inactive_dept' => 1 });
+foreach my $ward (keys %{$ward_info}) {
+  next if ($ward_info->{$ward}->{'status'} eq IBEX::Ward::INACTIVE());
+  $bed_info->{"$ward|"} = {
+    'dept' => $ward_info->{$ward}->{'dept'},
+    'ward' => $ward_info->{$ward}->{'ward'},
+    'type' => $ward_info->{$ward}->{'type'}, 
+  };
+}
+my $dept_info = IBEX::Department::get_dept( { site => $SITE });
+
+my $TITLE;
+if ($WHAT eq 't') {
+  $TITLE = 'Transfer';
+} elsif ($WHAT eq 'c') {
+  $TITLE = 'Bed Control';
+  if (    $ORG->get_field('maxdepts') < 2
+       || $change_dept_perm eq IBEX::Permission::EXCLUDE_PERM() )
+  {
+    $WHAT = 'u';
+    $DEPT = 'ED';
+  }
+} elsif ($WHAT eq 'u') {
+  my $newdept = $dept_info->{$DEPT}->{'name'};
+  $TITLE = "Bed Control for $newdept";
+} elsif ($WHAT eq 's') {
+  $TITLE = 'Shared Transfer';
+} else {
+  IBEX::Utils::wlr( 'K');
+}
+
+my %pats;
+my $sql = 'SELECT ibex,lname,fname,mname,suffix,ord31,dept,ward,bed FROM pat WHERE site=?';
+while (my $data = $IDB->select_rows($sql, $SITE)) {
+  my $patient = IBEX::Patient->new({'ibex' => $data, 'site' => $ORG});
+  my $PATNAME = $patient->get_name();
+  $PATNAME = 'xxx, xxx' if $WHAT ne 't' && $data->{'ord31'} eq 'Y';
+  $pats{$data->{'ibex'}} = {'name' => $PATNAME, 'dept' => $data->{'dept'}, 'ward' => $data->{'ward'}};
+  $pats{$data->{'dept'} . '|' . $data->{'ward'}}++;
+  $pats{$data->{'dept'} . '|' . $data->{'ward'} . '|' . $data->{'bed'}}++;
+}
+
+my %ward_has_beds;
+foreach my $dept_ward_bed (keys %{$bed_info}) {
+  if ($bed_info->{$dept_ward_bed}->{'bed'} =~ /\S/ && $bed_info->{$dept_ward_bed}->{'status'} ne IBEX::Bed::INACTIVE()) {
+    $ward_has_beds{$bed_info->{$dept_ward_bed}->{'dept'} . $bed_info->{$dept_ward_bed}->{'ward'}}++;
+  }
+}
+
+my %dept_has_wards;
+foreach my $dept_ward (keys %{$ward_info}) {
+  $dept_has_wards{$ward_info->{$dept_ward}->{'dept'}}++;
+}
+
+my $use_columns = ($WHAT eq 'c') ? COLUMNS_PER_TABLE : ($WHAT eq 't' || $WHAT eq 's') ? (COLUMNS_PER_TABLE + 2) : (COLUMNS_PER_TABLE - 1);
+my $column_width = int((100 / $use_columns)) . '%';
+
+# Share or transfer a patient
+if ($WHAT eq 't' || $WHAT eq 's') {
+  my $patient = $IDB->select_row("SELECT * FROM pat WHERE ibex='$IBEX' AND site=$SITE");
+  err(['This patient has been discharged']) unless $patient->{'ibex'} =~ /\S/;
+
+  if ($patient->{'dept'} ne $OLDDEPT || $patient->{'ward'} ne $OLDWARD || $patient->{'bed'}  ne $OLDBED) {
+    err(['This patient is no longer in this bed']);
+  }
+
+  $MP->set_all_params('screen_name' => $TITLE);
+  print $MP->get_display(), '<CENTER>';
+  
+  # Share
+  if ($WHAT eq 's') {
+    print
+      qq(<DIV CLASS="title_info">Transfer $pats{$patient->{'ibex'}}{'name'} from $OLDWARD $OLDBED to share with</DIV>\n);
+    tbl();
+    print "<tr>\n";
+
+    my($table_indicator, $prevward);
+    foreach
+      my $dept_ward ( sort { lc $ward_info->{$a}->{'name'} cmp lc $ward_info->{$b}->{'name'} } keys %{$ward_info} ) {
+      ## Skip the wards that are not in the dept and if the ward is a holding area
+      next if $ward_info->{$dept_ward}->{'dept'} ne $OLDDEPT || $ward_info->{$dept_ward}->{'type'} eq IBEX::Ward::HOLDING_AREA();
+      
+      my $ctr;
+      my ($dept, $ward) = @{$ward_info->{$dept_ward}}{'dept','ward'};
+      foreach
+        my $dept_ward_bed ( sort { lc $bed_info->{$a}->{'bed'} cmp lc $bed_info->{$b}->{'bed'} } keys %{$bed_info} ) {
+        ## Skip beds that are not occupied or beds that have are not in the dept or ward
+        if ( !exists $occupied_bed_info->{$dept_ward_bed} ||
+             $bed_info->{$dept_ward_bed}->{'dept'} ne $OLDDEPT ||
+             $bed_info->{$dept_ward_bed}->{'ward'} ne $ward ||
+             $bed_info->{$dept_ward_bed}->{'status'} eq IBEX::Bed::INACTIVE() ) {
+          next;
+        }
+
+        my ($bed, $monitor, $name, $comment, $linkurl) = 
+          @{$bed_info->{$dept_ward_bed}}{'bed','monitor','name','comment','url'};
+
+        if ($ward ne $prevward) {
+          print "</table></td>\n\n" if ++$table_indicator > 1;
+          print '</tr><tr>' if ($table_indicator - 1) % $use_columns == 0;
+          print '<td class="ibexlist" align="center"><table class="grid">', "\n";
+          print '<tr class="grid_header"><th colspan="3">', $ward_info->{$dept_ward}->{'name'}, "</th></tr>\n";
+          $prevward = $ward;
+        }
+
+        my $key = join('|', $OLDDEPT, $ward, $bed);
+        foreach my $ibex (@{$occupied_bed_info->{$key}}) {
+          print
+            '<tr class="data_row', (++$ctr % 2 == 0 ? '0' : '1'), '">',
+            '<td class="rowlabel">',
+            '<input type="radio" name="n"', ($dept eq $OLDDEPT && $ward eq $OLDWARD && $bed eq $OLDBED ? ' disabled' : ''),
+            ' value="', IBEX::Escape::html_escape("$OLDDEPT|$ward|$bed|$monitor|$name|$comment|$linkurl"), '">', IBEX::Escape::html_escape($bed), 
+            '</td>',
+            '<td class="grid">', IBEX::Escape::html_escape($pats{$ibex}->{'name'}), '</td></tr>';
+        }
+      }
+    }
+    print '</tr></table><br>';
+    
+  # Transfer out of department
+  } else {
+    print qq[
+      <div class="title_info">
+        Transfer $pats{$patient->{'ibex'}}->{'name'} from $dept_info->{$OLDDEPT}->{'name'} $OLDWARD $OLDBED to
+      </div>\n
+    ];
+    
+    my ($table_cell_indicator, $previous_dept);
+    foreach my $dept ( sort { lc $dept_info->{$a}->{'name'} cmp lc $dept_info->{$b}->{'name'} } keys %{$dept_info} ) {
+      next if $OLDDEPT eq $dept || !exists $dept_has_wards{$dept};
+      next if $dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE();
+
+      my @order_wards;
+
+      foreach
+        my $dept_ward ( sort { lc $ward_info->{$a}->{'name'} cmp lc $ward_info->{$b}->{'name'} } keys %{$ward_info} ) {
+        ## Only do wards that are in the department that is being worked on or are not holding areas and don't have beds
+        if (
+             $ward_info->{$dept_ward}->{'dept'} ne $dept ||
+             $ward_info->{$dept_ward}->{'status'} eq IBEX::Ward::INACTIVE() ||
+             ( !exists $ward_has_beds{ $ward_info->{$dept_ward}->{'dept'} . $ward_info->{$dept_ward}->{'ward'} } &&
+               $ward_info->{$dept_ward}->{'type'} ne IBEX::Ward::HOLDING_AREA() )
+          ) {
+          next;
+        }
+
+        if ($previous_dept ne $dept) {
+          if ($previous_dept =~ /\S/) {
+            while($table_cell_indicator % $use_columns != 0) {
+              print '<td width="', $column_width, '"></td>';
+              $table_cell_indicator++;
+            }
+          }
+          $table_cell_indicator = 0;
+          tbl( $dept_info->{$dept}->{'name'} );
+
+          print '<tr class="grid_header">',
+            '<th colspan="100">', $dept_info->{$dept}->{'name'}, '</th></tr>', "\n\n", '<tr>', "\n";
+        }
+        $previous_dept = $dept;        
+
+        print '<td class="ibexlist" width="', $column_width ,'">', "\n", '<table class="grid" width="100%">', "\n", '<tr class="info_row">', "\n";
+
+        if ( $ward_info->{$dept_ward}->{'type'} eq IBEX::Ward::HOLDING_AREA() ) {
+          print '<td class="title_info"><input type="radio" name="n" value="',
+            IBEX::Escape::html_escape( $ward_info->{$dept_ward}->{'dept'} . '|' . $ward_info->{$dept_ward}->{'ward'} ),
+            '">', IBEX::Escape::html_escape( $ward_info->{$dept_ward}->{'name'} ), "</td>\n", "</tr>\n";
+        } else {
+          print '<td class="title_info" colspan="3">', "\n", $ward_info->{$dept_ward}->{'name'}, '</td></tr>';
+        }
+
+        my $ctr;
+        my $beds_not_available = ($ward_info->{$dept_ward}->{'type'} ne IBEX::Ward::HOLDING_AREA()) ? 1 : 0;
+        foreach
+          my $dept_ward_bed ( sort { lc $bed_info->{$a}->{'bed'} cmp lc $bed_info->{$b}->{'bed'} } keys %{$bed_info} ) {
+          ## only do beds that are associated with the ward and dept that is being worked on and empty (E)
+          my $info = $bed_info->{$dept_ward_bed};
+          if ( $info->{'ward'} ne $ward_info->{$dept_ward}->{'ward'} ||
+               $info->{'dept'} ne $ward_info->{$dept_ward}->{'dept'} ||
+               $info->{'bed'} !~ /\S/ ||
+               $info->{'status'} ne IBEX::Bed::EMPTY() ||
+               exists $pats{$dept_ward_bed}) {
+            next;
+          }
+
+          print
+            '<tr class="data_row', (++$ctr % 2 == 0 ? '0' : '1'), '">', 
+            '<td class="grid"><input type="radio" name="n" value="',
+            IBEX::Escape::html_escape(join('|', @{$info}{'dept','ward','bed'})), '">',
+            IBEX::Escape::html_escape( $info->{'bed'} ), "</td>\n", "</tr>\n";
+
+          $beds_not_available = 0;
+        }
+
+        $table_cell_indicator++;
+        print '<tr class="data_row0"><td class="grid">No beds available</td></tr>', "\n" if $beds_not_available;
+        print "</table>\n\n</td>\n";
+
+        if ($table_cell_indicator % $use_columns == 0 && $table_cell_indicator > 1) {
+          $table_cell_indicator = 0;
+          print '</tr>', "\n\n", '<tr>', "\n";
+        }
+      }
+      while($table_cell_indicator % $use_columns != 0) {
+        print '<td width="', $column_width, '"></td>';
+        $table_cell_indicator++;
+      }
+    }
+    print "</tr></table><br>\n";
+  }
+
+# Bed control
+} else {
+  $MP->set_all_params(
+    'screen_name' => $TITLE,
+    'refresh'     => {'page' => 'ibex90.ibx', 'query' => $ENV{'QUERY_STRING'}},
+  );
+  print $MP->get_display(), '<center>';
+
+  if ($WHAT eq 'c') {
+
+    foreach my $dept ( sort { lc $dept_info->{$a}->{'name'} cmp lc $dept_info->{$b}->{'name'} } keys %{$dept_info}) {
+      ## Only do departments that are not inactive, UNLESS there is somehow
+      ## a patient in the department, in which case we want to show it.
+      unless(grep { /^\Q$dept|\E/ } keys %{$occupied_bed_info}) {
+        next if $dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE();
+      }
+      my (@dept_content, $table_cell_indicator);
+      foreach my $dept_ward (sort { lc $ward_info->{$a}->{'name'} cmp lc $ward_info->{$b}->{'name'} } keys %{$ward_info}) {
+        ## Only do wards that are in the department that is being worked on
+        next if $ward_info->{$dept_ward}->{'dept'} ne $dept;
+
+        ## Only do wards that are not inactive, UNLESS there is somehow a patient
+        ## in the ward, in which case we want to show it.
+        unless($pats{$dept_ward}) {
+          next if $ward_info->{$dept_ward}->{'status'} eq IBEX::Ward::INACTIVE();
+        }
+
+        $table_cell_indicator++;
+        if (($table_cell_indicator - 1) % $use_columns == 0 && $table_cell_indicator >= 1) {
+          $table_cell_indicator = 1;
+          push(@dept_content, '</tr>', "\n\n", '<tr>', "\n");
+        }
+
+        my $rows_to_show;
+        my @beds = (grep { /^\Q$dept_ward|\E/ } keys %{$bed_info});
+        foreach(@beds) {
+          if ((exists $bed_info->{$_}->{'status'} && $bed_info->{$_}->{'status'} ne IBEX::Bed::INACTIVE()) || ($bed_info->{$_}->{'type'} eq IBEX::Ward::HOLDING_AREA() && exists $pats{$dept_ward})) {
+            $rows_to_show = 1;
+            last;
+          }
+        }
+        unless($rows_to_show) {
+          $table_cell_indicator--;
+          next;
+        }
+
+        push(@dept_content,
+          '<td class="ibexlist" width="', $column_width, '">', "\n",
+          '<table class="grid" width="100%">', "\n",
+          '<tr class="info_row">', "\n",
+          '<td class="title_info" colspan="3">', "\n",
+          $ward_info->{$dept_ward}->{'name'},
+          '</td></tr>',
+       );
+
+        foreach my $dept_ward_bed (sort { lc $bed_info->{$a}->{'bed'} cmp lc $bed_info->{$b}->{'bed'} } keys %{$bed_info}) {
+          my $status = $bed_info->{$dept_ward_bed}->{'status'};
+
+          # Only do beds that are associated with the ward and dept that is being worked on and not inactive
+          if ($bed_info->{$dept_ward_bed}->{'ward'} ne $ward_info->{$dept_ward}->{'ward'} ||
+               $bed_info->{$dept_ward_bed}->{'dept'} ne $ward_info->{$dept_ward}->{'dept'} ||
+               $status eq IBEX::Bed::INACTIVE()) {
+            next;
+          }
+
+          my $name;
+          if ( exists $occupied_bed_info->{$dept_ward_bed}) {
+            $name =
+              $cannot_view_pat_name ? 'Patient' :
+                                      $pats{ $occupied_bed_info->{$dept_ward_bed}->[0] }->{'name'};
+
+            #See if the bed is shared if so set status to 'S' for coloring cell correctly
+            if (@{$occupied_bed_info->{$dept_ward_bed}} > 1) {
+
+              # Do not mark holding areas containing multiple patients as shared
+              if ($bed_info->{$dept_ward_bed}->{'type'} ne IBEX::Ward::HOLDING_AREA()) {
+                $bed_info->{$dept_ward_bed}->{'status'} = IBEX::Bed::SHARED();
+              } else {
+                $bed_info->{$dept_ward_bed}->{'status'} = IBEX::Bed::EMPTY();
+              }
+              foreach my $ibex (@{ $occupied_bed_info->{$dept_ward_bed} }) {
+                $name = $cannot_view_pat_name ? 'Patient' : $pats{$ibex}->{'name'};
+                push(@dept_content,
+                  complete_bed_row($bed_info->{$dept_ward_bed},
+                  $name,
+                  IBEX::Bed::bed_class($bed_info->{$dept_ward_bed}->{'status'}), $WHAT ),
+               );
+              }
+              next;
+            }
+          }
+
+          $status ||= IBEX::Bed::EMPTY();
+          $name = IBEX::Bed::bed_status_name($status) unless $name;
+
+          push(@dept_content,
+            complete_bed_row($bed_info->{$dept_ward_bed}, $name, IBEX::Bed::bed_class($status), $WHAT),
+          );
+        }
+        push(@dept_content, "</table>\n\n</td>\n");
+      }
+
+      if ($table_cell_indicator && $table_cell_indicator < $use_columns) {
+        while($table_cell_indicator % $use_columns != 0) {
+          push(@dept_content, '<td width="', $column_width, '"></td>');
+          $table_cell_indicator++;
+        }
+      }
+
+      if (@dept_content) {
+        tbl($dept_info->{$dept}->{'name'});
+
+        my $link_text = $dept_info->{$dept}->{'name'};
+        unless ($bed_control_perm eq IBEX::Permission::EXCLUDE_PERM()) {
+          $link_text = qq[<a href="ibex90.ibx?f=u&d=$dept">$link_text</a>];
+        }
+
+        print
+          '<tr class="grid_header"><th colspan="100">', $link_text, '</th></tr>', "\n\n", '<tr>', "\n",
+          @dept_content,
+          '</tr>';
+      }
+    }
+
+    print "</table>\n";
+
+  # $WHAT eq 'u'
+  } else {
+    tbl();
+    print "<tr>\n";
+
+    my($table_cell_indicator, $prevward);
+    foreach
+      my $dept_ward ( sort { lc $ward_info->{$a}->{'name'} cmp lc $ward_info->{$b}->{'name'} } keys %{$ward_info}) {
+      # Only do wards that are in the department that is being worked on
+      next if $ward_info->{$dept_ward}->{'dept'} ne $DEPT;
+
+      my $ward = $ward_info->{$dept_ward}->{'ward'};
+
+      my $rows_to_show;
+      my @beds = (grep { /^\Q$dept_ward|\E/ } keys %{$bed_info});
+      foreach(@beds) {
+        if (exists $bed_info->{$_}->{'status'} && $bed_info->{$_}->{'status'} ne IBEX::Bed::INACTIVE()) {
+          $rows_to_show = 1;
+          last;
+        }
+      }
+      next unless $rows_to_show;
+
+      $table_cell_indicator++;
+      if ($ward ne $prevward) {
+        if ($prevward =~ /\S/) {
+          print "</table></td>\n\n";
+          if (($table_cell_indicator - 1) % $use_columns == 0 && $table_cell_indicator >= 1) {
+            $table_cell_indicator = 1;
+            print '</tr>', "\n\n", '<tr>', "\n";
+          }
+        }
+        print '<td class="ibexlist" width="', $column_width, '"><table class="grid" width="100%">', "\n";
+        print '<tr class="grid_header"><th colspan="3"><a href="ibex42.ibx?d=', $DEPT, '&w=', $ward, '">', $ward_info->{$dept_ward}->{'name'}, "</a></th></tr>\n";
+      }
+
+      foreach
+        my $dept_ward_bed ( sort { lc $bed_info->{$a}->{'bed'} cmp lc $bed_info->{$b}->{'bed'} } @beds) {
+        ## only do beds that are not inactive (I)
+        next if ($bed_info->{$dept_ward_bed}->{'status'} eq IBEX::Bed::INACTIVE());
+        my $type = $bed_info->{$dept_ward_bed}->{'type'};
+        next if ($type eq IBEX::Ward::HOLDING_AREA || $type eq IBEX::Ward::AREA());
+        
+
+        my $bed  = $bed_info->{$dept_ward_bed}->{'bed'};
+        my $class = IBEX::Bed::bed_class($bed_info->{$dept_ward_bed}->{'status'});
+        my $cell_class = $class ? $class : 'template';
+
+        ## see if the bed is shared if so set status to 'S' for coloring cell correctly
+        if ( exists $occupied_bed_info->{$dept_ward_bed}) {
+          my $name =
+            $cannot_view_pat_name ? 'Patient' : $pats{ $occupied_bed_info->{$dept_ward_bed}->[0] }->{'name'};
+
+          if (@{ $occupied_bed_info->{$dept_ward_bed} } > 1) {
+            $bed_info->{$dept_ward_bed}->{'status'} = IBEX::Bed::SHARED();
+            my $class = IBEX::Bed::bed_class(IBEX::Bed::SHARED());
+
+            foreach my $ibex (@{ $occupied_bed_info->{$dept_ward_bed} }) {
+              $name = $cannot_view_pat_name ? 'Patient' : $pats{$ibex}->{'name'};
+
+              print
+                '<tr class="data_row1">',
+                '<td class="', $class, '">', $bed_info->{$dept_ward_bed}->{'bed'}, '</td>',
+                '<td class="', $class, '">', $name, '</td>',
+                '<td class="', $class, '">',
+                  '<input type="text" name="cmt', $dept_ward_bed, '" value="', $bed_info->{$dept_ward_bed}->{'comment'}, '" maxlength="20" size="15">',
+                '</td></tr>';
+
+            }
+            next;
+          } else {
+            print complete_bed_row($bed_info->{$dept_ward_bed}, $name, $cell_class, $WHAT, $dept_ward_bed);
+          }
+        } else {
+          print
+            '<tr class="data_row1">',
+            '<td class="', $cell_class, '">', $bed_info->{$dept_ward_bed}->{'bed'}, '</td>',
+            '<td class="', $cell_class, '">',
+            '<select name="stt', $dept_ward_bed, '">';
+
+          my $status = $bed_info->{$dept_ward_bed}->{'status'};
+          my @bed_statuses = (IBEX::Bed::EMPTY(), IBEX::Bed::ENVIRONMENTAL_SERVICES(), IBEX::Bed::MAINTENANCE(), IBEX::Bed::RESERVED());
+
+          if ($bed_info->{$dept_ward_bed}->{'status'} eq IBEX::Bed::AMBULANCE()) {
+            push @bed_statuses, IBEX::Bed::AMBULANCE();
+          }
+
+          foreach my $bed_status (@bed_statuses) {
+            sel($bed_status, (IBEX::Bed::bed_status_name($bed_status) || 'Empty'), $status);
+          }
+
+          print
+            '</select></td>',
+            '<td class="', $cell_class, '">',
+            '<input type="text" size="15" name="cmt', $dept_ward_bed, '" value="',$bed_info->{$dept_ward_bed}->{'comment'}, '" maxlength="20"></td>',
+            '</tr>';
+        }
+      }
+
+      $prevward = $ward;
+    }
+  }
+}
+
+print "</TABLE></TD></TR></TABLE><br>\n";
+
+if ($WHAT eq 'u' && $bed_control_perm eq IBEX::Permission::WRITE_PERM()) {
+  print
+    qq[<CENTER><INPUT TYPE=SUBMIT class="btn_text btn size_med Blank_mid_normal" VALUE="Enter"></CENTER></FORM>];
+}
+if ($WHAT eq 's' || $WHAT eq 't') {
+  print
+    qq[<CENTER><INPUT TYPE=SUBMIT class="btn_text btn size_med Blank_mid_normal" VALUE="Enter" VALUE="Enter" NAME="transfer"></CENTER></FORM>];
+}
+print $MP->bottom();
+
+
+sub complete_bed_row {
+  my ($bed, $patient, $class, $what, $parm) = @_;
+
+  my $row = '<tr class="grid">';
+  if ($bed->{'type'} eq IBEX::Ward::HOLDING_AREA()) {
+    $row .= qq[<td class="$class" colspan="3">] . IBEX::Escape::html_escape($patient);
+  } else {
+    $row .=
+      qq[<td class="$class">] . IBEX::Escape::html_escape($bed->{'bed'}) . '</td>' . 
+      qq[<td class="$class">] . IBEX::Escape::html_escape($patient) . '</td>' . 
+      qq[<td class="$class">];
+    if ($what eq 'c') {
+      $row .= IBEX::Escape::html_escape($bed->{'comment'});
+    } else {
+      $row .= '<input type="text" name="cmt' . $parm . '" value="' . IBEX::Escape::html_escape($bed->{'comment'}) . '" maxlength="20" size="15">';
+    }
+  }
+  $row .= '</td></tr>';
+  
+  return $row;
+}
+
+sub err {
+  my $messages = $_[0];
+  $MP->editchecks($messages);
+}
+
+sub hid {
+  my ($name, $value) = @_;
+  
+  print qq[<INPUT TYPE=HIDDEN NAME="$name" VALUE="$value">];
+}
+
+sub sel {
+  my ($value, $display, $status) = @_;
+  
+  print "<OPTION VALUE='$value'";
+  print ' SELECTED' if $status eq $value;
+  print ">$display</OPTION>";
+}
+
+sub tbl {
+  my $subto = (($WHAT eq 'u') ? 89 : 88);
+  print qq[<form action="ibex$subto.ibx" method="post">];
+  hid( 's', $WHAT);
+  hid( 'p', $IBEX ) if $IBEX;
+  hid( 'o', $PATBED ) if $PATBED;
+  print '<table width="', ($WHAT eq 's' || $WHAT eq 't') ? '80%' : '98%' , '">';
+}

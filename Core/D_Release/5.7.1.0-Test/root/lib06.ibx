@@ -1,0 +1,1649 @@
+## ADT MERGE ROUTINE
+
+*hist_med          = \&IBEX::LIB06::hist_med;
+*followup_doctors  = \&IBEX::LIB06::followup_doctors;
+*time_to_reg       = \&IBEX::LIB06::time_to_reg;
+*comments          = \&IBEX::LIB06::comments;
+*lab_acct_merge    = \&IBEX::LIB06::lab_acct_merge;
+*on_acctnum_change = \&IBEX::LIB06::on_acctnum_change;
+*on_id_change      = \&IBEX::LIB06::on_id_change;
+*on_data_change    = \&IBEX::LIB06::on_data_change;
+*make_chart_string = \&IBEX::LIB06::make_chart_string;
+1;
+
+package IBEX::LIB06;
+use strict;
+
+use File::Copy;
+use Fcntl qw(:DEFAULT :flock);
+
+use IBEX::DB;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Timers;
+use IBEX::Transaction;
+use IBEX::Escape;
+use IBEX::OrgOptions;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use File::Copy;
+use IBEX::CustomIndicators;
+use IBEX::PatientIndicators;
+
+# List of hash refs of information for updating the Triage->Patient section
+# of the chart.  List is in order that line items will display in the chart
+# line.
+#
+# Keys:
+#   'fields': Points to a list of fields (which are input hash keys to to
+#             create_chart_section()), that are used, in order, as sprintf()
+#             arguments using 'markup' to generate a line item in the chart.
+#
+#             If multiple fields are specified, the last field must exist
+#             and contain non-whitespace in the input hash for
+#             create_chart_section() in order for the line item to be
+#             generated.  UNLESS the 'force' key is true.
+#
+#   'title':  The title used when an Admin->Patient Data Change line item
+#             is generated for this item.  Like 'markup', it is run through
+#             sprintf() with values from 'fields' to generate the title.
+#
+#   'markup': Defines the chart line item markup for this field.  Run through
+#             sprintf() using values from 'fields' to generate the line item.
+#
+#   'force':  Allows a multi-input field line item to be 'forced' to write
+#             even if the last field's input value does not contain non-
+#             whitespace.  The field must still exist in the input hash
+#             to create_chart_section(), however.
+#
+#   'keep':   Keeps the associated chart line item after updates, even if
+#             the input is not specified.  Used for line items that are
+#             written at Triage but cannot be changed by the user after that
+#             point, or are not provided because they are not stored in the
+#             pat/hst table.  Examples: Time of Greet and Risk Notification.
+#
+#   'data_change_only': Allows a changed line item to remain in the original
+#                       chart entry and only write an Admin->Patient Data
+#                       Change line item instead of rewriting the original
+#                       chart entry as multiple entries.
+#
+#   'always_add': Override data_change_only; that is, if original value was blank
+#                 (or different, e.g. Birth Sex vs. Gender), then cause a new line
+#                 to be written, even if data_change_only is set
+sub create_patient_fields {
+  my @patient_fields = (
+    { 'fields' => ['name'],                                 'title' => 'Name',                  'markup' => _ds('sNAME:') },
+    { 'fields' => ['age'],                                  'title' => 'Age',                   'markup' => _ds('sAGE:', 'TRIAGEHEADER1') },
+    { 'fields' => ['gender'],                               'title' => 'Gender',                'markup' => _ds('sGENDER:', 'TRIAGEHEADER2'), 'always_add' => 1 },
+    { 'fields' => ['dob'],                                  'title' => 'Date of birth',         'markup' => _ds('sDOB:') },
+    { 'fields' => ['ambulance_time_display'],               'title' => '',                      'markup' => _ds('sPRE-HOSPITAL NOTIFICATION:'), 'keep' => 1},
+    { 'fields' => ['greet_time_display'],                   'title' => '',                      'markup' => _ds('sTIME OF GREET:'), 'force' => 1, 'keep' => 1 },
+    { 'fields' => ['call_in_time_display'],                 'title' => '',                      'markup' => _ds('sTIME OF CALL IN:'), 'force' => 1, 'keep' => 1 },
+    { 'fields' => ['language'],                             'title' => 'Preferred Language',    'markup' => _ds('sPREFERRED LANGUAGE:') },
+    { 'fields' => ['race'],                                 'title' => 'Race',                  'markup' => _ds('sRACE:') },
+    { 'fields' => ['ethnicity'],                            'title' => 'Ethnicity',             'markup' => _ds('sETHNICITY:') },
+    { 'fields' => ['ethnic'],                               'title' => 'Ethnicity',             'markup' => _ds('sETHNICITY:') },
+	{ 'fields' => ['gender_identity'],                      'title' => 'Gender Identity',       'markup' => _ds('sGENDER IDENTITY:') },
+	{ 'fields' => ['sexual_orientation'],                   'title' => 'Sexual Orientation',    'markup' => _ds('sSEXUAL ORIENTATION:') },
+    { 'fields' => ['ssnlabel', 'ssn'],                      'title' => '%s',                    'markup' => _ds('s%s:') },
+    { 'fields' => ['ziplabel', 'zip'],                      'title' => '%s',                    'markup' => _ds('s%s:') },
+    { 'fields' => ['weight'],                               'title' => 'KG Weight',             'markup' => _ds('sKG WEIGHT:', 'TRIAGEHEADER3') },
+    { 'fields' => ['broselow'],                             'title' => 'Broselow Color Code',   'markup' => _ds('sBROSELOW COLOR CODE:') },
+    { 'fields' => ['height'],                               'title' => 'Height/Length',         'markup' => _ds('sHEIGHT/LENGTH:') },
+    { 'fields' => ['bmi'],                                  'title' => 'BMI',                   'markup' => _ds('sBMI:') },
+    { 'fields' => ['phone'],                                'title' => 'Phone',                 'markup' => _ds('sPHONE:') },
+    { 'fields' => ['medrec'],                               'title' => 'Medical record number', 'markup' => _ds('sMEDICAL RECORD NUMBER:') },
+    { 'fields' => ['acctnum'],                              'title' => 'Account number',        'markup' => _ds('sACCOUNT NUMBER:') },
+    { 'fields' => ['person'],                               'title' => 'Person ID',             'markup' => _ds('sPERSON ID:') },
+    { 'fields' => ['custom_insurance_id_label',
+                   'custom_insurance_id'],                  'title' => '%s',                    'markup' => _ds('s%s:') },
+    { 'fields' => ['paycode'],                              'title' => 'Payment',               'markup' => _ds('sPAYMENT:') },
+    { 'fields' => ['admdoclabel', 'admdoc'],                'title' => '%s Doctor',             'markup' => _ds('s%s:', 'TRIAGEHEADER7'), 'data_change_only' => 1 },
+    { 'fields' => ['attdoclabel', 'attdoc'],                'title' => '%s Doctor',             'markup' => _ds('s%s:', 'TRIAGEHEADER8'), 'data_change_only' => 1 },
+    { 'fields' => ['refdoclabel', 'refdoc'],                'title' => '%s Doctor',             'markup' => _ds('s%s:', 'TRIAGEHEADER9'), 'data_change_only' => 1 },
+    { 'fields' => ['withdraw'],                             'title' => 'Withdraw Consent',      'markup' => _ds('sPATIENT HAS WITHDRAWN CONSENT:') },
+    { 'fields' => ['risknotify'],                           'title' => '',                      'markup' => _ds('sNOTIFICATION:'), 'keep' => 1 },
+  );
+  return @patient_fields;
+}
+
+use constant {
+  LINES_REPLACED_IN_CHART    => 'replace_lines',
+  LINES_ADDED_TO_CHART       => 'add_lines',
+  LINES_INACTIVATED_IN_CHART => 'inactives',
+  DATA_CHANGES               => 'data_changes',
+  COMPLAINT_IDENTIFIER       => 'complaint',
+  PATIENT_IDENTIFIER         => 'patient',
+  SECS_IN_MONTH              => (60 * 60 * 24 * 30), # Use 30 days for a month
+};
+
+# merges the medical history of a patient whose medical history was originally
+# entered under ibex instead of medrec but now has medrec
+
+sub hist_med {
+  my ($site, $ibex, $medrec, $root) = @_;
+  if (!$site || !$ibex || $medrec !~ /\S/ || !$root) {
+    return (0);
+  }
+  my $ifile = $root . 'hist' . $IBEX::DIR . $site . $IBEX::DIR . $ibex;
+  my $mfile = $root . 'hist' . $IBEX::DIR . $site . $IBEX::DIR . $medrec;
+  unless (-e $mfile) {
+    return (rename($ifile, $mfile));
+  }
+  my %HIST;
+  my $_IREAD;
+  return (0) if (!open($_IREAD, $ifile));
+
+  if (open(my $_MREAD, $mfile)) {
+    my @MREAD = <$_MREAD>;
+    close $_MREAD;
+    while (<$_IREAD>) {
+      chomp;
+      my ($fld0, $fld1) = split /\|/, $_;
+      $HIST{$fld0} = $_;
+    }
+    close $_IREAD;
+
+    foreach (@MREAD) {
+      chomp;
+      my ($fld0, $fld1) = split /\|/, $_;
+      if (exists $HIST{$fld0}) {
+        $HIST{$fld0} = $HIST{$fld0} . '; ' . $fld1;
+      } else {
+        $HIST{$fld0} = $_;
+      }
+    }
+    if (open(my $_MREAD, ">$mfile")) {
+      foreach (values %HIST) {
+        print $_MREAD $_, "\n";
+      }
+      close $_MREAD;
+      unlink($ifile);
+    }
+  }
+  1;
+}
+
+sub followup_doctors {
+  my ($FAX, $SITE, $IBEX, $USER, $DEBUG) = @_;
+
+  return 0 unless (@{$FAX});
+
+  # Get address book code sharing site
+  my $org = _org_lookup($SITE);
+  my $FAXSITE = $org->{'faxsite'};
+  return 0 unless ($FAXSITE > 0);
+
+  my $db = IBEX::DB->allocate();
+  my (%FAXHASH, @hospIDs, %hospID, @removePCPs);
+  foreach my $entry ( @{$FAX} ) {
+    if ( $entry->{'user'} ne '' ) {
+      push @hospIDs, $entry->{'user'};
+      $hospID{$entry->{'user'}} = $entry->{'type'};
+    } else {
+      push @removePCPs, $entry->{'type'};
+    }
+  }
+
+  # Build list of doctor names from address book
+  my $SQL = 'SELECT num,last,first,addr1,hospid FROM fax WHERE hospid IN(' . join(',', (('?') x @hospIDs)) . ') AND site=? AND status=?';
+  print STDERR "$SQL \n" if $DEBUG;
+
+  while (my $res = $db->select_rows($SQL, @hospIDs, $FAXSITE, 'A')) {
+    my $faxname;
+    if ($res->{'last'} =~ /\S/ || $res->{'first'} =~ /\S/) {
+      $faxname = $res->{'last'} . ', ' . $res->{'first'};
+    } else {
+      $faxname = $res->{'addr1'};
+    }
+    $faxname =~ tr/'//d;
+    next unless ($faxname =~ /\S/);
+    $FAXHASH{ $res->{'num'} } = {'name' => $faxname, 'tid' => $hospID{$res->{'hospid'}}};
+  }
+
+  return 0 unless (%FAXHASH || @removePCPs);
+  # Get all current patient info
+  $SQL = "SELECT * FROM pat WHERE ibex = ? and site= ?";
+  my $PAT = $db->select_row($SQL, $IBEX, $SITE);    ##datahash ref##
+  print STDERR "$SQL \n" if $DEBUG;
+
+  # Insert followup doctors into trx unless they are already there
+  my $ERT1 = '';
+  my $ctr  = 0;
+  my %existing_info;
+  $SQL = 'SELECT alienkey,tid FROM trx WHERE site=? AND service=? AND type=? AND ibex=?';
+  while ( my $res = $db->select_rows( $SQL, $SITE, '0', 'F', $IBEX ) ) {
+    $existing_info{ $res->{ 'alienkey' } } = $res->{ 'tid' };
+  }
+  foreach my $afax (keys %FAXHASH) {
+    print STDERR "$FAXHASH{$afax} \n" if $DEBUG;
+
+    # check if the pcp exists or if there was an entry of the previous tid/type
+    if (exists $existing_info{$afax}) {
+      # the pcp already exists so make sure it has all the proper values
+      $db->execute('UPDATE trx SET riskred=?,tid=?,name=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND alienkey=?',
+                   'FUD',$FAXHASH{$afax}->{'tid'},$FAXHASH{$afax}->{'name'},$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$afax);
+      next;
+    } elsif ( grep { $_ eq $FAXHASH{$afax}->{'tid'} } values %existing_info ) {
+      # we are clearing out the old pcp and will add the new one below - add_transaction()
+      $db->execute('UPDATE trx SET riskred=?,tid=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND tid=?',
+                   '','',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$FAXHASH{$afax}->{'tid'});
+    }
+    my %trxhash = (
+      'service'   => 0,
+      'type'      => 'F',
+      'name'      => $FAXHASH{$afax}->{'name'},
+      'alienkey'  => $afax,
+      'tid'       => $FAXHASH{$afax}->{'tid'},
+      'riskred'   => 'FUD',
+    );
+
+    my %trxaddhash = ('nowlr' => 1);
+    my $retlosecs = IBEX::Transaction::add_transaction($db, $SITE, $IBEX, $USER, $PAT, \%trxhash, \%trxaddhash);
+    if ($trxaddhash{'ERN'}) {
+      $ERT1 .= $trxaddhash{'ERN'} . ' ' . $trxaddhash{'ERT'} . "\n" . $trxaddhash{'SQL'} . "\n";
+    }
+    $ctr++;
+  }
+
+  # find the pcps that are to be removed
+  foreach my $type ( @removePCPs ) {
+    # Update riskred from existing entry
+    $db->execute('UPDATE trx SET riskred=?,tid=?,usrchg=?,datechg=? WHERE ibex=? AND service=? AND type=? AND site=? AND tid=?',
+                 '','',$USER,IBEX::Time::timestamp_no_seconds(),$IBEX,0,'F',$SITE,$type);
+  }
+
+  # Returns 0, if nothing to insert (no address book/no input values for docs/no match in address book)
+  # Returns 1, if all followup doctors are inserted without failure;
+  # Returns SQL statement(s) and SQL error(s) if any inserts failed
+  return ($ctr == 0) ? 0 : ($ERT1 =~ /\S/) ? $ERT1 : 1;
+}
+
+##
+## Only time interface calls method is when
+## there is a A04 automatch
+##
+##
+sub time_to_reg {
+  my ($IBEX, $SITE, $USER, $DEBUG) = @_;
+
+  my $db    = IBEX::DB->allocate();
+  my $results = $db->select_row("SELECT ibex FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='S' AND service=0 AND status='A'");
+
+  return 0 if ($results->{'ibex'});
+
+  my $mins = IBEX::Time::diff_minutes($IBEX);
+
+  my $PAT = $db->select_row("SELECT doctor,resident,drextender,primarynurse,extender,bed,ward,dept FROM pat WHERE ibex='$IBEX' AND site=$SITE");
+  my %trxhash = (
+    service  => 0,
+    type     => 'S',
+    name     => 'Time to Registration',
+    qty      => 1,
+    mins     => $mins,
+    trxdate  => $IBEX,
+    thrudate => IBEX::Time::timestamp(),
+  );
+
+  my %trxaddhash = ('nowlr' => 1, 'reterr' => 1);
+
+  my $retlosecs = IBEX::Transaction::add_transaction($db, $SITE, $IBEX, $USER, $PAT, \%trxhash, \%trxaddhash);
+
+  $trxaddhash{'ERT'} .= "\n" . $trxaddhash{'SQL'} if $DEBUG;
+
+  if ($trxaddhash{'ERN'}) {
+    return $trxaddhash{'ERN'} . $trxaddhash{'ERT'};
+  } else {
+    return 1;
+  }
+}
+
+sub comments {
+  my ($IBEX, $SITE, $USER, $COMMENT, $DEBUG) = @_;
+
+  my $mins = IBEX::Time::diff_minutes($IBEX);
+  my $db = IBEX::DB->allocate();
+
+  my %trxhash = (
+    service  => 0,
+    type     => 'S',
+    name     => $COMMENT,
+    qty      => 1,
+    mins     => $mins,
+    trxdate  => $IBEX,
+    thrudate => IBEX::Time::timestamp_no_seconds(),
+  );
+
+  my $PAT        = $db->select_row("SELECT doctor,resident,drextender,primarynurse,extender,bed,ward,dept FROM pat WHERE ibex = '$IBEX' and site=$SITE");
+  my %trxaddhash = ('nowlr' => 1, 'reterr' => 1);
+  my $retlosecs  = IBEX::Transaction::add_transaction($db, $SITE, $IBEX, $USER, $PAT, \%trxhash, \%trxaddhash);
+
+  $trxaddhash{'ERT'} .= "\n" . $trxaddhash{'SQL'} if $DEBUG;
+
+  if ($trxaddhash{'ERN'}) {
+    return $trxaddhash{'ERN'} . $trxaddhash{'ERT'};
+  } else {
+    return 1;
+  }
+}
+
+# Method:  create_chart_section
+#
+# Purpose: Generate data for updating chart entries by removing updated
+#          data from the original entries, marking those entries for
+#          inactivation, and creating new entries showing only updated
+#          information.  Also generates data for creating
+#          ADMIN|PATIENT DATA CHANGE when deemed necessary based on input
+#          data.
+#
+# Params:  0: Hash reference with the following key/value pairs:
+#             'section_info' => Reference to a hash of entry-identifying
+#               information:
+#                 'section': Entry section name
+#                 'part':    Entry part name
+#                 'nct':     Entry nct number
+#          1: 'section_inputs' => Reference to a hash of user input data
+#          2: 'section_markup_fields' => Reference to a list of chart hash
+#               references of chart markup/data writing information.
+#               See @patient_fields at the start of this library.
+#          3: 'current_data' => Reference to a hash of current patient
+#               information
+#          4: 'emr' => IBEX::EMR object for the patient
+#          5: 'triage' => Tell the code that this patient is being triaged,
+#               which changes behavior slightly.
+#
+# Returns: A hash reference with the following keys, which point to a hash
+#          of lists, keyed off of specific identifiers for parts that are
+#          changed in the chart.
+#          LINES_REPLACED_IN_CHART(): Original lines, minus updated info.
+#                                     These retain all original header
+#                                     information, and are complete chart
+#                                     lines.
+#          LINES_ADDED_TO_CHART(): New lines to write to the chart.  These
+#                                  do not contain a header, allowing calling
+#                                  programs to provide their own headers later.
+#          LINES_INACTIVATED_IN_CHART(): Chart line numbers to inactivate
+#          DATA_CHANGES():  Data change key=value pairs in chart markup.
+sub create_chart_section {
+  my $params = shift;
+
+  my $section_info = $params->{'section_info'};
+  my $section_inputs = $params->{'section_inputs'};
+  my $section_markup_fields = $params->{'section_markup_fields'};
+  my $current_data = $params->{'current_data'};
+  my $EMR = $params->{'emr'};
+
+  my (@new_chart_data, @emr_lines);
+  
+  # If provided with an IBEX::EMR object, read the patient's
+  # chart and get all of the existing lines for this specific section.
+  if (ref $EMR eq 'IBEX::EMR') {
+    foreach(@{$EMR->get_emr_lines()}) {
+      if ($_->{'section'} eq $section_info->{'section'} &&
+          $_->{'part'}    eq $section_info->{'part'} &&
+          $_->{'nct'}     eq $section_info->{'nct'}) {
+        push(@emr_lines, $_);
+      }
+    }
+  }
+
+  # Lines to check for changes
+  my @check_lines = @emr_lines;
+
+  # Do not remove inactive lines until this point because the original entry
+  # used above may have been inactivated.  We need it, but we don't care about
+  # other inactive lines.
+  @emr_lines = grep { $_->{'status'} ne IBEX::EMR::INACTIVE() } @emr_lines;
+
+  # Gather old chart data and put it into some kind of a hash
+  my (%old_chart_data, $override_name);
+  $override_name = $section_info->{'part'} if (@{$section_markup_fields} == 1);
+
+  foreach my $emr_line (@check_lines) {
+    foreach my $data_segment (@{IBEX::EMR::Line->new($emr_line)->data()}) {
+      my $name = _make_key_from_segment($data_segment);
+      my $val = $data_segment->value();
+      $old_chart_data{$override_name || $name} = $val;
+    }
+  }
+
+  # Create a dummy entry if no lines exist, so that all new information can be
+  # processed when triaging a patient.
+  @emr_lines = ({}) unless(@emr_lines);
+
+  # From all possible fields to change, generate a list of hash references
+  # containing information necessary to process what was provided in user
+  # input.  Skip over fields that were not provided.  Do all of these here
+  # so it only has to be done once.
+  my @process_fields;
+
+  foreach (@{$section_markup_fields}) {
+    my $data_key = $_->{'fields'}->[-1];
+    next unless ($_->{'keep'} || exists $section_inputs->{$data_key});
+
+    my $chart_markup_key = _make_key_from_segment($_->{'markup'});
+    my $data_change_title = $_->{'title'};
+    # Multiple fields mean we need to put something into markup and or/title
+    if (@{ $_->{'fields'} } > 1) {
+      $chart_markup_key  = sprintf($chart_markup_key,  $section_inputs->{ $_->{'fields'}->[0] });
+      $data_change_title = sprintf($data_change_title, $section_inputs->{ $_->{'fields'}->[0] });
+    }
+
+    my ($new_db_value, $new_chart_value, $section_value);
+    $new_db_value = $new_chart_value = $section_inputs->{$_->{'fields'}->[-1]};
+
+    my @section_values = @{$section_inputs}{@{$_->{'fields'}}};
+
+    # Special handling for some DB value->display conversions (custom codes)
+    if (exists $section_inputs->{$data_key . '_value'}) {
+      my $new_key = $_->{'fields'}->[-1] . '_value';
+      $new_chart_value = $section_inputs->{$new_key};
+      my @fields = @{$_->{'fields'}};
+      $fields[-1] = $new_key;
+      @section_values = @{$section_inputs}{@fields};
+    }
+	
+	if (($section_values[-1] =~ /\S/) ||
+        (exists $section_inputs->{$data_key} && $_->{'force'})) {
+      $section_value = $_->{'markup'};
+      $section_value->{'chart_writer'} = sprintf($section_value->{'chart_writer'}, $section_values[0]) if @section_values > 1;
+      $section_value->{'value'}        = sprintf($section_value->{'value'}, $section_values[-1]);
+    }
+
+    push(@process_fields,
+      {'new_db_value'      => $new_db_value,
+       'data_key'          => $data_key,
+       'data_change_title' => $data_change_title,
+       'section_value'     => $section_value,
+       'new_chart_value'   => $new_chart_value,
+       'chart_markup_key'  => $chart_markup_key,
+       'data_change_only'  => $_->{'data_change_only'},
+       'always_add'        => $_->{'always_add'},
+      }
+    );
+  }
+  my (%data_change_info, @a_change_info);
+  
+  # Loop through all lines and determine necessary section changes/
+  # patient data changes
+  my %did_section_change;
+  foreach my $emr_line (@emr_lines) {
+    my (@updated_original_fields, @new_fields, @data_changes);
+
+    # Gather current line data into some kind of a hash
+    my %current_line_data;
+    foreach my $data_segment (@{IBEX::EMR::Line->new($emr_line)->data()}) {
+      my $name = _make_key_from_segment($data_segment);
+      my $val = $data_segment->value();
+      $current_line_data{$override_name || $name} = $val;
+    }
+
+    ##create some flags indicating we need new lines written to the
+    ## chart section, or if we need Patient Data Change entries made
+    my ($need_new_line, $need_data_changes);
+    foreach (@process_fields) {
+      my $chart_markup_key = $_->{'chart_markup_key'};
+      my $data_change_title = $_->{'data_change_title'};
+
+      my $existed_at_triage;
+      if (($old_chart_data{$override_name || $chart_markup_key} =~ /\S/) || $params->{'triage'}) {
+        $existed_at_triage = 1;
+      }
+
+      if (!$_->{'data_change_only'} && !$existed_at_triage) {
+        $_->{'data_change_only'} = 1 unless $_->{'always_add'};
+      }
+
+      # Skip over lines we do not need to process when provided with an ibex
+      # number.  No ibex number means we must process all lines (doing a triage.)
+      # If we have a change in the values, we want to make sure to put it in the
+      # Patient Data Change section.
+      if ($section_inputs->{'ibex'} && !$params->{'triage'}) {
+        next unless (($existed_at_triage && $current_line_data{$override_name || $chart_markup_key} =~ /\S/) || $_->{'data_change_only'} || $_->{'always_add'});
+
+        if ($current_data->{$_->{'data_key'}} ne $_->{'new_db_value'} &&
+            !$existed_at_triage &&
+            !$did_section_change{$override_name || $chart_markup_key}++
+        ){
+          $data_change_info{$chart_markup_key} = _format_chart_change_string($data_change_title, _format_chart_value($_->{'new_chart_value'}));
+          push @a_change_info, $data_change_info{$chart_markup_key};
+        }
+      }
+
+      # Create a data change entry if data was changed and we don't already have a
+      # data change entry for this piece of data
+      my ($data_changed, $data_change_value);
+      if ($data_change_title =~ /\S/ && $current_data->{$_->{'data_key'}} ne $_->{'new_db_value'}) {
+        $data_changed = 1;
+        if (!$did_section_change{$chart_markup_key}++) {
+          $data_change_value = _format_chart_change_string($data_change_title, _format_chart_value($_->{'new_chart_value'}));
+        }
+      }
+
+      # If old data exists for this piece of data, and the line we're currently
+      # looking at has this piece of data in it...
+      if ($data_changed || !$section_inputs->{'ibex'}) {
+        push(@data_changes, $data_change_value);
+        if (!$section_inputs->{'ibex'} || !$_->{'data_change_only'}) {
+          $need_new_line = 1;
+          push(@new_fields, $_->{'section_value'}) if join('', values %{$_->{'section_value'}}) =~ /\S/;
+        }
+        elsif ($existed_at_triage) {
+          ##If the value existed at triage and we aren't a data change only, a new line with the
+          ## updates and additions needs to be written.  If it is a data change only section, we
+          ## want to keep the info that was at triage so it's not wiped away
+          if(!$_->{'data_change_only'}) {
+            $need_new_line = 1;
+          }
+          else {
+            $need_data_changes = 1;
+            push @updated_original_fields, _make_segment_from_key($chart_markup_key, $current_line_data{$chart_markup_key});
+          }
+        }
+      }
+      elsif (!$_->{'data_change_only'} || $existed_at_triage) {
+        push @updated_original_fields, _make_segment_from_key($chart_markup_key, $current_line_data{$chart_markup_key});
+      }
+      delete $old_chart_data{$override_name || $chart_markup_key};
+    }
+
+    if ($need_new_line) {
+      push(@new_chart_data,
+        {'emr_line'      => (keys %$emr_line ? $emr_line : $section_info),
+         'new_entry'     => \@new_fields,
+         'updated_entry' => \@updated_original_fields,
+         DATA_CHANGES()  => \@data_changes,
+        }
+      );
+    }
+    elsif ($need_data_changes) {
+      push @new_chart_data, {DATA_CHANGES() => \@data_changes};
+    }
+  }
+
+  ##Now we need to go thru the ones which were present at triage, but removed, then readded
+  my (@readded_data_new, @readded_data_change);
+  foreach (grep { $old_chart_data{$override_name || $_->{'chart_markup_key'}} } @process_fields) {
+    next if $_->{'new_db_value'} eq $current_data->{$_->{'data_key'}};
+
+    my $data_change_title = $_->{'data_change_title'};
+
+    push (@readded_data_new, $_->{'section_value'}) if join('', values %{$_->{'section_value'}}) =~ /\S/;
+
+    my $data_change_value = _format_chart_change_string($data_change_title, _format_chart_value($_->{'new_chart_value'}));
+    push @readded_data_change, $data_change_value;
+  }
+
+  push @new_chart_data, {'emr_line'      => $section_info,
+                         'new_entry'     => \@readded_data_new,
+                         'updated_entry' => [],
+                         DATA_CHANGES()  => [@readded_data_change, @a_change_info],
+                        };
+
+  # After processing all of the entries and updating everything, put them back
+  # together into simple entries.
+  # @data_changes - gathers IBEX::EMR::Line::DataSegment objects
+  # @replace_lines, @add_lines - gathers IBEX::EMR::Line objects
+  my (@data_changes, @inactives, @replace_lines, @add_lines);
+  foreach (@new_chart_data) {
+    my $user     = $_->{'emr_line'}->{'user'};
+    my $new_user = $section_info->{'user'}; # the user making the change to the chart entry
+    my $nct      = $_->{'emr_line'}->{'nct'};
+    my $section  = $_->{'emr_line'}->{'section'};
+    my $part     = $_->{'emr_line'}->{'part'};
+
+    # Gather all the data changes that need to be written to the chart
+    push(@data_changes, @{$_->{DATA_CHANGES()}});
+
+    push(@inactives, $_->{'emr_line'}->{'line_number'}) if($_->{'emr_line'}->{'line_number'} =~ /\S/);
+
+    # Replacement line creation
+    my $updated_data_section = $_->{'updated_entry'};
+    if (ref $updated_data_section eq ref [] && @{$updated_data_section}) {
+      my $entry = IBEX::EMR::Line->new({
+	        'sys_time' => $_->{'emr_line'}->{'sys_time'},
+	        'user'     => $user,
+	        'nct'      => $nct,
+	        'section'  => $section,
+	        'part'     => $part,
+	        'data'     => $updated_data_section,
+	      });
+	      push(@replace_lines, $entry);
+    }
+
+    # Added line creation
+    my $new_data_section = $_->{'new_entry'};
+    if (ref $new_data_section eq ref [] && @{$new_data_section}) {
+      my $entry = IBEX::EMR::Line->new({
+	        'sys_time' => IBEX::Time::timestamp(),
+	        'user'     => $new_user,
+	        'nct'      => $nct,
+	        'section'  => $section,
+	        'part'     => $part,
+	        'data'     => $new_data_section,
+	      });
+	      push(@add_lines, $entry);
+    }
+  }
+
+  return {LINES_REPLACED_IN_CHART()    => \@replace_lines,
+          LINES_ADDED_TO_CHART()       => \@add_lines,
+          LINES_INACTIVATED_IN_CHART() => \@inactives,
+          DATA_CHANGES()               => \@data_changes,
+         };
+}
+
+
+# Method:  create_staff_changes
+#
+# Purpose: Generate data for staff changes in the Admin section of the chart
+#
+# Params:  0: Hash referenc to the ORG table
+#          2: User #
+#          3: Hash reference to the user input fields
+#          4: Hash reference to the previous information
+#
+# Returns: An array of changed staff info that is to be entered in the chart
+#
+sub create_staff_changes {
+  my ( $org, $user_id, $inputs, $pat_hash ) = @_;
+
+  my %staff_checks = (
+    'doctor'           => { 'label' => 'Attending',        'timer', => IBEX::Timers::DOCTOR },
+    'resident'         => { 'label' => 'Resident',         'timer', => IBEX::Timers::RESIDENT,      'org' => 'residents' },
+    'drextender'       => { 'label' => 'Doctor Extender',  'timer', => IBEX::Timers::DR_EXTENDER,   'org' => 'drextender' },
+    'scribe'           => { 'label' => 'Scribe' },
+    'primarynurse'     => { 'label' => 'Primary Nurse',    'timer', => IBEX::Timers::NURSE },
+    'extender'         => { 'label' => 'Extender',         'timer', => IBEX::Timers::EXTENDER,      'org' => 'extender' },
+    'chargenurse'      => { 'label' => 'Charge Nurse' },
+    'triagenurse'      => { 'label' => 'Triage Nurse' },
+    'care_coordinator' => { 'label' => 'Care Coordinator', 'timer', => IBEX::Timers::CARE_COORDINATOR },
+
+    # Second Doctor doesn't write to the chart, just the timer for Time To <staff>
+    'seconddoctor'     => { 'no_chart' => 1,               'timer', => IBEX::Timers::SECOND_DOCTOR },
+  );
+
+  # gather the names of the assigned staff that have changed
+  my ( %staff_changed, %staff_ids, @timer_ids );
+  for my $key ( keys %staff_checks ) {
+    my $check_info = $staff_checks{$key};
+    next if exists $check_info->{'org'} && $org->{$check_info->{'org'}} ne 'Y';
+    if ( exists $inputs->{$key} && $pat_hash->{$key} != $inputs->{$key} ) {
+      $staff_changed{$key} = 1;
+      $staff_ids{$inputs->{$key}} = 1;
+      push @timer_ids, $check_info->{'timer'} if exists $check_info->{'timer'};
+    }
+  }
+  return [] unless keys %staff_ids; # nothing changed
+
+  my $db = IBEX::DB->allocate();
+  my $trxdate = substr(IBEX::Time::timestamp(), 0, 12);
+
+  if ( @timer_ids ) {
+    my $timers = IBEX::Timers->new (
+      { 'db'      => $db,
+        'patient' => $inputs,
+        'user'    => $user_id
+      }
+    );
+    $timers->load_all_auto_timers();
+    for ( @timer_ids ) {
+      $timers->create_auto_timer(
+        { 'timer'   => $_,
+          'trxdate' => $trxdate
+        }
+      );
+    }
+  }
+
+  # Gather the names of the assigned staff
+  my %staff_name;
+  my $sql = "SELECT num, first + ' ' + last as dr_name FROM drs WHERE num IN (" . join(',', (('?') x keys %staff_ids)) . ')';
+  while ( my $res = $db->select_rows( $sql, keys %staff_ids ) ) {
+    $staff_name{$res->{'num'}} = $res->{'dr_name'};
+  }
+
+  my @staff_changes;
+  for my $key ( keys %staff_changed ) {
+    my $check_info = $staff_checks{$key};
+    unless ( $check_info->{'no_chart'} ) {
+      push @staff_changes, IBEX::Escape::chart_escape( $check_info->{'label'} . ': ' . $staff_name{$inputs->{$key}} );
+    }
+  }
+
+  return \@staff_changes;
+}
+
+sub lab_acct_merge {
+  my ($oldacctnum, $newacctnum, $root, $site, $ibex) = @_;
+
+  require IBEX::Results::ProcessResultsFiles;
+
+  if ($oldacctnum !~ /\S/ || $newacctnum !~ /\S/ || $root !~ /\S/ || !$site) {
+    return (0);
+  }
+
+  return 1 if ($oldacctnum eq $newacctnum);
+
+  # hash defines sub directory and how to format new target file path with dash or underscore
+  my $mergelist = {
+     'ord' => '-',
+     'ins' => '_'
+  };
+
+  foreach my $subdir (keys % { $mergelist } ) {
+    my $file_base = $root . 'link' . $IBEX::DIR . $subdir . $IBEX::DIR . $site;
+
+    # like lib56, trying dash based or underscore filename first and then no dash
+    # all new files will be pulled from results viewer looking for a dash in file path format
+    my $newfile = $file_base . $mergelist->{$subdir} . $newacctnum . '.txt';
+
+    my $dash_oldfile = $file_base . '-' . $oldacctnum . '.txt';
+    my $underscore_oldfile = $file_base . '_' . $oldacctnum . '.txt';
+    
+    my $oldfile;
+
+    # source file can be formatted with either dash or underscore
+    if ( -e $dash_oldfile ) {
+       $oldfile = $dash_oldfile;
+    } elsif ( -e $underscore_oldfile ) {
+       $oldfile = $underscore_oldfile;
+    }
+
+    if (-e $oldfile) {
+      if (!-e $newfile) {
+        move($oldfile, $newfile);
+        if ($subdir eq 'ord') {
+          IBEX::Results::ProcessResultsFiles::move_db_results($oldacctnum, $newacctnum, $site, $ibex);
+        }
+        next;
+      }
+    } else {
+        # if no source file then goto next sub directory
+        next;
+    }
+
+    my @filetime = ((stat $oldfile)[9], (stat $newfile)[9]);
+    local $/;
+    $/ = undef;
+    if (open my $NEWF, $newfile) {
+      if (open my $OLDF, $oldfile) {
+        if ($filetime[1] > $filetime[0]) {
+          $filetime[0] = <$OLDF>;
+          $filetime[1] = <$NEWF>;
+        } else {
+          $filetime[1] = <$OLDF>;
+          $filetime[0] = <$NEWF>;
+        }
+        close($OLDF);
+      }
+      close($NEWF);
+      if (open $NEWF, ">$newfile") {
+        print $NEWF $filetime[0] . $filetime[1];
+        close $NEWF;
+        unlink($oldfile);
+
+        # Change database results if necessary
+        if ($subdir eq 'ord') {
+          IBEX::Results::ProcessResultsFiles::move_db_results($oldacctnum, $newacctnum, $site, $ibex);
+          IBEX::Results::ProcessResultsFiles::queue($newacctnum, $site);
+          IBEX::Results::ProcessResultsFiles::load_results_to_db();
+        }
+      }
+    }
+  }
+
+  return 1;
+}
+
+#event to fire when the medical record number of the patient changes (or patient receives for the first time)
+sub _on_medrec_change {
+  my ($user, $site, $ibex, $oldmedrec, $newmedrec) = @_;
+  return unless _check_valid_site_ibex(@_);
+  return unless _check_valid_ids($oldmedrec, $newmedrec);
+  my $good = 1;
+
+  $good = time_to_reg($ibex, $site, $user || 0);
+
+  my $org = _org_lookup($site);
+  my $org_opts = IBEX::OrgOptions->new($org->{'opts'});
+  if ($org_opts->get_option(IBEX::OrgOptions::VISIT_HIST_ID()) eq IBEX::OrgOptions::MEDREC()) {
+    _prev_visit_lookup('medrec', $newmedrec, $site, $ibex, $org->{'root'}, $user);
+  }
+
+  if ($org_opts->get_option(IBEX::OrgOptions::HIS()) eq IBEX::OrgOptions::MEDITECH()) {
+    my $MT = IBEX::DB->try_to_create('mtech');
+    if ($MT) {
+      my $mri_num_ref = $MT->select_row("SELECT a.medical_record FROM mri_pat_unit_numbers a JOIN mri_pat_main b ON a.medical_record = b.medical_record WHERE px_unit_number='$newmedrec'");
+      my $UNIT        = $mri_num_ref->{'medical_record'};
+      if ($UNIT) {
+        my $mri_visits_ref = $MT->select_row("SELECT visit_admit_urn FROM mri_pat_visits WHERE medical_record='$UNIT'");
+        if ($mri_visits_ref->{'visit_admit_urn'} eq '') {
+          $UNIT = '';
+        }
+      }
+      $MT->close();
+      my $db = IBEX::DB->allocate();
+
+      $db->execute("UPDATE pat SET unit='$UNIT' WHERE ibex='$ibex' AND site=$site");
+      $db->execute("UPDATE hst SET unit='$UNIT' WHERE ibex='$ibex' AND site=$site");
+    }
+  }
+
+  return $good;
+}
+
+#event to fire when the account number of the patient changes (or patient recieves for the first time)
+sub on_acctnum_change {
+  my ($user, $site, $ibex, $oldacctnum, $newacctnum) = @_;
+
+  return 0 unless _check_valid_site_ibex(@_) && _check_valid_ids($oldacctnum, $newacctnum);
+
+  my $org = _org_lookup($site);
+
+  require IBEX::OrgOptions;
+  my $org_opts = IBEX::OrgOptions->new($org->{'opts'});
+  if ($org_opts->is_YES(IBEX::OrgOptions::PROBLEM_LIST())) {
+    require IBEX::ProblemList;
+    my $pl = IBEX::ProblemList->new({'patient' => $ibex, 'interface_only' => 1});
+    $pl->save();
+  }
+
+  my $good = lab_acct_merge($oldacctnum, $newacctnum, $org->{'root'}, $site, $ibex);
+
+  return $good;
+}
+
+#event to fire when the person id (MPI) of the patient changes (or patient receives for the first time)
+sub _on_personid_change {
+  my ($user, $site, $ibex, $oldpersonid, $newpersonid) = @_;
+
+  return 0 if (!&_check_valid_site_ibex(@_));
+  return 0 if (!&_check_valid_ids($oldpersonid, $newpersonid));
+
+  my $org = _org_lookup($site);
+  my $org_opts = IBEX::OrgOptions->new($org->{'opts'});
+  if ($org_opts->get_option(IBEX::OrgOptions::VISIT_HIST_ID()) eq IBEX::OrgOptions::PERSON_ID()) {
+    _prev_visit_lookup('person', $newpersonid, $site, $ibex, $org->{'root'}, $user);
+  }
+
+  return 1;
+}
+
+#event to fire when any id changes
+sub on_id_change {
+  my ($user, $site, $ibex, $oldmedrec, $newmedrec, $oldacctnum, $newacctnum, $oldpersonid, $newpersonid) = @_;
+
+  return 0 if (!&_check_valid_site_ibex(@_));
+
+  # This ignores the check below because we want to update allergies and
+  # current meds pulled from previous visits whenever the medical record number
+  # changes, even if the medical record number is removed.
+  if ($oldmedrec ne $newmedrec) {
+    require IBEX::AlgMed::Allergies;
+    IBEX::AlgMed::Allergies::medrec_update_allergies({
+        'user'      => $user,
+        'site'      => $site,
+        'ibex'      => $ibex,
+        'medrec'    => $newmedrec,
+        'oldmedrec' => $oldmedrec,
+      });
+    require IBEX::AlgMed::CurrentMeds;
+    IBEX::AlgMed::CurrentMeds::medrec_update_meds({
+        'user'      => $user,
+        'site'      => $site,
+        'ibex'      => $ibex,
+        'medrec'    => $newmedrec,
+        'oldmedrec' => $oldmedrec,
+      });
+    my $org = _org_lookup($site);
+    my $org_opts = IBEX::OrgOptions->new($org->{'opts'});
+    if ($org_opts->is_YES(IBEX::OrgOptions::PROBLEM_LIST())) {
+      my $revert = $oldmedrec =~ /\S/;
+      require IBEX::ProblemList;
+      my $pl = IBEX::ProblemList->new({
+          'patient'         => $ibex,
+          'include_deleted' => $revert,
+        });
+      if ($revert) {
+        $pl->revert_problems();
+        $pl->reload_problems();
+      }
+      $pl->unconfirm_previous_problems();
+    }
+  }
+
+  if ($newmedrec) {
+    _on_medrec_change($user, $site, $ibex, $oldmedrec, $newmedrec);
+  }
+
+  if ($newacctnum) {
+    on_acctnum_change($user, $site, $ibex, $oldacctnum, $newacctnum);
+  }
+  elsif ( $oldacctnum =~ /\S/ && $newacctnum !~ /\S/ ) {
+    require IBEX::Results::ProcessResultsFiles;
+    IBEX::Results::ProcessResultsFiles::remove_results_from_db($ibex, $site, $oldacctnum, 1);
+  }
+
+  if ($newpersonid) {
+    _on_personid_change($user, $site, $ibex, $oldpersonid, $newpersonid);
+  }
+
+  return;
+}
+
+sub on_data_change {
+  my $old_patient_data   = shift;  # hash ref
+  my $new_patient_data   = shift;  # hash ref
+  my $user_id            = shift;  # 0 from interface
+  my $user_name          = shift;  # not used
+  my $adt_message_id     = shift;  # control id
+  my $adt_timestamp      = shift;  # ADT Timestamp
+  my $EMR                = shift;  # Optional IBEX::EMR object for the patient
+  my $triage             = shift;  # Optional flag to specify that the patient is being triaged
+
+  my $db          = IBEX::DB->allocate();
+  my $ibex_number = $new_patient_data->{'ibex'};
+  my $site        = $new_patient_data->{'site'};
+  my $org         = _org_lookup($site);
+
+  my $gender_system = IBEX::SitePreferences->new($db, $site)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+  my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+  my @patient_fields = create_patient_fields();
+
+  _relabel_gender_field(\@patient_fields, $gender_system_label);
+
+  my %indicators;  	
+  my $ci_obj = IBEX::CustomIndicators->new($db, $site);
+  
+  require IBEX::CodeShare;
+  my $code_share_obj = IBEX::CodeShare->new($db, $site);
+  my $CODESHARE = $code_share_obj->get_all_cs();
+  
+  if ($triage == 2) {
+    my @indicator_data;
+    my $sql = 'SELECT type, description, pat_indicators.code, template, cs_site FROM pat_indicators, custom_indicators WHERE ibex=? 
+			AND pat_indicators.site=? AND pat_indicators.cs_site = custom_indicators.site AND 
+			pat_indicators.type = custom_indicators.code';
+	
+    while (my $res = $db->select_rows($sql, $ibex_number, $site)) {
+	  push @indicator_data, $res;
+    }
+	if (!@indicator_data) { ## If no indicators are entered through step 1, then grab the required data from current_custom_indicators table
+	  my $sql = "select ci.*,cci.position from custom_indicators ci join current_custom_indicators cci on ci.id=cci.custom_indicator_id where cci.site = $site and ci.status = 'A'";
+	  while (my $res = $db->select_rows($sql)) {
+	    $res->{'type'} = $res->{'code'};
+	    push @indicator_data, $res;
+	  }
+	}
+    foreach my $indicator (@indicator_data) {
+	    # Make sure new values entered from triage pages is looked up to save the new description in the indicators hash
+	    my $template = $ci_obj->get_code_data($indicator->{'type'}, $new_patient_data->{'ci_' . $indicator->{'type'}}, $indicator->{'cs_site'});
+	    $indicators{'ci_' . $indicator->{'type'}} = $template->{'description'};
+        push @patient_fields, { 'fields' => ['ci_' . $indicator->{'type'}], 'title' => $indicator->{'description'}, 'markup' => _ds('s' . uc($indicator->{'description'}) . ":"), 'data_change_only' => 1 };
+    }
+  } else { ## if quick triage or full triage, no pat_indicators are present. So grab the required data from custom_indicators and the new indicators entered through the quick triage or full triage
+    my @indicator_data;
+    my $sql = "SELECT code, description, template FROM custom_indicators WHERE status='A'";
+	while (my $res = $db->select_rows($sql)) {
+	  push @indicator_data, $res;
+	}
+	foreach my $indicator (@indicator_data) {
+	  if ($new_patient_data->{'ci_' . $indicator->{'code'}} =~ /\S/) {
+	    my $template = $ci_obj->get_code_data($indicator->{'code'}, $new_patient_data->{'ci_' . $indicator->{'code'}});
+	    $indicators{'ci_' . $indicator->{'code'}} = $template->{'description'};
+        push @patient_fields, { 'fields' => ['ci_' . $indicator->{'code'}], 'title' => $indicator->{'description'}, 'markup' => _ds('s' . uc($indicator->{'description'}) . ":"), 'data_change_only' => 1 };
+	  }
+	}
+  }
+  
+  my @complaint_fields = (
+    { 'fields' => ['high_risk', 'complaint'], 'title' => 'Complaint', 'markup' => _ds('s%s', 'TRIAGEHEADER0') },
+  );
+
+
+  my $new_chart_string;
+
+  if ($old_patient_data) {
+    on_id_change($user_id, $site, $ibex_number,
+                 $old_patient_data->{'medrec'},  $new_patient_data->{'medrec'},
+                 $old_patient_data->{'acctnum'}, $new_patient_data->{'acctnum'},
+                 $old_patient_data->{'person'},  $new_patient_data->{'person'}
+    );
+  }
+
+  my %codes;
+  my $sql = "SELECT site,type,id,name FROM idx WHERE status <> 'I' AND type IN ('L','R','F','6','EC','GI','SX')";
+  while (my $result = $db->select_rows($sql)) {
+    $codes{ $result->{'site'} }{ $result->{'type'} }{ $result->{'id'} } = $result->{'name'};
+  }
+
+  my %codesets = (
+    'language'  => $codes{ $org->{'langcs'} }{'L'},
+    'race'      => $codes{ $org->{'racecs'} }{'R'},
+    'ethnicity' => $codes{ $org->{'ethnicitycs'} }{'EC'},
+    'paycode'   => $codes{ $org->{'paycs'} }{'F'},
+	'gender_identity' => $codes{ $CODESHARE->{IBEX::CodeShare::GENDER_IDENTITY()} }{'GI'},
+	'sexual_orientation' => $codes{ $CODESHARE->{IBEX::CodeShare::SEXUAL_ORIENTATION()} }{'SX'},
+  );
+
+  # Making a copy so calling program information is not changed
+  my %newpat = %{$new_patient_data};
+
+  foreach my $field (keys %{$old_patient_data}) {
+    unless (exists $newpat{$field}) {
+      $newpat{$field} = $old_patient_data->{$field};
+    }
+  }
+
+  if ($newpat{'dob'} =~ /\S/ && $newpat{'dob'} != $old_patient_data->{'dob'}) {
+    require 'lib20.ibx';
+    $newpat{'dob'} =~ tr/0-9//dc;
+    @newpat{'age','ageunits'} = IBEX::Age::dob($newpat{'dob'}, $ibex_number || IBEX::Time::timestamp());
+  }
+
+  require IBEX::Patient;
+  my $old_patient = IBEX::Patient->new();
+  $old_patient->load($old_patient_data);
+  $old_patient->demo($ibex_number);
+  my $new_patient = IBEX::Patient->new();
+  $new_patient->load(\%newpat);
+
+  if ($newpat{'fname'} =~ /\S/ || $newpat{'mname'} =~ /\S/ ||
+      $newpat{'lname'} =~ /\S/ || $newpat{'suffix'} =~ /\S/) {
+    $newpat{'name'} = $new_patient->get_name();
+    $old_patient_data->{'name'} = $old_patient->get_name();
+  }
+
+  if ($newpat{'dob'} == $old_patient_data->{'dob'}) {
+    if (!_ectas_on($db, $site) || $newpat{'dob'} =~ /\S/ || $newpat{'age'} == 0) {
+      $newpat{'age'} = $old_patient_data->{'age'};
+      $newpat{'dob'} = $old_patient_data->{'dob'};
+    }
+  } elsif ($newpat{'dob'} =~ /\S/) {
+    $newpat{'age'} = $new_patient->get_age();
+    $old_patient_data->{'age'} = $old_patient->get_age();
+    $newpat{'dob'} = IBEX::Time::date2str($newpat{'dob'});
+  } else {
+    $newpat{'dob'} = $newpat{'age'} = '';
+  }
+
+  if ($newpat{'greetuser'} =~ /\S/ &&
+      $newpat{'greet_time_display'} !~ /\S/ &&
+      $newpat{'call_in_time_display'} !~ /\S/) {
+    delete $newpat{'greetuser'};
+  } elsif ($newpat{'greetuser'} ne $old_patient_data->{'greetuser'}) {
+    my $name = $db->select_row( "SELECT first + ' ' + last as dr_name FROM drs WHERE num=?", $newpat{'greetuser'} )->{'dr_name'};
+    $name = ($name =~ /\S/) ? " by $name" : '';
+    $newpat{'greet_time_display'} .= $name if ($newpat{'greet_time_display'} =~ /\S/);
+    $newpat{'call_in_time_display'} .= $name if ($newpat{'call_in_time_display'} =~ /\S/);
+    delete $newpat{'greetuser'};
+  }
+  if ($newpat{'gender'} =~ /\S/) {
+    if ($newpat{'gender'} ne $old_patient_data->{'gender'}) {
+      $newpat{'gender'} = $new_patient->get_gender(1);
+    }
+  } else {
+    if ($old_patient_data->{'gender'} !~ /\S/) {
+      delete $newpat{'gender'};
+    } else {
+      $newpat{'gender'} = '';
+    }
+  }
+
+  # Old and new height may not be the same, but still evaluate to the same when
+  # doing a numeric comparison (0 vs. .0).  If this is the case, set them to
+  # be the same numerically and when doing string comparisons.
+  if ($newpat{'height'} == $old_patient_data->{'height'}) {
+    $newpat{'height'} = $old_patient_data->{'height'};
+  } else {
+    if ($newpat{'height'} =~ /\S/) {
+      $newpat{'height'} .= 'cm';
+    }
+    if ($old_patient_data->{'height'} =~ /\S/ && $old_patient_data->{'height'} > 0) {
+      $old_patient_data->{'height'} .= 'cm';
+    }
+  }
+  if ($newpat{'weight'} == $old_patient_data->{'weight'}) {
+    $newpat{'weight'} = $old_patient_data->{'weight'};
+  } else {
+    if ($newpat{'weight'} =~ /\S/ && $newpat{'weight'} < 0) {
+      $newpat{'weight'} = (-$newpat{'weight'}) . ' (est.)';
+    }
+
+    # We want the formatting of the old data to match the new data, so a proper
+    # comparison can be done
+    if ($old_patient_data->{'weight'} =~ /\S/ && $old_patient_data->{'weight'} < 0) {
+      $old_patient_data->{'weight'} = (-$old_patient_data->{'weight'}) . ' (est.)';
+    }
+  }
+  my $org_opts = IBEX::OrgOptions->new($org->{'opts'});
+  if ($org_opts->is_YES(IBEX::OrgOptions::DISPLAY_BMI())) {
+    # if weight or height is removed, instead of display 0.00, chart will show BMI:(none)
+    $newpat{'bmi'} = $new_patient->get_bmi() || '';
+    $old_patient_data->{'bmi'} = IBEX::Patient::get_bmi($old_patient_data->{'height'},$old_patient_data->{'weight'}) || '';
+  }
+
+  if ($newpat{'broselow'} =~ /\S/) {
+    my @BRS = ('',      'Gray 3K', 'Gray 4K', 'Gray 5K',
+               'Pink',  'Red',     'Purple',  'Yellow',
+               'White', 'Blue',    'Orange',  'Green');
+    $newpat{'broselow'} = $BRS[$newpat{'broselow'}];
+    $old_patient_data->{'broselow'} = $BRS[$old_patient_data->{'broselow'}];
+  }
+
+  if ($newpat{'complaint'} =~ /\S/) {
+    my $sql = "SELECT id, status, name FROM complaints where name = ? AND site = ? AND status <> 'I'";
+
+    my $res = $db->select_row($sql, $newpat{'complaint'}, $org->{'complaintcs'});
+    if ($res->{'status'} eq 'Z') {
+      $newpat{'high_risk'} = 'HIGH RISK COMPLAINT:';
+    }
+    if ($ibex_number && $site && $newpat{'complaint'} ne $old_patient_data->{'complaint'}) {
+      my $complaint_color = ($res->{'status'} ne 'A') ? $res->{'status'} : '';
+      $db->execute("UPDATE pat SET ord10=? WHERE ibex=? AND site=?", $complaint_color, $ibex_number, $site);
+    }
+  } elsif ($ibex_number && $site && exists $newpat{'complaint'}) {
+    $db->execute("UPDATE pat SET ord10=? WHERE ibex=? AND site=?", '', $ibex_number, $site);
+  }
+  
+  foreach (@patient_fields) {
+    my $data_key    = $_->{'fields'}->[0];
+    my $codeset_key = $_->{'fields'}->[-1];
+	
+    if ($data_key =~ /label$/) {
+      my $lookup_key = $data_key;
+      if ($lookup_key =~ /^(?:adm|att|ref)doclabel$/) {
+        $lookup_key =~ s/label$//;
+      }
+      if ($org->{$lookup_key} =~ /\S/) {
+        $newpat{$data_key} = $org->{$lookup_key};
+      }
+    }
+
+	if ($data_key =~ /^ci_.+$/) {
+	  $newpat{$data_key . '_value'} = ($indicators{$data_key} =~ /\S/) ? $indicators{$data_key} : '(none)';
+	}
+
+	# Check for demographics
+	# Create a comma separated list for display
+    if (ref $codesets{$codeset_key} eq ref {}) {
+      if (IBEX::Patient::DEMOGRAPHICS_LIST()->{$codeset_key}) {
+        if (ref $newpat{$codeset_key} eq ref []) {
+          my @temp = @{$newpat{$codeset_key}};
+          $newpat{$codeset_key} = join ',', @temp;
+          # race must also include the OMB Standards description
+          if ( $codeset_key eq 'race' ) {
+            my $standards_map = get_mapped_race_standards(\@temp, $org->{'racecs'}, $db);
+            $newpat{$codeset_key . '_value'} = join ', ', map {$standards_map->{$_} ? $_.' ('.$standards_map->{$_}.')' : $_} sort {$a cmp $b} map {$codesets{$codeset_key}->{$_} ? $codesets{$codeset_key}->{$_} : $_} @temp;
+          } else {
+            $newpat{$codeset_key . '_value'} = join ', ', sort {$a cmp $b} map {$codesets{$codeset_key}->{$_} ? $codesets{$codeset_key}->{$_} : $_} @temp;
+          }
+        }
+      }
+      else {
+        $newpat{$codeset_key . '_value'} = $codesets{$codeset_key}->{ $newpat{$codeset_key} };
+      }
+    }
+  }
+
+  # If provided with a site and ibex number and we don't already have a valid
+  # IBEX::EMR object, make one.
+  if (ref $EMR ne 'IBEX::EMR' && $newpat{'site'} && $newpat{'ibex'}) {
+    $EMR = IBEX::EMR->new($newpat{'site'}, $newpat{'ibex'});
+  }
+  
+  my $patient_change_info   =  create_chart_section(
+      {'section_info'          => { 'nct'     => '1',
+                                    'section' => 'TRIAGE',
+                                    'part'    => 'PATIENT',
+                                    'user'    => $user_id,
+                                  },
+       'section_inputs'        => \%newpat,
+       'section_markup_fields' => \@patient_fields,
+       'current_data'          => $old_patient_data,
+       'emr'                   => $EMR,
+       'triage'                => $triage,
+      }
+    );
+
+  my $complaint_change_info = create_chart_section(
+      {'section_info'          => { 'nct'     => '1',
+                                    'section' => 'TRIAGE',
+                                    'part'    => 'COMPLAINT',
+                                    'user'    => $user_id,
+                                  },
+       'section_inputs'        => \%newpat,
+       'section_markup_fields' => \@complaint_fields,
+       'current_data'          => $old_patient_data,
+       'emr'                   => $EMR,
+       'triage'                => $triage,
+      }
+    );
+
+  unless ( $triage == 1 ) { # Not done for Full or Step 1 Triage
+    foreach ( @{create_staff_changes( $org, $user_id, \%newpat, $old_patient_data )} ) {
+      push(@{ $patient_change_info->{ IBEX::LIB06::DATA_CHANGES() } },
+              IBEX::EMR::Line::DataSegment->new({
+                'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+                'value' => $_,
+          }));
+    }
+  }
+
+  my $replace_lines = {
+    COMPLAINT_IDENTIFIER() => $complaint_change_info->{LINES_REPLACED_IN_CHART()},
+    PATIENT_IDENTIFIER()   => $patient_change_info->{LINES_REPLACED_IN_CHART()},
+  };
+  my $data_changes  = {
+    COMPLAINT_IDENTIFIER() => $complaint_change_info->{DATA_CHANGES()},
+    PATIENT_IDENTIFIER()   => $patient_change_info->{DATA_CHANGES()},
+  };
+  my $add_lines = {
+    COMPLAINT_IDENTIFIER() => $complaint_change_info->{LINES_ADDED_TO_CHART()},
+    PATIENT_IDENTIFIER()   => $patient_change_info->{LINES_ADDED_TO_CHART()},
+  };
+  my $inactives = {
+    COMPLAINT_IDENTIFIER() => $complaint_change_info->{LINES_INACTIVATED_IN_CHART()},
+    PATIENT_IDENTIFIER()   => $patient_change_info->{LINES_INACTIVATED_IN_CHART()},
+  };
+
+  # Only do this part if an interface has called this routine
+  if ($adt_message_id) {
+    ## We need to check if we have to update the Rcopia fields for ADT patients,
+    ## which would not have been updated via IBEX::Patient::set_fields
+    foreach my $rcopia_field (keys %{IBEX::Patient::RCOPIA_INFO_FIELDS()}) {
+      if ($old_patient->field_changed($rcopia_field, $new_patient->get_field($rcopia_field))) {
+        ## If we clear all of the Rcopia fields, we can continue.  If we've only updated
+        ## the Rcopia ID field, we need to stay in the loop to make sure one of the fields
+        ## DrFirst uses to id a patient wasn't changed
+        if (IBEX::Patient::RCOPIA_ID_FIELDS()->{$rcopia_field}) {
+          my %rcopia_clears = map { $_ => '' } @{IBEX::Patient::RCOPIA_COLS()};
+          $new_patient->set_fields(\%rcopia_clears);
+          last;
+        }
+        else {
+          $new_patient->set_fields('rcopia' => '');
+        }
+      }
+    }
+
+    my $current_timestamp = IBEX::Time::timestamp();
+    my %field_info = (
+      'unit' => { 'title' => 'Visit Number' },
+      'ttranscode' => { 'title'   => 'Triage Transport',
+                        'code'    => 1,
+                        'codeset' => $codes{ $org->{'ttrancs'} }{'6'}
+                      },
+      'admitarea'  => { 'title' => 'Inpatient Area' },
+      'admitroom'  => { 'title' => 'Inpatient Bed' }
+    );
+
+    my @data_change_items;
+    push(@data_change_items, IBEX::EMR::Line::DataSegment->new({
+	         'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+	         'value' => "$adt_message_id by Interface",
+	       }));
+	  foreach (@{$data_changes->{COMPLAINT_IDENTIFIER()}}, @{$data_changes->{PATIENT_IDENTIFIER()}}) {
+	    push(@data_change_items, $_);
+	  }
+    foreach my $field (keys %field_info) {
+      if ($old_patient_data->{$field} ne $newpat{$field}) {
+        my $field_value;
+        if ($field_info{$field}{'code'}) {
+          $field_value = $field_info{$field}{'codeset'}{ $newpat{$field} } || _format_chart_value($newpat{$field});
+        } else {
+          $field_value = _format_chart_value($newpat{$field});
+        }
+        push(@data_change_items, _format_chart_change_string($field_info{$field}{'title'}, $field_value));
+      }
+    }
+
+    #foreach(@{$add_lines->{COMPLAINT_IDENTIFIER()}}, @{$add_lines->{PATIENT_IDENTIFIER()}}) {
+    #  $_ = $current_timestamp . ':' . $user_id . '|' . $_;
+    #}
+
+    @data_change_items = grep { /\S/ } @data_change_items;
+    if (@data_change_items) {
+
+      # ADT Timestamp may come in as an epoch time, an ibex number-format time,
+      # or an already-converted-to-English time.
+      if ($adt_timestamp =~ /\S/) {
+
+        # Store initial value for already-converted-to-English time
+        my $adt_timestamp_string = $adt_timestamp;
+
+        if ($adt_timestamp =~ /^\d+$/) {
+          # Got an epoch time - change it to ibex number format
+          if (!IBEX::Time::is_sane_date($adt_timestamp)) {
+            $adt_timestamp = IBEX::Time::timestamp($adt_timestamp);
+          }
+          $adt_timestamp_string = IBEX::Time::date2str($adt_timestamp, undef, 1);
+        }
+        push(@data_change_items, IBEX::EMR::Line::DataSegment->new({
+                  'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+                  'value' => "ADT Timestamp: $adt_timestamp_string",
+            }));
+      }
+
+      for my $data_segment (@data_change_items) {
+        next unless $data_segment->value() =~ /^Age: \d+$/;
+        if (_ectas_on($db, $site) && $old_patient_data->{'dob'} !~ /\S/ && $new_patient_data->{'dob'} !~ /\S/) {
+          $data_segment->value($data_segment->value() . ' (estimated)');
+          for my $line (@{$add_lines->{PATIENT_IDENTIFIER()}}) {
+            next unless $line->section() eq 'TRIAGE' && $line->part() eq 'PATIENT';
+            for my $segment (@{$line->data()}) {
+              next unless $segment->chart_writer() =~ /sAGE:/ && $segment->value() =~ /^\d+$/;
+              $segment->value($segment->value() . ' (estimated)');
+            }
+          }
+        }
+      }
+      my $data_changes;
+      my $entry = IBEX::EMR::Line->new({
+	      'sys_time' => $current_timestamp,
+	      'user'     => $user_id,
+	      'nct'      => 9,
+	      'section'  => IBEX::EMR::SECT_ADMIN(),
+	      'part'     => 'PATIENT DATA CHANGE',
+	      'data'     => \@data_change_items,
+	    });
+	    push(@{$data_changes->{PATIENT_IDENTIFIER()}}, $entry);
+
+      if ($data_changes || $add_lines || $replace_lines) {
+          my @inactives = (@{$inactives->{COMPLAINT_IDENTIFIER()}}, @{$inactives->{PATIENT_IDENTIFIER()}});
+			  $EMR->write_lines(reverse(@inactives)) if @inactives;
+			  $EMR->write_lines(@{$replace_lines->{COMPLAINT_IDENTIFIER()}},
+			                    @{$replace_lines->{PATIENT_IDENTIFIER()}},
+                          @{$add_lines->{COMPLAINT_IDENTIFIER()}},
+                          @{$add_lines->{PATIENT_IDENTIFIER()}},
+                          @{$data_changes->{COMPLAINT_IDENTIFIER()}},
+                          @{$data_changes->{PATIENT_IDENTIFIER()}});
+      }
+    }
+  }
+
+  return {LINES_REPLACED_IN_CHART()    => $replace_lines,
+          LINES_ADDED_TO_CHART()       => $add_lines,
+          LINES_INACTIVATED_IN_CHART() => $inactives,
+          DATA_CHANGES()               => $data_changes,
+         };
+}
+
+sub _format_chart_value {
+  my $value = shift;
+  $value =~ tr/ / /s;
+  if ($value !~ /\S/) {
+    $value = '(none)';
+  }
+  return $value;
+}
+
+# returns the IBEX::EMR::Line::DataSegment object
+sub _format_chart_change_string {
+  my ($title, $value) = @_;
+
+  my $segment = IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+          'value' => $title . ": " . $value,
+        });
+  return $segment;
+}
+
+sub _check_valid_site_ibex {
+  my ($user, $site, $ibex) = @_;
+
+  return 0 if (!$site || $site =~ /\D/);
+  return 0 if (!$ibex || $ibex =~ /\D/ || length($ibex) != 14);
+  return 1;
+}
+
+sub _check_valid_ids {
+  my ($oldid, $newid) = @_;
+
+  return 0 if (($oldid eq $newid) || (!$oldid && !$newid) || ($newid !~ /\S/));
+  return 1;
+}
+
+# Makes a data segment hash for populating the @patient_fields and @complaint_fields arrays.
+# Yes, cryptic names are bad, but a primary consideration was that those array definitions not become
+# even less legible than they were.
+sub _ds {
+  my $chart_writer = shift;
+  my $javascript   = shift; #not all the entries have a javascript field; most are simply undef.
+
+  my $data_segment = {'chart_writer' => $chart_writer,
+                      'value'        => '%s',
+                     };
+
+  $data_segment->{'javascript'} = $javascript if defined $javascript;
+
+  return $data_segment;
+}
+
+# Determine if ectas admin setting is set to 'Y'
+# Returns 1 if setting is 'Y', otherwise undef
+sub _ectas_on {
+  my $idb = shift;
+  my $site = shift;
+
+  return IBEX::SitePreferences->new($idb, $site)->{'prefs'}->{IBEX::SitePreferences::ORG_PREFERENCES()}->{'ectas'} eq 'Y';
+}
+
+# Relabel the gender field of @patient_fields with the current gender system (if one was found)
+sub _relabel_gender_field {
+  my $patient_fields      = shift;
+  my $gender_system_label = shift;
+
+  if ($gender_system_label =~ /\S/) { # If valid label could not be found, then leave field unchanged (presumably 'Gender', the historical system)
+    for my $field (@{$patient_fields}) {
+      next unless $field->{'fields'}[0] eq 'gender';
+      $field->{'title'} = $gender_system_label;
+      $field->{'markup'}{'chart_writer'} =~ s/^(s)(GENDER)(:)/$1 . uc($gender_system_label) . $3/e;
+    }
+  }
+}
+
+# Create a hash which contains a race name to OMB Standards description mapping
+sub get_mapped_race_standards {
+  my $codes = shift;
+  my $site = shift;
+  my $dbh = shift;
+
+  my %map;
+  return undef unless @{$codes};
+
+  my $sql = 'SELECT idx.id,rtrim(name) AS name,ds.description FROM idx '
+          . 'JOIN demographics_admin_map dam ON idx.type=dam.type AND idx.id=dam.code AND idx.site=dam.site '
+          . 'JOIN demographics_standards ds ON ds.type=dam.type AND ds.code=dam.standard_code AND ds.site=dam.site '
+          . 'WHERE idx.type=? AND idx.site=? AND idx.id IN (' . join(',', (('?') x @{$codes})) . ')';
+  while (my $results = $dbh->select_rows($sql, 'R', $site, @{$codes})) {
+    $map{ $results->{'name'} } = $results->{'description'};
+  }
+  return \%map;
+}
+
+# Creates a key from the chart_writer and javascript fields of a data segment hash.
+sub _make_key_from_segment {
+  my $segment = shift;
+  if (ref $segment eq ref {}) {
+    $segment = IBEX::EMR::Line::DataSegment->new($segment);
+  }
+
+  my $key = $segment->chart_writer();
+  $key .= '^' . $segment->javascript() if defined $segment->javascript();
+
+  return $key;
+}
+
+sub _make_segment_from_key {
+  my $key   = shift;
+  my $value = shift;
+
+  my ($chart_writer, $javascript) = split(/\^/, $key, 2);
+  return {'chart_writer' => $chart_writer,
+          'javascript'   => $javascript,
+          'value'        => $value,
+         };
+}
+
+sub _prev_visit_lookup {
+  my ($idfield, $id, $site, $ibex, $root, $user) = @_;
+
+  my $db = IBEX::DB->allocate();
+
+  # We love to screw this up, so here's how this should work...
+  #
+  # 1) The Returning Patient setting in Admin->Sites specifies the number of
+  #    months to look back for previous visits for a particular medrec or
+  #    person ID (as set on Admin->Sites Visit History ID).  Setting this to
+  #    '0' DOES NOT mean "Look back 0 months." It means "Look back through all
+  #    of the site's history."  Yes, this is counter-intuitive.
+  # 2) In order to share history with other sites, each site involved must have
+  #    "Visit History Site Sharing" in Admin->Sites set to 'Y'.  Site 1 with
+  #    "Visit History Site Sharing" set to 'N' cannot pull history from site 2
+  #    even if site 2 has "Visit History Site Sharing" set to 'Y'.  This is
+  #    to prevent sharing of information between sites that do not have an ID
+  #    that uniquely identifies the patient across all sites.  For example,
+  #    sites may may have different HIS setups.  (ie, sites 1 and 2 have one
+  #    type, site 3 has a second type, so sites 1 and 2 should be set to 'Y'
+  #    to share with each other, but site 3 should be set to 'N' so that it
+  #    does not share with sites 1 and 2.)
+  # 3) A site can share with itself no matter what its "Visit History Site
+  #    Sharing" setting is set to.
+  # 4) A site's Returning Patient setting only affects the look back time for
+  #    setting the readmit flag for a patient in that site.  It does not affect
+  #    other sites (ie, site 1 has returning patient set to 48 months, site 2
+  #    has it set to 0, and a patient who visited site 1 60 months ago comes to
+  #    site 2...  That patient's readmit flag should be set.)
+  my $results = $db->select_row('SELECT ibex,id_image,last_visit FROM pat WHERE ibex=? AND site=?', $ibex, $site);
+  return 1 unless ($results->{'ibex'});
+  my ($this_id_image, $pat_ibex, $pat_last_visit) = ($results->{'id_image'},
+                                                     $results->{'ibex'},
+                                                     $results->{'last_visit'});
+
+  # Get this oldpatient (returning patient) setting for the current site
+  my $res = $db->select_row('SELECT siteshare,oldpatient FROM org WHERE site=?', $site);
+  my %ssites = ($site => $res->{'oldpatient'});
+
+  # If this site has visit history sharing turned on, get the returning patient
+  # setting for other sites that have visit history sharing turned on.
+  # ONLY DO THIS IF THIS SITE HAS SHARING TURNED ON
+  if ($res->{'siteshare'} eq 'Y') {
+    my $sql = 'SELECT site,oldpatient FROM org WHERE siteshare=? AND status=?';
+    while (my $results = $db->select_rows($sql, 'Y', 'A')) {
+      $ssites{ $results->{'site'} } = $results->{'oldpatient'};
+    }
+  }
+
+  my $sharesites = join ',', map { '?' } keys %ssites;
+  my $last_id_image = 'N';
+
+  my (@herebefore, @ibex, @follow, @cbreason, $hst_last_visit);
+
+  # Pull previous visit information for this identifier from all appropriate
+  # sites.
+  my $sql = "SELECT ibex,site,follow,cbreason,id_image FROM hst WHERE $idfield=? AND site IN ($sharesites) AND ibex < ? ORDER BY ibex DESC";
+  while (my $results = $db->select_rows($sql, $id, keys %ssites, $ibex)) {
+    if ($results->{'site'} == $site) {
+      push @ibex,     $results->{'ibex'};
+      push @follow,   $results->{'follow'};
+      push @cbreason, $results->{'cbreason'};
+    }
+    push @herebefore, $results;
+    if (@herebefore == 1) {
+      $hst_last_visit = $results->{'ibex'};
+      $last_id_image  = $results->{'id_image'};
+    }
+  }
+
+  # Set readmit flag.  If this patient has been to one of the possible sites,
+  # automatically set their readmit flag.  If it turns out that the site they
+  # are currently visiting has a returning patient setting that is greater than
+  # 0, figure out if the patient's previous visit falls within the allowable
+  # time range, then clear or set the readmit flag as necessary.
+  my $readmit;
+  if (@herebefore) {
+    $readmit = 'Y';
+    if ($ssites{$site} > 0) {
+      my ($day, $month, $year) = (localtime(time - (SECS_IN_MONTH * $ssites{$site})))[ 3 .. 5 ];
+      $year += 1900;
+      $month++;
+      my $datelimit = sprintf '%4d%02d%02d000000', $year, $month, $day;
+      $readmit = $datelimit > $herebefore[0]->{'ibex'} ? 'N' : 'Y';
+    }
+  }
+
+  # update the last_visit column when necessary - either a previous visit (calculate
+  #  the time difference) or a first visit (make last_visit null)
+  my ($last_visit_sql, @extra_vals);
+  if ( $hst_last_visit ) {
+    $last_visit_sql = ', last_visit = ?';
+    push @extra_vals, IBEX::Time::diff_calendar_days($hst_last_visit, $pat_ibex);
+  }
+  elsif ($pat_last_visit =~ /\S/) {
+    $last_visit_sql = ', last_visit = ?';
+    push @extra_vals, undef;
+  }
+  my $where = ' WHERE ibex = ? AND site = ?';
+  push @extra_vals, $ibex, $site;
+  $db->execute("UPDATE pat SET readmit=?, prevcbstatus=?, prevcbreason=? $last_visit_sql $where", $readmit, $follow[0], $cbreason[0], @extra_vals);
+  if ($last_id_image eq 'Y' && $this_id_image ne 'Y') {
+    if (copy(make_chart_string($root, $herebefore[0]->{'ibex'}, $herebefore[0]->{'site'}, '.jpg'), make_chart_string($root, $ibex, $site, '.jpg'))) {
+      $db->execute("UPDATE pat SET id_image=? $where", 'Y', $ibex, $site);
+    }
+  }
+
+  if (@ibex) {
+    my $previous_visit_ibex = $ibex[0];
+    my $previous_visit_emr = IBEX::EMR->new($site, $previous_visit_ibex);
+    next unless $previous_visit_emr;
+    my $previous_patient_comments = $previous_visit_emr->get_active_emr_lines(IBEX::EMR::NCT_PATIENT_NOTES);
+    if (@{$previous_patient_comments}) {
+      my $comment = $previous_patient_comments->[-1];
+      $comment->{'user'} ||= 0;
+
+      my $this_visit_emr = IBEX::EMR->new($site, $ibex, {'for_writing' => 1,});
+
+      $this_visit_emr->write_lines($comment);
+      $db->execute('UPDATE pat SET ord45=? WHERE ibex=? AND site=?', 'Y', $ibex, $site);
+    }
+  }
+}
+
+{
+  my %org;
+
+  sub clear_cache {
+    %org = ();
+
+    return;
+  }
+
+  sub _org_lookup {
+    my $site = shift;
+
+    unless (exists $org{$site}) {
+      my $db      = IBEX::DB->allocate();
+      $org{$site} = $db->select_row('SELECT * FROM org WHERE site=?', $site);
+    }
+
+    return $org{$site};
+  }
+}
+
+sub make_chart_string {
+  my $c         = shift;
+  my $ibex      = shift;
+  my $site      = shift;
+  my $extension = shift || '.txt';
+
+  $c           .= 'inc' . $IBEX::DIR . $site . $IBEX::DIR . 'nct' . $IBEX::DIR
+                . substr($ibex, 0, 4) . $IBEX::DIR . substr($ibex, 4, 2)
+                . $IBEX::DIR . $ibex . $extension;
+  return $c;
+}
+
+1;

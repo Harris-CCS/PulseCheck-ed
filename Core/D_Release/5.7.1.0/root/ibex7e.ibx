@@ -1,0 +1,1044 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::die_handler;
+use IBEX::Escape;
+use IBEX::Time;
+use IBEX::Utils;
+
+use IBEX::Codes;
+use IBEX::CodeSystem::Searcher;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Problem::Episode;
+use IBEX::ProblemList;
+use IBEX::RenderObject;
+use IBEX::RenderObject::Element;
+use IBEX::Table;
+use IBEX::Table::Constants;
+use IBEX::Table::Column;
+use IBEX::Table::Field;
+use IBEX::Table::Format;
+use IBEX::Table::Row;
+use IBEX::UserPreferences;
+use IBEX::Tabs;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+
+use constant {
+  ADD_ROW    => 'a',
+  DISPLAY    => 'd',
+  REMOVE     => 'r',
+  REFRESH    => 'f',
+  UPDATE     => 'u',
+  PREV_VISIT => 'v',
+
+  NO_PROBLEMS_TEXT_ID => 'problem_list_no_known',
+  DISPLAY_ID          => 'problem_list_display',
+  TABLE_ID            => 'problem_list_table',
+  CONFIRM_NONE_ID     => 'problem_list_confirm',
+
+  TABLE_TITLE          => 'Problem List',
+  NO_PROBLEM_TEXT      => 'No Known Problems',
+  CONFIRM_BUTTON_TEXT  => 'Confirm None',
+  NO_RECORDED_PROBLEMS => 'No recorded problems',
+  CONFIRM_NOTES        => '             -- Notes --',
+  MY_FILTER_ID         => '____MY_FILTER_ID#____',
+};
+
+use constant CONFIRM_STATUS_MAP => {
+  IBEX::Problem::Episode::CONFIRMED()   => 1,
+  IBEX::Problem::Episode::UNCONFIRMED() => 0,
+};
+
+use constant CONFIRM_STATUS_UNMAP => {
+  'true'  => IBEX::Problem::Episode::CONFIRMED(),
+  'false' => IBEX::Problem::Episode::UNCONFIRMED(),
+};
+
+use constant CONFIRM_STATUS_INDICATOR => {
+  IBEX::Problem::Episode::CONFIRMED()   => '',
+  IBEX::Problem::Episode::UNCONFIRMED() => {'background-image'=>'url(/rmi/images/UrgencyPattern.gif)'},
+};
+
+my ( $USER, undef, $IDB, $mp ) = IBEX::AUTH::ibexinit('ibex7e');
+$mp->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $IBEX;
+my $MODE = DISPLAY();
+my $CODES;
+
+my @rows;
+my $last_row;
+my $last_sort;
+my $last_filter;
+
+my @COLUMN_SORTS;
+my %COLUMN_FILTER;
+
+foreach my $param ( IBEX::Utils::get_params() ) {
+  my $NAM = $param->{'name'};
+  my $VAL = $param->{'val'};
+  if ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'w' ) {
+    $MODE = $VAL;
+  }
+  elsif ( $NAM eq 'sort_column' ) {
+    $last_sort = $VAL;
+  }
+  elsif ( $NAM eq 'sort_order' ) {
+    if ($last_sort && $VAL) {
+      push @COLUMN_SORTS, {$last_sort => $VAL};
+    }
+  }
+  elsif ( $NAM eq 'filter_column' ) {
+    $last_filter = $VAL;
+    $COLUMN_FILTER{$last_filter} = [];
+  }
+  elsif ( $NAM eq 'filter_value' ) {
+    if ($last_filter && $VAL =~ /\S/) {
+      push @{$COLUMN_FILTER{$last_filter}}, $VAL;
+    }
+  }
+  elsif ( $NAM eq 'id' ) {
+    $last_row = {'id'=>$VAL};
+    push @rows, $last_row;
+  }
+  else {
+    $last_row->{$NAM} = $VAL;
+  }
+}
+
+my $DRS = $mp->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if $DRS->permissions->is_exclude( IBEX::Permission::PROBLEM_LIST() );
+
+my $ORG = $mp->org();
+IBEX::Utils::wlr('G') if $ORG->org_options->get_option( IBEX::OrgOptions::PROBLEM_LIST() ) ne IBEX::OrgOptions::YES();
+
+my $GOTHIE = $ORG->get_field('gothie') eq 'Y';
+
+# get the patient object for the current IBEX number
+my $PAT;
+if ( $MODE eq PREV_VISIT() ) {
+  require IBEX::Patient;
+  $PAT = IBEX::Patient->new($IBEX);
+}
+else {
+  $PAT = $mp->pat($IBEX);
+  if ( !$PAT ) {
+    $mp->editchecks('Patient not found');
+    print $mp->get_display();
+    exit;
+  }
+}
+
+# Field objects for episodes
+my $CCD_COUNT           = IBEX::Table::Field->new( 'name' => 'ccd_count' );
+my $COMMENT             = IBEX::Table::Field->new( 'name' => 'comment' );
+my $CONFIRM_STATUS      = IBEX::Table::Field->new( 'name' => 'confirm_status' );
+my $ENTERED_BY          = IBEX::Table::Field->new( 'name' => 'entered_by',          'method' => 'get_entered_by' );
+my $EPISODE_ID          = IBEX::Table::Field->new( 'name' => 'episode_id',          'method' => 'get_id' );
+my $MODIFY_DATE         = IBEX::Table::Field->new( 'name' => 'modify_date' );
+my $MODIFY_USER         = IBEX::Table::Field->new( 'name' => 'modify_user' );
+my $ONSET_DATE          = IBEX::Table::Field->new( 'name' => 'onset_date' );
+my $PROBLEM_CODE        = IBEX::Table::Field->new( 'name' => 'problem_code',        'method' => 'get_problem_code' );
+my $PROBLEM_CODE_SYSTEM = IBEX::Table::Field->new( 'name' => 'problem_code_system', 'method' => 'get_problem_code_system' );
+my $PROBLEM_DISPLAY     = IBEX::Table::Field->new( 'name' => 'problem_display',     'method' => 'get_problem_display' );
+my $PROBLEM_NAME        = IBEX::Table::Field->new( 'name' => 'problem_name',        'method' => 'get_problem_name' );
+my $PROBLEM_SNOMED_CODE = IBEX::Table::Field->new( 'name' => 'snomed_code',         'method' => 'get_snomed_code' );
+my $RESOLUTION_DATE     = IBEX::Table::Field->new( 'name' => 'resolution_date' );
+my $STATUS_CODE         = IBEX::Table::Field->new( 'name' => 'status_code' );
+my $STATUS_DISPLAY      = IBEX::Table::Field->new( 'name' => 'status_display' );
+
+# Special formatting
+my $ONSET_DATE_DISPLAY = IBEX::Table::Format->new(
+  'type' => 'Date',
+  'data' => $ONSET_DATE,
+);
+my $RESOLUTION_DATE_DISPLAY = IBEX::Table::Format->new(
+  'type' => 'Date',
+  'data' => $RESOLUTION_DATE,
+);
+my $MODIFY_DATE_DISPLAY = IBEX::Table::Format->new(
+  'type' => 'Date',
+  'data' => $MODIFY_DATE,
+);
+my $CCD_INDICATOR = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => {
+    'type'     => 'Function',
+    'function' => \&get_ccd_indicator,
+    'data'     => $CCD_COUNT,
+  },
+  'data'      => {
+    'type'  => 'Image',
+    'image' => '/rmi/images/ext_info.gif',
+    'link'  => $DRS->permissions->is_at_least_read( IBEX::Permission::ORDERS() ) ? 'ibex7u.ibx?p='.$IBEX : '',
+    'title' => 'Multiple CCDs Received For This Problem',
+  },
+);
+my $PROBLEM_NAME_DISPLAY = IBEX::Table::Format->new(
+  'type' => 'First',
+  'data' => [$PROBLEM_DISPLAY, $PROBLEM_NAME],
+);
+my $PROBLEM_NAME_AND_INDICATOR = IBEX::Table::Format->new(
+  'type' => 'Join',
+  'data' => [$PROBLEM_NAME_DISPLAY, $CCD_INDICATOR],
+);
+my $PROBLEM_CODE_SYSTEM_LOOKUP = IBEX::Table::Format->new(
+  'type'     => 'Function',
+  'function' => \&get_code_system_display,
+  'data'     => $PROBLEM_CODE_SYSTEM,
+);
+my $PROBLEM_NAME_AND_CODE_FORMAT = IBEX::Table::Format->new(
+  'type' => 'Join',
+  'data' => [
+    $PROBLEM_NAME,"\n",
+    $PROBLEM_CODE,' (',$PROBLEM_CODE_SYSTEM_LOOKUP,')',
+  ],
+);
+my $PROBLEM_DATA_FORMAT = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => $PROBLEM_CODE,
+  'data'      => [$PROBLEM_NAME_AND_CODE_FORMAT,'Free Text'],
+);
+my $MODIFY_USER_LOOKUP = IBEX::Table::Format->new(
+  'type' => 'User',
+  'data' => $MODIFY_USER,
+);
+my $PROBLEM_NAME_HOVER = IBEX::Table::Format->new(
+  'type' => 'Join',
+  'data' => [
+    $PROBLEM_DATA_FORMAT,"\n",
+    'Entered by: ',$ENTERED_BY,"\n",
+    'Last Modified: ', $MODIFY_DATE_DISPLAY,"\n",
+    'Modified by: ', $MODIFY_USER_LOOKUP,
+  ],
+);
+my $CONFIRM_STATUS_CHECK = IBEX::Table::Format->new(
+  'type'  => 'Remap',
+  'remap' => CONFIRM_STATUS_MAP(),
+  'data'  => $CONFIRM_STATUS,
+);
+my $CONFIRM_STATUS_INDICATOR = IBEX::Table::Format->new(
+  'type'  => 'Remap',
+  'remap' => CONFIRM_STATUS_INDICATOR(),
+  'data'  => $CONFIRM_STATUS,
+);
+my $PROBLEM_GROUP = IBEX::Table::Format->new(
+  'type'      => 'Condition',
+  'condition' => $PROBLEM_CODE,
+  'data'      => [
+    IBEX::Table::Format->new(
+      'type' => 'Join',
+      'data' => [$PROBLEM_CODE,'|',$PROBLEM_CODE_SYSTEM],
+    ),
+    $PROBLEM_NAME,
+  ],
+);
+
+
+# Column objects for fields
+my $PROBLEM_NAME_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Problem Name',
+  'type'      => 'SuperSearch',
+  'fields'    => {
+    'key'   => $PROBLEM_CODE,
+    'value' => $PROBLEM_DISPLAY,
+    'meta'  => {
+      'name'        => $PROBLEM_NAME,
+      'code_system' => $PROBLEM_CODE_SYSTEM,
+      'snomed'      => $PROBLEM_SNOMED_CODE,
+    },
+  },
+  'maxlength' => 255,
+  'required'  => 1,
+  'url'       => 'ibex51.ibx?t=i&all=1&ajax=',
+  'sortable'  => 1,
+  'display'   => $PROBLEM_NAME_AND_INDICATOR,
+  'hover'     => $PROBLEM_NAME_HOVER,
+);
+my $STATUS_CODE_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Status',
+  'type'      => 'DropDown',
+  'fields'    => {
+    'value' => $STATUS_CODE,
+    'text'  => $STATUS_DISPLAY,
+  },
+  'options'   => get_status_codes(),
+  'required'  => 1,
+  'sortable'  => 1,
+  'filters'   => get_status_filters(),
+  'filter_on' => $STATUS_DISPLAY,
+  'display'   => $STATUS_DISPLAY,
+  'editable'  => 1,
+);
+my $COMMENT_COLUMN = IBEX::Table::Column->new(
+  'header'    => 'Notes',
+  'type'      => 'Notes',
+  'fields'    => $COMMENT,
+  'maxlength' => 255,
+  'sortable'  => 1,
+  'display'   => $COMMENT,
+  'hover'     => $COMMENT,
+  'editable'  => 1,
+);
+my $ONSET_DATE_COLUMN = IBEX::Table::Column->new(
+  'header'          => 'Date Diagnosed',
+  'type'            => 'Date',
+  'fields'          => $ONSET_DATE,
+  'required_fields' => 'yy',
+  'sortable'        => 1,
+  'display'         => $ONSET_DATE_DISPLAY,
+  'editable'        => 1,
+  'unknown'         => 1,
+  'start_date'      => $PAT->get_field('dob'),
+);
+my $RESOLUTION_DATE_COLUMN = IBEX::Table::Column->new(
+  'header'          => 'Date Resolved',
+  'type'            => 'Date',
+  'fields'          => $RESOLUTION_DATE,
+  'required_fields' => 'yy',
+  'sortable'        => 1,
+  'display'         => $RESOLUTION_DATE_DISPLAY,
+  'editable'        => 1,
+  'unknown'         => 1,
+  'start_date'      => $PAT->get_field('dob'),
+);
+my $CONFIRM_STATUS_COLUMN = IBEX::Table::Column->new(
+  'fields'   => $CONFIRM_STATUS,
+  'header'   => 'Confirm',
+  'type'     => 'Confirm',
+  'display'  => $CONFIRM_STATUS_CHECK,
+  'filters'  => get_confirm_filters(),
+  'sortable' => 1,
+  'editable' => 1,
+  'interact' => 1,
+);
+
+# Column order
+my $COLUMNS = [
+  $CONFIRM_STATUS_COLUMN,
+  $PROBLEM_NAME_COLUMN,
+  $STATUS_CODE_COLUMN,
+  $ONSET_DATE_COLUMN,
+  $RESOLUTION_DATE_COLUMN,
+  $COMMENT_COLUMN,
+];
+
+my @all_visits     = $PAT->get_all_visits({'only_current_site' => 1});
+my $is_most_recent = $IBEX == $all_visits[0];
+
+
+
+## if we're not on the current visit, make sure we can't modify
+my $WRITE = $DRS->permissions->is_write( IBEX::Permission::PROBLEM_LIST() ) && $is_most_recent;
+
+if (@rows) {
+  if ( !$WRITE ) {
+    $mp->editchecks('This problem list cannot be changed.');
+    print $mp->get_display();
+    exit;
+  }
+
+  my $ajax_response = IBEX::RenderObject->new();
+  $ajax_response->add_script(find_table_js());
+  $ajax_response->add_script('tableObject.setRefresh(false);');
+  foreach my $row ( @rows ) {
+    # create an empty problem episode row
+    if ($MODE eq ADD_ROW()) {
+      add_new_row($row,$ajax_response);
+    }
+    # remove a problem episode from the problem list
+    elsif ($MODE eq REMOVE()) {
+      remove_episode($row,$ajax_response);
+    }
+    elsif ($MODE eq UPDATE()) {
+      # add a new episode to the problem list
+      if ($row->{'id'} =~ /^add_\d+$/) {
+        add_episode($row,$ajax_response);
+      }
+      # update an episode in the problem list
+      else {
+        update_episode($row,$ajax_response);
+      }
+    }
+  }
+
+  if ($MODE ne ADD_ROW()) {
+    my $problem_list = IBEX::ProblemList->new( { 'patient' => $PAT } );
+    my @non_problems = $problem_list->get_non_problems();
+    my @all_problems = $problem_list->get_problems();
+
+    if (@all_problems) {
+      $ajax_response->update(NO_PROBLEMS_TEXT_ID(), {'innerHTML'=>''});
+      $ajax_response->add_script('setConfirmNone(false);');
+      if (@non_problems && !$problem_list->get_non_problems()) {
+        foreach my $problem (@non_problems) {
+          foreach my $episode ($problem->get_episodes()) {
+            $ajax_response->delete(TABLE_ID().'_row_'.$episode->get_id);
+          }
+        }
+      }
+    }
+    else {
+      $ajax_response->update(NO_PROBLEMS_TEXT_ID(), {'innerHTML'=>NO_RECORDED_PROBLEMS()});
+      $ajax_response->add_script('setConfirmNone(true);');
+    }
+  }
+  $ajax_response->send_json();
+}
+elsif ( $MODE eq DISPLAY() || $MODE eq PREV_VISIT() || $MODE eq REFRESH() ) {
+  my $problem_list = IBEX::ProblemList->new( { 'patient' => $PAT } );
+  my @problems = $problem_list->get_problems();
+
+  my $problems_display = IBEX::RenderObject::Element->new('div',{
+      'id'       => DISPLAY_ID(),
+      'children' => [[
+          'div' => {
+            'id'        => NO_PROBLEMS_TEXT_ID(),
+            'innerHTML' => (@problems?'':NO_RECORDED_PROBLEMS()),
+          },
+        ]],
+    });
+
+  if ($WRITE || @problems) {
+    my @all_episodes;
+    foreach my $problem (@problems) {
+      my @episodes = $problem->get_episodes();
+      push @all_episodes, @episodes;
+    }
+    my $problem_list_table = get_problem_list_table(\@all_episodes);
+
+    $problems_display->append_child($problem_list_table->get_display());
+    if ($WRITE) {
+      $problems_display->append_child(get_confirm_none_js());
+    }
+  }
+
+  if ( $MODE eq DISPLAY() ) {
+    ## remove the P from the patient's ccd_confirmation if the attending is viewing it
+    if ($PAT->get_field('doctor') == $USER) {
+      $PAT->remove_ccd_indicators(IBEX::Patient::CCD_PROBLEM_LIST());
+    }
+
+    my $body = IBEX::RenderObject::Element->new('center');
+
+    my @missing;
+    ## medrec is needed for previous visits
+    push @missing, 'Medical Record Number' if $PAT->get_field('medrec') !~ /\S/;
+
+    ## person id and acct num are needed for HIE
+    if ($GOTHIE) {
+      push @missing, 'Person ID'      if $PAT->get_field('person') !~ /\S/;
+      push @missing, 'Account Number' if $PAT->get_field('acctnum') !~ /\S/;
+    }
+
+    ## if we're missing patient info needed for previous visits or HIE documents, make a note
+    if (@missing) {
+      my $pat_data_needed = $GOTHIE ? 'Medical Record Number, Person ID, and Account Number' : 'Medical Record Number';
+      my $word            = 'is';
+      my $missing_fields  = $missing[0];
+      if ( @missing > 1 ) {
+        $word           = 'are';
+        $missing_fields = join( '&nbsp;and&nbsp;', @missing[ -2, -1 ] );
+        $missing_fields = $missing[0] . ',&nbsp;' . $missing_fields if @missing == 3;
+      }
+
+      $body->append_child(
+        'div', {
+          'className' => 'required_field',
+          'children'  => [
+            [ 'span', { 'innerHTML' => 'Note: ', 'className' => 'larger' } ],
+            [ '#text', { 'text'      => 'You may not be viewing all entered problems for this patient because ' } ],
+            [ 'span',  { 'innerHTML' => $missing_fields, 'className' => 'strong_info' } ],
+            [ '#text', { 'text'      => " $word not assigned. The patient needs a $pat_data_needed before you can view all problem list entries." } ]
+          ],
+        }
+      );
+      $body->append_child('br');
+    }
+
+    ## add a note if we aren't on the most-recent visit
+    unless ($is_most_recent) {
+      $body->append_child(
+        'span', {
+          'className' => 'required_field',
+          'children'  => [
+            [ 'span', { 'innerHTML' => 'Note: ', 'className' => 'larger' } ],
+            [ '#text', { 'text' => 'You may not be viewing all problems for this patient because this patient has a more recent visit.' } ],
+          ],
+        }
+      );
+      $body->append_child(
+        'a', {
+          'style'     => 'border-right:0px',
+          'className' => 'toolbar',
+          'href'      => "ibex7e.ibx?p=$all_visits[0]",
+          'innerHTML' => 'Most recent visit problems',
+        }
+      );
+      $body->append_child('br');
+    }
+
+    $body->append_child(get_audit_js());
+    $body->append_child( get_previous_visits(@all_visits) );
+    $body->append_child($problems_display);
+
+    my $tab_obj = IBEX::Tabs->new('mp'     => $mp,
+                                  'active' => IBEX::Tabs::PROBLEM_LIST(),
+                                  'ibex'   => $IBEX,
+                                  'type'   => IBEX::Tabs::ALL_MED_PRO_TABS());
+    $tab_obj->set_header_content();
+    $mp->calendar(1);
+    $mp->body_content($body);
+    $mp->javascript('client05.js');
+    $mp->javascript('javascript/popup_iframe.js');
+    $mp->namespace('IBEX=""');
+
+    print $mp->get_display();
+  }
+  else {
+    my $ajax_response = IBEX::RenderObject->new();
+    $problems_display->action( 'replace', DISPLAY_ID() );
+    $ajax_response->append_tree( [$problems_display] );
+    $ajax_response->send_json();
+  }
+}
+
+# Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($ORG->site(), $IBEX, {'idb' => $IDB});
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'PROBLEM LIST ACCESSED',
+  'data'     => [],
+}));
+
+# Method:  add_new_row
+# Purpose: For adding a new empty row
+# Params:  0: hashref with id and row_class
+#          1: IBEX::RenderObject
+# Returns: none
+sub add_new_row {
+  my $episode_data = shift;
+  my $ajax_response = shift;
+
+  my $new_row = IBEX::Table::Row->new(
+    'table_id'       => TABLE_ID(),
+    'table_editable' => $WRITE,
+    'id_field'       => $EPISODE_ID,
+    'editable'       => 1,
+    'add_id'         => $episode_data->{'id'},
+    'columns'        => $COLUMNS,
+    'set_focus'      => $PROBLEM_NAME_COLUMN,
+  );
+
+  my $display = $new_row->get_display($episode_data->{'row_class'});
+  $display->action('insertBefore', $episode_data->{'group_id'}.'_add_more', 'tr');
+  $ajax_response->add_script(find_group_js($episode_data->{'group_id'}));
+  $ajax_response->add_script('groupObject.setTitleRow(1);');
+  $ajax_response->append_tree( [$display] );
+  return;
+}
+
+# Method:  add_episode
+# Purpose: Create a new episode in problem list
+# Params:  0: hashref of episode data
+#          1: IBEX::RenderObject
+# Returns: none
+sub add_episode {
+  my $episode_data = shift;
+  my $ajax_response = shift;
+
+  my $row_class = delete $episode_data->{'row_class'};
+  my $id = delete $episode_data->{'id'};
+
+  my $code = delete $episode_data->{'problem_code'};
+  my $name = delete $episode_data->{'problem_name'};
+  my $display = delete $episode_data->{'problem_display'};
+  if (!$name) {
+    $name = $display;
+  }
+  if ($name eq $display) {
+    $display = '';
+  }
+  my $episode = IBEX::Problem::Episode->new({
+      'entered_by'      => $DRS->get_name(),
+      'ibex'            => $IBEX,
+      'problem_code'    => $code,
+      'problem_name'    => $name,
+      'problem_display' => $display,
+    });
+
+  $episode_data->{'modify_user'} = $USER;
+  $episode_data->{'confirm_status'} = CONFIRM_STATUS_UNMAP()->{$episode_data->{'confirm_status'}} if $episode_data->{'confirm_status'};
+  if ($episode->save($episode_data)) {
+    ## a signature is required after adding a problem
+    require_chart_signature();
+  }
+  elsif ($episode->has_error()) {
+    $ajax_response->add_status('fail');
+    $ajax_response->add_message('Could not add '.($episode->get_problem_display()||$episode->get_problem_name()));
+  }
+  my $episode_row = get_episode_row($episode);
+  my $display = $episode_row->get_display($row_class);
+  $display->action('replace', TABLE_ID().'_row_'.$id);
+
+  $ajax_response->append_tree( [$display] );
+  return;
+}
+
+# Method:  update_episode
+# Purpose: Update an existing episode in problem list
+# Params:  0: hashref of episode data
+#          1: IBEX::RenderObject
+# Returns: none
+sub update_episode {
+  my $episode_data = shift;
+  my $ajax_response = shift;
+
+  my $row_class = delete $episode_data->{'row_class'};
+  my $id = delete $episode_data->{'id'};
+
+  my $episode = IBEX::Problem::Episode->new({
+      'episode_id' => $id,
+      'ibex'       => $IBEX,
+    });
+
+  $episode_data->{'modify_user'} = $USER;
+  if ($episode_data->{'confirm_status'}) {
+    $episode_data->{'confirm_status'} = CONFIRM_STATUS_UNMAP()->{$episode_data->{'confirm_status'}};
+    $episode_data->{'internal_status'} = IBEX::Problem::Episode::STATUS_ACTIVE();
+  }
+
+  if ($episode->save($episode_data)) {
+    ## a signature is required after updating a problem
+    require_chart_signature();
+  }
+  elsif ($episode->has_error()) {
+    $ajax_response->add_status('fail');
+    $ajax_response->add_message('Could not save updates to '.($episode->get_problem_display()||$episode->get_problem_name()));
+  }
+  my $episode_row = get_episode_row($episode);
+  my $display = $episode_row->get_display($row_class);
+  $display->action('replace', TABLE_ID().'_row_'.$id);
+
+  $ajax_response->append_tree( [$display] );
+  return;
+}
+
+# Method:  remove_episode
+# Purpose: Delete existing episode from problem list
+# Params:  0: hashref of episode data
+#          1: IBEX::RenderObject
+# Returns: none
+sub remove_episode {
+  my $episode_data = shift;
+  my $ajax_response = shift;
+
+  my $id = delete $episode_data->{'id'};
+
+  my $episode = IBEX::Problem::Episode->new({
+      'episode_id'  => $id,
+      'ibex'        => $IBEX,
+    });
+  $ajax_response->add_script(find_row_js($id));
+  if ($episode->delete($USER)) {
+    ## a signature is required after deleting a problem
+    require_chart_signature();
+    $ajax_response->add_script('rowObject.erase();');
+  }
+  else {
+    $ajax_response->add_status('fail');
+    $ajax_response->add_message('Could not delete '.($episode->get_problem_display() || $episode->get_problem_name()));
+    $ajax_response->add_script('rowObject.enableUpdate();');
+  }
+  return;
+}
+
+# Method:  require_chart_signature
+# Purpose: Mark the chart for signature
+# Params:  none
+# Returns: none
+sub require_chart_signature {
+  require 'lib34.ibx';
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $ORG->site(), $ORG->get_all_fields );
+  return;
+}
+
+# Method:  get_audit_js
+# Purpose: Create the js function to make the audit link and close it
+# Params:  none
+# Returns: IBEX::RenderObject::Element
+sub get_audit_js {
+  my $div = IBEX::RenderObject::Element->new('div', {
+        'align' => 'right',
+        'style' => 'border-bottom:0px;text-align:right;padding-right:4px;'
+                 . 'display:none;position:absolute;border-width:2px;'
+                 . 'border-color:#808080 #c0c0c0 #000000 #404040;'
+                 . 'background-color:#6480AC;',
+        'id'    => 'closeReport',
+      });
+  my $a_tag = IBEX::RenderObject::Element->new('a', {
+        'href'      => '',
+        'style'     => 'color:#FFFFFF;text-decoration:underline;font-weight:bold',
+        'onclick'   => 'closeIframe(); return false',
+        'innerHTML' => 'Close',
+      });
+  $div->append_child($a_tag);
+
+  my $audit = <<JS;
+var reportiFrame;
+function displayReport(ibex) {
+  var url = 'rep76.ibx?p=' + ibex;
+  escape(url);
+
+  reportiFrame = popup({'padding'  : '5', 'url' : url, 'titlebar' : 'closeReport', 'size' : POPUP_MINIMUM});
+}
+
+function closeIframe() {
+   reportiFrame.close();
+}
+JS
+  my $script = IBEX::RenderObject::Element->new('script', {'text'=>$audit});
+	$div->append_child($script);
+
+  return $div;
+}
+
+# Method:  get_problem_list_table
+# Purpose: Create a new table for a problem list
+# Params:  0: arrayref of IBEX::Problem::Episode objects
+# Returns: IBEX::Table
+sub get_problem_list_table {
+  my $episodes = shift;
+
+  my $problem_list_table = IBEX::Table->new(
+    'table_id'      => TABLE_ID(),
+    'table_title'   => TABLE_TITLE(),
+    'editable'      => $WRITE,
+    'columns'       => $COLUMNS,
+    'id_field'      => $EPISODE_ID,
+    'url'           => 'ibex7e.ibx',
+    'rows'          => $episodes,
+    'query_add'     => 'w='.ADD_ROW().'&p='.$IBEX,
+    'query_save'    => 'w='.UPDATE().'&p='.$IBEX,
+    'query_remove'  => 'w='.REMOVE().'&p='.$IBEX,
+    'query_refresh' => 'w='.REFRESH().'&p='.$IBEX,
+  );
+  $problem_list_table->row_indicator($CONFIRM_STATUS_INDICATOR);
+
+  $problem_list_table->group(
+    'by'        => $PROBLEM_GROUP,
+    'title'     => $PROBLEM_NAME,
+    'switch'    => (!@COLUMN_SORTS && @{$episodes} && $episodes->[0]->internal_status() ne IBEX::Problem::Episode::STATUS_NO_PROBLEMS()),
+    'indicator' => $CCD_INDICATOR,
+  );
+
+  my $USER_PREFS = IBEX::UserPreferences->new($IDB, $USER);
+  if ($MODE eq REFRESH()) {
+    $USER_PREFS->set(IBEX::UserPreferences::PROBLEM_LIST_CONFIRMED(), $COLUMN_FILTER{$CONFIRM_STATUS->name()});
+    $USER_PREFS->set(IBEX::UserPreferences::PROBLEM_LIST_STATUS_CODE(), $COLUMN_FILTER{$STATUS_CODE->name()});
+    $USER_PREFS->save();
+  }
+  else {
+    # set default sorts
+    push @COLUMN_SORTS,
+      {$ONSET_DATE->name()      => IBEX::Table::Constants::SORT_DESC()},
+      {$PROBLEM_DISPLAY->name() => IBEX::Table::Constants::SORT_ASC()};
+
+    # set default user filters
+    my $confirm_filter = $USER_PREFS->get(IBEX::UserPreferences::PROBLEM_LIST_CONFIRMED());
+    if (@{$confirm_filter} && $confirm_filter->[0] ne 'A') {
+      $COLUMN_FILTER{$CONFIRM_STATUS->name()} = $confirm_filter;
+    }
+    my $status_filters = $USER_PREFS->get(IBEX::UserPreferences::PROBLEM_LIST_STATUS_CODE());
+    if (@{$status_filters}) {
+      $COLUMN_FILTER{$STATUS_CODE->name()} = $status_filters;
+    }
+  }
+  $problem_list_table->sorts(@COLUMN_SORTS);
+  $problem_list_table->filters(%COLUMN_FILTER);
+
+  if ( $MODE ne PREV_VISIT() || $is_most_recent ) {
+    $problem_list_table->add_links(IBEX::RenderObject::Element->new('a', {
+      'href'      => '#',
+      'onclick'   => 'displayReport('.$IBEX.')',
+      'innerHTML' => 'Audit',
+      })
+    );
+  }
+  if ($WRITE) {
+    $problem_list_table->add_buttons(IBEX::RenderObject::Element->new('div', {
+        'id'        => CONFIRM_NONE_ID(),
+        'style'     => 'display:'.(@{$episodes}?'none;':'block'),
+        'children'  => [
+          ['input', {
+            'id'         => CONFIRM_NONE_ID().'_notes',
+            'style'      => 'color:gray;',
+            'value'      => CONFIRM_NOTES(),
+            'maxlength'  => 255,
+            'onfocus'    => 'if (this.value==\''.CONFIRM_NOTES().'\'){this.style.color=\'\';this.value=\'\';};',
+            'onblur'     => 'if (this.value==\'\'){this.style.color=\'gray\';this.value=\''.CONFIRM_NOTES().'\';}',
+            'onkeypress' => 'if (event.keyCode == 13) {confirmNoProblems();}',
+          }],
+          ['button', {
+            'id'        => CONFIRM_NONE_ID().'_button',
+            'name'      => CONFIRM_NONE_ID().'_button',
+            'innerHTML' => CONFIRM_BUTTON_TEXT(),
+            'onclick'   => 'confirmNoProblems();',
+          }],
+        ]
+      })
+    );
+  }
+
+  return $problem_list_table;
+}
+
+# Method:  get_episode_row
+# Purpose: Create a new table row for an episode
+# Params:  0: IBEX::Problem::Episode object
+# Returns: IBEX::RenderObject::Element
+sub get_episode_row {
+  my $episode = shift;
+
+  my $episode_row = IBEX::Table::Row->new(
+    'table_editable' => $WRITE,
+    'table_id'       => TABLE_ID(),
+    'id_field'       => $EPISODE_ID,
+    'editable'       => $WRITE,
+    'columns'        => $COLUMNS,
+    'fields'         => $episode,
+    'indicator'      => $CONFIRM_STATUS_INDICATOR,
+  );
+
+  return $episode_row;
+}
+
+# Method:  get_confirm_none_js
+# Purpose: Create the js function to create a No Problems row
+# Params:  none
+# Returns: IBEX::RenderObject::Element
+sub get_confirm_none_js {
+  my $table_id = TABLE_ID();
+  my $confirm_id = CONFIRM_NONE_ID();
+  my $default_notes = CONFIRM_NOTES();
+  my $status_code;
+  my $status_display;
+  foreach my $status (@{get_status_codes()}) {
+    if ($status->{'selected'} || $status_code !~ /\S/) {
+      $status_code = IBEX::Escape::url_escape($status->{'value'});
+      $status_display = IBEX::Escape::url_escape($status->{'text'});
+    }
+  }
+  my $query_string =
+  '&internal_status=' . IBEX::Problem::Episode::STATUS_NO_PROBLEMS().
+  '&confirm_status='  . IBEX::RenderObject::Element::TRUE().
+  '&problem_display=' . NO_PROBLEM_TEXT().
+  '&status_code='     . $status_code.
+  '&status_display='  . $status_display;
+
+  my $confirm = <<JS;
+function setConfirmNone(display) {
+  var confirmElement = document.getElementById('$confirm_id');
+  if (confirmElement) {
+    confirmElement.style.display = display ? 'block' : 'none';
+    if (display) {
+      var notes = document.getElementById('$confirm_id'+'_notes');
+      if (notes) {
+        notes.value = '$default_notes';
+        notes.style.color = 'gray';
+      }
+    }
+  }
+}
+
+function confirmNoProblems() {
+  var confirmElement = document.getElementById('$confirm_id');
+  if (!confirmElement || confirmElement.style.display == 'none') {
+    return;
+  }
+  confirmElement.style.display = 'none';
+
+  var notes = document.getElementById('$confirm_id'+'_notes').value;
+  if (notes == '$default_notes') {
+    notes = '';
+  }
+
+  var tableElement = document.getElementById('$table_id');
+  var tableObject = tableElement.tableObject;
+
+  var groups = tableObject.getGroups();
+  var lastGroup = groups[groups.length-1];
+  var groupObject = lastGroup.groupObject ? lastGroup.groupObject : new AjaxTableGroup(lastGroup);
+  var rowClass = groupObject.nextRowClass();
+  var addId = groupObject.nextAddId();
+  var groupId = groupObject.elementId;
+
+  var placeHolder = document.createElement('tr');
+  placeHolder.id = '$table_id'+'_row_'+addId;
+  placeHolder.style.display = 'none';
+  var addMore = groupObject.getAddMore();
+  addMore.parentNode.insertBefore(placeHolder,addMore);
+
+  var queryString = tableObject.querySave + '&id=' + addId + '&row_class=' + rowClass + '&comment=' + notes + '$query_string';
+
+  sendRequest(tableObject.url, {'method':'POST','content':queryString});
+}
+JS
+  return IBEX::RenderObject::Element->new('script', {'text'=>$confirm});
+}
+
+# Method:  find_table_js
+# Purpose: js string for retrieving tableObject
+# Params:  none
+# Returns: js string
+sub find_table_js {
+  my $table_id = TABLE_ID();
+  return <<JS;
+var tableElement = document.getElementById('$table_id');
+var tableObject = tableElement.tableObject ? tableElement.tableObject : new AjaxTable(tableElement);
+JS
+}
+
+# Method:  find_group_js
+# Purpose: js string for retrieving groupObject
+# Params:  none
+# Returns: js string
+sub find_group_js {
+  my $group_id = shift;
+  return <<JS;
+var groupElement = document.getElementById('$group_id');
+var groupObject = groupElement.groupObject ? groupElement.groupObject : new AjaxTableGroup(groupElement);
+JS
+}
+
+# Method:  find_row_js
+# Purpose: js string for retrieving rowObject
+# Params:  none
+# Returns: js string
+sub find_row_js {
+  my $id = shift;
+  my $row_id = TABLE_ID().'_row_'.$id;
+  return <<JS;
+var rowElement = document.getElementById('$row_id');
+var rowObject = rowElement.rowObject ? rowElement.rowObject : new AjaxTableRow(rowElement);
+JS
+}
+
+# Method:  get_status_codes
+# Purpose: Get the status codes for problem list
+# Params:  None
+# Returns: arrayref of status code hashrefs
+sub get_status_codes {
+  if ( !$CODES ) {
+    $CODES = [];
+    my $codes = IBEX::Codes::get_idx_codes( $IDB, '', 'PL', $ORG->get_field('problemlistcs') );
+    foreach my $code (@{$codes}) {
+      push @{$CODES}, {
+        'value'    => $code->{'id'},
+        'text'     => $code->{'name'},
+        'selected' => $code->{'selected'},
+      };
+    }
+  }
+  return $CODES;
+}
+
+# Method:  get_status_filters
+# Purpose: Get the status code filters for problem list
+# Params:  None
+# Returns: arrayref of status code filter hashrefs
+sub get_status_filters {
+  my @filters;
+  foreach my $code (@{get_status_codes()}) {
+    push @filters, {
+      'value' => $code->{'value'},
+      'text'  => $code->{'text'},
+      'match' => $code->{'text'},
+    };
+  }
+  return \@filters;
+}
+
+# Method:  get_confirm_filters
+# Purpose: Get the confirm filters for problem list
+# Params:  None
+# Returns: arrayref of confirm filter hashrefs
+sub get_confirm_filters {
+  my @confirm_filters;
+  foreach my $status (keys %{IBEX::Problem::Episode::CONFIRM_DISPLAYS()}) {
+    push @confirm_filters, {
+      'value' => $status,
+      'text'  => IBEX::Problem::Episode::CONFIRM_DISPLAYS()->{$status},
+    };
+  }
+  return \@confirm_filters;
+}
+
+# Method:  get_ccd_indicator
+# Purpose: Check if ccd count is greater than 1
+# Params:  0: ccd count
+# Returns: true if count is greater than 1
+sub get_ccd_indicator {
+  my $ccd_count = shift;
+  return if !$GOTHIE;
+  return $ccd_count > 1;
+}
+
+# Method:  get_code_system_display
+# Purpose: lookup code system display based on oid
+# Params:  0: oid
+# Returns: code system display
+sub get_code_system_display {
+  my $oid = shift;
+  return 'Unknown' if !$oid;
+  return IBEX::CodeSystem::Searcher::find_by_oid($oid)->get_display() || $oid;
+}
+
+# Method:  get_previous_visits
+# Purpose: Build a dropdown for the previous visits
+# Params:  list of ibex numbers
+# Returns: IBEX::RenderObject::Element
+sub get_previous_visits {
+  my @visits = @_;
+
+  ## Get rid of the visits that are more recent
+  if ( $visits[0] != $IBEX ) {
+    while ( my $visit = shift @visits ) {
+      if ( $visit == $IBEX ) {
+        unshift @visits, $IBEX;
+        last;
+      }
+    }
+  }
+
+  my $prev_visits_display;
+  if ( @visits > 1 ) {
+    $prev_visits_display = IBEX::RenderObject::Element->new('div', {
+        'id'        => 'prev_visits_display',
+        'innerHTML' => 'Visits: ',
+      });
+    my $select = IBEX::RenderObject::Element->new('select', {
+        'id'       => 'prev_visits_select',
+        'onchange' => 'sendRequest(\'ibex7e.ibx?w=v&p=\'+this.value)',
+      });
+    ## Make sure the current visit is on the list
+    foreach my $visit (@visits) {
+      $select->append_child('option', {
+          'value'     => $visit,
+          'innerHTML' => IBEX::Time::date2str($visit),
+        });
+    }
+    $prev_visits_display->append_child($select);
+  }
+
+  return $prev_visits_display;
+}

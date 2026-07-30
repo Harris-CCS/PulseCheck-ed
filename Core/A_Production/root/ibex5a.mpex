@@ -1,0 +1,2227 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CareCoordinator;
+use IBEX::DisplayOptions;
+use IBEX::Escape;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Utils;
+use XML::Simple;
+use lib52;
+use lib54;
+
+use constant {
+  MAX_HISTORY => 5,
+};
+
+our ( $USER, $DB, $IDB, $page ) = IBEX::AUTH::ibexinit( 'ibex5a' );
+$page->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+our (
+  $IBEX,  @CHG,      @NUM,        @NAM,  $IDCOUNT, $lists, $groups,
+  @NAMES, $ETG,      $MODE,       $FILE, $WHAT,    $FROM,  @chart_data,
+  $AJAX,  $MAC_INFO,
+) = ();
+my (
+  $PIN,           $BIOFILE,       $RESFILE,       %MAC_USE,   $APPEND_MACRO,
+  $SAVE_GRP,      $NEW_GRP,       $NEW_GRPNAME,   @GNS,       %GROUPS,
+  $SIGNANDPRINT,  $SAVE_TO_GROUP, $SAVE_IN_GROUP, @DELETE,    $RENAME,
+  $OLD_NAME,      $GRP_RENAME,    $OLD_GNAME,     $MAC_IGNORE,
+);
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'w' ) { $WHAT = $VAL; }
+  elsif ( $NAM eq 'm' ) { $MODE = $VAL; }
+  elsif ( $NAM eq 'fr' ) { $VAL =~ tr/a-z0-9//dc; $FROM = $VAL; }
+  elsif ( $NAM eq 'f' ) {
+    $VAL = edt( $VAL );
+    $VAL =~ tr/ /_/;
+    $VAL = uc($VAL);
+    $FILE = $VAL;
+  }
+  elsif ( $NAM eq 'pin' )         { $PIN             = $VAL; }
+  elsif ( $NAM eq 'biofile' )     { $BIOFILE         = $VAL; }
+  elsif ( $NAM eq 'rf' )          { $RESFILE         = 1; }
+  elsif ( $NAM eq 'mac_use' )     { $MAC_USE{ $VAL } = 1; }
+  elsif ( $NAM eq 'appmac' )      { $APPEND_MACRO    = $VAL; }
+  elsif ( $NAM eq 'save_groups' ) { $SAVE_GRP        = $VAL; }
+  elsif ( $NAM eq 'gn' ) {
+    $VAL         = edt( $VAL );
+    $NEW_GRPNAME = edt_macro_name( $VAL );
+  }
+  elsif ( $NAM eq 'new_group' ) { $VAL =~ tr/ /_/; $NEW_GRP = $VAL; }
+  elsif ( $NAM eq 'group_names' ) {
+    $VAL =~ tr/ /_/;
+    @GNS = split( /\^/, $VAL );
+  }
+  elsif ( $NAM eq 'ajax' )   { $AJAX          = 1; }
+  elsif ( $NAM eq 'savgrp' ) { $SAVE_IN_GROUP = 1; }
+  elsif ( $NAM eq 'grplst' ) {
+    $SAVE_TO_GROUP = edt_macro_name( $VAL );
+  }
+  elsif ( $NAM eq 'ff' ) {
+    @DELETE = split( /\^/, $VAL );
+    @DELETE = map {
+      IBEX::Escape::url_escape( decode_html( $_ ) )
+    } @DELETE;
+  }
+  elsif ( $NAM eq 'info' ) { $MAC_INFO = $VAL; }
+  elsif ( $NAM eq 'rtxt' ) {
+    $VAL    = edt( $VAL );
+    $RENAME = edt_macro_name( $VAL );
+  }
+  elsif ( $NAM eq 'rr' ) {
+    $OLD_NAME = IBEX::Escape::url_escape( $VAL );
+  }
+  elsif ( $NAM eq 'g' ) {
+    $VAL        = edt( $VAL );
+    $GRP_RENAME = edt_macro_name( $VAL );
+  }
+  elsif ( $NAM eq 'rg' ) { $OLD_GNAME = $VAL; }
+  elsif ( $NAM eq 'mac_ignore' ) { $MAC_IGNORE = $VAL; }
+
+  elsif ( $NAM =~ /^list([\d]+)_value$/ ) {
+    $NAM = $1 - 1;
+    $VAL =~ tr/ /_/;
+    my @ITEMS = split( /\^/, $VAL );
+    @ITEMS = map {
+      IBEX::Escape::url_escape( decode_html( $_ ) )
+    } @ITEMS;
+    if ( !$NEW_GRP ) {
+      if ( ( $#ITEMS >= 0 ) || ( $NEW_GRPNAME ) ) {
+        $GROUPS{ GROUP }{ $GNS[$NAM] }{ ITEM } = [@ITEMS];
+      }
+    }
+    else {
+      $GROUPS{ GROUP }{ $GNS[$NAM] }{ ITEM } = [@ITEMS];
+    }
+  }
+  elsif ( $NAM eq 'num' ) {
+    push @NUM, $VAL;
+  }
+}
+
+our $DRS = $page->drs;
+
+our $GRID = $DRS->permissions;
+IBEX::Utils::wlr('G') if !$GRID->is_at_least_read( IBEX::Permission::PHYSICIAN_CHART() )
+                      && !$GRID->is_at_least_read( IBEX::Permission::NURSE_CHART() )
+                      && !$GRID->is_at_least_read( IBEX::Permission::CARE_COORD_CHART() );
+our $SITE = $page->site;
+
+my $IGNORE_MACRO = $MAC_IGNORE ? $MAC_IGNORE eq 'Y' : $DRS->display_options->get_option(IBEX::DisplayOptions::MACROS_IGNORE_OTHER_USERS()) eq 'Y';
+our $edit_before_entry = $DRS->display_options->get_option(IBEX::DisplayOptions::MACRO_EDIT_BEFORE_ENTRY()) eq 'Y';
+
+our $PAT = $page->pat($IBEX);
+our $ORG = $page->org;
+our $BIO_IP   = $ORG->get_field('bio_ip');
+our $BIO_PORT = $ORG->get_field('bio_port');
+
+if ($SITE > 1) {
+  my $bio_info = $IDB->select_row('SELECT bio_ip,bio_port FROM org WHERE site=1');
+  $BIO_IP = $bio_info->{'bio_ip'};
+  $BIO_PORT = $bio_info->{'bio_port'};
+}
+
+our $ROOT = $ORG->get_field('root');
+my $OPTS = $ORG->org_options;
+
+my $HISTORY_MAIN_ID = $OPTS->get_option($OPTS->VISIT_HIST_ID()) eq $OPTS->PERSON_ID() ? 'person' : 'medrec';
+
+if ( $RESFILE ) {
+  $RESFILE = $ROOT . 'temp' . $IBEX::DIR . 'nctupload' . $USER;
+}
+our $MACROOT = join( $IBEX::DIR, $ROOT, 'inc', $SITE, 'nct', 'drs', $USER ) . $IBEX::DIR;
+
+our %chart_hash = (
+  pat_num     => $IBEX,
+  # The following three modes will make the selected tab not have a link
+  use_cond    => ( substr( $MODE, 0, 1 ) eq 'u' ),
+  new_cond    => ( $MODE eq 'k' ) ? 1 : 0,
+  manage_cond => ( $MODE eq 'v' ),
+  # The following three modes will leave all 3 tabs selectable
+  group_cond  => ( $MODE eq 'm' ),
+  export_cond => ( $MODE eq 'e' ),
+  rename_cond => ( $MODE eq 'rm' ),
+  search_cond        => ( $MODE eq 'u' || $MODE eq 'v' ) ? 1 : 0,
+  ignore_macro       => $IGNORE_MACRO,
+  ignore_macro_label => 'Ignore Other User Entries',
+  enter_label        => 'Enter',
+  import_label       => 'Import',
+  browse_label       => 'Browse',
+  export_label       => 'Export',
+  group_label        => 'Group',
+  delete_label       => 'Delete',
+  append_label       => 'Append',
+  macro_label        => 'Macro',
+  manage_label       => 'Manage',
+  sel_grp_name       => 'Select Group Name',
+  edit_macro         => ($edit_before_entry && $MODE ne 'ue' ) ? 1 : 0,
+  use_label      => 'Use',
+  use_title      => 'Chart by exception',
+  new_label      => 'New',
+  save_macro_doc => 'Select Documentation to be saved as a macro:',
+  macnew_desc    => 'With the current settings, there is nothing in patient chart to be made into a macro.',
+  macinfo_desc     => 'This macro is blank.',
+  doc_label        => 'Documentation:',
+  macro_name_label => 'Macro Name:',
+  save_in_grp      => 'Save in Group',
+  save_macro       => 'Save Macro',
+  rename_macro_txt => ( $GRP_RENAME ) ? 'Rename group to:' : 'Rename macro to:',
+  rename_label      => 'Rename',
+  new_group_label   => 'New Group:',
+  save_groups_label => 'Save Groups',
+  add_remove_macros_txt     => 'Drag and drop on the left and right to add/remove macros from macro groups',
+  grouped_macros_label      => 'Grouped Macros',
+  ungrouped_macros_label    => 'Ungrouped Macros',
+  passwd_req                => 'Password required for signature:',
+  charges_label             => 'CHARGES',
+  cpt_label                 => 'CPT CODES',
+  import_macro_msg          => 'Imported the following macros:',
+  past_hst_entry            => 'Past History Entry',
+  past_coord_entry          => 'Past Care Coordinator Documentation',
+  previous_visits_displayed => 'Previous visits displayed',
+  total_previous_visits     => 'Total previous visits',
+  previous_visits_label     => 'Previous visits',
+  select_deselect_all_label => 'Select/Deselect All',
+  widget                    => IBEX::LocalizedDateTimeEntry::long_widget(
+                                  {
+                                    'prefix'     => 'time',
+                                    'datetime'   => IBEX::Time::timestamp(),
+                                    'type'       => 'F',
+                                    'beg_year'   => substr($IBEX, 0, 4),
+                                    'split_time' => 1,
+                                    'no_blanks'  => 1,
+                                    'min'        => $IBEX,
+                                  }
+                               )
+);
+
+# The New macro processing has to be handled first
+# When entered to save the macro selections, the $MODE is 'kk' and
+# the operation conditions change the Use mode
+if ( $WHAT eq 'm' && substr( $MODE, 0, 1 ) eq 'k' ) {
+  # Save macro
+  my @view_before;
+  my $USERTYPE = $DRS->get_field('type');
+  my %mac_info = get_macro_info( 'macro LIKE ?', "%$USERTYPE%" );
+  my @MACS = sort { $a <=> $b } keys %mac_info;
+  my @list;
+  $FILE = IBEX::Escape::url_escape( $FILE );
+  ###   Backwards compatibility file check   ###
+  my $decoded_file = $MACROOT . hex_decode( $FILE ) . '.txt';
+  if ( -e $decoded_file ) {
+    my $count = 2;
+    while ( -e ($FILE = $MACROOT . $FILE . '_' . $count . '.txt')) {
+      $count++;
+    }
+  }
+
+  my %grouping = &xml_parser;
+  if (    $FILE =~ /\S/
+       && $MODE eq 'kk'
+       && scalar keys %{ $grouping{ GROUP } } > 0
+       && $SAVE_IN_GROUP
+       && $SAVE_TO_GROUP )
+  {
+    if ( !grep { $FILE eq $_ } @{ $grouping{ GROUP }{ $SAVE_TO_GROUP }{ ITEM } } ) {
+      push @{ $grouping{ GROUP }{ $SAVE_TO_GROUP }{ ITEM } }, $FILE;
+    }
+    XMLout(
+      \%grouping,
+      'RootName'   => 'template_groups',
+      'OutputFile' => $MACROOT . $USER . '.macrogrp'
+    );
+  }
+
+  my $counter = 0;
+  my $EMR = IBEX::EMR->new($SITE, $IBEX);
+  foreach my $dat (@{$EMR->get_active_emr_lines()}) {
+    next unless ($dat->{'user'} eq $USER) && (exists $mac_info{$dat->{'nct'}});
+
+    my $fieldslist = join('|', @{$dat}{'nct','section','part','data'});
+    if ($MODE eq 'kk') {
+      if ($MAC_USE{$counter}) {
+        push(@list, $fieldslist);
+      }
+      $counter++;
+    } else {
+      push(@view_before, $fieldslist);
+    }
+  }
+
+  if ( $MODE eq 'k' ) {
+    &top;
+    &menu;
+    &mnu;
+    &show( \@view_before );
+    $chart_hash{'view_cond'} = ( scalar @view_before > 0 );
+    my ( @grps, @grp_names, $grpcnt );
+    foreach my $grp ( keys %{ $grouping{ GROUP } } ) {
+      $grp =~ tr/_/ /;
+      push( @grps, { grpname => $grp } );
+      push @grp_names, $grp;
+      $grpcnt++;
+    }
+    $chart_hash{'grp_cnt'} = $grpcnt if ( $grpcnt > 0 );
+    $chart_hash{'grp_lst'} = \@grps  if ( @grps );
+    $chart_hash{'grp_names'} = join( "^", @grp_names );
+    &end;
+  }
+
+  # when there is a macro being saved change the mode to Use and enable the Search
+  if ( $FILE =~ /\S/ && $MODE eq 'kk' && scalar keys %MAC_USE > 0 ) {
+    open( my $outfh, '>', $MACROOT . $FILE . '.txt' );
+    print $outfh join( "\n", @list );
+    close $outfh if ( $outfh );
+    $WHAT = 'm';
+    $MODE = 'u';
+    $chart_hash{'use_cond'} = 1;
+    $chart_hash{'search_cond'} = 1;
+  }
+}
+
+if ($IBEX lt $ORG->get_field('firstnct')) {
+  err('This patient has a 2.x version chart. That chart version is incompatible with this operation.');
+}
+
+if ( $WHAT eq 'GG' ) {
+  $WHAT         = 'G';
+  $SIGNANDPRINT = 1;
+}
+
+# Sign chart
+if ( $WHAT eq 'G' ) {
+  require IBEX::Constants;
+  $chart_hash{'sign'} = 1;
+  $chart_hash{'pw_maxlen'} = IBEX::Constants::PASSWORD_MAXLENGTH();
+
+  # Signature PIN turned on
+  if ($OPTS->get_option($OPTS->SIGNATURE_PIN()) eq $OPTS->YES()) {
+    $chart_hash{'sign_pin'} = 1;
+
+    # Biometric authentication attempted
+    if ( defined $BIOFILE ) {
+      eval {
+        my $bio_obj = IBEX::LOGIN::BIOMETRICS->new($BIOFILE, $DB, $SITE);
+        die 'Invalid authorization' unless $bio_obj->login() eq $USER;
+      };
+      err($@) if $@;
+
+      # Attempt password authentication
+    }
+    elsif ( $PIN =~ /\S/ ) {
+      eval {
+        my $login_obj = IBEX::LOGIN->new( $SITE, $DB );
+        $login_obj->login_num( $USER, $PIN );
+      };
+        err ( $@ ) if ( $@ );
+
+      # Display authentication HTML
+    }
+    else {
+      $chart_hash{'html_auth'} = 1;
+      $chart_hash{'from'}      = $FROM;
+      &top;
+      my $SIGNMODE = 'G';
+      if ( $SIGNANDPRINT ) { $SIGNMODE = 'GG'; }
+      $chart_hash{'sign_mode'} = $SIGNMODE;
+
+      if ( $ORG->get_field('gotbio') ne 'N' && $OPTS->get_option($OPTS->SIGNATURE_PIN()) eq $OPTS->YES()) {
+        my $tmpl = IBEX::HTML::TEMPLATE::create( 'biometrics.tmpl' );
+        $chart_hash{'DOBIO'}    = 1;
+        $chart_hash{'SITE'}     = $SITE;
+        $chart_hash{'or_label'} = 'OR';
+        if ( $FROM =~ /\S/ ) {
+          $chart_hash{'fr'} = 1;
+        }
+        else {
+          &menu;
+        }
+        my ( $bioclass, $modeval, $username, $aname, $size );
+
+        $bioclass              = '433E38D5-B315-4489-9C1B-03DB76D34909';
+        $modeval               = 'L';
+        $username              = 'UID';
+        $aname                 = 'ibexBio';
+        $size                  = 'width="379" height="139"';
+        $chart_hash{'BIOMODE'} = $modeval;
+        $chart_hash{'BIOSELECT'}     = $USER;
+        $chart_hash{'BIOSERVERIP'}   = $BIO_IP;
+        $chart_hash{'BIOSERVERPORT'} = $BIO_PORT;
+
+        $tmpl->param(
+                      'DOBIO'         => '1',
+                      'SITE'          => $SITE,
+                      'STAFF_NUM'     => $USER,
+                      'BIOMODE'       => $modeval,
+                      'BIOSELECT'     => $USER,
+                      'BIOSERVERIP'   => $BIO_IP,
+                      'BIOSERVERPORT' => $BIO_PORT
+                    );
+        $chart_hash{'BIOOUTPUT'} = $tmpl->output;
+      }
+      &end;
+    }
+  }
+
+  require 'lib09.ibx';
+  my $ret =
+    IBEX::SIGN::queue_new_chart_for_signing( $IBEX, $SITE, $ROOT, $USER,
+                                             $IDB );
+  if ( $ret ) {
+      err ( 'Signature failed: ' . $ret );
+  }
+  if ( $FROM ) { IBEX::Utils::loc( $FROM . '.ibx' ); }
+  if ( $SIGNANDPRINT ) {
+    IBEX::Utils::loc( 'ibex4h.mpex?w=B&n=S&p=' . $IBEX );
+  }
+
+  if ($DRS->is_type('D')) {
+    IBEX::Utils::loc("ibex4b.mpex?w=C&load_left=1&p=$IBEX");
+  } elsif ($DRS->is_type('N', 'S')) {
+    my $template_type = $OPTS->get_option($OPTS->DEFAULT_NURSE_TMPL());
+    IBEX::Utils::loc("ibex4b.mpex?w=$template_type&load_left=1&p=$IBEX");
+  } else {
+    IBEX::Utils::loc("ibex5b.mpex?w=S&load_left=1&p=$IBEX");
+  }
+}
+elsif ( $WHAT eq 'scribe') {
+  my $TABLE = $PAT->archived ? 'hst' : 'pat';
+  # Scribe Status needs to be updated to 'D' only if there are outstanding scribe entries.
+  # So check if scribe_status=E, then update it to 'D'
+  my $scribe_status = $IDB->select_row("SELECT scribe_status FROM $TABLE WHERE ibex=? AND site=?", $IBEX, $SITE)->{'scribe_status'};
+  my $sql = "UPDATE $TABLE SET scribe_status=? WHERE ibex=? AND site=?";
+  $IDB->execute($sql, 'D', $IBEX, $SITE) if ($scribe_status eq 'E');
+  IBEX::Utils::loc("ibex5b.mpex?w=S&load_left=1&p=$IBEX&scribe=1");
+}
+elsif ( $WHAT eq 'CC' ) {
+  $PAT->set_fields('care_coordinator_status', IBEX::CareCoordinator::DONE());
+  my $los = IBEX::Timers::create_auto_timer({
+    'db'      => $IDB,
+    'patient' => $PAT->get_all_fields(),
+    'timer'   => IBEX::Timers::CARE_COORD_DONE(),
+    'user'    => $DRS->get_all_fields(),
+  });
+  IBEX::Utils::loc("ibex5b.mpex?w=S&load_left=1&p=$IBEX");
+}
+elsif ( $WHAT eq 'm' && $MODE eq 'rm' ) {
+  $chart_hash{'macro_name'} = $FILE;
+  $chart_hash{'grp_name'}   = $GRP_RENAME;
+
+}
+elsif ( $WHAT eq 'm' && ( $MODE eq 'ue' || $MODE eq 'ae' ) ) {
+  # Use macro with edit before entry
+  $chart_hash{'macro_edit'} = 1;
+  $chart_hash{'mac_info'} = 1 if ( $MAC_INFO );
+  my @view_before;
+  my $file = $MACROOT . $FILE . '.txt';
+  unless ( -e $file )
+  {    ###   Legacy macro encountered, unescape it   ###
+    $FILE = hex_decode( $FILE );
+    $file = $MACROOT . $FILE . '.txt';
+  }
+  my $mfh;
+  open $mfh, '<', $file;
+  while ( <$mfh> ) {
+    chomp;
+    push( @view_before, $_ );
+  }
+  close $mfh;
+  &top;
+  &menu;
+  &mnu;
+  $chart_hash{'macro_name'} = $FILE;
+  my $mac_val = show( \@view_before );
+  my @CPT = grep { /^QC/ } @CHG;    #@CHG from call to show() -> cht()
+  @CHG = grep { /^Q[^C]/ } @CHG;
+
+  if ($OPTS->get_option($OPTS->INLINE_CHARGING()) eq $OPTS->YES()) {
+    if (@CHG) {
+      $chart_hash{'edit_chg'} = 1;
+      my @h;
+      foreach ( @CHG ) {
+        my $charge = svc( $_ );
+        push @h, { chg_val => '^' . $_, chg_nam => $charge->{ 'name' } }
+          if (    $charge->{ 'name' } =~ /\S/
+               && $charge->{ 'num' } =~ /\S/ );
+      }
+      $chart_hash{'charges'} = \@h;
+    }
+
+    if (@CPT) {
+      $chart_hash{'edit_cpt'} = 1;
+      my @h;
+      foreach ( @CPT ) {
+        my $cpt = svc( $_ );
+        push @h, { cpt_val => '^' . $_, cpt_nam => $cpt->{ 'name' } };
+      }
+      $chart_hash{'cpt'} = \@h;
+    }
+  }
+  $chart_hash{'mac_val'}      = $mac_val;
+  $chart_hash{'append_macro'} = ( $APPEND_MACRO );
+  &end;
+
+  # Macro Import
+}
+elsif ( $MODE eq 'i' ) {
+  &top;
+  &menu;
+  $chart_hash{'macro_import'} = 1;
+  if ( $RESFILE ) {
+    my $fh;
+    open $fh, '<', $RESFILE;
+    $RESFILE = <$fh>;
+    close $fh;
+    my $disp_res_file = hex_decode( $RESFILE );
+    $disp_res_file =~ tr/_/ /;
+    $chart_hash{'res_file'} = $disp_res_file;
+    unlink( $RESFILE );
+  }
+  &mnu;
+  &end;
+
+  # Delete macro
+}
+elsif ( $WHAT eq 'm' && $MODE eq 'v' && @DELETE ) {
+  foreach my $ff ( @DELETE ) {
+    my $decoded_ff = hex_decode( $ff );
+    my $test_filename = $MACROOT . $decoded_ff . '.txt';
+    $ff = $decoded_ff if ( -e $test_filename );
+    unlink( $MACROOT . $ff . '.txt' );
+  }
+  my %grouping = &xml_parser;
+  my ( $grouped_macro, @macro_list, $change_group );
+  foreach my $grp ( keys %{ $grouping{ GROUP } } ) {
+    if ( $grouping{ GROUP }{ $grp }{ ITEM } ) {
+      $grouped_macro = '';
+      @macro_list    = ();
+      foreach my $item ( @{ $grouping{ GROUP }{ $grp }{ ITEM } } ) {
+        $item =~ tr/ /\_/;
+        if ( grep { $item eq $_ } @DELETE ) {
+          $grouped_macro = $grp;
+        }
+        else {
+          $item =~ tr/_/ /;
+          push @macro_list, $item;
+        }
+      }
+      if ( $grouped_macro ) {
+        $change_group = 1;
+        if ( @macro_list ) {
+          @{ $grouping{ GROUP }{ $grouped_macro }{ ITEM } } =
+            @macro_list;
+        }
+        else {
+          delete $grouping{ GROUP }{ $grouped_macro }{ ITEM };
+        }
+      }
+    }
+  }
+  if ( $change_group ) {
+    XMLout(
+            \%grouping,
+            'RootName'   => 'template_groups',
+            'OutputFile' => $MACROOT . $USER . '.macrogrp'
+          );
+  }
+  print IBEX::MasterPage::HTTP_CONTENT_TEXT(), "\n", IBEX::MasterPage::HTTP_NO_CACHE(), "\n\n";
+  print '["', join( '","', @DELETE ), '"]';
+  exit;
+
+  # Rename Macro/Group
+}
+elsif ( $WHAT eq 'm' && $MODE eq 'v' && $RENAME ) {
+  my %grouping        = &xml_parser;
+  my $test_macro_name = $MACROOT . $OLD_NAME . '.txt';
+  unless ( -e $test_macro_name ) {
+    $OLD_NAME = hex_decode( $OLD_NAME );
+  }
+
+  if ( $OLD_GNAME ) {
+    my $OLD_GROUP = $OLD_GNAME;
+    $RENAME =~ tr/^ /_/;
+
+    if ( $grouping{ GROUP }{ $OLD_GROUP }{ ITEM } ) {
+      foreach my $item ( @{ $grouping{ GROUP }{ $OLD_GROUP }{ ITEM } } )
+      {
+        push @{ $grouping{ GROUP }{ $RENAME }{ ITEM } }, $item;
+      }
+    }
+
+    delete $grouping{ GROUP }{ $OLD_GNAME };
+    XMLout(
+            \%grouping,
+            'RootName'   => 'template_groups',
+            'OutputFile' => $MACROOT . $USER . '.macrogrp'
+          );
+  }
+  else {
+    my ( $grouped_macro, @macro_list );
+    foreach my $grp ( keys %{ $grouping{ GROUP } } ) {
+      last if ( $grouped_macro );
+      @macro_list = ();
+      if ( $grouping{ GROUP }{ $grp }{ ITEM } ) {
+        foreach my $item ( @{ $grouping{ GROUP }{ $grp }{ ITEM } } ) {
+          if ( $item eq $OLD_NAME ) {
+            $grouped_macro = $grp;
+          }
+          else {
+            push @macro_list, $item;
+          }
+        }
+      }
+    }
+    if ( $grouped_macro ) {
+      @{ $grouping{ GROUP }{ $grouped_macro }{ ITEM } } = @macro_list;
+      my $NEW_NAME = $RENAME;
+      $NEW_NAME =~ tr/_/ /;
+      push @{ $grouping{ GROUP }{ $grouped_macro }{ ITEM } }, $NEW_NAME;
+      XMLout(
+              \%grouping,
+              'RootName'   => 'template_groups',
+              'OutputFile' => $MACROOT . $USER . '.macrogrp'
+            );
+    }
+    $RENAME =~ tr/ /_/;
+    rename $MACROOT . $OLD_NAME . '.txt', $MACROOT . $RENAME . '.txt';
+  }
+}
+
+&top;
+&menu;
+
+if ( $NEW_GRPNAME =~ /\S/) {
+  $GROUPS{ GROUP }{ $NEW_GRPNAME }{ ITEM } = [ () ];
+}
+if ( ( $MODE eq 'm' ) && ( $SAVE_GRP || $NEW_GRP ) ) {
+  my $file = $MACROOT . $USER . '.macrogrp';
+  XMLout(
+          \%GROUPS,
+          'RootName'   => 'template_groups',
+          'OutputFile' => $MACROOT . $USER . '.macrogrp'
+        );
+  if ( $AJAX ) { exit; }
+}
+
+if ( $WHAT eq 'sd' ) {
+  $chart_hash{'interface'} = 1;
+  if ( $ORG->get_field('gottxt') eq 'Y' && $OPTS->get_option($OPTS->TEXT_INF_BUTTON()) eq $OPTS->YES() ) {
+    doc_interface( 'M' );
+  }
+  $chart_hash{'interface_confirmation'} = 'Chart queued for interface';
+  $WHAT = 'S';
+  end();
+}
+elsif ( $WHAT eq 'V' ) { # Verify
+  $chart_hash{'verify'} = 1;
+  require 'lib09.ibx';
+  my @verify = IBEX::SIGN::verify_new_chart( $IBEX, $SITE, $ROOT );
+  if ( scalar @verify == 0 ) {
+    err('No signatures to verify');
+  }
+  my @h;
+  foreach my $verify_txt ( @verify ) {
+    $verify_txt =~ s/\n/\<BR\>/;
+    push @h, {'verify_txt' => $verify_txt, 'err' => $verify_txt =~ /ERROR/};
+  }
+  $chart_hash{'verify_data'} = \@h;
+  &end;
+
+# Past history lookup
+} elsif ( $WHAT eq 'h' && $PAT->get_field($HISTORY_MAIN_ID) =~ /\S/ ) {
+  require 'lib34.ibx';
+  my $chart_lock = IBEX::CHARTING::chart_lock($ORG->get_field('chart_lk_period'), $PAT->get_field('exitdate'));
+
+  # Assemble other sites sharing with this one
+  my @SHARESITES = ( $SITE );
+  if ( $ORG->get_field('siteshare') eq 'Y' ) {
+    my $sql = "SELECT site FROM org WHERE status='A' AND siteshare='Y'";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      push( @SHARESITES, $res->{ 'site' } );
+    }
+  }
+
+  my ( $count, @rows, @hh );
+  my $form_number = 0;
+  my $sql = "SELECT ibex,site FROM hst WHERE $HISTORY_MAIN_ID=? AND ibex < ? AND site IN(" . (join ',', ('?') x @SHARESITES) .') ORDER BY ibex DESC';
+  my $pat_id = $PAT->get_field($HISTORY_MAIN_ID);
+  while ( my $res = $IDB->select_rows($sql, $pat_id, $IBEX, @SHARESITES ) ) {
+    push @rows, $res;
+  }
+  $count                     = @rows;
+  $chart_hash{'maxhst_cond'} = $count > MAX_HISTORY;
+  $chart_hash{'max_hst'}     = MAX_HISTORY;
+  $chart_hash{'prev_hst'}    = $count;
+  my $charting_perm =  $GRID->is_write( IBEX::Permission::PHYSICIAN_CHART() )
+                    || $GRID->is_write( IBEX::Permission::NURSE_CHART() )
+                    || $GRID->is_write( IBEX::Permission::CARE_COORD_CHART() );
+
+  my %nums = map {$_ => 1} @NUM;
+  my $no_entry_label;
+  my $enter_label;
+  my @title_fields;
+
+  if ($nums{IBEX::EMR::NCT_CARE_COORD_REQUEST()}) {
+    while (my $nct = $IDB->select_rows('SELECT num FROM nct WHERE site=? AND doctype=?',$ORG->get_field('nctcs'),'CC')) {
+      $nums{$nct->{'num'}} = 1;
+    }
+    $chart_hash{'past_hst'} = 'past_coord_entry';
+    $no_entry_label = 'NO CARE COORDINATION WAS ENTERED FOR THIS VISIT';
+    @title_fields = ('section','part');
+  }
+  else {
+    if (!keys %nums) {
+      $nums{IBEX::EMR::NCT_PAST_MEDICAL_HISTORY()} = 1;
+    }
+    if ($nums{IBEX::EMR::NCT_PAST_MEDICAL_HISTORY()}) {
+      $no_entry_label = 'NO PATIENT HISTORY WAS ENTERED FOR THIS VISIT';
+      $enter_label = 'Enter';
+    }
+    $chart_hash{'past_hst'} = 'past_hst_entry';
+    @title_fields = ('part');
+  }
+  foreach my $arow ( @rows[ 0 .. MAX_HISTORY - 1 ] ) {
+    last if !$arow;
+    my %hh = ('entry_time' => IBEX::Time::date2str($arow->{'ibex'}));
+    if ($arow->{'ibex'} lt $ORG->get_field('firstnct')) {
+      $hh{'no_chart_found'} = 'This visit has a 2.x version chart.  That chart version is incompatible with this operation.';
+      push @hh, \%hh;
+      next;
+    }
+    my $EMR = IBEX::EMR->new($arow->{'site'}, $arow->{'ibex'});
+    my @dats = @{$EMR->get_emr_lines()};
+    if ($EMR && @dats) {
+      $hh{'found_chart'} = 1;
+      my ($foundhist, %cons, @h);
+      foreach (@dats) {
+        next if $_->{'status'} eq IBEX::EMR::INACTIVE();
+        next unless $nums{$_->{'nct'}};
+        my $consflds = cht(@{IBEX::EMR::Line->new($_)->data()});
+        my $key = join('|', @{$_}{'nct','section','part'});
+        $cons{$key} .= ' ' . $consflds;
+      }
+      foreach my $conskeys (keys %cons) {
+        my %flds;
+        @flds{'nct','section','part'} = split /\|/, $conskeys;
+        $cons{$conskeys} =~ s/^\s+//;
+        $foundhist = 1 if ($flds{'part'});
+        my $title = join ': ', @flds{@title_fields};
+
+        push(@h, {
+          'hst_title' => $title,
+          'hst_val'   => 'mac_use' . $conskeys,
+          'hst_nam'   => $cons{$conskeys},
+        });
+      }
+      $hh{'entry_data'} = \@h;
+      $hh{'pat'}        = $IBEX;
+      $count += $foundhist;
+
+      # If we found history, but don't have permission to write to the chart,
+      # or the chart has been locked, we shouldn't display the form
+      if ( $chart_lock ) {
+        $hh{'chart_lock'} = 1;
+      }
+      elsif ( $foundhist && $charting_perm ) {
+        $hh{'found_hst'}   = 1;
+        $hh{'form_number'} = $form_number;
+        $form_number++;
+      }
+      $hh{'no_pat_hst'}  = $no_entry_label;
+      $hh{'enter_label'} = $enter_label;
+    }
+    else {
+      $hh{'no_chart_found'} = 'NO CHART FOUND FOR THIS VISIT';
+    }
+    push @hh, \%hh;
+  }
+  $chart_hash{'hst_data'} = \@hh;
+  &end;
+}
+
+# Manage Macros
+if ( $WHAT eq 'm' ) {
+  $chart_hash{'macro_use'} = 1;
+  $chart_hash{'expcol'}    = 1;
+
+  my $drfh;
+  opendir( $drfh, $MACROOT );
+  use locale;
+  foreach my $FIL ( sort { uc( $a ) cmp uc( $b ) } readdir( $drfh ) ) {
+    if ( substr( $FIL, -4 ) eq '.txt' ) {
+      my $filename = uc( substr( $FIL, 0, -4 ) );
+      ###   If legacy macro name has &, escape it   ###
+      $filename =
+        IBEX::Escape::url_escape( $filename )
+        if ( $filename =~ /\&/g );
+      my $disp_filename = hex_decode( $filename );
+      $disp_filename =~ tr/_/ /;
+      push( @NUM, $filename );
+      push( @NAM, $disp_filename );
+    }
+  }
+  closedir( $drfh );
+  my $file = $MACROOT . $USER . '.macrogrp';
+  my %grouping;
+  if (  @NUM
+     && -s $file
+     && ( $MODE eq 'u' || $MODE eq 'a' || $MODE eq 'm' || $MODE eq 'v' )
+    )
+  {
+    %grouping = &xml_parser;
+    if ( !defined( $ETG ) ) {
+      $ETG = $DRS->display_options->get_option(IBEX::DisplayOptions::CHART_SECTION_DISPLAY());
+    }
+  }
+  my $rgrouping = %grouping ? \%grouping : undef;
+  &mnu( $rgrouping );
+  &seq( $rgrouping );
+  if ( $MODE ne 'v' || $FILE !~ /\S/ ) {
+    &end;
+  }
+  else {
+    show();
+    &end;
+  }
+}
+
+sub mnu {
+  if ( ref( $_[0] ) ) {
+    $chart_hash{'groups'} = 1;
+    my $wording = 'Expand All';
+    my $p       = '1';
+    if ( $ETG ) { $wording = 'Collapse All'; $p = '0'; }
+    $chart_hash{'etg_p'} = $p;
+  }
+}
+
+sub show {
+  $chart_hash{'show'} = 1;
+  my ( @MACS, @data );
+  if ( $_[0] ) {
+    @data = @{ $_[0] };
+    $chart_hash{'data_cond'} = ( scalar @data == 0 );
+    $chart_hash{'macinfo_cond'} = ( substr( $MODE, 1, 1 ) eq 'e' );
+    if ( scalar @data == 0 ) {
+      return;
+    }
+  }
+  elsif ( $FILE ) {
+    my $fh;
+    open( $fh, '<', $MACROOT . $FILE . '.txt' );
+    @data = <$fh>;
+    close $fh;
+  }
+  chomp @data;
+  my @NUMS;
+  push @NUMS, ( split /\|/ )[0] for @data;
+  @MACS = @data; #@MACS can not be re-ordered with out breaking the line numbering used in the check box below
+
+  my %mac_info = get_macro_info('num IN (' . (join ',', ('?') x @NUMS) . ')', @NUMS );
+  $FILE =~ tr/_/ /;
+  $chart_hash{'macro_file'} = hex_decode( $FILE );
+  my ( $head, @h, %hid_macs );
+
+  for ( my $IX = 0; $IX < @MACS; $IX++ ) {
+    my $parsed_macro = IBEX::EMR::Line->new('19000101000000|' . $MACS[$IX]); # add a bogus header so the Line library can parse the macro
+    my $tname = $mac_info{ $parsed_macro->nct() } || $parsed_macro->section();
+    my %h = (
+              show_cond  => ($head ne $tname),
+              show_tname => $tname,
+              show_prev  => $head,
+              mac_num    => $IX,
+              new_cond2  => ($_[0] && $MODE eq 'k'),
+              w_cond     => ($WHAT eq 'd'),
+              show_hname => $parsed_macro->part(),
+              ebe_cond   => ($_[0] && substr( $MODE, 1, 1 ) eq 'e' && !$MAC_INFO)
+            );
+
+    $head = $tname;
+
+    my ( $text, $sect_chg ) = cht(@{$parsed_macro->data()});
+    if ( $_[0] && substr( $MODE, 1, 1 ) eq 'e' ) {
+      my $txt = ( $sect_chg ) ? "|$sect_chg" : "";
+      my $name = 'mac_use' . $parsed_macro->nct() . "|$tname|" . $parsed_macro->part() . $txt;
+      $name = "^U" if $WHAT eq 'd';
+      $h{ fld_name } = $name;
+      $hid_macs{ $parsed_macro->nct() } = 1;
+    }
+    $h{ show_text } = $text;
+    my $img   = 'up';
+    my $class = 'HIDE';
+    if ( $ETG || $MODE eq 'k' || $MODE eq 'ue' ) {
+      $img   = 'down';
+      $class = 'SHOW';
+    }
+    $h{ 'lst_img' }   = $img;
+    $h{ 'lst_class' } = $class;
+    push @h, \%h;
+  }
+  $chart_hash{'show_data'} = \@h;
+  my $mac_val = join( ",", keys( %hid_macs ) );
+  return $mac_val;
+}
+
+sub seq {
+  my $seq = 2;
+  my $has_groups;
+  if ( ref( $_[0] ) ) {
+    my ( @purge_list, @add_groups );
+    use locale;
+    foreach
+      my $agroup ( sort { $b cmp $a } keys( %{ $_[0]->{ GROUP } } ) )
+    {
+      my @tmp_group;
+      if ( $_[0]->{ GROUP }{ $agroup }{ ITEM } ) {
+        foreach my $aitem ( @{ $_[0]->{ GROUP }{ $agroup }{ ITEM } } ) {
+          for ( my $ix = 0; $ix < @NAM; $ix++ ) {
+            $aitem =~ tr/_/ /;
+            $aitem = hex_decode( $aitem );
+            if ( $NAM[$ix] eq $aitem ) {
+              push( @tmp_group, [ $NAM[$ix], $NUM[$ix] ] );
+              push( @purge_list, $ix );
+              last;
+            }
+          }
+        }
+      }
+      if ( ( ( $MODE ne 'm' ) && ( @tmp_group ) ) || ( $MODE eq 'm' ) )
+      {
+        push( @add_groups, [ $agroup, \@tmp_group ] );
+      }
+    }
+    foreach ( @purge_list ) { $NAM[$_] = undef; $NUM[$_] = undef; }
+    @NAM = grep { defined( $_ ); } @NAM;
+    @NUM = grep { defined( $_ ); } @NUM;
+    foreach ( @add_groups ) {
+      unshift( @NAM, $_->[0] );
+      unshift( @NUM, $_->[1] );
+      $has_groups++;
+    }
+  }
+
+  my $per_col = int( @NUM / $seq );
+  if ( $MODE eq 'm' ) {
+    &group_listing( $has_groups - 1 );
+    &manage_listing( $per_col * $seq, $has_groups );
+  }
+  else {
+    my @h;
+    for ( 1 .. $seq ) {
+      my %h = &lst( $per_col );
+      push @h, \%h;
+    }
+    $chart_hash{'macro_lst'} = \@h;
+  }
+}
+
+# Handles printing of macro groups and macros when not in "Groups" mode
+sub lst {
+  my $limit = shift;
+  my $img   = 'up';
+  my $class = 'HIDE';
+  if ( $ETG ) {
+    $img   = 'down';
+    $class = 'SHOW';
+  }
+  my @h;
+  my $macro_aname = substr( $MODE, 0, 1 ) eq 'v' ? "#MAC" : '';
+  my $edit_macro  = $edit_before_entry && $MODE ne 'v';
+  my $macro = {
+           uav_cond => ( $MODE eq 'u' || $MODE eq 'a' || $MODE eq 'v' ),
+           manage_cond => ( $MODE eq 'v' ),
+           lst_class   => $class,
+           lst_img     => $img,
+           pat         => $IBEX,
+           rename_group_label => 'Rename group to:',
+  };
+
+  for ( 0 .. $limit ) {
+    my ( $nam, $num ) = ( shift( @NAM ), shift( @NUM ) );
+    last unless defined( $num );
+
+    my %h = %{ $macro };
+    $h{ lst_gname } = $nam;
+    $nam =~ tr/_/ /;
+    $h{ lst_nam }   = hex_decode( $nam );
+    $h{ enum_cond } = ( $MODE eq 'e' && $num =~ /\S/ );
+    $h{ ref_cond }  = ( ref( $num ) );
+    $h{ lst_num }   = $num if ( $MODE eq 'd' );
+
+    if ( $MODE eq 'u' || $MODE eq 'a' || $MODE eq 'v' ) {
+      my ( $sub_list, @ele, @hh );
+      my $ele_grp = 0;
+      if ( ref( $num ) ) {
+        my $id = 'lst' . ++$IDCOUNT;
+        $h{ lst_id } = $id;
+        @ele = @{ $num };
+        $sub_list = 1;
+      }
+      else {
+        $ele[0] = [ $nam, $num ];
+        $sub_list = 0;
+      }
+      foreach my $aele ( sort { $a->[0] cmp $b->[0] } @ele ) {
+        my $prog   = '4c.mpex';
+        my $target = 'left';
+        my $param  = 'm=';
+        my $title  = 'Enter macro';
+        if ( $edit_macro ) {
+          $prog   = '5a.mpex';
+          $target = 'right';
+          $param  = 'w=m&m=' . $MODE;
+          $param .= 'e' if ( $MODE ne 'v' );
+          $param .= '&f=';
+          $title = 'Edit macro';
+        }
+        elsif ( $MODE eq 'v' ) {
+          $prog   = '5a.mpex';
+          $target = 'right';
+          $param  = 'w=m&m=v&f=';
+          $title  = 'Click to view macro content';
+        }
+
+        $param = 'appmac=1&' . $param if ( $MODE eq 'a' );
+
+        push @hh,
+          {
+            prog               => $prog,
+            param              => $param,
+            mac_nam            => $aele->[0],
+            lst_mname          => $aele->[1],
+            macro_name         => $macro_aname,
+            target             => $target,
+            sub_list           => $sub_list,
+            lst_pat            => $IBEX,
+            manage_cond        => ( $MODE eq 'v' ),
+            title              => $title,
+            rename_macro_label => 'Rename Macro',
+            ele_grp            => $ele_grp
+          };
+      }
+      $h{ lst_data } = \@hh;
+    }
+    elsif ( $MODE eq 'e' && $num =~ /\S/ ) {
+      $h{ lst_num } = $num;
+    }
+    push @h, \%h;
+  }
+  return ( lst => \@h );
+}
+
+# Handles printing of non-grouped macros when in "Groups" mode
+sub manage_listing {
+  $lists++;
+  $chart_hash{'lstclr_cond'} = ( $#NAM < 0 );
+  $chart_hash{'lists'}       = $lists;
+  my @h;
+  for ( $_[1] .. $_[0] ) {
+    my ( $nam, $num ) = ( shift( @NAM ), shift( @NUM ) );
+    last unless defined( $num );
+    my ( @ele, %h, @hh );
+    $ele[0] = [ $nam, $num ];
+    foreach my $aele ( @ele ) {
+      push @hh, { nongrp_mac => $aele->[0] };
+    }
+    $h{ mng_data } = \@hh;
+    push @h, \%h;
+  }
+  $chart_hash{'manage_lst'} = \@h;
+}
+
+# Handles printing of grouped macros when in "Groups" mode
+sub group_listing {
+  my $img   = 'up';
+  my $class = 'HIDE';
+  if ( $ETG ) {
+    $img   = 'down';
+    $class = 'SHOW';
+  }
+  my @h;
+  for ( 0 .. $_[0] ) {
+    my ( $nam, $num ) = ( shift( @NAM ), shift( @NUM ) );
+    my ( @ele, @hh );
+    $nam =~ tr/_/ /;
+    my %h = (
+              grpref_cond => ( ref( $num ) ),
+              grp_img     => $img,
+              grp_nam     => hex_decode( $nam ),
+              grp_num     => $num,
+              grp_class   => $class
+            );
+    if ( ref( $num ) ) {
+      $lists++;
+      $groups++;
+      my $id = 'lst' . ++$IDCOUNT;
+      $h{ grp_id } = $id;
+      push( @NAMES, $nam );
+      @ele = @{ $num };
+    }
+    $h{ grp_lists } = $lists;
+    foreach my $aele ( sort { $a->[0] cmp $b->[0] } @ele ) {
+      push @hh, { grp_mac => $aele->[0] };
+    }
+    $h{ grp_data } = \@hh;
+    push @h, \%h;
+  }
+  $chart_hash{'group_lst'} = \@h;
+}
+
+sub end {
+  $chart_hash{'end'} = 1;
+  if ( $MODE eq 'm' ) {
+    $chart_hash{'name_vals'} = join( "^", @NAMES );
+    my @h;
+    for ( my $i = 1; $i <= $groups; $i++ ) {
+      push @h, { list_num => $i };
+    }
+    $chart_hash{'group_list'} = \@h;
+    $chart_hash{'list_str'} = join(
+      ",",
+      map {
+            "list"
+          . $_->{ 'list_num' }
+          . "_value"
+        } @h
+    );
+    my @hh;
+    my $n;
+    for ( my $i = 1; $i <= $lists; $i++ ) {
+      if ( $i <= $groups ) {
+        $n =
+            ",\"list$i"
+          . "_value\",1,\"ibex5a.mpex?ajax=1&m="
+          . $MODE . "&w="
+          . $WHAT . "&p="
+          . $IBEX
+          . '","list_value_fields"';
+      }
+      else {
+        $n = "";
+      }
+      push @hh, { list_num1 => $i, list_cont => $n };
+    }
+    $chart_hash{'drag_drop'} = \@hh;
+  }
+  push( @chart_data, \%chart_hash );
+  html_output();
+  exit 0;
+}
+
+sub cht {
+  my @PRS = @_;
+
+  my $retval;
+  return $retval unless @PRS;
+
+  my @sect;
+  foreach my $chart_data (@PRS) {
+    next unless ref $chart_data; # Should really not be needed: this function gets called on past medical history, and lines already made into macros; should never be e.g. flowsheet entries
+
+    my $PC = substr( $chart_data->chart_writer(), 0, 1 );
+    my $EC = substr( $chart_data->chart_writer(), 1 );
+    my $VAL = IBEX::Escape::html_escape($chart_data->value());
+    if ( $chart_data->cbd() =~ /\S/ ) {
+      push @CHG, $chart_data->cbd();
+      push @sect, $chart_data->cbd();
+    }
+    my $POSITIVE = $chart_data->abnormal();
+    my $POSLT    = '';
+    my $POSRT    = '';
+    if ( $PC eq 'U' && $VAL ne '' ) {
+      $POSITIVE = 'U';
+      $PC = 'C';
+    }
+    if ( $PC eq 'u' && $VAL ne '' ) {
+      $POSITIVE = 'U';
+      $PC = 'c';
+    }
+
+    if ( $WHAT eq 'm' && ( $MAC_INFO || substr( $MODE, 1, 1 ) ne 'e' ) ) {
+      $POSRT = '</SPAN>';
+      $POSLT =
+        ( $POSITIVE eq 'U' )
+        ? '<SPAN CLASS="abnormal_data">'
+        : '<SPAN CLASS="not_my_data">';
+    }
+    if ( $PC eq 'D' || $PC eq 'd' || $PC eq 'N' || $PC eq 'n' ) {
+      $retval .= $POSLT . $VAL . $POSRT . ', ';
+      next;
+    }
+    if ($VAL =~ /\S/) {
+      if ( $PC eq 'Y') {
+        $retval .= app( $VAL, $EC, $POSLT, $POSRT );
+      }
+      if ( $PC eq 'C') {
+        $retval .= app( $VAL, $EC, $POSLT, $POSRT );
+      }
+      if ( $PC eq 'c') {
+        $retval .= $POSLT . $VAL . $POSRT;
+      }
+      if ( $PC =~ /^[sS]$/ ) {
+        $retval .= app( $VAL, $EC, $POSLT, $POSRT );
+      }
+      if ( $PC eq 'E') {
+        $retval .= $EC . ' ' . $VAL . ', ';
+      }
+    }
+  }
+  if ( substr( $retval, -2 ) eq ', ' ) {
+    $retval = substr( $retval, 0, -2 );
+  }
+  if ( substr( $retval, -4 ) eq '<BR>' ) {
+    $retval = substr( $retval, 0, -4 );
+  }
+
+  $retval =~ tr/ / /s;
+  $retval =~ s/(\.(\s)?\.)$/\./;
+  $retval =~ s/^\s+//;
+  $retval =~ s/\s+$//;
+
+  $retval .= '.' unless $retval =~ /\.(?:<\/SPAN>)?$/; # Don't put a black period after a red one.
+
+  return (wantarray ? ($retval, join(",", @sect)) : $retval);
+}
+
+sub app {
+  my ( $VAL, $EC, $POSLT, $POSRT ) = @_;
+  my $appval = "$EC $POSLT" . $VAL . $POSRT . ', ';
+  $appval;
+}
+
+sub doc_interface {
+  my $trigger = $_[0];
+
+  # Opt 79 = HSF Text Trigger ( Not equal to Database )
+  if ( substr( $ORG->get_field('opts'), 79, 1 ) ne 'D' ) {
+
+    open( my $fh, '>',
+          $ROOT . 'link' . $IBEX::DIR . 'txt' . $IBEX::DIR . $IBEX );
+          print $fh '5a:', $trigger;
+    close $fh;
+
+  }
+
+  #  Opt 79 = HSF Text Trigger ( Not equal to Text )
+  if ( substr( $ORG->get_field('opts'), 79, 1 ) ne 'T' ) {
+
+    my $arguments = {
+      interface => 'txt',
+      ibex      => $IBEX,
+      userid    => $USER,
+      source    => '5a:' . $trigger,
+      org       => $ORG,
+    };
+
+    # Create trigger
+    my $error = IBEX::Interfaces::Trigger::create( $arguments );
+
+    if ( defined $error ){
+
+      IBEX::Utils::dtfl( "Cannot create ensemble trigger for txt interface. IBEX: $IBEX ERROR: $error" );
+    }
+
+  }
+
+}
+
+sub svc {
+  my $type = substr( $_[0], 1, 1 );
+  my $code = substr( $_[0], 2 );
+  my ( $res, $tbl );
+  if    ( $type eq 'S' ) { $tbl = 'svc'; }
+  elsif ( $type eq 'C' ) { $tbl = 'cpt'; }
+  elsif ( $type eq 'I' || $type eq 'P' ) { $tbl = 'icd'; }
+  if ( $tbl ) {
+    $res =
+      $IDB->select_row( "SELECT name FROM $tbl WHERE code='$code'" );
+  }
+  elsif ( $type eq 'X' ) {
+    my $svccs = $ORG->get_field('svccs');
+    $res = $IDB->select_row('SELECT grp.num,cde.name FROM grp,cde WHERE cde.site=? AND grp.site=? AND grp.num=cde.num AND cde.type=? AND cde.altcode=?',
+                            $svccs, $svccs, 'G', $code
+    );
+  }
+  return $res;
+}
+
+sub xml_parser {
+  my %grouping;
+
+  my $grpfile = $MACROOT . $USER . '.macrogrp';
+  my $xml;
+  eval {
+    $xml = XMLin(
+                  $grpfile,
+                  'ForceArray' => 1,
+                  'KeyAttr'    => { 'name' => 'name' }
+                );
+  };
+
+  my %grp;
+  foreach my $sel ( @{ $xml->{ GROUP } } ) {
+    $grp{ GROUP }{ $sel->{ name } }{ ITEM } = $sel->{ ITEM } || [];
+  }
+  if ( !$@ ) { %grouping = %grp; }
+  %grouping;
+}
+
+sub menu {
+  if ( $IBEX ) {
+    require 'lib34.ibx';
+    $chart_hash{'show_menu'} =
+      IBEX::CHARTING::menu( $ROOT, $USER, $SITE, $IBEX,
+                            $GRID, $PAT->get_all_fields(), $ORG->get_all_fields(), 1);
+  }
+}
+
+sub top {
+  $chart_hash{'show_top'} = 1;
+  $page->screen_name('Charting');
+  if ( $FROM ) {
+    $page->javascript('javascript/chart_menu.js');
+    print $page->get_display();
+    return;
+  }
+
+  $page->no_fixed_header(1);
+
+  unless ( $AJAX ) {
+    $page->focus('pin');
+    $page->onload('resizeContent()');
+  }
+
+  if ($chart_hash{'search_cond'}) {
+    $page->javascript({'javascript/page_search.js' => 'load'});
+    $page->javascript({'javascript/charting.js' => 'load'});
+    $page->onload("PageSearch('searcher', {'matchCount':'search_results','selectors':'A.ibexlist','matchType':'show','afterSearch':function(){updateGroupDisplay();},'beforeSearch':function(){accordian_all(false)}});");
+  }
+
+  $page->onload('fixedHeader();');
+  $page->javascript({'javascript/chart_menu.js' => 'load'});
+  $page->javascript('javascript/macro.js');
+  $page->calendar(1);
+  print $page->get_display;
+  $chart_hash{'top_cond'} = $DRS->display_options->get_option(IBEX::DisplayOptions::TOUCH_SCREEN_FRIENDLY()) eq IBEX::DisplayOptions::YES();
+}
+
+sub err {
+  my $message = shift;
+  $page->no_fixed_header(!$FROM);
+  $page->editchecks($message);
+  print $page->get_display();
+  exit;
+}
+
+sub get_macro_info {
+  my $extra_query = shift;
+  my @extra_query_params = @_;
+  my %mac_info;
+  my $sql = "SELECT DISTINCT num,tname FROM nct WHERE $extra_query AND site=?";
+
+  my $nctcs = $ORG->get_field('nctcs');
+  while ( my $res = $IDB->select_rows($sql, @extra_query_params, $nctcs) ) {
+    $mac_info{ $res->{ 'num' } } = $res->{'tname'};
+  }
+  return %mac_info;
+}
+
+sub hex_decode {
+  my $file_name = shift;
+  $file_name =~ s/%([0-9a-f][0-9a-f])/chr(hex($1))/egi;
+  $file_name =~ s/</\&lt;/g;
+  $file_name =~ s/>/\&gt;/g;
+  return $file_name;
+}
+
+sub decode_html {
+  my $array = \@_;
+  my $c;
+  my %entity2char = (
+                      amp  => '&',    # ampersand
+                      'gt' => '>',    # greater than
+                      'lt' => '<',    # less than
+                      quot => '"',    # double quote
+                      apos => "'",    # single quote
+                    );
+
+  for ( @{ $array } ) {
+    s/(&\#(\d+);?)/$2 < 256 ? chr($2) : $1/eg;
+    s/(&\#[xX]([0-9a-fA-F]+);?)/$c = hex($2); $c < 256 ? chr($c) : $1/eg;
+    s/(&(\w+);?)/$entity2char{$2} || $1/eg;
+  }
+  $array->[0];
+}
+
+sub edt_macro_name {
+  my $macro_name = shift;
+  $macro_name =~ tr/ /_/;
+  $macro_name =~ tr/a-z/A-Z/;
+  $macro_name =
+    IBEX::Escape::url_escape( $macro_name );
+  return $macro_name;
+}
+
+sub edt {
+  my $val = shift;
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+  $val =~ tr/ / /s;
+  $val =~ tr/^/ /;
+  $val =~ tr/\"//d;
+
+  return $val;
+}
+
+sub html_output {
+
+  # Start template
+  foreach my $chart ( @chart_data ) {
+
+    # Save new macro
+    if ( $chart->{ new_cond } ) {
+      html_top( $chart );
+      html_macro_menu( $chart );
+      print '<FORM METHOD=POST ACTION="ibex5a.mpex" TARGET=right>',"\n";
+      html_macro_show( $chart );
+      print '<DIV align="RIGHT" style="padding-right:4px" id="bottomDiv">',"\n";
+      if ( $chart->{ view_cond } ) {
+        print '<INPUT TYPE=HIDDEN NAME="p" VALUE="',
+          $chart->{ pat_num } . '">', "\n",
+          '<INPUT TYPE=HIDDEN NAME="w" VALUE="m">',  "\n",
+          '<INPUT TYPE=HIDDEN NAME="m" VALUE="kk">', "\n",
+          '<INPUT TYPE="HIDDEN" NAME="group_names" VALUE="',
+          $chart->{ grp_names }, '">', "\n",
+          $chart->{ macro_name_label },
+          ' <INPUT NAME=f SIZE=22 MAXLENGTH=40>', "\n";
+        if ( $chart->{ grp_cnt } ) {
+          print '<BR><INPUT TYPE=CHECKBOX NAME="savgrp">',
+            $chart->{ save_in_grp }, "\n",
+            '<SELECT NAME="grplst" class="font_normal">', "\n",
+            '<OPTION VALUE="" SELECTED>', $chart->{ sel_grp_name },
+            '</OPTION>',                  "\n";
+          foreach ( @{ $chart->{ grp_lst } } ) {
+            my $disp_grp_name = hex_decode( $_->{ grpname } );
+            print '<OPTION VALUE="', $disp_grp_name, '">',
+              $disp_grp_name, '</OPTION>', "\n";
+          }
+          print '</SELECT>', "\n";
+        }
+        print '<br>', "\n",
+          '<button type="button" class="btn size_med Blank_mid_normal" onClick="chkSave();" onmousedown="btnMouseDown(this);" style="margin-top:4px;">',
+          "\n",
+          '<span class="btn_text nowrap">', $chart->{ save_macro }, '</span>',
+          "\n",
+          '</button>', "\n";
+      }
+      print '</DIV>', "\n", '</FORM>', "\n";
+    }
+
+    # Edit Macro
+    if ( $chart->{ macro_edit } ) {
+      html_top( $chart );
+      if ( $chart->{ mac_info } ) {
+        print '<div id="fixed_content" style="border-top:1px solid #aaaaaa;">';
+        html_macro_show( $chart );
+        print '</div>', "\n";
+      }
+      else {
+        html_macro_menu( $chart );
+        print
+          '<form method="post" action="ibex4c.mpex" name="formb" target="left" style="margin-top:0px">', "\n",
+          '<span id="topRow" style="padding:10 0 10 0;">',
+          "\n";
+        print $chart->{widget}, "<br>\n";
+        print '<b>',  $chart->{ macro_label }, ': ', $chart->{ macro_file },
+          '</b>', "\n",
+          '<br><br></span>',                                       "\n",
+          '<INPUT TYPE=HIDDEN NAME="m" VALUE="', $chart->{ macro_name },'">', "\n",
+          '<span id="contentSpan" class="width_smaller" style="display:block;overflow:auto;height:100%;">', "\n";
+        html_macro_show( $chart );
+
+        if ( $chart->{ edit_chg } && @{$chart->{charges}} ) {
+          print '<P>', $chart->{ charges_label }, ':<BR>', "\n";
+          foreach ( @{ $chart->{ charges } } ) {
+            print '<INPUT TYPE=CHECKBOX NAME="^Q" VALUE="',
+              $_->{ chg_val }, '" CHECKED>', $_->{ chg_nam }, '<BR>',
+              "\n";
+          }
+        }
+        if ( $chart->{ edit_cpt } ) {
+          print '<P>', $chart->{ cpt_label }, ':<BR>', "\n";
+          foreach ( @{ $chart->{ cpt } } ) {
+            print '<INPUT TYPE=CHECKBOX NAME="^Q" VALUE="',
+              $_->{ cpt_val }, '" CHECKED>', $_->{ cpt_nam }, '<BR>',
+              "\n";
+          }
+        }
+        print
+          '<INPUT TYPE=HIDDEN NAME="p" VALUE="',  $chart->{ pat_num },
+          '">',                                   "\n",
+          '<INPUT TYPE=HIDDEN NAME="ns" VALUE="', $chart->{ mac_val },
+          '">',                                   "\n",
+          '<INPUT TYPE=HIDDEN NAME="appmac">',    "\n",
+          '<INPUT TYPE=HIDDEN NAME="entermac">',  "\n",
+          '</span>', "\n",
+          '<div align="right" style="padding:4px" id="bottomDiv">',
+          "\n",
+          '<INPUT TYPE=CHECKBOX NAME=macignore VALUE="Y" ',
+          ( ( $chart->{ ignore_macro } ) ? 'CHECKED' : '' ), ' onclick="enableMacroButtons(true)">',
+          $chart->{ ignore_macro_label }, '<br>', "\n",
+          '<button NAME=app_mac type="button" class="btn size_med Blank_mid_normal" style="margin-top:4px;" onClick="enterMacro(this.form.app_mac,',
+          "'", $chart->{ edit_macro }, "','", $chart->{ pat_num }, "'",
+          ');" onmousedown="btnMouseDown(this);">', "\n",
+          '<span class="btn_text">', $chart->{ append_label },
+          '</span>',                 "\n",
+          '</button>&nbsp;',         "\n",
+          '<button NAME=enter_mac type="button" class="btn size_med Blank_mid_normal" style="margin-top:4px;" onClick="enterMacro(this.form.enter_mac,',
+          "'", $chart->{ edit_macro }, "','", $chart->{ pat_num }, "'",
+          ');" onmousedown="btnMouseDown(this);">', "\n",
+          '<span class="btn_text">', $chart->{ enter_label }, '</span>',
+          "\n",
+          '</button>', "\n",
+          '</div>',    "\n",
+          '</FORM>',   "\n";
+      }
+    }
+
+    # Import Macro
+    if ( $chart->{ macro_import } ) {
+      html_top( $chart );
+      html_macro_menu( $chart );
+
+      print '</div>', "\n",
+        '<span id="contentSpan" class="width_smaller margin4" style="display:block;overflow:auto;">',"\n",
+        '<TABLE width="100%">',"\n",
+        '<FORM METHOD=POST ACTION=ibex2n.ibx TARGET=right ENCTYPE="multipart/form-data">',
+        "\n",
+        '<BR>', "\n";
+      print '<SPAN CLASS="title_info">', $chart->{ import_macro_msg },
+        '</SPAN> ', $chart->{ res_file }, '<P>', "\n"
+        if ( $chart->{ res_file } );
+      print '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $chart->{ pat_num },
+        '">',                    "\n",
+        '<TR><TD>', "\n",
+        '<span class="person" style="position:relative;">', "\n",
+        '<input type="file" style="z-index:2;opacity:0;filter:alpha(opacity:0);-moz-opacity:0;position:relative;text-align:right;" name="filename" id="filename" onChange="changeFile(\'hfilename\', \'filename\');" onSelect="selFile(\'hfilename\');">',
+        "\n",
+        '<input type="text" name="hfilename" id="hfilename" size="20" style="position:absolute;z-index:1;top:0px;left:0px">',
+        "\n",
+        '<button name="browse" type="button" class="btn size_med Blank_mid_normal" style="position:absolute;z-index:1;top:0px;left:149px;">',
+        "\n",
+        '<span class="btn_text">', $chart->{ browse_label }, '</span>',
+        "\n",
+        '</button>', "\n",
+        '<button NAME=upload type="button" class="btn size_med Blank_mid_normal" ONCLICK="return(ifile(this));" onmousedown="btnMouseDown(this);" style="top:0px;left:230px;position:absolute;">',
+        "\n",
+        '<span class="btn_text">', $chart->{ import_label }, '</span>',
+        "\n",
+        '</button>', "\n",
+        '</span>',   "\n",
+        '</FORM>',   "\n",
+        '</TD></TR></TABLE>',"\n",
+        '</span>',   "\n",
+        '</div>',    "\n";
+    }
+
+    # Display Macro
+    if ( $chart->{ macro_use } ) {
+      html_top( $chart );
+      html_macro_menu( $chart );
+
+      # Manage Macro's - Rename
+      if ( $chart->{ rename_cond } ) {
+        print '<span id="contentSpan" class="width_smaller" style="display:block;overflow:auto;">',"\n",
+          '<FORM METHOD=POST ACTION=ibex5a.mpex TARGET=right>',
+          "\n",
+          '<BR>',                                   "\n",
+          '<INPUT TYPE=HIDDEN NAME="p" VALUE="',    $chart->{ pat_num },
+          '">',                                     "\n",
+          '<INPUT TYPE=HIDDEN NAME="w" VALUE="m">', "\n",
+          '<INPUT TYPE=HIDDEN NAME="m" VALUE="v">', "\n",
+          '<INPUT TYPE=HIDDEN NAME="',
+          ( ( $chart->{ grp_name } ) ? 'rg' : 'rr' ), '" VALUE="',
+          (
+            ( $chart->{ grp_name } )
+            ? $chart->{ grp_name }
+            : $chart->{ macro_name }
+          ),
+          '">', "\n",
+          $chart->{ rename_macro_txt }, "\n",
+          '<INPUT SIZE=30 NAME="rtxt">', "\n",
+          '<button NAME=rename type="button" class="btn size_med Blank_mid_normal" onClick="frmSubmit();" onmousedown="btnMouseDown(this);">',
+          "\n",
+          '<span class="btn_text">', $chart->{ rename_label },
+          '</span>',                 "\n",
+          '</button>',               "\n",
+          '</FORM>',                 "\n",
+          '</span>',                 "\n",
+          '</div>',                  "\n";
+      }
+
+      # Manage Macro's - Groups
+      if ( $chart->{ group_cond } ) {
+        print
+          '<form name="macro_grouping" action="ibex5a.mpex" method="post">',
+          "\n",
+          '<table width="99%" id="topRow">', "\n",
+          '<tr>',                            "\n",
+          '<td colspan="4">',                "\n",
+          $chart->{ new_group_label },
+          '&nbsp;<input type="text" name="gn" value="" size="20">&nbsp;',
+          "\n",
+          '<button type="button" name="newgrp" class="btn size_med Blank_mid_normal" onClick="editGroup(this.form.newgrp);" onmousedown="btnMouseDown(this);">',
+          "\n",
+          '<span class="btn_text">', $chart->{ enter_label }, '</span>',
+          "\n",
+          '</button>', "\n",
+          '&nbsp;',    "\n",
+          '<button type="button" name="savegrp" class="btn size_med Blank_mid_normal" onClick="editGroup(this.form.savegrp);" onmousedown="btnMouseDown(this);">',
+          "\n",
+          '<span class="btn_text nowrap">', $chart->{ save_groups_label },
+          '</span>',                 "\n",
+          '</button>',               "\n",
+          '</td>',                   "\n",
+          '</tr>',                   "\n",
+          '<tr>',                    "\n",
+          '<td colspan="4" align="center" style="padding-top:6px;padding-bottom:6px">',
+          "\n",
+          $chart->{ add_remove_macros_txt }, "\n",
+          '</td>', "\n",
+          '</tr>', "\n",
+          '<tr>',  "\n",
+          '<td width="50%" align="center" valign="top" style="font-weight:bold;padding-bottom:6px">',
+          "\n",
+          '&nbsp;&nbsp;', $chart->{ grouped_macros_label }, "\n",
+          '</td>', "\n",
+          '<td width="50%" align="center" valign="top" class="cms_explain_bold">',
+          "\n",
+          '&nbsp;&nbsp;', $chart->{ ungrouped_macros_label },
+          '</td>',        "\n",
+          '</tr>',        "\n",
+          '</table>',     "\n";
+        print '<table width="99%">', "\n",
+          '<tr>',                                    "\n",
+          '<td width="100%" colspan="6">',           "\n",
+          '<div id="div1" class="macro_cont stl1" style="display:inline;float:left;">', "\n";
+
+        my $cnt = 0;
+        foreach ( @{ $chart->{ group_lst } } ) {
+          if ( $_->{ grpref_cond } ) {
+            $cnt++;
+            print '<br>', "\n",
+              '<div style="padding-left:4px;margin-top:-10px" CLASS="SECTION_left hand" ONCLICK="accordian(getElementById(',
+              "'lst", $cnt, "_img'),'lst", $cnt, "');", '">', "\n",
+              '<IMG name="lst" class="icon" id="', $_->{ grp_id },
+              '_img" src="/rmi/images/',           $_->{ grp_img },
+              '.gif"><span CLASS="title_info">',   $_->{ grp_nam },
+              '</span>',                           "\n",
+              '</div>',                            "\n",
+              '<div class="',                      $_->{ grp_class },
+              '" STYLE="margin-top:-0.3em;margin-bottom:-1.5em;margin-left:-3.3em;" id="lst',
+              $cnt, '">', "\n";
+          }
+          print '<br>', "\n",
+            '<ul id="list', $_->{ grp_lists },
+            '" class="draggable_ibexlist" style="padding-left:1.7em;margin-left:5em;margin-top:-0.8em;">',
+            "\n",
+            '<br>', "\n";
+          foreach my $grp ( @{ $_->{ grp_data } } ) {
+            print '<li><SPAN class="txt_color">', $grp->{ grp_mac },
+              '</span></li>', "\n";
+          }
+          print '</ul></div>', "\n" if ( $_->{ grpref_cond } );
+        }
+        print '</div>', "\n",
+          '<div ID="div2" class="macro_cont stl2" style="display:inline;float:right;">', "\n",
+          '<UL CLASS="draggable_ibexlist" STYLE="padding-left:20px;margin-left:1em;',
+          ( ( $chart->{ lstclr_cond } ) ? 'background:#eeeeee;' : '' ),
+          '" ID="list', $chart->{ lists }, '"><BR>', "\n";
+        foreach my $lst ( @{ $chart->{ manage_lst } } ) {
+          foreach ( @{ $lst->{ mng_data } } ) {
+            print '<LI><SPAN class="txt_color">', $_->{ nongrp_mac },
+              '</SPAN></LI>', "\n";
+          }
+        }
+        print '</UL>', "\n",
+          '</div>',   "\n",
+          '</div>',   "\n",
+          '</td>',    "\n",
+          '</tr>',    "\n",
+          '</table>', "\n";
+      }
+      else {
+        unless ( $chart->{ rename_cond } ) {
+          print '<span id="contentSpan" class="width_smaller margin4" style="display:block;overflow:auto;">',
+            "\n",
+            '<span id="search_results" style="font-weight:bold"></span>';
+          unless ( $chart->{ export_cond } ) {
+            print
+              '<FORM METHOD=POST ACTION="ibex4c.mpex" NAME=formb TARGET=left style="margin-top:0px">',
+              "\n",
+              '<INPUT TYPE="HIDDEN" NAME="p" VALUE="',
+              $chart->{ pat_num }, '">', "\n";
+          }
+          print $chart->{widget} if (!$edit_before_entry && $chart->{use_cond});
+          print '<TABLE width="100%">', "\n", '<TR>', "\n";
+
+          foreach my $macro ( @{ $chart->{ macro_lst } } ) {
+            print '<TD CLASS="ibexlist">', "\n";
+            foreach my $list ( @{ $macro->{ lst } } ) {
+              if ( $list->{ uav_cond } ) {
+                unless ( $list->{ search_txt } ) {
+                  if ( $list->{ ref_cond } ) {
+                    print
+                      '<DIV CLASS="SECTION_left padding txt_color hand" ONCLICK="accordian(getElementById(',
+                      "'", $list->{ lst_id }, "_img'),'",
+                      $list->{ lst_id }, "');", '">', "\n",
+                      '<IMG CLASS="icon" NAME="lst" id="',
+                      $list->{ lst_id }, '_img" src="/rmi/images/',
+                      $list->{ lst_img }, '.gif">', "\n",
+                      '<span class="title_info">', "\n";
+                    print
+                      '<A class="standard_link" HREF="ibex5a.mpex?w=m&m=rm&p=',
+                      $list->{ pat }, '&g=', IBEX::Escape::url_escape($list->{ lst_gname }),
+                      '" TARGET=right TITLE="',
+                      $list->{ rename_group_label },
+                      '" onClick="cancelEvt();">', "\n"
+                      if ( $list->{ manage_cond } );
+                    print $list->{ lst_nam }, "\n";
+                    print '</A>', "\n" if ( $list->{ manage_cond } );
+                    print '</span>', "\n",
+                      '</DIV>',                  "\n",
+                      '<DIV class="',            $list->{ lst_class },
+                      ' CT_bg Chart_show" id="', $list->{ lst_id },
+                      '">',                      "\n";
+                  }
+                }
+                foreach my $data ( @{ $list->{ lst_data } } ) {
+                  print '<DIV id="', $data->{ lst_mname },
+                    '" class="CT_bg" style="padding-left:6px;border:',
+                    ( ( $data->{ ele_grp } ) ? '0px' : '1px' ),
+                    ' solid #FFFFFF">', "\n";
+                  if ( $data->{ manage_cond } ) {
+                    print '<INPUT TYPE=CHECKBOX NAME="e" VALUE="',
+                      $data->{ lst_mname }, '">', "\n",
+                      '<A class="ibexlist" HREF=ibex5a.mpex?w=m&m=rm&p=',
+                      $data->{ lst_pat }, '&f=', $data->{ lst_mname },
+                      ' TARGET=right TITLE="',
+                      $data->{ rename_macro_label }, '">',
+                      $data->{ mac_nam }, '</A>', "\n",
+                      '<IMG CLASS="icon" style="cursor:hand" title="',
+                      $data->{ title },
+                      '" align="right" onClick="macInfo(', "'",
+                      $data->{ lst_mname }, "','", $chart->{ pat_num },
+                      "');", '" src="rmi/images/magnify.gif">', "\n";
+                  }
+                  else {
+                    print '<INPUT TYPE="radio" NAME="m" VALUE="',
+                      $data->{ lst_mname }, '" onfocus="enableMacroButtons(true)">', "\n",
+                      '<A CLASS="ibexlist" style="cursor:hand" TARGET=',
+                      $data->{ target }, ' TITLE="', $data->{ title },
+                      '" onClick="selectMacro(', "'",
+                      $data->{ lst_mname },   "','",
+                      $chart->{ edit_macro }, "','",
+                      $chart->{ pat_num },    "');", '">',
+                      $data->{ mac_nam },     '</A>', "\n";
+                  }
+                  if ( $data->{ ele_grp } ) {
+                    print '<br>', "\n";
+                  }
+                  print '</DIV>', "\n";
+                }
+                unless ( $list->{ search_txt } ) {
+                  print '</DIV>', "\n" if ( $list->{ ref_cond } );
+                }
+              }
+              else {
+                print '<INPUT TYPE=CHECKBOX NAME=e VALUE="',
+                  $list->{ lst_num }, '">', $list->{ lst_nam }, '<BR>',
+                  "\n"
+                  if ( $list->{ enum_cond } );
+              }
+            }
+            print '</TD>', "\n";
+          }
+          print '</TR></TABLE>', "\n",
+            '</span>', "\n",
+            '<DIV align="right" style="padding:4px;margin-bottom:-10px" id="bottomDiv">',
+            "\n";
+          if ( $chart->{ manage_cond } ) {
+            print
+              '<button NAME=import type="button" class="btn size_med Blank_mid_normal" onClick="goTo(',
+              "'i','", $chart->{ pat_num }, "');",
+              '" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ import_label },
+              '</span>',                 "\n",
+              '</button>&nbsp;',         "\n",
+              '<button NAME=export type="button" class="btn size_med Blank_mid_normal" onClick="macManage(this.form.e,',
+              "'e','", $chart->{ pat_num }, "'",
+              ');" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ export_label },
+              '</span>',                 "\n",
+              '</button>&nbsp;',         "\n",
+              '<button NAME=group type="button" class="btn size_med Blank_mid_normal" onClick="goTo(',
+              "'m','", $chart->{ pat_num }, "');",
+              '" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ group_label },
+              '</span>',                 "\n",
+              '</button>&nbsp;',         "\n",
+              '<button NAME=delete type="button" class="btn size_med Blank_mid_normal" onClick="macManage(this.form.e,',
+              "'d','", $chart->{ pat_num }, "'",
+              ');" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ delete_label },
+              '</span>',                 "\n",
+              '</button>',               "\n";
+          }
+          else {
+            print '<INPUT TYPE=HIDDEN NAME="appmac">', "\n",
+              '<INPUT TYPE=HIDDEN NAME="entermac">', "\n",
+              '<INPUT TYPE=CHECKBOX NAME=macignore VALUE="Y" ',
+              ( ( $chart->{ ignore_macro } ) ? 'CHECKED' : '' ), ' onclick="enableMacroButtons(true)">',
+              $chart->{ ignore_macro_label }, '<br>', "\n",
+              '<button NAME=app_mac type="button" class="btn size_med Blank_mid_normal" onClick="enterMacro(this.form.app_mac,',
+              "'", $chart->{ edit_macro }, "','", $chart->{ pat_num },
+              "'", ');" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ append_label },
+              '</span>',                 "\n",
+              '</button>&nbsp;',         "\n",
+              '<button NAME=enter_mac type="button" class="btn size_med Blank_mid_normal" onClick="enterMacro(this.form.enter_mac,',
+              "'", $chart->{ edit_macro }, "','", $chart->{ pat_num },
+              "'", ');" onmousedown="btnMouseDown(this);">', "\n",
+              '<span class="btn_text">', $chart->{ enter_label },
+              '</span>',                 "\n",
+              '</button>',               "\n";
+          }
+          print '</DIV>', "\n", '</FORM>', "\n";
+        }
+      }
+      html_macro_show( $chart );
+    }
+
+    # Sign chart
+    if (    $chart->{ sign }
+         && $chart->{ sign_pin }
+         && $chart->{ html_auth } )
+    {
+      html_top( $chart );
+      my $target = ( $FROM =~ /\S/ ) ? '_top' : 'right';
+      print
+        '<FORM METHOD="POST" ACTION="ibex5a.mpex" NAME="f" TARGET="',
+        $target, '">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="fr" VALUE="', $chart->{ from },
+        '"><CENTER>',                           "\n",
+        '<DIV CLASS="strong_info">', $chart->{ passwd_req }, '</DIV>',
+        "\n",
+        '<INPUT TYPE=HIDDEN NAME="w" VALUE="', $chart->{ sign_mode },
+        '">',                                  "\n",
+        '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $chart->{ pat_num },
+        '">',                                  "\n",
+        '<INPUT NAME=pin TYPE=password SIZE=20 MAXLENGTH=', $chart->{'pw_maxlen'}, '>', "&nbsp;\n",
+        '<button type="button" class="btn size_med Blank_mid_normal" onClick="frmSubmit();" onmousedown="btnMouseDown(this);">',
+        "\n",
+        '<span class="btn_text">', $chart->{ enter_label },
+        '</span></button>',        "\n",
+        '</FORM>',                 "\n";
+
+      if ( $chart->{ DOBIO } ) {
+        my $bioJS = <<BIOJS;
+          jQuery(function() {
+            biometricsSettings = {
+              mode: 'authenticate',
+              site: $SITE,
+              userId: $USER
+            };
+            loadBiometricsButton();
+          });
+BIOJS
+
+        if ( $chart->{ DOBIO } ) {
+          print '<BR>', "\n",
+            '<BR><DIV CLASS="strong_info">', $chart->{ or_label },
+            '</DIV>',                        "\n";
+          print
+        }
+
+        print '<INPUT TYPE=HIDDEN NAME="fr" VALUE="', $chart->{ from },
+          '"><CENTER>', "\n"
+          if ( $chart->{ fr } );
+        print '<BR><BR><CENTER>', "\n",
+          '<SCRIPT>', "\n",
+          $bioJS, "\n",
+          'function ibexBio_Done(data) {',   "\n",
+          'window.location="ibex5a.mpex?biofile=" + data.fmd + "&p=',
+          $chart->{ pat_num }, '&w=', $chart->{ sign_mode },
+          ( ( $chart->{ fr } ) ? '&fr=' . $chart->{ from } : '' ), '";',
+          "\n",
+          '}',   "\n",
+          '</SCRIPT>', "\n";
+      }
+      print '<TABLE><TR>', "\n";
+      print $chart->{ BIOOUTPUT }, "\n";
+      print '</TR></TABLE>', "\n";
+    }
+
+    # Verify
+    if ( $chart->{ verify } ) {
+      html_top( $chart );
+      print '<BR>', "\n";
+      foreach ( @{ $chart->{ verify_data } } ) {
+        if ( $_->{ err } ) {
+          print '<SPAN CLASS="strong_info">', $_->{ verify_txt },
+            '</SPAN>', "\n";
+        }
+        else {
+          print $_->{ verify_txt }, "\n";
+        }
+        print '<P>', "\n";
+      }
+    }
+
+    # Past Medical History
+    if ( my $past_hst_label = $chart->{'past_hst'} ) {
+      html_top( $chart );
+        '<div id="fixed_content" class="font_bigger">', "\n",
+        '<div class="title_info">',                     "\n",
+        $chart->{ $past_hst_label }, ' (',
+        (
+          ( $chart->{ maxhst_cond } )
+          ? (
+              $chart->{ previous_visits_displayed },
+              ': ', $chart->{ max_hst },
+              ' ', $chart->{ total_previous_visits }
+            )
+          : $chart->{ previous_visits_label }
+        ),
+        ': ', $chart->{ prev_hst }, ')', "\n",
+        '</div>', "\n",
+        '<br>',   "\n";
+      my $cnt = 0;
+      foreach my $hst ( @{ $chart->{ hst_data } } ) {
+        $cnt++;
+        print
+          '<FORM METHOD=POST ACTION="ibex4c.mpex" TARGET=left style="margin-top:0px">',
+          "\n"
+          if ( $hst->{ found_hst } );
+        print '<SPAN CLASS="moderate_info">', $hst->{ entry_time },
+          '</SPAN>', "\n";
+        if ( $hst->{ found_chart } ) {
+          foreach ( @{ $hst->{ entry_data } } ) {
+            print '<DIV CLASS="title_info">', $_->{ hst_title },
+              '</DIV><TEXTAREA COLS=40 ROWS=4 NAME="', $_->{ hst_val },
+              '" WRAP=VIRTUAL>', $_->{ hst_nam }, '</TEXTAREA><BR>',
+              "\n";
+          }
+          if ( $hst->{ found_hst } ) {
+            if ( !$hst->{ 'chart_lock' } && $hst->{'enter_label'} ) {
+              print '<br>', "\n",
+                '<button type="button" class="btn size_med Blank_mid_normal" onClick="frmSubmit(',
+                "'", $hst->{ form_number }, "'",
+                ');" onmousedown="btnMouseDown(this);">', "\n",
+                '<span class="btn_text">', $hst->{ enter_label },
+                '</span>',                 "\n",
+                '</button>',               "\n",
+                '<INPUT TYPE=HIDDEN NAME="p" VALUE="',    $hst->{ pat },
+                '">',                                     "\n",
+                '<INPUT TYPE=HIDDEN NAME="m" VALUE="1">', "\n",
+                '<INPUT TYPE=HIDDEN NAME="appmac" VALUE="1">', "\n",
+                '</FORM>',                                     "\n";
+            }
+          }
+          else {
+            print '<DIV CLASS="title_info">', $hst->{ no_pat_hst }, '</DIV>', "\n";
+          }
+        }
+        else {
+          print '<DIV CLASS="title_info">', $hst->{ no_chart_found },
+            '</DIV>', "\n";
+        }
+        print '<br><hr>', "\n"
+          if ( $cnt < scalar( @{ $chart->{ hst_data } } ) );
+      }
+    }
+
+    # Interface
+    if ( $chart->{ interface } ) {
+      html_top( $chart );
+      print '<BR>', $chart->{ interface_confirmation }, "\n";
+    }
+
+    if ( $chart->{ end } ) {
+      print '<BR><A NAME=end></A>', "\n" if ( $chart->{ show_menu } );
+      if ( $chart->{ group_cond } ) {
+        print '<input type="hidden" name="m" value="', $MODE, '">', "\n",
+          '<input type="hidden" name="w" value="', $WHAT, '">', "\n",
+          '<input type="hidden" name="p" value="', $chart->{ pat_num }, '">', "\n",
+          '<input type="hidden" name="group_names" value="', $chart->{ name_vals }, '">', "\n",
+          '<input type="hidden" name="new_group">',  "\n",
+          '<input type="hidden" name="save_groups">', "\n";
+        foreach ( @{ $chart->{ group_list } } ) {
+          print '<INPUT TYPE="hidden" ID="list', $_->{ list_num },
+            '_value" NAME="list',           $_->{ list_num },
+            '_value" VALUE="A" SIZE="40">', "\n";
+        }
+        print '<INPUT TYPE="hidden" NAME="list_value_fields" VALUE="',
+          $chart->{ list_str }, '">', "\n",
+          '</FORM>', "\n",
+          '<script type="text/javascript" src="client03.js"></script>',
+          "\n";
+        Drag_Drop();
+        print '<script type="text/javascript">', "\n",
+          'var list;', "\n";
+        foreach ( @{ $chart->{ drag_drop } } ) {
+          print "dragdropMac($_->{list_num1} $_->{list_cont});\n";
+        }
+        print 'document.body.style.overflow = document.getElementById("fixed_content").style.overflow = "hidden";',"\n";
+        print '</script>', "\n";
+      }
+      if ( $chart->{ past_hst } ) {
+        print '</div>', "\n";
+      }
+      elsif ( !$MAC_INFO ) {
+        print '</TD>', "\n", '</TR>', "\n", '</TABLE></DIV>', "\n";
+      }
+      if ( $chart->{ show_top } ) {
+        unless ( $chart->{ mac_info } ) {
+          print '<script type="text/javascript">', "\n";
+          print 'var expcol = true;',              "\n";
+          print '</script>',                       "\n";
+        }
+      }
+      print '</div></BODY></HTML>', "\n";
+    }
+  }
+}
+
+sub html_top {
+  my $cht = $_[0];
+  if ( $cht->{ show_top } ) {
+    print
+      '<LINK rel="stylesheet" type="text/css" href="/touchscreen.css" media="all" />',
+      "\n"
+      if ( $cht->{ top_cond } );
+  }
+  print
+    '<LINK rel="stylesheet" type="text/css" href="/stylesheet/Charting.css" media="all" />',
+    "\n";
+
+  print '<div class="fixed_header" id="fixed_header" >', "\n";
+  unless($cht->{ mac_info }) {
+    print '<span id="menuSpan">', $cht->{ show_menu }, '</span>', "\n";
+  }
+  if ($cht->{ mac_info } && $cht->{ macro_file }) {
+    my $menu = $cht->{show_menu};
+    if ($menu =~ /(<img[^>]+id\s*=\s*"acc_all"[^>]+>)/i) {
+      print '<span id="menuSpan">', $1, '</span>';
+    }
+    print '<span class="title_info">', $cht->{ macro_label },': ', $cht->{ macro_file }, '</span>', "\n";
+  }
+  print '</div><div id="fixed_content">';
+}
+
+sub Drag_Drop {
+  print <<EOTMPL;
+<script type="text/javascript">
+function dragdropMac(lstnum,cont,topval,urlval,listval) {
+  list = document.getElementById('list' + lstnum);
+  if (cont) {
+    list.style.background="#eeeeee";
+  }
+  DragDrop.makeListContainer(list,cont,topval,urlval,listval);
+  list.onDragOver = function() {
+    this.style.border = "1px dashed #AAA";
+    if (cont) {
+      this.style.background="#F0F7FE";
+    }
+  }
+  list.onDragOut = function() {
+    this.style.border = "none"
+    if (cont) {
+      this.style.background="#eeeeee";
+    }
+  }
+}
+</script>
+EOTMPL
+}
+
+sub html_macro_menu {
+  my $cht = $_[0];
+
+  if ( $cht->{ export_cond } ) {
+    print '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $cht->{ pat_num },
+      '">',                                     "\n",
+      '<INPUT TYPE=HIDDEN NAME="w" VALUE="m">', "\n",
+      '<INPUT TYPE=HIDDEN NAME="m" VALUE="e">', "\n";
+  }
+
+  print
+    '<DIV id="fixed_content" class="font_bigger">',
+    '<table cellpadding="0" cellspacing="0" width="100%" border="1" bordercolor="#AAACAE" class="border_stl Content_table" style="height:100%;">',
+    "\n",
+    '<tr>',                 "\n",
+    '<td style="padding:4px;" valign="top">', "\n",
+    '<span id="topCell">',  "\n",
+    '<b>',                  $cht->{ macro_label }, '</b>', "\n",
+    '<BR>',                 "\n",
+    '<table width="99%" border="0" cellpadding="1" cellspacing="1" style="margin-left:-2px;">',
+    "\n",
+    '<tr>', "\n",
+    '<td>', "\n";
+
+  if ( $cht->{ use_cond } ) {
+    print '<SPAN CLASS="chart_tab chart_tab_selected">', $cht->{ use_label }, '</SPAN>';
+  }
+  else {
+    print
+      '<span class="chart_tab">',
+      "\n",
+      '<A CLASS="chart_tab_link" HREF=ibex5a.mpex?w=m&m=u&p=',
+      $cht->{ pat_num }, ' TARGET=right TITLE="', $cht->{ use_title },
+      '">', $cht->{ use_label }, '</A>', "\n",
+      '</span>', "\n";
+  }
+  if ( $cht->{ new_cond } ) {
+    print '<span class="chart_tab chart_tab_selected">', $cht->{ new_label }, '</SPAN>';
+  }
+  else {
+    print
+      '<span class="chart_tab">',
+      "\n",
+      '<A CLASS="chart_tab_link" HREF=ibex5a.mpex?w=m&m=k&p=',
+      $cht->{ pat_num }, ' TARGET=right>', $cht->{ new_label }, '</A>',
+      "\n",
+      '</span>', "\n";
+  }
+  if ( $cht->{ manage_cond } ) {
+    print '<SPAN CLASS="chart_tab chart_tab_selected">', $cht->{ manage_label }, '</SPAN>';
+  }
+  else {
+    print
+      '<span class="chart_tab">',
+      "\n",
+      '<A CLASS="chart_tab_link" HREF=ibex5a.mpex?w=m&m=v&p=',
+      $cht->{ pat_num }, ' TARGET=right>', $cht->{ manage_label },
+      '</A>',    "\n",
+      '</span>', "\n";
+  }
+  print '</td>', "\n";
+
+  if ( $cht->{ search_cond } ) {
+    print
+      '<FORM METHOD=POST ACTION=ibex5a.mpex NAME=forma TARGET=right>',
+      "\n",
+      '<td align="right">', "\n",
+      '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $cht->{ pat_num }, '">',
+      "\n",
+      '<INPUT TYPE=HIDDEN NAME="w" VALUE="m">', "\n",
+      '<INPUT TYPE=HIDDEN NAME="m" VALUE="', $MODE, '">', "\n",
+      qq[<input id="searcher" type="text" style="height:19px;border:1px solid #999999;margin-bottom:1px;margin-right:-1px" size="20" placeholder="-- Enter Search --" tabindex="1">],
+      '</td>',                                       "\n",
+      '</FORM>',                                     "\n";
+  }
+  print '</tr>', "\n",
+    '</table>', "\n",
+    '</span>', "\n";
+}
+
+sub html_macro_show {
+  my $cht = $_[0];
+  if ( $cht->{ show } ) {
+    print '<span id="topRow">', $cht->{ save_macro_doc }, "\n"
+      if ( $cht->{ new_cond } );
+    if ( $cht->{ data_cond } ) {
+      if ( $cht->{ new_cond } ) {
+        print '<BR>', $cht->{ macnew_desc }, "\n";
+      }
+      elsif ( $cht->{ macinfo_cond } ) {
+        print '<BR><span class="padding">', $cht->{ macinfo_desc },
+          '</span>', "\n";
+      }
+    }
+    if ( $cht->{ view_cond } ) {
+      print '<DIV CLASS="bigtitle mac_view">', "\n",
+        '<INPUT TYPE=CHECKBOX NAME="selectOp" ID="selectOp" CHECKED title="',
+        $cht->{ select_deselect_all_label },
+        '" onClick="selectAll();">', "\n",
+        '<SPAN CLASS="title_info">', $cht->{ doc_label }, '</SPAN>',
+        "\n",
+        '</DIV>', "\n";
+      print '</span>', "\n" if ( $cht->{ new_cond } );
+      print '<span id="contentSpan" style="display:block;overflow:auto;">', "\n",
+        '<table cellpadding="0" cellspacing="0" width="100%" class="border_stl">',
+        "\n",
+        '<tr>', "\n",
+        '<td>', "\n";
+    }
+    print '<A NAME=MAC>', "\n";
+    if ( $cht->{ view_cond } ) {
+      print '<b>', $cht->{ macro_label }, ": ", $cht->{ macro_file },
+        '</b>', "\n"
+        if ( $cht->{ macro_file } );
+    }
+    my $cnt = 0;
+    foreach my $data ( @{ $cht->{ show_data } } ) {
+      if ( $data->{ show_cond } ) {
+        $cnt++;
+        print '</DIV>', "\n" if ( $data->{ show_prev } );
+        print
+          '<DIV CLASS="SECTION_left padding hand" ONCLICK="accordian(getElementById(',
+          "'lst", $cnt, "_img'),'lst", $cnt, "');", '">', "\n",
+          '<IMG name="lst" ID="lst',              $cnt,
+          '_img" CLASS="icon" SRC="/rmi/images/', $data->{ lst_img },
+          '.gif"><SPAN CLASS="title_info">',      $data->{ show_tname },
+          '</SPAN>',                              "\n",
+          '</DIV>',                               "\n",
+          '<DIV class="', $data->{ lst_class }, ' Chart_show" id="lst',
+          $cnt, '">', "\n";
+      }
+      print '<INPUT TYPE=CHECKBOX NAME="mac_use" ID="mac_use" VALUE=',
+        $data->{ mac_num }, ' CHECKED>', "\n"
+        if ( $data->{ new_cond2 } );
+      print '<INPUT TYPE=HIDDEN NAME="^H" VALUE="',
+        $data->{ show_hname }, '">', "\n"
+        if ( $data->{ w_cond } );
+      if ( $data->{ ebe_cond } ) {
+        print '<SPAN CLASS="sub_not_my_data">', $data->{ show_hname },
+          '</SPAN>',          "\n",
+          '<DIV CLASS=DATA>', "\n",
+          '<TEXTAREA COLS=40 ROWS=4 WRAP="virtual" NAME="',
+          $data->{ fld_name }, '" onkeyup="enableMacroButtons(true)">', $data->{ show_text },
+          '</TEXTAREA>', "\n",
+          '</DIV>',      "\n";
+      }
+      else {
+        $data->{show_text} =~ s/\n/<br>/g; # For general display, preserve newlines
+        print '<SPAN CLASS="not_my_data">', $data->{ show_hname }, ': ',
+          $data->{ show_text }, '</SPAN>', "\n";
+      }
+      print '<BR>', "\n";
+    }
+    print '</DIV></A>', "\n";
+    if ( $cht->{ view_cond } ) {
+      print '</td>', "\n",
+        '</tr>',    "\n",
+        '</table>', "\n",
+        '</span>',  "\n";
+    }
+  }
+}

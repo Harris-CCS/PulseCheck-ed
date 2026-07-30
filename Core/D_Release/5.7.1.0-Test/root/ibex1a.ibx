@@ -1,0 +1,308 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::HTML::TEMPLATE;
+use IBEX::Permission;
+
+use constant COMMENTS      => IBEX::Permission::COMMENTS();
+use constant PATIENT_NOTES => IBEX::Permission::PATIENT_NOTES();
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex1a');
+
+my ( $IBEX, $AUDIT213 );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) {
+    $IBEX = $VAL;
+  }
+  elsif ( $NAM eq 'audit213' ) {
+    $AUDIT213 = $VAL;
+  }
+}
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+my $GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'U' ) unless $GRID;
+my $user_grid = IBEX::Permission->new( $GRID );
+IBEX::Utils::wlr( 'G' ) unless $user_grid->is_at_least_read( COMMENTS );
+$IBEX = $DRS->{ 'ibex' } unless $IBEX;
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT    = $ORG->{ 'root' };
+my $TTL     = 'Comments';
+my $CMT_DSP = substr( $ORG->{ 'opts' }, 194, 1 );
+
+my $SITES = $SITE;
+
+my %SITES;
+if ( $ORG->{ 'siteshare' } eq 'Y' ) {
+  my $sql = "SELECT site,name FROM org WHERE siteshare='Y'";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $SITES{ $res->{ 'site' } } = $res->{ 'name' };
+  }
+
+  $SITES = join ',', keys %SITES if %SITES;
+}
+
+my $pat = $MP->pat($IBEX);
+my $table = $pat->get_table();
+my $patient = $pat->get_all_fields();
+
+my %CMT_SEL;
+if ( $patient->{ 'cmt1' } ) {
+  $CMT_SEL{1} = $patient->{ 'cmt1' };
+}
+if ( $CMT_DSP > 1 && $patient->{ 'cmt2' } ) {
+  $CMT_SEL{2} = $patient->{ 'cmt2' };
+}
+if ( $CMT_DSP > 2 && $patient->{ 'cmt3' } ) {
+  $CMT_SEL{3} = $patient->{ 'cmt3' };
+}
+
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex1a.tmpl' );
+if ($user_grid->is_write(COMMENTS)) {
+  $tmpl->param('comments' => 1);
+  if ($CMT_SEL{1} || $CMT_SEL{2} || $CMT_SEL{3}) {
+    $tmpl->param('show_rem_all' => 1);
+  }
+}
+$tmpl->param('pat_num'       => $IBEX,
+             'alert_msg'     => 'Comment field is blank',
+             'enter_label'   => 'Add Comment',
+             'pt_note_label' => 'Save Patient Note',
+             'rem_all_label' => 'Remove all comments for this patient from Tracking Board' );
+
+$MP->set_all_params(
+  'screen_name' => $TTL,
+  'focus'       => 'c',
+  'doctype' => IBEX::MasterPage::Constants::DOCTYPE_HTML_5()
+);
+
+$tmpl->param( 'pat_hst' => $table eq 'hst' );
+
+my %staff = (0 => '');
+unless ($table eq 'hst') {
+  $tmpl->param('cmt_hdr'   => 'Comment',
+               'entry_hdr' => 'Entry',
+               'md_hdr'    => 'MD',
+               'rn_hdr'    => 'RN',
+               'date_hdr'  => 'Date',
+               'bed_hdr'   => 'Bed');
+
+
+  my (@cmt, %needed_nums);
+  if ($user_grid->is_write(COMMENTS)) {
+    $patient->{'nurse'} = $patient->{ 'primarynurse' };
+    $patient->{'usr'} = $USER;
+    $patient->{'desc'} = '<INPUT TYPE=TEXT SIZE=30 MAXLENGTH=30 NAME=c>';
+    $patient->{'date'} = IBEX::Time::timestamp_no_seconds();
+    push @cmt, fmt($patient);
+
+    @needed_nums{$patient->{'resident'}, $patient->{'nurse'}, $USER, $patient->{'doctor'}} = (1, 1, 1, 1);
+  }
+
+  my @hascmt;
+  my $sql = "SELECT name,resident,doctor,nurse,trxdate,bed,usr,alienkey,ward FROM trx WHERE ibex='$IBEX' AND site=$SITE AND type='N' AND status='A' ORDER BY sysdate DESC,losecs DESC";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $res->{'date'} = $res->{'trxdate'};
+    $res->{'class'} = $res->{'alienkey'};
+    $res->{'desc'} = $res->{'name'};
+    my $hash = fmt($res);
+    $hash->{'pat_num'} = $IBEX;
+    push @hascmt, $hash;
+
+    @needed_nums{$res->{'resident'}, $res->{'nurse'}, $res->{'usr'}, $res->{'doctor'}} = (1, 1, 1, 1);
+  }
+
+  my $staff_sql = "select num, init from drs where site=$SITE and num in (" .
+                   (join ',', keys %needed_nums) . ')';
+
+  while (my $res = $IDB->select_rows($staff_sql)) {
+    $staff{$res->{'num'}} = $res->{'init'};
+  }
+
+  foreach my $cmt (@cmt, @hascmt) {
+    foreach (qw(usr doctor nurse)) {
+      $cmt->{'cmt_' . $_} = $staff{$cmt->{$_}};
+    }
+    $cmt->{'cmt_resident'} = $staff{$cmt->{'resident'}} if $ORG->{'residents'} ne 'N';
+  }
+
+  $tmpl->param('hascmt_data' => \@hascmt,
+               'patcmt_data' => \@cmt);
+
+  my ( @NUM, @NAM, %CSTAT );
+  $sql = "SELECT num,name,status FROM cde WHERE type='C' AND site=$ORG->{'commentcs'} AND status<>'I' ORDER BY name";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    push @NUM, $res->{ 'num' };
+    push @NAM, $res->{ 'name' };
+    $CSTAT{ $res->{ 'num' } } = $res->{ 'status' };
+  }
+
+  my $cmt_list_max_cols = 4;
+  $tmpl->param( 'cmt_list_max_cols' => $cmt_list_max_cols );
+  my $rows = int( @NUM / $cmt_list_max_cols );
+  $rows++ if @NUM % $cmt_list_max_cols;
+  my $row_pos = $rows - 1;
+  my @cmt_list;
+
+  foreach my $count ( 0 .. $row_pos ) {
+    my $pos = $count;
+    my %hh;
+    my @list;
+    foreach my $count2 ( 1 .. $cmt_list_max_cols ) {
+      if ( $NUM[$pos] =~ /\S/ ) {
+        my $cellnum = $CSTAT{ $NUM[$pos] };
+        my %h = (
+                  'class'    => $cellnum,
+                  'pat_num'  => $IBEX,
+                  'cmt_num'  => $NUM[$pos],
+                  'cmt_name' => $NAM[$pos]
+                );
+        $h{ 'cmt_perm' } = 1 if $user_grid->is_write(COMMENTS);
+		$h{ 'black' } = 1 if $cellnum eq 'X';
+        push @list, \%h;
+      }
+      $pos += $rows;
+    }
+    $hh{ 'list_data' } = \@list if @list;
+    push @cmt_list, \%hh;
+  }
+  $tmpl->param( 'cmt_list' => \@cmt_list );
+}    #end ! $table eq 'hst'
+
+if ($user_grid->is_at_least_read(PATIENT_NOTES)) {
+  $tmpl->param('pat_notes' => 'Patient Note (For Medical Record Number)');
+  my @comment = read_chart( $IBEX, $SITE );
+
+  my $curr = $comment[0];
+  $tmpl->param('active_notes' => 1) if @comment;
+  $tmpl->param('curr_notes' => $curr->[1],
+               'notes_date' => IBEX::Time::short_date_time($curr->[0]),
+               'notes_data' => $curr->[2]);
+
+  my $col = substr( $ORG->{ 'opts' }, 175, 1 ) eq 'P' ? 'person' : 'medrec';
+
+  $tmpl->param('chg_hst' => 'Change History') if $patient->{ $col } =~ /\S/ && !$AUDIT213;
+
+  if ($user_grid->is_write(PATIENT_NOTES)) {
+    $tmpl->param( 'notes_perm' => 1 );
+    my $ok = 1;
+    if ( $table eq 'hst' ) {
+      # The 'Patient Notes' and 'Chart Archive' are site specific, so the ability to edit is site specific also
+      my $res = $IDB->select_row(
+        "SELECT ibex FROM pat WHERE site = $SITE AND $col > ' ' AND $col='$patient->{$col}'"
+      );
+      $ok = 0 if $res->{ 'ibex' };
+      if ( $ok ) {
+        my $res = $IDB->select_row(
+          "SELECT ibex FROM hst WHERE site = $SITE AND $col > ' ' AND $col='$patient->{$col}' AND ibex > '$IBEX'"
+        );
+        $ok = 0 if $res->{ 'ibex' };
+      }
+    }
+    $tmpl->param( 'notes_edit' => 1 ) if $ok;
+    $tmpl->param( 'noedit_txt' => 'Only the most recent visit note can be modified' );
+  }
+
+  # If requested, also display older 'Patient Notes' from any sites that share patient data.
+  if ( $AUDIT213 ) {
+    $tmpl->param( 'share_notes' => 1 );
+    my @ibex;
+    my $sql = "SELECT top 5 ibex,site FROM hst WHERE $col = '$patient->{$col}' AND site IN ( $SITES ) AND ibex < '$IBEX' ORDER BY ibex DESC";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      push @ibex, $res;
+    }
+
+    my @site_data;
+    foreach ( @ibex ) {
+      my @c = read_chart($_->{'ibex'}, $_->{'site'});
+      my @site_notes;
+      foreach my $c ( @c ) {
+        last unless $c;
+        my $in = nl( $c->[2] );
+        push @site_notes,
+          {
+            'usr_entry'  => $c->[1],
+            'entry_date' => IBEX::Time::short_date_time( $c->[0] ),
+            'entry_data' => $in
+          };
+      }
+      push @site_data, { 'notes_data' => \@site_notes };
+    }
+    $tmpl->param( 'site_data' => \@site_data );
+  }
+}
+print $MP->get_display(), $tmpl->output, $MP->bottom();
+
+sub read_chart {
+  my ($ibex, $site) = @_;
+  require IBEX::EMR;
+
+  my @ret;
+  my $EMR = IBEX::EMR->new( $SITE, $IBEX, {'idb' => $IDB} );
+  foreach my $chartline ( @{$EMR->get_emr_lines( IBEX::EMR::NCT_PATIENT_NOTES() )} ) {
+    my $comment = IBEX::EMR::Line->new($chartline)->data()->[0]->value();
+    if ( $comment ) {
+      my $sitename = ( $site == $SITE ) ? '' : " ($SITES{$site}) ";
+      push(
+            @ret,
+            [
+              $chartline->{ 'sys_time' },
+              find_user($chartline->{'user'}) . $sitename,
+              $comment
+            ]
+          );
+    }
+  }
+
+  return reverse @ret;
+}
+
+sub nl {
+  my $in = shift;
+
+  $in =~ s/\n/<BR>/g;
+  return $in;
+}
+
+
+sub find_user {
+  my $num = shift;
+
+  ## checked for a cached result; lookup and store if we don't have one
+  unless (exists $staff{$num}) {
+    my $user_sql = "select init, num from drs where num = $num";
+    my $res = $IDB->select_row($user_sql);
+    $staff{$res->{'num'}} = $res->{'init'};
+  }
+  return $staff{$num};
+}
+
+sub fmt {
+  my $cmt_info = shift;
+
+  $cmt_info->{'cmt_bed'}  = $cmt_info->{'ward'} . ' ' . $cmt_info->{'bed'};
+  $cmt_info->{'cmt_date'} = IBEX::Time::date2str($cmt_info->{'date'});
+
+  use locale;
+  foreach (sort { $a <=> $b } keys %CMT_SEL) {
+    if ( $cmt_info->{'desc'} eq $CMT_SEL{$_} ) {
+      $cmt_info->{ 'has_cmt' }   = $_ if $user_grid->is_write(COMMENTS);
+      $cmt_info->{ 'cmt_title' } = 'Remove this comment from Tracking Board';
+      $CMT_SEL{$_} = '';
+      last;
+    }
+  }
+
+  return $cmt_info;
+}

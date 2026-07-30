@@ -1,0 +1,247 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Scanner;
+use IBEX::Toolbar::Constants qw(:all);
+use IBEX::Utils;
+
+use constant {
+  # Device types
+  AVERY_LABEL     => 'A',
+  IP_PRINTER      => 'I',
+  NETWORK_SCANNER => 'O',
+  PDF_DELIVERY    => 'D', 
+  WRIST_BADGE_46  => '2',
+  WRIST_BADGE_48  => 'L',
+};
+
+my ($USER, $DB, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex16');
+my (
+  $TYPE,    $LOCATION,    $ADDRESS,      $DNAME,   $TRAY,
+  $DESCRIP, $STATUS,      $NUM,          $CHANGE,  $ADD,
+  $MARGIN,  $PTYPE,       $PFUNCTION,    @VDEVICE, $HEM,
+  $SEARCH,  $DPI_SCANNER, $ADDR_SCANNER, $DPI,        
+);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'type')         { $TYPE         = $VAL }
+  if ($NAM eq 'location')     { $LOCATION     = $VAL }
+  if ($NAM =~ /^address/)     { $ADDRESS      = $VAL }
+  if ($NAM eq 'dname')        { $DNAME        = edt($VAL) }
+  if ($NAM eq 'tray')         { $TRAY         = $VAL }
+  if ($NAM eq 'descrip')      { $DESCRIP      = edt($VAL) }
+  if ($NAM eq 'status')       { $STATUS       = ($VAL eq "on" ? "Y" : "N") }
+  if ($NAM eq 'num')          { $NUM          = $VAL }
+  if ($NAM eq 'chg')          { $CHANGE       = 1 }
+  if ($NAM eq 'add')          { $ADD          = 1 }
+  if ($NAM eq 'margin')       { $MARGIN       = 1 }
+  if ($NAM eq 'ptype')        { $PTYPE        = $VAL }
+  if ($NAM eq 'pfunction')    { $PFUNCTION    = $VAL }
+  if ($NAM eq 'search')       { $SEARCH       = $VAL }
+  if ($NAM eq 'dpi_scanner')  { $DPI_SCANNER  = $VAL }
+  if ($NAM eq 'addr_scanner') { $ADDR_SCANNER = $VAL }
+
+  if ($NAM eq 'vdevice' && @VDEVICE < 5 && $VAL !~ /\D/) {
+    push @VDEVICE, $VAL;
+  }
+  if ($NAM eq 'hem') {
+    $VAL =~ tr/0-9//dc;
+    $VAL = sprintf("%02d", $VAL);
+    $HEM .= $VAL;
+  }
+  if ($NAM eq 'dpi') {
+    $VAL =~ tr/0-9//dc;
+    $DPI = $VAL;
+  }  
+}
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $ORG = $MP->org();
+my $ROOT = $ORG->get_field('root');
+
+# Send back JSON for network scanner information
+if ($SEARCH =~ /\S/ || $DPI_SCANNER =~ /\S/ || $ADDR_SCANNER =~ /\S/) {
+  require 'lib26.ibx';
+
+  my @results;
+  my $scanner = IBEX::Scanner->new({'root' => $ROOT, 'site' => $SITE});
+  if ($scanner) {
+    if ($SEARCH =~ /\S/) {
+      foreach($scanner->available_scanners()) {
+        next unless /\Q$SEARCH\E/i;
+        push(@results, {
+          'name'  => $_, 
+          'value' => $_,
+        });
+      }
+    } elsif ($DPI_SCANNER =~ /\S/ && $scanner->scanner($DPI_SCANNER)) {
+      foreach($scanner->resolutions()) {
+        push(@results, {
+          'name'    => $_,
+          'value'   => $_,
+          'scanner' => $DPI_SCANNER,
+        }); 
+      }
+    }
+  }
+  
+  # Do not place this in the block above. This routine needs to be called
+  # whether or not we get an object back from IBEX::Scanner->new().
+  if ($ADDR_SCANNER =~ /\S/) {
+    @results = ({'msg' => [check_scanner_availability($scanner, $ADDR_SCANNER)]}); 
+  }
+  
+  print 'Content-type:application/json', "\n", HTTP_NO_CACHE(), "\n\n";
+  print IBEX::AJAX::build_json_list(\@results);
+ 
+  exit; 
+}
+
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') unless $DRS->permissions()->is_write(IBEX::Permission::DEVICES());
+
+if ($ORG->org_options->is_YES(IBEX::OrgOptions::PRINT_QUEUE())) {
+  open my $Q, '>', $ROOT . 'link' . $IBEX::DIR . 'prt' . $IBEX::DIR . 'settings.dat';
+  close $Q;
+}
+
+our @ED_MESSAGES = ();
+if ($ADD || $CHANGE) {
+  push(@ED_MESSAGES, 'Description is required') unless $DESCRIP =~ /\S/;
+  if ($ADDRESS !~ /\S/ and $TYPE ne PDF_DELIVERY) {
+    push(@ED_MESSAGES, 'IP/Directory is required');
+  }
+  if ($ADD && $DNAME !~ /\S/ && ($TYPE eq AVERY_LABEL || $TYPE eq WRIST_BADGE_46 || $TYPE eq WRIST_BADGE_48 || $TYPE eq IP_PRINTER)) {
+    push(@ED_MESSAGES, 'Print Queue is required');
+  }
+  push(@ED_MESSAGES, 'Type is required') unless $TYPE =~ /\S/;
+  if ($ADD && $PFUNCTION !~ /\S/) {
+    push(@ED_MESSAGES, 'Function is required');
+  }
+  if (@VDEVICE == 1) {
+    push(@ED_MESSAGES, 'More than one printer must be picked if setting up a virtual printer');
+  }
+  if ($TYPE eq PDF_DELIVERY) {
+    $ADDRESS =~ s/^\s+//;
+    $ADDRESS =~ s/\s+$//;
+    if ($ADDRESS =~ /\d\./) {
+      push(@ED_MESSAGES, 'Malformed IP address: ' . $ADDRESS)
+        unless $ADDRESS =~ m#^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$#;
+    }
+    elsif ($ADDRESS != '') {
+      push(@ED_MESSAGES, $ADDRESS . ' does not exist')     unless -e $ADDRESS;
+      push(@ED_MESSAGES, $ADDRESS . ' is not a directory') unless -d $ADDRESS;
+    }
+    $PTYPE = 'P'; # Force PS printer type
+  } elsif ($TYPE eq NETWORK_SCANNER) {
+    if ($DPI !~ /\S/) {
+      push(@ED_MESSAGES, 'Resolution is required');    
+    }
+    my $scanner = IBEX::Scanner->new({'root' => $ROOT, 'site' => $SITE});
+    push(@ED_MESSAGES, check_scanner_availability($scanner, $ADDRESS));
+  }
+  top() if @ED_MESSAGES;
+
+  my $lbl_dvc_clause = join "','", @{LABEL_DVC_TYPES()};
+  my $prev_label_dvc_count = $IDB->select_row(
+		"SELECT count(*) as cnt FROM dvc WHERE site=? AND type in ('$lbl_dvc_clause') 
+		AND status='Y'", $SITE)->{'cnt'};
+
+  my $default_margins = '06020000';
+  my %row = (
+    'site'      => $SITE,
+    'status'    => $STATUS,
+    'type'      => $TYPE,
+    'address'   => $ADDRESS,
+    'dname'     => $DNAME,
+    'descrip'   => $DESCRIP,
+    'tray'      => $TRAY,
+    'ptype'     => $PTYPE,
+    'pfunction' => $PFUNCTION,
+    'charthem'  => $default_margins,
+    'formhem'   => $default_margins,
+    'debug'     => 'N',
+    'vdevice'   => '',
+    'location'  => $LOCATION,
+    'dpi'       => $DPI,
+  );
+  
+  my (@cols, @params, $sql);
+  if ($ADD) {
+    @cols = keys %row;
+    $sql = 'INSERT INTO dvc(' . join(',', @cols) . ') VALUES(' . join(',', (('?') x @cols)) . ')';
+    @params = @row{@cols};
+  } else {
+    $row{'vdevice'} = (@VDEVICE) ? join(',', @VDEVICE) : '';
+    @cols = qw(status type address dname descrip tray ptype pfunction vdevice location dpi);
+    $sql = 'UPDATE dvc SET ' . join(',', map { "$_=?" } @cols) . ' WHERE num=?';
+    @params = (@row{@cols}, $NUM);
+  }
+  $IDB->execute($sql, @params);
+  
+  my $curr_label_dvc_count = $IDB->select_row(
+		"SELECT count(*) as cnt FROM dvc WHERE site=? AND type in ('$lbl_dvc_clause') 
+		AND status='Y'", $SITE)->{'cnt'};
+  if (($prev_label_dvc_count == 0 && $curr_label_dvc_count > 0) 
+      ||($prev_label_dvc_count > 0 && $curr_label_dvc_count == 0)) {
+    # regenerate tool bar for all login users
+    require 'lib23.ibx';
+
+    foreach (@{IBEX::PREBUILD::get_logged_in_users($IDB, $SITE)}) {
+      IBEX::PREBUILD::delete_user_tb_files($ROOT, $SITE, $_->{'num'});
+    }
+    IBEX::PREBUILD::links_all($IDB, $SITE);
+  }
+ 
+  IBEX::Utils::loc('ibex15.ibx');
+} elsif ($MARGIN) {
+  my $CHARTHEM = substr($HEM, 0, 8);
+  my $FORMHEM  = substr($HEM, 8, 8);
+  $IDB->execute('UPDATE dvc SET charthem=?, formhem=? WHERE num=?', $CHARTHEM, $FORMHEM, $NUM);
+}
+
+IBEX::Utils::loc('ibex15.ibx?f=m');
+
+sub check_scanner_availability {
+  my ($scanner, $name) = @_;
+  
+  my @messages;
+  if ($scanner) {
+    if (!$scanner->is_available($name)) {
+      push(@messages, 
+        "The selected network scanner device ($name) is not available.",
+        "The following network scanner devices are available:",
+        ($scanner->available_scanners()),
+      );
+    }
+  } else {
+    push(@messages, "Unable to determine network scanner devices currently available");
+  } 
+  
+  return @messages;
+}
+
+sub edt {
+  my $VAL = shift;
+  
+  $VAL =~ tr/'"&^|//d;
+  
+  return $VAL;
+}
+
+sub top {
+  $MP->editchecks(\@ED_MESSAGES);
+  print $MP->get_display();
+  exit;
+}

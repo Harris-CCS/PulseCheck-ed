@@ -1,0 +1,196 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Bed;
+use IBEX::Department;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::RenderObject;
+use IBEX::Utils;
+
+our ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex88');
+
+my $ORG = $MP->org()->get_all_fields();
+
+my ($share, $return ) = ('N', 'N');
+my ($olddept, $oldward, $oldbed, $existing_transfer);
+my ($newdept, $newward, $newbed);
+my ($holdbed, $mode,    $IBEX, $monitor, $name, $cmt, $linkurl);
+
+foreach(IBEX::Utils::get_params()) {
+  my $nam = $_->{'name'};
+  my $val = $_->{'val'};
+  if (substr($nam, 0, 4) eq 'main') {
+    IBEX::Utils::loc(substr $nam, 4);
+  } elsif ($nam eq 's') {
+    $share = $val eq 's' ? 'Y' : 'N';
+  } elsif ($nam eq 'p') {
+    $IBEX = substr $val, 0, 14;
+    $IBEX =~ tr/0-9//dc;
+  } elsif ($nam eq 'o') {
+    ($olddept, $oldward, $oldbed) = split(/\|/, $val);
+    $existing_transfer = 1;
+  } elsif ($nam eq 'n') {
+    if (substr($val, -3) eq '^HB') {
+      $val = substr($val, 0, -3);
+      $holdbed = 'Y';
+    }
+    ($newdept, $newward, $newbed, $monitor, $name, $cmt, $linkurl) = split(/\|/, $val);
+    $return = 'Y' if $newdept eq '**RTB**';
+  } elsif ($nam eq 'mode') {
+    $mode = $val;
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') unless $DRS->permissions->is_write(IBEX::Permission::TRANSFER());
+
+my $SITE = $DRS->get_field('site');
+my $ORG = $MP->org()->get_all_fields();
+my $errObj = {
+  'ibex'    => $IBEX,
+  'oldbed'  => $olddept . '|' . $oldward . '|' . $oldbed,
+  'drsuser' => $DRS,
+  'siteorg' => $ORG,
+  'mode'    => $mode,
+};
+
+err($errObj, 'Please select a patient')          if ($IBEX !~ /\S/) ;
+err($errObj, 'Please select a bed for transfer') if ($newdept !~ /\S/);
+
+if ($newdept eq $olddept and $newward eq $oldward and $newbed eq $oldbed) {
+  err($errObj, "This patient is already in $oldward $oldbed");
+}
+
+if ($ORG->{'maxdepts'} > 1 and $return ne 'Y') {
+  my $dept_info = IBEX::Department::get_dept({'site' => $SITE, 'dept' => $newdept})->{$newdept};
+  my $deptname = $dept_info->{'name'};
+  err($errObj, "This department is not available $newdept") if $deptname !~ /\S/;
+}
+
+my $arg = {
+  'site'  => $SITE,
+  'user'  => $USER,
+  'ibex'  => $IBEX,
+  'dept'  => $newdept,
+  'ward'  => $newward,
+  'bed'   => $newbed,
+  'org'   => $ORG,
+  'share' => $share,
+};
+if ($holdbed) {
+  $arg->{'hold_bed'} = $holdbed;
+} elsif ($return) {
+  $arg->{'return'} = $return;
+}
+
+# Transfer patient
+my $error_msg = IBEX::Bed::transfer_patient($arg);
+
+if ($error_msg) {
+  $errObj->{'beds'} = IBEX::Bed::get_beds_html({'site' => $SITE, 'dept' => $olddept});
+  my $patname = IBEX::Patient->new({'ibex' => $IBEX})->get_name();
+  my $msg = "Transfer failed for $patname!";
+  err ($errObj, $msg, $error_msg);
+} else {
+
+  # Update bed status of old bed if transferring from old bed to new bed, or to holding area without selecting Hold Bed
+  if ($existing_transfer && (defined $newbed || ($holdbed ne 'Y' && $return ne 'Y'))) {
+    IBEX::Bed::update_bed({
+          'bed'  => $oldbed,
+          'dept' => $olddept,
+          'ward' => $oldward,
+          'site' => $SITE,
+          'user' => $USER,
+          # Set the new status to empty or environmental services if housekeep (environmental services) is turned on
+          'new_status' => $ORG->{'housekeep'} eq 'Y' ? IBEX::Bed::ENVIRONMENTAL_SERVICES() : IBEX::Bed::EMPTY(),
+    });
+  }
+  
+  require IBEX::EMR;
+  $arg->{'olddept'} = $olddept;
+  $arg->{'oldward'} = $oldward;
+  $arg->{'oldbed'}  = $oldbed;
+  $arg->{'newdept'} = $newdept;
+  $arg->{'newward'} = $newward;
+  $arg->{'newbed'}  = $newbed;
+  
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'for_writing' => 1});
+  $EMR->write_lines(IBEX::Bed::transfer_event($arg));
+
+
+}
+
+if ($mode eq 'ajax') {
+  my $obj = new IBEX::RenderObject();
+  $obj->add_status('pass');
+  $obj->update($IBEX . $olddept . '|' . $oldward . '|' . $oldbed . '_menu', {'style' => 'background-image:\'\'' });
+  $obj->update('bedsels', {'innerHTML' => IBEX::Bed::get_beds_html({'site' => $SITE, 'dept' => $olddept})});
+  $obj->delete('ward2_' . $IBEX);
+  if ($holdbed eq 'Y') {
+    $obj->append('bed_' . $IBEX, 'span', {
+      'id'        => 'ward2_' . $IBEX,
+      'className' => 'Holdbed hand',
+      'title'     => 'Return to Bed',
+      'parentID'  => $IBEX . $olddept . '|' . $oldward . '|' . $oldbed,
+      'value'     => '**RTB**',
+      'innerHTML' => $newward,
+      'onclick'   => 'goto_transfer',
+    });
+  } elsif ($return ne 'Y') {
+    $obj->update('bedtext_' . $IBEX, {'innerHTML' => $newward . ($newbed =~ /\S/ ? '&nbsp;' . $newbed : '')});
+    $obj->update(
+      $IBEX . $olddept . '|' . $oldward . '|' . $oldbed . '_menu',
+      {'id' => $IBEX . $newdept . '|' . $newward . '|' . $newbed . '_menu'},
+    );
+    $obj->delete('webcam_' . $IBEX);
+
+    my $patbed = IBEX::Bed::get_bed({'site' => $SITE, 'dept' => $newdept, 'ward' => $newward, 'bed' => $newbed});
+    my $key = join('|', $newdept, $newward, $newbed);
+    if ($patbed->{$key}->{'url'} ) {
+      $obj->append('bed_' . $IBEX, 'img', {
+        'id'        => 'webcam_' . $IBEX,
+        'className' => 'TB_icon',
+        'src'       => 'rmi/images/webcam.gif',
+        'width'     => '16',
+        'height'    => '16',
+        'title'     => 'WebCam',
+        'url'       => $patbed->{$key}->{'url'},
+        'name'      => 'new' . $newward . $newbed,
+        'onclick'   => 'owc',
+      });
+    }
+  }
+  $obj->send_json();
+} else {
+  IBEX::Utils::loc('index.mpex');
+}
+
+sub err {
+  my $errObj = shift;
+  
+  my @msg    = @_;
+  if ($errObj->{'mode'} eq 'ajax') {
+    my $obj = new IBEX::RenderObject();
+    $obj->add_status('fail');
+    $obj->add_message(@msg);
+    $obj->update(
+      $errObj->{'ibex'} . $errObj->{'oldbed'} . '_menu',
+      {'style' => 'border-width:2px;border-color:#ff0000;'},
+    );
+    if ($errObj->{'beds'}) {
+      $obj->update('bedsels', {'innerHTML' => $errObj->{'beds'}});
+    }
+    $obj->send_json();
+  } else {
+    $MP->editchecks(\@msg);
+    print $MP->get_display(), $MP->bottom();
+  }
+  exit 0;
+}

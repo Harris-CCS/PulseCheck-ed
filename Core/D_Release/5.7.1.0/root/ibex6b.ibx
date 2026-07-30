@@ -1,0 +1,340 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+### enter orders                                               ###
+### Hospital: Ibex                                             ###
+##################################################################
+
+#use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Department;
+use IBEX::Orders;
+use IBEX::Print;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+
+use XML::Simple;
+
+use constant INTERFACE_ERROR_FORMAT => IBEX::Orders::INTERFACE_ERROR_FORMAT();
+
+require 'lib12.ibx';
+require 'lib14.ibx';
+
+my ( $user_number, $IDB, $DTEORDER, $INV_ORD_NUMBER, $inbound );
+my $input;
+our $user_number;
+if ( $ARGV[0] =~ /flag=I/i ) {
+  $user_number    = $ARGV[1];
+  $IDB            = IBEX::OE::open_database( 'ibex6b' );
+  $input          = $ARGV[0];
+  $DTEORDER       = $ARGV[2];
+  $INV_ORD_NUMBER = $ARGV[3];
+  $inbound        = 1;
+}
+else {
+  ( $user_number, undef, $IDB ) =
+    IBEX::AUTH::ibexinit( 'ibex6b', undef, undef, undef,
+                          { 'use_dbi' => 1 } );
+  $input = IBEX::Utils::get_params();
+}
+
+my $orders_obj = IBEX::Orders->new( $IDB, $user_number, $inbound );
+$orders_obj->set_order_number( $INV_ORD_NUMBER );
+$orders_obj->set_source(IBEX::Orders::WEB());
+
+my $successful_parse = $orders_obj->parse_params( $input );
+unless ( $successful_parse ) {
+  display_error( $orders_obj );
+}
+my $provided_ibex = $orders_obj->get_param_value( 'ibex' )
+  || $orders_obj->get_param_value( 'p' );
+$orders_obj->set_pat( $provided_ibex );
+my $PAT = $orders_obj->get_pat();
+
+our $ordering_doc = $orders_obj->get_ordering_doctor();
+my $site = $orders_obj->get_user_settings( 'site' );
+my $TRXDATE =
+    $orders_obj->is_inbound()
+  ? $DTEORDER
+  : IBEX::Time::timestamp_no_seconds();
+$orders_obj->set_order_date( $TRXDATE );
+
+our $PRN      = $orders_obj->get_param_value( 'prn' );
+our $PRINDATE = IBEX::Time::date2str( $TRXDATE );
+our $PRINAME  = IBEX::HEADER::patname( $PAT,
+                               $orders_obj->get_site_settings( 'opts' ),
+                               { 'truncate' => 1 } );
+our $PRINTRIAGE = IBEX::Time::date2str( $PAT->{ 'ibex' } );
+our $GOTORDCODES = substr(
+                           $orders_obj->get_site_settings(
+                                                           'orderentry'
+                                                         ),
+                           2, 1
+                         );
+
+my ( $printertype, $PST, $TF, $PGCNT, $TTL, $HOSPITAL );
+if ( $orders_obj->get_site_settings( 'orderprtcopy' ) > 0 ) {
+  $printertype = $IDB->select_row(
+             "select ptype from dvc where site = $site and num = $PRN" )
+    ->{ 'ptype' };
+  $TF =
+      $orders_obj->get_site_settings( 'root' )
+    . 'temp\\ibex6b$'
+    . $user_number . '.txt';
+  open TXT, ">$TF";
+  $PGCNT    = 1;
+  $ESC      = chr( 27 );
+  $HOSPITAL = uc( $orders_obj->get_site_settings( 'name' ) );
+  $TTL      = 'PULSECHECK ORDERS';
+}
+
+our %DOCNAME;
+my $sql = "SELECT num,init,first,last
+           FROM drs
+           WHERE site=$site AND
+                 num in ("
+  . ( join ',', $orders_obj->get_ordering_doctor(), $user_number )
+  . ')';
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $DOCNAME{ $res->{ 'num' } } =
+    $res->{ 'first' } . ' ' . $res->{ 'last' };
+}
+
+
+my $dept = IBEX::Department::get_dept({'site' => $site, 'dept' => $PAT->{'dept'}});
+my $ward = IBEX::Ward::get_ward({'site' => $site, 'dept' => $PAT->{'dept'}, 'ward' => $PAT->{'ward'}});
+our $BEDWARD = $dept->{$PAT->{'dept'}}->{'name'} . ' - ' . $ward->{"$PAT->{'dept'}|$PAT->{'ward'}"}->{'name'};
+$BEDWARD .= ' - ' . $PAT->{'bed'} if ($PAT->{'bed'} =~ /\S/);
+
+my $PSSTART = 605;
+if (    $orders_obj->get_site_settings( 'orderprtcopy' ) > 0
+     && $printertype eq 'P' )
+{
+  ps_header();
+  require IBEX::PostScript::Grid;
+  $PST = IBEX::PostScript::Grid->new(
+    vertical   => $PSSTART,
+    horizontal => 20,
+    colwidths  => [ 60, 12, 4 ],
+    fontsize   => 7.5,
+  );
+  $PST->add_row( [ 'ORDER NAME', 'CODE', 'QTY' ], 1 );
+}
+
+my $drs_sql = 'UPDATE drs SET ';
+my @params;
+if ($PRN) {
+  $drs_sql .= 'ordprn = ?,';
+  push @params, $PRN;
+}
+
+$drs_sql .= 'ibex = ? WHERE num = ? AND site = ?';
+push @params, $provided_ibex, $user_number, $orders_obj->get_user_settings('site');
+
+$IDB->execute( $drs_sql, @params);
+
+my $successful_place = $orders_obj->place_orders();
+unless ( $successful_place ) {
+  display_error( $orders_obj );
+}
+
+my ( $order_name, $order_code, $order_qty, $comment );
+if ( $orders_obj->get_site_settings( 'orderprtcopy' ) > 0 ) {
+  foreach my $row ( @{ $orders_obj->get_print_rows() } ) {
+    ( $order_name, $order_code, $order_qty, $comment ) =
+      @{ $row }{ qw(name code qty comment) };
+    if ( $printertype ne 'P' ) {
+      $reason = $orders_obj->get_reason();
+      write TXT;
+    }
+    else {
+      $PST->add_row( [ $order_name, $order_code, $order_qty ], 0 );
+      $PST->add_row( ["   COMMENT: $comment"], 0 ) if $comment;
+    }
+  }
+
+  if ( $printertype ne 'P' ) {
+    print TXT "\n", $ESC, 'E';
+  }
+  else {
+    while ( $PST->render_next() ) {
+      print TXT $PST->get_row();
+      if ( $PST->get_vertical() < 40 ) {
+        new_page_ps();
+        $PST->set_vertical( $PSSTART );
+      }
+    }
+    print TXT &ps_line( $PST->get_vertical() );
+    new_page_ps();
+  }
+  close TXT;
+  IBEX::Print::make_print(
+                           $PRN, $TF,
+                           $orders_obj->get_site_settings(
+                                                          'orderprtcopy'
+                                                         )
+                         );
+}
+my $EMR = IBEX::EMR->new($site, $provided_ibex, {'idb' => $IDB});
+if ($successful_place){
+foreach my $all_orders ( @{ $orders_obj->get_print_rows() } ) {
+    ( $order_name, $order_qty  ) =
+      @{ $all_orders }{ qw(name qty ) };
+   my $order_data = "Order name : $order_name\n Ordered For: $DOCNAME{$ordering_doc}\n Entered By: $DOCNAME{$user_number}\n Quantity: $order_qty";
+
+   my $order_entry = IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $user_number,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'ORDER CREATED',
+  'data'     => IBEX::EMR::Line::DataSegment->new({
+                     'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+                     'value' => $order_data,
+                     })
+  });
+  push @order_data, $order_entry;
+  }
+}
+if(scalar @order_data){
+$EMR->write_lines(@order_data);
+}
+
+$orders_obj->set_task_indicator();
+
+demo() if $orders_obj->get_site_settings( 'gotdemo' ) eq 'Y';
+
+if ( $orders_obj->is_inbound() ) {
+  print 'losecs:' . $orders_obj->get_losecs() . "\n";
+}
+else {
+  my $loc =
+      $orders_obj->get_param_value( 'bis' ) =~ /\S/
+    ? $ENV{ 'HTTP_REFERER' }
+    : $orders_obj->get_param_value( 'entertask' ) =~ /\S/
+    ? "ibex70.mpex?f=t&p=$PAT->{'ibex'}"
+    : $orders_obj->get_param_value( 'entermed' ) =~ /\S/
+    ? "ibex4p.ibx?p=$PAT->{'ibex'}&cpw="
+    . $orders_obj->get_param_value( 'cpw' )
+    : $orders_obj->get_user_settings( 'home' );
+  IBEX::OE::redirect( $loc );
+}
+
+sub bye {
+  print
+    '<INPUT TYPE=BUTTON VALUE=" Back " ONCLICK="window.history.go(-1)"></BODY></HTML>';
+  exit 0;
+}
+
+format TXT_TOP =
+PAGE: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$%
+@||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$TTL
+@||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$HOSPITAL
+
+PATIENT: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< TRIAGE DATE: @<<<<<<<<<<<<<<<<<<<<<
+$PRINAME, $PRINTRIAGE
+IBEX   : @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< PRINT DATE : @<<<<<<<<<<<<<<<<<<<<<
+$PAT->{'ibex'}, $PRINDATE
+BED    : @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$BEDWARD
+MED REC: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< ACCOUNT NUM: @<<<<<<<<<<<<<<<<<<<<<
+IBEX::Print::mask_medrec($PAT->{'medrec'}), $PAT->{'acctnum'}
+ORDERING DOCTOR: @<<<<<<<<<<<<<<<<<<<<<<<<< ENTERED BY : @<<<<<<<<<<<<<<<<<<<<<
+$DOCNAME{$ordering_doc}, $DOCNAME{$user_number}
+REASON FOR TEST: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$reason
+-------------------------------------------------------------------------------
+Order                                                       Code            Qty
+.
+
+format TXT =
+@<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< @<<<<<<<<<<<<<  @>>
+$order_name, $order_code, $order_qty
+     COMMENT: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< ~
+              $comment
+.
+
+sub demo {
+  require $orders_obj->get_site_settings( 'root' ) . 'link'
+    . $IBEX::DIR
+    . 'oedemo.ibx';
+  oe_demo( $PAT->{ 'ibex' },
+           $site,
+           $orders_obj->get_site_settings( 'root' ),
+           $PAT->{ 'acctnum' } );
+}
+
+sub ps_line {
+  "20 $_[0] moveto 566.7 0 rlineto stroke 1 setlinewidth\n";
+}
+
+sub new_page_ps {
+  print TXT "showpage\n";
+  $PGCNT++;
+  ps_header();
+}
+
+sub ps_header {
+  my $ORDTEMPLATE = {
+            '_fontsize' => '10',
+            '_width'    => '21.7',
+            '_left'     => '0.7',
+            '_hard1'    => "0.8#3.3##PATIENT: $PRINAME",
+            '_hard2'    => "0.8#3.7##IBEX: $PAT->{'ibex'}",
+            '_hard3'    => "0.8#4.1##BED: $BEDWARD",
+            '_hard4'    => "0.8#4.5##MED REC: " . IBEX::Print::mask_medrec($PAT->{'medrec'}),
+            '_hard5'    => "0.8#4.9##ORDERING DOCTOR: "
+              . $DOCNAME{ $orders_obj->get_ordering_doctor() },
+            '_hard6' => "0.8#5.3##REASON FOR TEST: "
+              . $orders_obj->get_reason(),
+            '_hard7'  => "12.3#3.3##TRIAGE DATE: $PRINTRIAGE",
+            '_hard8'  => "12.3#3.7##PRINT DATE: $PRINDATE",
+            '_hard9'  => "12.3#4.5##ACCOUNT NUM: $PAT->{'acctnum'}",
+            '_hard10' => "12.3#4.9##ENTERED BY: $DOCNAME{$user_number}",
+            '_line1'  => '0.7#6.1#20',
+            '_hard11' => "9.5#2.0##$HOSPITAL",
+            '_hard12' => "9.5#2.4##$TTL"
+  };
+
+  require IBEX::PostScript::Template;
+  my $line = IBEX::PostScript::Template::pstemplate( undef, undef, $ORDTEMPLATE, $PAT, $orders_obj->get_user_settings());
+
+  my $pagetemp =
+      '20 746.664 moveto' . "\n"
+    . '/Helvetica findfont 10 scalefont setfont' . "\n"
+    . '(PAGE:'
+    . $PGCNT
+    . ') show' . "\n";
+  $line .= $pagetemp;
+  print TXT '%!PS-Adobe-3.0', "\n";
+  print TXT $line, "\n";
+}
+
+sub display_error {
+  my $order = $_[0];
+
+  my $message = $order->get_error();
+  if ( $order->is_inbound() ) {
+    printf INTERFACE_ERROR_FORMAT, $message;
+    exit;
+  }
+  else {
+    IBEX::HEADER::top($orders_obj->get_user_settings(),
+                      'Clinical Pathways',
+                      $orders_obj->get_site_settings(),
+                     );
+    IBEX::HEADER::editcheck($orders_obj->get_user_settings(),
+                            $orders_obj->get_site_settings(),
+                            1,
+                            [$message]
+                           );
+  }
+}

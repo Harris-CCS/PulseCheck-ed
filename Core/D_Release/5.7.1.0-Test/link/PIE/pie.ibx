@@ -1,0 +1,3794 @@
+## Must add the \ibex\link\pie root to @INC
+##
+BEGIN {
+	use Win32;
+	Win32::GetFullPathName($0) =~ /^(.*)\\+/;
+	push @INC,$1;
+}
+
+use strict;
+use CGI;
+use TPED;
+use Win32;
+use Config;
+use corelib;
+use TPED::DB;
+use IBEX::Org;
+use File::Copy;
+use File::Path;
+use File::Find;
+use FileHandle;
+use XML::Simple;
+use Digest::MD5;
+use Data::Dumper;
+use ATNA::Channel;
+use Win32::Process;
+use Win32::EventLog;
+use Storable qw(lock_store);
+use POE qw(Component::Server::TCP Component::Client::TCP);
+use POE::Filter::Stream;
+use File::Spec;
+
+## Forces xml simple to use perl parser not SAX parser
+##
+$XML::Simple::PREFERRED_PARSER = "XML::Parser";
+
+use constant {
+	ON           => 1,
+	OFF          => 0,
+	DAYS10       => 10,
+	SECS60       => 60,
+	SECS30       => 30,
+	SECS15       => 15,
+	SECS10       => 10,
+	SECS5        => 5,
+	SECS2        => 2,
+	SECS1        => 1,
+	MINS1        => 60, 
+	MINS2        => 120, 
+	MINS15       => 900, 
+	MINS30       => 1800, 
+	HOUR1        => 3600, 
+	RETRY5       => 5,
+	RETRY10      => 10,
+	RETRY24      => 24,
+	RETRY60      => 60,
+	SUCCESS      => 1,
+	FAILURE      => 0,
+	SECS_IN_DAY  => 86400,
+	SECS_IN_HOUR => 3600,
+	STDERR_MAX   => 20000000,
+	STDERR_ROTATE_TIME  => "00:00:01",
+
+        ## Used for checking interface config path i.e. problemlist from n.xml
+        ## against the IBEX::Org setting to see if functionality is enabled
+        ##
+        ENABLED_INTERFACE_CHECK => {
+                                     'problemlist' => IBEX::OrgOptions::PROBLEM_LIST()
+                                   },
+};
+
+# Persistent heap values.  These session values will not be cleared
+# when the event 'session_reset' is fired after a message is received.
+# All of these keys are standard except for timeout_id which is unique to TouchPoint.
+# http://search.cpan.org/~rcaputo/POE-1.354/lib/POE/Component/Server/TCP.pm#HEAP_Members_for_Connection_Sessions
+use constant PERSISTENT_INBOUND_HEAP => {
+  'client'            => 1,
+  'got_an_error'      => 1,
+  'remote_ip'         => 1,
+  'remote_port'       => 1,
+  'remote_addr'       => 1,
+  'shutdown'          => 1,
+  'shutdown_on_error' => 1,
+  'timeout_id'        => 1, # Non standard POE value
+};
+
+# Common regular expression to identify
+# different types of sessions
+use constant {
+  ADMIN_SESSION          => qr/^admin$/i,
+  INBOUND_CLIENT_SESSION => qr/^inbound_.*?_client$/i,
+  CHILD_SESSION          => qr/child$/i,
+  INBOUND_SESSION        => qr/^inbound_/i,
+};
+
+## size in megabytes, has to be in the form of a sub since we may use
+## it in the BEGIN block, when variables in local scope are compiled.
+##
+sub FATAL_LOG_SIZE_LIMIT { 10 }
+sub FATAL_LOG_CUT_SIZE   { 2 }
+
+## these values are set in the BEGIN block
+##
+my ($instance_id, $tpedroot, $service);
+
+$| = 1;
+select( STDOUT );
+
+## Create Global TPED::DB object
+## Default is IBEX database connection
+##
+my $tped_db_object = set_tped_db();
+
+## Assign Global DB handle
+##
+my $root     = get_root();
+my $odbc_dbh = get_db_handle();
+
+## Local path to TPED i.e. [c-z]:\ibex\link\pie
+##
+my $local_pie_root = TPED::TPEDROOT;
+
+my %paths = (
+	'root'        => $root,
+	'link'        => check_path( "${root}link" ),
+	'hl7'         => $local_pie_root . ${IBEX::DIR} . 'logs' . ${IBEX::DIR} . 'hl7' . ${IBEX::DIR},
+	'logs'        => $local_pie_root . ${IBEX::DIR} . 'logs' . ${IBEX::DIR},
+	'config'      => $root . ${IBEX::DIR} . 'link' . ${IBEX::DIR} . 'pie' . ${IBEX::DIR} . 'config' . ${IBEX::DIR},
+	'output'      => $local_pie_root . ${IBEX::DIR} . 'output' .    ${IBEX::DIR},
+	'modules'     => $local_pie_root . ${IBEX::DIR} . 'modules' .   ${IBEX::DIR},
+	'cmdqueue'    => $root . ${IBEX::DIR} . 'link' . ${IBEX::DIR} . 'pie' . ${IBEX::DIR} . 'cmdqueue' .  ${IBEX::DIR},
+	'outbound'    => $local_pie_root . ${IBEX::DIR} . 'modules' .   ${IBEX::DIR} . 'Outbound' . ${IBEX::DIR},
+	'validate'    => $local_pie_root . ${IBEX::DIR} . 'validate' .  ${IBEX::DIR},
+	'transform'   => $local_pie_root . ${IBEX::DIR} . 'transform' . ${IBEX::DIR},
+	'tempfiles'   => $local_pie_root . ${IBEX::DIR} . 'link' . ${IBEX::DIR} . 'tempfiles' . ${IBEX::DIR},
+	'hiequeue'    => $root . ${IBEX::DIR} . 'link' . ${IBEX::DIR} . 'pie' . ${IBEX::DIR} . 'link' . ${IBEX::DIR} . 'hiequeue' . ${IBEX::DIR},
+	'local_root'  => TPED::LOCALROOT,
+	'perlsitelib' => corelib::format_path( $Config{ 'sitelib' } ),
+	'perllib' => corelib::format_path( $Config{ 'privlib' } ),
+);
+
+my $starterror;
+
+## Directory paths Check
+## Make sure all directories are created
+##
+for my $dir (keys %paths) {
+	next if $dir eq 'root';
+	unless(-d "$dir") {
+		eval{mkpath($paths{$dir})};
+		if ($@) { 
+			$starterror .= 'Directory missing could not create: '.$@." - $paths{$dir}\n";
+		}
+	}
+}
+
+_startup_errors($starterror) if ($starterror);
+
+my $stderrtxt = check_path("$paths{'logs'}".corelib::timestamp().'_'.$instance_id.'_stderr.txt');
+
+## Preserve current STDERR file handle 'SHELL_STDERR'
+##
+open(SHELL_STDERR,">&STDERR");
+
+open( STDERR, ">> $stderrtxt" );
+print STDERR "[".corelib::errortime()."] PIE $instance_id error log opened pid $$ \r\n";
+
+my $sessinfofile = $paths{cmdqueue}."\\\\$instance_id".'_session_info';
+$starterror   = 'Failed to open STDERR log'."\n$stderrtxt\n$!\n" if (! -e $stderrtxt);
+
+_startup_errors($starterror) if ($starterror);
+
+my ($inbound_config, $outbound_config, 
+    %inbound_ack_rules, %inbound_segalias_rules,
+    %path_handlers,  %inbound_map_rules, %outbound_map_rules, $last_config_modtime,
+    %sessionlist, $parser_module, $mllp_module, %outbound_noderep_rules, $hiemap_missing,
+    %inbound_validate_rules, %outbound_validate_rules, $aliasctr, %outbound_schema_rules,
+    %inbound_transform_rules, %outbound_transform_rules, %preprocess, %outbound_xpath_rules,
+    %listener_alarm, %alpha_alarm, $alpha_page, $chldctr, $realtime_day, $hie_enabled, $hie_first_run,
+    $outbound_init, $outbound_qbuild, $outbound_transform, $atna_object, $atna_flag,
+    $atna_error_time, $outbound_validate, $outbound_format, $checkcomalarm, %pieacks, $router_module,
+    %active_tcp_sessions
+);
+
+my $config         = load_config($instance_id, $paths{'config'});
+my $current_stderr = $stderrtxt;
+my $stderr_noreset = 0;
+
+$starterror .= load_modules();
+
+_startup_errors($starterror) if ($starterror);
+
+unless(open(FO,">$paths{cmdqueue}$instance_id".'_loading')) {
+	print STDERR "[".corelib::errortime()."] Failed to create $instance_id".'_loading file could effect CGI '."$!\r\n";
+}
+
+print FO " ";
+close FO;
+
+load_rules();
+
+## Global logger object
+##
+my $logger = get_logger_handle(undef);
+$logger->{'msgtrace'}->{'traceon'} = 0;
+
+## PIE_INSTANCE_STARTED PIE_CONFIG_LOADED PIE_INSTANCE_DESC
+##
+for my $logentry ( qw( PM_14 PM_6 PM_13 ) ) {
+	$logger->{'siteid'} = 0;
+	$logger->log($logentry, $instance_id);
+}
+
+POE::Session->create (
+	inline_states =>  {
+		_start => sub {
+			$_[KERNEL]->alias_set('admin');
+
+			## reset stderr log rotation one second past midnight
+			##
+			$_[KERNEL]->delay_set('report size',SECS5);
+			$_[KERNEL]->delay_set('check stderr size',MINS30);
+			$_[KERNEL]->delay_set('reset stderr',seconds_diff(STDERR_ROTATE_TIME));
+			$checkcomalarm  = $_[KERNEL]->delay_set('check commands',SECS15);
+
+			## SETUP INBOUND SESSIONS
+			##
+			for my $inbound ( keys %{$inbound_config->{paths}} ) {
+				my $options = $inbound_config->{paths}->{$inbound}->{module}->{options};
+				my $alias = 'inbound_'.$inbound;
+
+				$_[KERNEL]->yield('spawn session',$inbound,'inbound');
+				$_[KERNEL]->yield('remove cmdfiles',$inbound);
+
+				if ($options->{alphapageinterval}->{val} =~ /\d+/) {
+					my $seconds = ($options->{alphapageinterval}->{val} * SECS60);
+					$alpha_alarm{$alias} = $_[KERNEL]->delay_set('alpha page',$seconds,$alias);
+				}
+				if ($options->{listener_reset}->{val} eq 'Y') {
+					my $schedule_time =  schedule_time($options->{listener_reset_interval}->{val});
+					$listener_alarm{$inbound} = $_[KERNEL]->delay_set('restart listener',$schedule_time,$alias);
+				}
+			}
+
+			## SETUP OUTBOUND SESSIONS
+			##
+			for my $outbound ( keys %{$outbound_config->{paths}} ) {
+				$realtime_day = get_day() unless($realtime_day);
+				$_[KERNEL]->yield('remove cmdfiles',$outbound);
+				$_[KERNEL]->yield('spawn session',$outbound,'outbound');
+				my $options = $outbound_config->{paths}->{$outbound}->{module}->{options};
+
+				if ($outbound_config->{paths}->{$outbound}->{'code'} =~ /^hie/i &&
+				    $outbound_config->{paths}->{$outbound}->{'module'}->{'active'}->{'val'} eq 'YES') {
+					## This queue path should be for example:
+					##    - \ibex\link\pie\link\hiequeue\outbound\ccd\adta04\
+					##
+					$paths{$outbound.'hieadtqueue'} = $paths{'hiequeue'}.'outbound'.${IBEX::DIR}.$outbound.${IBEX::DIR}.'hieadt';
+					unless(-d "$paths{$outbound.'hieadtqueue'}") {
+						if ( ! mkpath("$paths{$outbound.'hieadtqueue'}") ) {
+							print STDERR "[".corelib::errortime()."] Error failed to create HIE A04 message triage queue $paths{$outbound.'hieadtqueue'} $!\r\n";
+
+						}
+					}
+				}
+			}
+	
+			if (exists $config->{instance}->{global}->{paths}->{main}->{enable_reload} &&
+			    $config->{instance}->{global}->{paths}->{main}->{enable_reload}->{active}->{val} eq 'YES') {
+				$_[KERNEL]->delay_set('check reload',schedule_time($config->{instance}->{global}->{paths}->{main}->{reload_interval}->{val}));
+			}
+	 	},
+
+		"alpha page"       => \&alpha_page,
+               	"report size"       => \&report_size,
+               	"delay event"      => \&delay_event,
+               	"check reload"      => \&check_reload,
+               	"reset stderr"      => \&reset_stderr,
+                "remove files"      => \&corelib::remove_files,
+               	"spawn session"     => \&spawn_session,
+               	"check commands"    => \&check_commands,
+                "remove cmdfiles"   => \&remove_cmdfiles,
+               	"restart listener"  => \&restart_listener,
+               	"shutdown session"  => \&session_shutdown,
+               	"check stderr size" => \&check_stderr_size
+	}
+);
+
+$sessionlist{'pie'}->{code}        = 'Pie';
+$sessionlist{'pie'}->{description} = $config->{instance}->{description};
+
+## remove startup file
+##
+corelib::remove_file("$paths{cmdqueue}$instance_id".'_loading');
+
+POE::Kernel->run();
+
+## Bind check is used to check if a local port
+## is available
+##
+sub bind_check {
+	my $port    = shift;
+	my $session = shift;
+
+	my $sock;
+	eval {
+		$sock = new IO::Socket::INET (
+					 PeerPort => $port,
+					 Proto    => 'TCP',
+					 PeerAddr => 'localhost'
+		);
+	};
+
+	if (ref($sock)) {
+		close($sock);
+		print STDERR "[".corelib::errortime()."] Error Bind failure port $port for session $session already in use\r\n";
+		return 0;
+	} else {
+		return 1;
+	  }
+}
+
+## This is used by outbound interfaces running
+## in socket mode.  A connection check is performed
+## prior to processing any patients and if it errors it 
+## will report it to the log viewer and reschedule the run
+##
+sub host_check {
+	my $port  = shift;
+	my $ipadd = shift;
+	my $alias = shift;
+
+	my $sock;
+	eval {
+		$sock = new IO::Socket::INET(
+			PeerAddr => $ipadd,
+			PeerPort => $port,
+			Proto    => 'tcp'
+		);
+	};
+
+	if (ref $sock) {
+		close($sock);
+		return 1;
+	} else {
+		print STDERR "[".corelib::errortime()."] Error failed socket connection test for $alias on PORT:$port IP:$ipadd\r\n";
+		return 0;
+	  }
+}
+
+## this will check the size of the stderr file
+## if it is greater than 20 meg it will close the file
+##
+sub check_stderr_size {
+	my ($kernel) = @_[KERNEL];
+	$current_stderr;
+	if ((stat($current_stderr))[7] > STDERR_MAX ) {
+		$stderr_noreset = 1;
+		print STDERR '['.corelib::errortime().'] STDERR log max size limit closing STDERR'."\r\n$stderrtxt\r\n$!\n";
+
+		## Re-direct STDERR to shell_stderr
+		##
+		open(STDERR,">&SHELL_STDERR");
+	}
+}
+
+sub reset_stderr {
+	my ($kernel) = @_[KERNEL];
+
+	unless($stderr_noreset) {
+		my $stderrtxt = "$paths{'logs'}".corelib::timestamp().'_'.$instance_id.'_stderr.txt';
+		$stderrtxt    = check_path($stderrtxt);
+
+		open( STDERR, ">> $stderrtxt" );
+
+		if (! -e $stderrtxt) {
+			print STDERR '['.corelib::errortime().'] Error failed to rotate STDERR log to new log file'."\r\n$stderrtxt\r\n$!\n";
+		} else {
+			$current_stderr = $stderrtxt;
+			print STDERR '['.corelib::errortime()."] Rotated PIE $instance_id error log opened pid $$\r\n";
+		  }
+	}
+
+	$_[KERNEL]->delay_set('reset stderr',seconds_diff("00:00:01"));
+
+	## Leave only last 10 days of files in directory
+	##
+	my @FILES;
+
+	find (sub {
+		return unless($_ =~ /(_stderr|_main|_hl7)\.txt/i);
+		## Only process from \ibex\link\pie\logs directory
+		##
+		push @FILES,check_path($File::Find::name);	
+	},qq[$paths{'logs'}]);
+
+	for my $file (@FILES) {
+		if (-M $file > DAYS10) {
+			unless(corelib::remove_attributes("$file") && unlink("$file")) {	
+				print STDERR '['.corelib::errortime()."] Error failed to remove log file $file $!\n";
+			}
+		}
+	}
+
+	## Cleanup Trace files
+	## only leave 1 day of trace files
+	##
+	opendir(DIR,"$paths{'logs'}\\\\tracelogs");
+	for my $file (grep{!/^\./i}readdir(DIR)) {
+		next unless($file =~ /(?:-message\.txt|_trace\.log)/i);
+		my $filepath = "$paths{'logs'}\\tracelogs\\$file";
+		if (-M $filepath > 1) {
+			unless(corelib::remove_attributes("$filepath") && unlink("$filepath")) {	
+				print STDERR '['.corelib::errortime()."] Error failed to remove trace log file $filepath $!\n";
+			}
+		}
+	}
+
+	closedir(DIR);
+
+	return;
+}
+
+sub restart_listener {
+	my ($kernel, $heap, $session, $alias) = @_[KERNEL, HEAP, SESSION, ARG0];
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+	
+	# Log message 
+	printf STDERR "[%s] Listener '%s' is being restarted.\r\n",
+	  corelib::errortime(), $alias;
+
+	# If session is still active, 
+	# clear session and shutdown.
+	if (ref($kernel->alias_resolve($alias))) {
+	  
+	  # Call 'shutdown session' to clean up session
+	  # before 'shutdown' is called.
+	  $kernel->call('admin','shutdown session',$alias);
+	  if ($!) {
+            printf STDERR "[%s] Unable to call 'shutdown session' on %s: %s",
+	      corelib::errortime(), $alias, $!;
+	  }
+		
+	  # Shutdown connection
+	  $kernel->call( $alias, 'shutdown');
+	  if ($!) {
+            printf STDERR "[%s] Unable to call 'shutdown' on %s: %s",
+	      corelib::errortime(), $alias, $!;
+	  }
+	  
+	  # Update session info file 
+	  update_session_info(0,$alias);
+	}
+
+	my $options;
+	if (exists $inbound_config->{paths}->{$parent_alias}) {
+		my $client_alias = $alias.'_client';
+		$options = $inbound_config->{paths}->{$parent_alias}->{module}->{options};
+		if ($inbound_config->{paths}->{$parent_alias}->{listener}->{active}->{val} eq 'YES') {
+			$kernel->post('admin','spawn session',$parent_alias,'inbound','restart');
+		}
+
+		if ($inbound_config->{paths}->{$parent_alias}->{module}->{options}->{tcpclient}->{val} eq 'Y') {
+			eval {
+				$kernel->alias_resolve($client_alias)->get_heap();
+			};
+
+			if ($@) {
+				$kernel->post($client_alias => 'reconnect');
+			}
+		}
+
+	} else { ## outbound
+		$options = $outbound_config->{paths}->{$parent_alias}->{module}->{options};
+		$kernel->post('admin','spawn session',$parent_alias,'outbound','restart');
+	  }
+
+	if ($options->{listener_reset}->{val} eq 'Y') {
+		my $schedule_time       =  schedule_time($options->{listener_reset_interval}->{val});
+        	$listener_alarm{$parent_alias} = $kernel->delay_set('restart listener',$schedule_time,$alias);
+	}
+}
+
+sub _get_commands {
+	my $path = shift;
+	
+	unless(opendir(DIR,"$paths{cmdqueue}")) {
+		print STDERR "[".corelib::errortime()."] Error unable to open $paths{cmdqueue} directory $!\r\n";
+		return;
+	}
+
+	my $files = {};
+	for my $file (readdir(DIR)) {
+		next unless($file =~ /^$instance_id/ && ($file =~ /_cmd/i || $file =~ /_update/ig));
+		if ($path) {
+			next unless($path eq (split/\_/,$file)[2]);
+		}
+
+		my $filepath = "$paths{cmdqueue}\\\\$file";
+		my $modtime  = (stat("$filepath"))[9];
+		unless($file =~ /_update/ig) {
+			$files->{$modtime}->{$filepath} = '';
+			next;
+		}
+
+		unless(open(FI,"$filepath")) {
+			print STDERR "[".corelib::errortime()."] Error unable to open update $filepath $!\r\n";
+			next;
+		}
+		my @tmp = <FI>;
+		close FI;
+		$files->{$modtime}->{$filepath} = shift(@tmp);
+	}
+
+	closedir DIR;
+
+	return $files;
+}
+
+sub check_stop {
+        my ($kernel,$path,$heap) = @_;
+	my $commands = _get_commands($path);
+	my $stopflag = 0;
+	my $type  = (exists $inbound_config->{paths}->{$path} ? 'inbound': 'outbound');
+	my $alias = $type.'_'.$path;
+	for my $sequence (sort keys %{$commands}) {
+		my (undef,$path,$request) = split/\_/,$commands->{$sequence},3;
+		if ($type eq 'outbound') {
+			$kernel->post($alias,'remove files',$heap->{queuelist}->{tempdir});
+		}
+
+		if ($request eq 'stop') {
+			print STDERR "[".corelib::errortime()."] Stopping $heap->{path} interface\r\n";
+			$kernel->alarm_remove($checkcomalarm);
+			$kernel->post('admin','check commands');
+			$stopflag = 1;
+			last;
+		}
+	}
+	
+	return $stopflag;
+}
+
+## Used by admin session
+##
+sub check_commands {
+        my ($kernel) = @_[KERNEL];
+	my $commands = _get_commands();
+	for my $modtime (sort keys %{$commands}) {
+		my $alias;
+		for my $cmdfile (keys %{$commands->{$modtime}}) {
+			my ($instance,undef,$path,$request) = split/\_/,$cmdfile,4;
+
+			if (exists $inbound_config->{paths}->{$path}) {
+				$alias = 'inbound_'.$path;
+			} elsif (exists $outbound_config->{paths}->{$path}) {
+				$alias = 'outbound_'.$path;
+			} else { ## doesn't exist or belongs to another pie process
+				next;
+			  } 
+			my $cmddata = $commands->{$modtime}->{$cmdfile};
+			process_command($kernel,$alias,$cmdfile,$cmddata);
+		}	
+	}	
+
+	$checkcomalarm = $kernel->delay_set('check commands',SECS5);
+
+	return;
+}
+
+sub process_command {
+	my ($kernel,$alias,$cmdfile,$cmddata) = @_;
+	my ($type,$path) = (split/\_/,$alias)[0..1];
+	my ($instance,undef,$path,$request) = split/\_/,$cmdfile,4;
+	my $local_config  = (exists $inbound_config->{paths}->{$path} ? $inbound_config : $outbound_config);
+	my $type    = (exists $inbound_config->{paths}->{$path} ? 'inbound' : 'outbound');
+	my $options = $local_config->{paths}->{$path}->{module}->{options};
+
+	my $parent_alias = $type.'_'.$path;
+	my $client_alias = $parent_alias.'_client';
+
+	if ($request eq 'start') {
+		if (exists $sessionlist{$path}) {
+			if (! ref($kernel->alias_resolve( $parent_alias ))) {
+				if ($type eq 'inbound') {
+					my ($listener_active,$schedule_time);
+					if ($local_config->{paths}->{$path}->{listener}->{active}->{val} eq 'YES' ) {
+						if ($options->{listener_reset}->{val} eq 'Y') {
+							$schedule_time =  schedule_time($options->{listener_reset_interval}->{val});
+						}
+						$listener_active = 1;
+					}
+
+					if ( $listener_active ) {
+						update_session_info(1,$parent_alias);
+						$kernel->post('admin','spawn session',$path,'inbound','restart');
+						$kernel->post('admin','delay event','restart listener',$parent_alias,$schedule_time,\%listener_alarm,$parent_alias);
+						if ($options->{alphapageinterval}->{val} =~ /\d+/) {
+							my $seconds = ($options->{alphapageinterval}->{val} * 60);
+							$kernel->post('admin','delay event','alpha page',$parent_alias,$seconds,\%alpha_alarm,$parent_alias);
+						}
+					} else {
+						print STDERR "[".corelib::errortime()."] Error $path not started listener is not active\r\n";
+					  } 
+				}
+
+				if ($type eq 'outbound') {
+					$kernel->post('admin','spawn session',$path,'outbound');
+				}
+			}
+		} else {
+			if (exists $local_config->{paths}->{$path} && $local_config->{paths}->{$path}->{module}->{active}->{val} eq 'YES') { 
+				$kernel->post('admin','spawn session',$path,$type);
+				if ($type eq 'inbound') {
+					my $schedule_time =  schedule_time($options->{listener_reset_interval}->{val});
+					$kernel->post('admin','delay event','restart listener',$parent_alias,$schedule_time,\%listener_alarm,$parent_alias);
+				}
+			}
+		  }
+	}
+
+	if ($request eq 'stop') {
+		## What kind of session is being stopped in or out? 
+		## Also check for TCP associated client see if it is running
+		## client should be stopped via parent session
+		##
+		if (exists $sessionlist{$path}) {
+			if ($sessionlist{$path}->{state}) {
+			    	if ($sessionlist{$parent_alias}->{client} ) {
+					$kernel->yield('shutdown session',$client_alias);
+					$sessionlist{$parent_alias}->{client} = 0;
+				}
+
+				if (ref($kernel->alias_resolve($parent_alias))) {
+					$kernel->yield('shutdown session',$parent_alias);
+					update_session_info(0,$parent_alias);
+				}
+			
+				if ($local_config->{module}->{active}->{val} eq 'NO') {
+					$sessionlist{$parent_alias}->{active} = 0;
+				}
+			}
+		}
+	}
+
+	## update currently supports tcpclient host/port change
+	## and also listener port change
+	##
+	if ($request eq 'update') {
+		## $cmddata holds update info
+		## ex: update|monitor|inbound_port=1000
+		##   OR
+		## ex: update|monitor^client|hostport=1000^hostip=192.168.0.10
+		##    -- note: client ip's would be for a host server not local
+		##
+
+		my $updated   = 0;
+		my $updateval = $cmddata;
+		## is this a parent or client update
+		##
+		my (undef,$pathtype,$updateval) = split/\|/,$cmddata,3;
+		my (undef,$client) = split/\^/,$pathtype,2;
+
+		if ($client) {
+			if ($updateval =~ /hostport/ig || $updateval =~ /hostip/ig) {
+				my ($hostport,$hostip) = split/\^/,$updateval,2;
+				my $port = (split/\=/,$hostport,2)[1] || 0;
+				my $ip   = (split/\=/,$hostip,2)[1]   || 0;
+				if ($port && $port =~ /\d+/ ) {
+					$updated = 1;
+					$inbound_config->{paths}->{$path}->{module}->{options}->{hostport}->{val} = $port;
+				}
+
+				if ($ip =~ /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/ ) {
+					$updated = 1;
+					$inbound_config->{paths}->{$path}->{module}->{options}->{hostaddress}->{val} = $ip;
+				}
+			}
+		} else {## parent listener session update 
+			## no need for IP to be modified should be 
+			## localhost or assigned IP for server pie is 
+			## running on
+			##
+			my ($key,$val) = split/\=/,$updateval,2;
+			if ($key =~ /port/i && $val =~ /\d+/) {
+				$updated = 1;
+				$sessionlist{$path}->{$key} = $val;
+				$inbound_config->{paths}->{$path}->{listener}->{port} = $val;
+			}
+		  }
+
+		if ($updated) {
+			my $alias = 'inbound_'.$path;
+			$kernel->alarm_remove($listener_alarm{$path}) if (exists $listener_alarm{$path});
+			$kernel->post('admin','restart listener',$alias);
+		} else {
+			print STDERR "[".corelib::errortime()."] Update failed $cmddata for session $path\n";
+		  }
+	}
+	
+	corelib::remove_file($cmdfile);
+
+	lock_store(\%sessionlist,$sessinfofile);
+	return;
+}
+
+sub update_session_info {
+	my ($state,$alias) = @_;
+
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+	## only active sessions are in list
+	##
+	## alias     	   : alias session name
+	## type   	   : Inbound or Outbound
+	## state  	   : stopped or started, boolean 1|0
+		## - will be used for locking during config reloads
+	## active  	   : yes or no, boolean 1|0 is package enabled
+	## active_label	   : config path active label
+	## active_listener : yes or no, boolean 1|0 is the listener on or off
+	## $parent_alias   : root name of session path tag under <paths>
+	## processing      : boolean 1|0 if session is currently processing message
+	## client          : boolean 1|0 if a socket client is associated with interface and state
+	## code            : config path code
+	## description     : config path description
+	## module_name     : config entry
+	## inbound_port    : config entry
+
+	## protocol        : outbound protocol for message transport
+	## ftphost         : config entry ftp host server
+	## ftpport         : config entry ftp host server
+	## hostaddress     : config entry tcptcp/socket host server address
+	## hostport        : config entry tcp/socket host server port
+
+	my $active   = 0;
+	my $client   = 0;
+	my $product  = 'PulseCheck';
+	my $listener = 0;
+
+	my $local_config = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+
+	$active = ($local_config->{paths}->{$parent_alias}->{module}->{active}->{val} eq 'YES' ? 1 : 0);
+	if ($active) {
+		if ( $type eq 'outbound' || $local_config->{paths}->{$parent_alias}->{module}->{options}->{tcpclient}->{val} eq 'Y' ) {
+			$client   = 1;
+		}
+	}
+
+	my $product       = $local_config->{paths}->{$parent_alias}->{product};
+	my $active_client = $sessionlist{$parent_alias}->{client}     || 0;
+	my $processing    = $sessionlist{$parent_alias}->{processing} || 0;
+
+	$sessionlist{$parent_alias} = {
+					'type'               => $type,
+					'code'               => $local_config->{paths}->{$parent_alias}->{code},
+					'alias'              => $alias,
+					'state'              => $state,
+					'active'             => $active,
+					'client'             => $active_client,
+					'module'             => $local_config->{paths}->{$parent_alias}->{module}->{name},
+					'instance'           => $instance_id,
+					'product'            => $product,
+					'processing'         => $processing,
+					'description'        => $local_config->{paths}->{$parent_alias}->{description},
+					'active_client'      => $client, 
+					'active_description' => $local_config->{paths}->{$parent_alias}->{module}->{active}->{label}
+	};
+
+	if ($type eq 'inbound') {
+		if ($active) {
+			$sessionlist{$parent_alias}->{'active_listener'} = ($local_config->{paths}->{$parent_alias}->{listener}->{active}->{val} eq 'YES' ? 1 : 0);
+		}
+
+		$sessionlist{$parent_alias}->{'inbound_port'} = $local_config->{paths}->{$parent_alias}->{listener}->{port};
+	}
+
+	if ($type eq 'outbound') {
+		## add these config entries for queries
+		##
+		for my $key (qw(hostport hostadress ftphost ftpport protocol)) {
+			$sessionlist{$parent_alias}->{$key} = $local_config->{paths}->{$parent_alias}->{module}->{options}->{$key}->{val};
+		}
+
+		my $sourcequeue;
+		if (-d check_path($local_config->{paths}->{$parent_alias}->{module}->{options}->{queue}->{val})) {
+			$sourcequeue = $local_config->{paths}->{$parent_alias}->{module}->{options}->{queue}->{val};
+		} else {
+			$sourcequeue = $config->{instance}->{global}->{paths}->{outbound}->{rootqueue}->{name};
+			$sourcequeue .= "\\\\".$local_config->{paths}->{$parent_alias}->{module}->{options}->{queue}->{val};
+		}
+
+		$sessionlist{$parent_alias}->{sourcequeue} = check_path($sourcequeue);
+
+		## HIE info 
+		##
+		if (exists $local_config->{paths}->{$parent_alias}->{module}->{options}->{interfacetype}) {
+			$sessionlist{$parent_alias}->{'hie'}       = 1;
+			$sessionlist{$parent_alias}->{'hieupdate'} = 0;
+			if ($local_config->{paths}->{$parent_alias}->{module}->{options}->{interfacetype}->{val} =~ /u/i) {
+				$sessionlist{$parent_alias}->{'hieupdate'} = 1;
+			}
+		}
+	}
+
+	if (! $sessionlist{$parent_alias}->{starttime}) {
+		$sessionlist{$parent_alias}->{starttime} = time();
+	}
+
+	if (! $sessionlist{$parent_alias}->{state}) {
+		$sessionlist{$parent_alias}->{starttime} = 0;
+	}
+
+	lock_store(\%sessionlist,$sessinfofile);
+
+	return;
+}
+
+sub spawn_session {
+        my ($kernel,$session,$path,$type,$restart) = @_[KERNEL, SESSION, ARG0, ARG1, ARG2];
+	## $type is either inbound or outbound
+	## $alias is name like adt, mfu, bil, lynx
+	##
+	my $local_config  = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+	my $options = $local_config->{paths}->{$path}->{module}->{options};
+	my $alias   = $type.'_'.$path;
+	my ($listener_active,$inbound_port);
+	if (   exists $local_config->{paths}->{$path}  
+	    && $local_config->{paths}->{$path}->{module}->{active}->{val} eq 'YES' ) {
+		if ($type eq 'outbound') {
+			if ( exists $options->{'atnaenabled'} && $options->{'atnaenabled'}->{'val'} eq 'YES' ) {
+				if ( exists $options->{'atnacachepath'} && $options->{'atnacachepath'}->{'val'} =~ /\$+ibex/i ) {
+					$options->{'atnacachepath'}->{'val'} = &check_path($options->{'atnacachepath'}->{'val'});
+				}
+				unless( &_create_atna_channel($options, $local_config->{paths}->{$path}->{'description'})) {
+					$kernel->delay_set('spawn session',SECS30,$path,'outbound');
+					if ( (time() - $atna_error_time) >= 3600 ) {
+						$logger->log('PE_111',"Session $path Failed startup - ATNA error");
+					}
+					$atna_error_time = time();
+					return;
+				}
+			}
+			POE::Session->create (
+				inline_states =>  {
+					_start => sub {
+						$_[KERNEL]->alias_set("$alias");
+						$_[KERNEL]->yield('schedule');
+					},
+
+        				_stop   => sub {
+							$sessionlist{$path}->{state}      = 0;
+							$sessionlist{$path}->{processing} = 0;
+							return undef;
+					},
+
+					shutdown => sub {
+						if ( exists $options->{'atnaenabled'} && $options->{'atnaenabled'}->{'val'} eq 'YES' ) {
+							&_log_atna_stop();
+						}
+          					$_[KERNEL]->alias_remove($alias);
+						$_[KERNEL]->alarm_remove_all( );
+						$_[KERNEL]->call('_stop');
+        				},
+
+		                   	'schedule' 	     => \&schedule,
+					'alpha page'         => \&alpha_page,
+				   	'build queue'        => sub {
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{$outbound_qbuild->new(@_)->build_queue_list(@_);};
+										if ($@) {
+											print STDERR "Error outbound event build queue failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								},
+				   	'init session'       => \&init_session,
+               				'remove files'       => \&corelib::remove_files,
+				   	'init outbound'      => sub {
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{$outbound_init->new(@_)->process_init(@_);};
+										if ($@) {
+											print STDERR "Error outbound event init outbound failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								},
+		                   	'route message'     => \&route_message,
+               				'router recover'    => sub {
+									eval {
+										$router_module->new()->router_recover(@_);
+									};
+									if ($@) {
+										print STDERR "[".corelib::errortime()."] Error failed router recovery for $_[ARG0] session\r\n";
+										return;
+									}
+								},
+				   	'direct outbound'    => \&direct_outbound,
+				   	'format outbound'    => sub {
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{$outbound_format->new(@_)->format_message(@_);};
+										if ($@) {
+											print STDERR "Error outbound event format outbound failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								},
+				   	'process outbound'   => sub {
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{
+											$_[HEAP]->{package}->new(@_)->process_message(@_);
+										};
+										if ($@) {
+											print STDERR "Error outbound event process outbound failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								},
+				   	'validate outbound'  => sub {
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{$outbound_validate->new(@_)->validate_message(@_);};
+										if ($@) {
+											print STDERR "Error outbound event validate failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								},
+				   	'transform outbound' => sub{
+									if (! check_stop($_[KERNEL],$_[HEAP]->{path},$_[HEAP])) {
+										eval{
+											## Transform needs to swap these for backwards
+											## compatability with older scripts at client
+											## sites using ODBC class
+											##
+											$_[HEAP]->{'dbh'}     = $odbc_dbh;
+											$_[HEAP]->{'tped_db'} = $tped_db_object;
+											$outbound_transform->new(@_)->transform_message(@_);
+											$_[HEAP]->{'dbh'}     = $tped_db_object;
+											delete $_[HEAP]->{'tped_db'};
+										};
+										if ($@) {
+											print STDERR "Error outbound event transform failed $_[HEAP]->{path} $@\r\n";
+											$kernel->post($alias,'schedule');
+										}
+									}
+								}
+				}
+			)->option('alias' => $alias);
+		}
+
+		if ($type eq 'inbound') {
+			
+			# Check ADT interfaces for any custom scripts that contain
+			# references to allergies and home medications.  As a preventive
+			# measure, interface will not start unless all scripts have been
+			# reviewed by support.
+			if ($path =~ /^adt/ ) {
+			  my @scripts = corelib::check_allergy_medication_scripts(
+			    sprintf('%s\scripts', File::Spec->canonpath( $paths{'transform'})),
+			    $inbound_config->{paths}->{$path}->{'rule'});
+			  if (@scripts) {
+			    
+			    # Create warning message
+			    my $warning = "The following script(s) contain references to allergies and ";
+			    $warning   .= "home medications.  Please ensure the Picis support team ";
+			    $warning   .= "reviews them to ensure there is no conflict with the ";
+			    $warning   .= "recent changes to ED PulseCheck.";
+			    unshift @scripts, $warning;
+			    unshift @scripts, sprintf "%s has been disabled.  No messages will be accepted.", $inbound_config->{paths}->{$path}->{'description'};
+		
+			    # Log message to database and STDERR
+			    $logger->log('PE_111', join("<br/>\n", @scripts) );
+			    printf STDERR "[%s] %s\r\n", corelib::errortime(), join("\r\n", @scripts);
+			    
+			    # Update active to NO to prevent any messages being received.
+			    if (exists $inbound_config->{paths}->{$path}->{listener}
+			      && $inbound_config->{paths}->{$path}->{listener}->{active}->{val} eq 'NO') {
+			        $inbound_config->{paths}->{$path}->{module}->{active}->{val} = 'NO';
+			    }
+			    
+			    # Return and do not start interface
+			    update_session_info(0,$alias);
+			    return;
+			  }
+			  
+			}
+			
+			if ( exists $inbound_config->{paths}->{$path}->{listener} && 
+			     $inbound_config->{paths}->{$path}->{listener}->{active}->{val} eq 'YES') {
+				$listener_active =  1 if ($inbound_config->{paths}->{$path}->{listener}->{active}->{val} eq 'YES' );
+				if ($inbound_config->{paths}->{$path}->{listener}->{'port'} =~ /\d+/ ) {
+					$inbound_port = $inbound_config->{paths}->{$path}->{listener}->{'port'};
+				}
+			}
+
+			if (! $listener_active) {
+				print STDERR "[".corelib::errortime()."] INFO PIE listener not active for $alias\r\n";
+				update_session_info(0,$alias);
+			}
+
+			if (! $inbound_port) {
+				if ($listener_active) {
+					print STDERR "[".corelib::errortime()."] Error pie incorrect inbound port: $inbound_port\r\n";
+					update_session_info(0,$alias);
+				}
+			}
+
+			if ($inbound_port && $listener_active) {	
+				if (bind_check($inbound_port,$path)) {
+					if (spawn_listener($alias,$kernel)) {
+						if (! $restart) {
+						  $logger->log('PM_36', "$inbound_port: $path");
+
+                                                  ## Add info messages for sites not enabled for interface
+                                                  ##
+                                                  if ( exists ENABLED_INTERFACE_CHECK()->{ $path } ) {
+                                                    my $sites_not_enabled;
+                                                    for my $site ( @ { _get_active_site_list() } ) {
+                                                      my $org_object = IBEX::Org->new( $site );
+                                                      if ( $org_object->get_org_option( ENABLED_INTERFACE_CHECK()->{ $path } ) ne 'Y' ) {
+                                                        $sites_not_enabled .= $site . ', ';
+                                                      }
+                                                    }
+                                                    if ( $sites_not_enabled =~ /\S/ ) {
+                                                      $sites_not_enabled =~ s/\,\s$//;
+						      $logger->log( 'PM_60', "$path not enabled for sites ( $sites_not_enabled )" );
+                                                    }
+                                                  }
+						}
+					} else {
+						$logger->log('PE_90',$inbound_port);
+					  }
+				} else {
+					$logger->log('PE_85',"$inbound_port: $path") if (! $restart);
+				  }
+			}
+		}
+
+		if (ref($kernel->alias_resolve($alias))) {
+			if ($type eq 'outbound') {
+				$logger->log(($local_config->{paths}->{$path}->{code} =~ /^hie/i ? 'PM_57' : 'PM_34'),$path);
+			}
+
+			update_session_info(1,$alias);
+		} else {
+			update_session_info(0,$alias);
+			$logger->log('PE_92', $path) if ( $listener_active && ! $restart);
+	  	  }
+
+		## HIE services is a code check for CCD/CCR/CDA processing
+		## No outbound client is needed that is handled at the router
+		## level with the HIE package
+		##
+		return if ( $local_config->{ 'paths' }->{ $path }->{ 'code' } =~ /^hie/i );
+
+		## Outbound real time clients are created here along with
+		## Inbound clients for double connectivity which is a listener
+		## and a client
+		##
+		if ( $type eq 'inbound'  && exists $options->{ 'tcpclient' } && $options->{ 'tcpclient' }->{ 'val' } eq 'Y' ) {
+			## inbound client alias example: inbound_mon_client
+			##
+			my $client_alias = $type . '_' . $path . '_client';
+
+			## Create the TCP client
+			##
+			if ( exists $sessionlist{ $path }->{ 'client' } && ! $sessionlist{ $path }->{ 'client' } ) {
+				if (! ref ( spawn_client( "$alias", $kernel ) ) ) {
+					$logger->log( 'PE_91', $alias );
+				} else {
+					$sessionlist{ $path }->{ 'client' } = 1;
+				  }
+			} else {
+				## TCP CLIENT SESSION RECONNECT
+				## 
+				if ( ref ( $kernel->alias_resolve( $client_alias ) ) ) {
+					$kernel->post( $client_alias => 'reconnect' );
+				}
+			  }
+		}
+
+	} else {
+		return;
+	  }
+}
+
+## A listener is spawned for each inbound
+##
+sub spawn_listener {
+	my ($alias, $kernel) = @_;
+
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+
+	my $port    = $inbound_config->{paths}->{$parent_alias}->{listener}->{port};
+	my $timeout = $inbound_config->{paths}->{$parent_alias}->{listener}->{timeout};
+
+	# Create process_message subroutine.  This will be mapped to the event 'process input'
+	# and will run every time a message is received from a client.
+	my $process_message = sub {
+		
+		# Initialize Heap
+		$_[HEAP]->{'dbh'} 	    = $tped_db_object;
+		$_[HEAP]->{'paths'}         = \%paths;
+		$_[HEAP]->{'ack rules'}     = \%inbound_ack_rules;
+		$_[HEAP]->{'instance_id'}   = $instance_id;	
+		$_[HEAP]->{'config'}        = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+		$_[HEAP]->{'config_global'} = $config->{instance}->{global}->{paths}->{$type};
+		
+		# Process Message
+		process_server_input(@_);
+	};
+
+	# Create inline_states which maps event names
+	# to the subroutines that handle them.
+	my %inline = (
+		'handle_die'        => \&handle_die,
+		'alpha page'        => \&alpha_page,
+		'ack message'       => \&ack_message,
+		'session_reset'     => \&session_reset,
+		'shutdown session'  => \&session_shutdown,
+		'process_input'     => $process_message,
+	);
+	
+	# Setup MLLP Filter with default options.
+	# MLLP Filter is read from XML configuration file
+	# /instance/global/paths/main/MLLP/module/name
+	# and saved as global $mllp_module. If tracing is turned on,
+	# filter will save messages to %s\tracelogs.  Message files will start
+	# with the instance id and the port number (example 01-PORT4051-20120629111936690682-message.txt)
+	my $trace_file = sprintf('%s%s.message.trace', $paths{ 'config' }, $instance_id);
+	my $client_filter = [
+	  $mllp_module,
+	  'include_blocks'  => 0,
+	  'trace'           => sub { return -e $trace_file  ? 1 : 0 },
+	  'trace_directory' => sprintf ('%s\tracelogs', File::Spec->canonpath( $paths{logs} ) ),
+	  'trace_prefix'    => sprintf('%02d-PORT%s-', $instance_id, $port), 
+	];
+	
+	# Create TCP Server
+	POE::Component::Server::TCP->new(
+		'Port' 		     => $port,
+		'Alias'		     => $alias,
+		'SessionParams'      => ['options' => { 'timeout' => $timeout, 'alias' => $alias }],
+		'ClientFilter'       => $client_filter,
+		'ClientInput'        => $process_message,
+		'ClientConnected'    => \&handle_client_connect,
+		'ClientDisconnected' => \&handle_client_disconnect,
+		'InlineStates'       => {%inline}
+	);
+         
+	
+	# Return success if alias was created 
+	# and can be resolved.
+	return defined $kernel->alias_resolve($alias) ? 1 : 0;
+}
+
+sub remove_cmdfiles {
+	my ($type) = $_[ARG0];
+
+	unless(opendir(DIR,$paths{cmdqueue})) {
+		print STDERR "[".corelib::errortime()."] Error remove cmdfiles failed for $type\r\n";
+	}
+
+	if (exists $sessionlist{$type} && $sessionlist{$type}->{active}) {
+		my $match = '_'.$type.'_';
+		for my $file (grep /\Q$match/, readdir(DIR)) {
+			unless(unlink("$paths{cmdqueue}\\\\$file")) {
+				if (corelib::remove_attributes("$paths{cmdqueue}\\\\$file")) {
+					unless(unlink("$paths{cmdqueue}\\\\$file")) {
+						print STDERR "[".corelib::errortime()."] Error remove cmdfiles failed for $type file $file\r\n";
+					}
+				}
+			}
+		}
+	}
+	
+	return;
+}
+
+## Client connects to our Listener
+##
+sub handle_client_connect {
+	my ($kernel, $session, $heap, $alias) = (@_[KERNEL, SESSION, HEAP],($_[KERNEL]->alias_list($_[SESSION]))[0]);
+	
+	# If defined, use current session's alias.  If no alias exist, create one
+	# using the session option and session ID  (ie inbound_adt_1).
+	if (! defined $alias) {
+	  my @aliases = $kernel->alias_list($session);
+	  if ( @aliases ) {
+	    $alias = $aliases[0];
+	  
+	    # Send warning if multiple alias exists.  
+	    if (@aliases > 1) {	
+	      printf STDERR "[%s] WARNING - Unable to determine alias name for current session.  Multiple aliases exists.\r\n",
+	    }
+	  } else {
+	    $alias = join ('_', $session->option('alias'), $session->ID() );
+	    $kernel->alias_set( $alias );	
+	  }
+	}
+	
+	$kernel->sig( DIE => 'handle_die');
+	
+	# Get interface info from $alias and
+	# determine $parent_alias
+	# $type - inbound/outbound
+	# $path - adt, problemlist ...
+	my ($type,$path) = (split/_/,$alias)[0,1];
+	my $parent_alias = join('_', $type, $path);
+	
+	# Keep track of active sessions.  In the event of
+	# an shutdown, they will be cleared by the admin session
+	# if still active.
+	if (exists $active_tcp_sessions{ $parent_alias }) {
+	  $active_tcp_sessions{ $parent_alias }->{ $alias } = 1;	
+	} else {
+	  $active_tcp_sessions{ $parent_alias } = { $alias => 1 };	
+	}
+        
+	# Determine configuration options depending on $type
+	my $config  = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+	my $options = $config->{paths}->{$path}->{module}->{options};
+
+	if ( exists $options->{alphapageinterval} &&
+	     exists $alpha_alarm{$parent_alias}    &&
+	     $options->{alphapageinterval}->{val} =~ /\d+/) {
+		$kernel->alarm_remove($alpha_alarm{$parent_alias});
+	}
+	
+	# Create alarm for session timeout.  
+	if ( $session->option('timeout') ) {
+	  $heap->{'timeout_id'} = $kernel->delay_set('shutdown session', $session->option('timeout'), $alias );
+	}
+	
+	return;
+}
+
+
+## Sessions client such as the router client
+## disconnects from destination
+##
+sub handle_client_disconnect {
+	my ($kernel, $session, $heap, $alias) = (@_[KERNEL, SESSION, HEAP],($_[KERNEL]->alias_list($_[SESSION]))[0]);
+
+	unless($alias) {
+		$alias = $session->option('alias');
+	}
+        
+	# Get interface info from $alias and
+	# determine $parent_alias
+	# $type - inbound/outbound
+	# $path - adt, problemlist ...
+	my ($type,$path) = (split/_/,$alias)[0,1];
+	my $parent_alias = join('_', $type, $path);
+	
+	# Remove session from list of active tcp sessions
+	if (exists $active_tcp_sessions{ $parent_alias }->{ $alias } ) {
+	  delete $active_tcp_sessions{ $parent_alias }->{ $alias };
+	}
+	
+	# Determine configuration options depending on $type
+	my $config  = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+	my $options = $config->{paths}->{$path}->{module}->{options};
+	
+	## If client disconnects check to see if alphapage is enabled
+	## and schedule alarm
+	##
+	if ( exists $options->{alphapageinterval} &&
+	     $options->{alphapageinterval}->{val} =~ /\d+/) {
+		my $seconds = ($options->{alphapageinterval}->{val} * 60);
+		$alpha_alarm{$alias} = $kernel->delay_set('alpha page',$seconds,$alias);
+	}
+
+	## get rid of all heap references
+	##
+	for (keys %$heap) {
+		delete $heap->{$_};
+	}
+
+	unless($type =~ ADMIN_SESSION() ) {
+		$sessionlist{ $path }->{processing} = 0;
+	}
+
+	$kernel->call($alias,'shutdown session', $alias);
+}
+
+sub process_server_input {
+	my ($kernel, $session, $heap, $message) = @_[KERNEL, SESSION, HEAP, ARG0];
+
+	# Disable session timeout while processing messages
+	if( $heap->{ 'timeout_id' } ) {
+	  $kernel->alarm_remove( $heap->{timeout_id} ) ;
+	}
+	
+	# If defined, use current session's alias.  If no alias exist, create one
+	# using the session option and session ID  (ie inbound_adt_1).
+	my $alias;
+	my @aliases = $kernel->alias_list($session);
+	if ( @aliases ) {
+	  $alias = $aliases[0];
+	  
+	  # Send warning if multiple alias exists.  
+	  if (@aliases > 1) {	
+	    printf STDERR "[%s] WARNING - Unable to determine alias name for current session.  Multiple aliases exists.\r\n",
+	     corelib::errortime();
+	  }
+	  
+	} else {
+	  $alias = join ('_', $session->option('alias'), $session->ID() );
+	  $kernel->alias_set( $alias );	
+	}
+	
+	# Get interface info from $alias
+	# $type- inbound/outbound
+	# $path      - adt, problemlist ...
+	my ($type,$path) = (split/\_/,$alias)[0..1];
+	$sessionlist{ $path }->{ 'processing' } = ON();
+	
+	## check DB Handle prior to execution
+	##
+	unless ( check_tped_db($heap) ) {
+		$kernel->delay_set('process_input',SECS1,$message);
+		return;
+	}
+
+	# Intialize message hash with message
+	$heap->{'message'} = {
+		'raw'    => $message,
+		'parsed' => {},
+		'mapped' => {}
+	};
+	
+        # Get logger handle
+	$heap->{'logger'} = get_logger_handle($heap->{dbh});
+	
+	# Create message ID.
+	# Both 'message id' and 'message_id' are used throughout pie and its modules.
+	$heap->{'message_id'} = create_message_id($heap,$message);
+	$heap->{'message id'} = $heap->{'message_id'};
+	
+	# Send ACK message
+        my $ack_result = $kernel->call($alias, 'ack message', $alias );
+	if ($!) {
+	  printf STDERR ("[%s] Unable to call event 'ack_message' for alias (%s): $!.\r\n",
+	    corelib::errortime(), $alias, $!);
+	}
+	
+	# If message id was successful, check for any messages
+	# that need to be reprocessed in /pie/logs/hl7. After all messages are 
+	# given an message id, send each to process_hl7_message to complete 
+	# processing (parse, map, transform, validate, core/session process)
+	if ( defined( $heap->{'message_id'} ) ) {
+	  
+	  # Create child alias for current session.
+	  my $child_alias = join('_', $type, $path, 'child');
+	  
+	  # Retrieve any messages that need be reprocessed and append
+	  # current message to array
+	  my @messages = process_messages_from_file($heap, $child_alias);
+	  push @messages, { 'alias' => $child_alias,	
+	    'msgid' => $heap->{'message_id'},
+	    'msg'   => $message,
+	  };
+	  
+	  # Process each message
+	  foreach my $message_info (@messages) {
+	    process_hl7_messages($kernel, $message_info);	
+	  }
+	}
+	
+	# Shutdown session if an error occured while
+	# sending the ACK message
+	if ($ack_result == FAILURE() ) {
+	  $kernel->call($alias, 'shutdown session', $alias );
+	  if ($!) {
+	    die "Unable to call 'shutdown session' for alias ($alias): $!";
+	  }
+	# Reset heap and alarms if current session is
+	# not an inbound client such as a monitor
+	} elsif ( $alias !~ INBOUND_CLIENT_SESSION() ) {
+	  $kernel->call($alias, 'session_reset', $alias );
+	  if ($!) {
+            die "Unable to call 'session_reset' for alias ($alias): $!";
+	  }
+	}
+
+	return;
+}
+
+######### CLIENT FUNCTIONS ##########
+##
+## This client is for inbound or outbound connections that connect to 
+## the remote server to receive or transmit messages.
+##
+## NOTE:
+## Outbound batch processes using this method will create and destroy
+## this session where as a real time process will be persistant
+##
+sub spawn_client {
+	my $alias  = shift;
+	my $kernel = shift;
+
+	## SPAWN A TCP CLIENT
+	## WHAT TYPE OF CLIENT IN OR OUT
+	##
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+	my $clientalias = $type.'_'.$parent_alias.'_client';
+
+	my $config  = ( $type eq 'inbound' ? $inbound_config : $outbound_config );
+	my $options = $config->{ 'paths' }->{ $parent_alias }->{ 'module' }->{ 'options' };
+	
+	# Setup MLLP Filter with default options.
+	# MLLP Filter is read from XML configuration file
+	# /instance/global/paths/main/MLLP/module/name
+	# and saved as global $mllp_module. If tracing is turned on,
+	# filter will save messages to %s\tracelogs.  Message files will start
+	# with the instance id and CLIENT (example 01-CLIENT-20120629111936690682-message.txt)
+	my $trace_file = sprintf('%s%s.message.trace', $paths{ 'config' }, $instance_id);
+	my $client_filter = [
+	  $mllp_module,
+	  'include_blocks'  => 0,
+	  'trace'           => sub { return -e $trace_file  ? 1 : 0 },
+	  'trace_directory' => sprintf ('%s\tracelogs', File::Spec->canonpath( $paths{logs} ) ),
+	  'trace_prefix'    => sprintf('%02d-CLIENT-', $instance_id), 
+	];
+
+	POE::Component::Client::TCP->new(
+		RemoteAddress => $options->{hostaddress}->{val},
+		RemotePort    => $options->{hostport}->{val},
+		Alias	      => $clientalias,
+		Filter	      => $client_filter,
+		Connected     => \&client_connected,
+		ServerInput   => \&process_client_input,
+		ConnectError  => \&client_reconnect,
+		Disconnected  => \&client_disconnect,
+		SessionParams => [ options => { alias => $clientalias } ],
+		InlineStates  => {
+			'init_heap' => sub {
+					   if ( $type eq 'outbound' ) {
+	                        	     $_[HEAP] = &init_heap( $_[HEAP], $type );
+					   }
+					 },
+			'ack message'      => \&ack_message,
+			'init session'     => \&init_session,
+			'shutdown session' => \&session_shutdown
+		}
+	);
+
+	return $kernel->alias_resolve("$clientalias");
+}
+
+sub load_config {
+	my $instance_id = shift;
+	my $config_path = shift;
+	my $alias       = shift; ## new for non n.xml files 
+
+	my $file_path;
+
+	## this accounts for a xml file other than n.xml
+	##
+	if ( $alias && -e "$config_path\\\\$instance_id".'_'."$alias.xml" ) { 
+		$file_path = "$config_path\\\\$instance_id".'_'.$alias.'.xml';
+	} else {
+		## TPED main n.xml configuration file and also sets the mtime of file to global variable
+		## 
+		$file_path           = $config_path . $instance_id . '.xml';
+		$last_config_modtime = ( stat( $file_path ) )[9];
+	}
+
+	my $temp_config = $config;
+	my $flag = 1 if (ref($config));
+
+	my $xml_parser  = new XML::Simple(
+		'KeyAttr'	=> '',
+		'KeepRoot'      => 1,
+		'ForceArray'    => ['rule'],
+		'SuppressEmpty' => 1
+	);
+
+	my $local_config;
+	eval {
+		$local_config = $xml_parser->XMLin($file_path);
+	};
+
+	if ($@) {
+		if ($alias) {
+			_startup_errors('Failed to load '.$alias.'.xml file'."\n$@");
+		}
+
+		if (! $flag) {
+			_startup_errors('Failed to load '.$instance_id.'.xml file'."\n$@");
+		} else {
+			$config = $temp_config;
+			print STDERR "[".corelib::errortime()."] Error failed to load config $instance_id.xml\nprevious config settings preserved\r\n$@\r\n";
+			return $config;
+		  }
+	}
+
+	unless($alias) { 
+		$inbound_config  = $local_config->{instance}; 
+		$outbound_config = $local_config->{instance}->{outbound} if (exists $local_config->{instance}->{outbound}); 
+	}
+
+	return $local_config;
+}
+
+## called by tcp listener child session
+## and also outbound sessions
+##
+sub init_session {
+	my ($kernel, $session, $heap, $input, $alias) = (@_[KERNEL, SESSION, HEAP, ARG0],($_[KERNEL]->alias_list($_[SESSION]))[0]);
+
+	if (! $alias || $input !~ /_child/i ) {
+		if ($session->option('alias') =~ /outbound/i) {
+			$alias = $session->option('alias');
+		} else {
+			$aliasctr++;
+			$alias = $session->option('alias').'_'.$aliasctr;
+		  }
+
+		$kernel->alias_set( $alias );
+	}
+
+	my ($type,$parent_alias) = (split /\_/,$alias)[0..1];
+
+	$SIG{'__DIE__'} = sub {
+		my $error_dump = 'session die ('.@_.") caller: ".join ('->', caller(0))."\r\n";
+		if ((caller(0))[0] =~ /_core/ig) {
+			$error_dump .= Dumper($heap);
+		}
+		_write_fatal_log($error_dump);
+	};
+
+	$sessionlist{$parent_alias}->{processing} = 1;
+	my $local_config = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+
+	## adds all functions calls and values to heap
+	##
+	$heap = &init_heap($heap,$type);
+
+	## NOTE:
+	## need to modify, this should iterate through and check all queue
+	## entries making sure the path format is correct.  Should make a rule that path
+	## names are done in a unique way
+	##
+	if (exists $config->{instance}->{global}->{paths}->{$type}->{rootqueue}) {
+		my $pathname = $config->{instance}->{global}->{paths}->{$type}->{rootqueue}->{name};
+		$config->{instance}->{global}->{paths}->{$type}->{rootqueue}->{name} = check_path($pathname);
+	}
+
+	if (exists $config->{instance}->{global}->{paths}->{$type}->{sourcequeue}) {
+		my $pathname = $config->{instance}->{global}->{paths}->{$type}->{sourcequeue}->{name};
+		$config->{instance}->{global}->{paths}->{$type}->{sourcequeue}->{name} = check_path($pathname);
+	}
+
+	if (exists $config->{instance}->{global}->{paths}->{$type}->{'pchiequeueroot'}) {
+		my $pathname = $config->{instance}->{global}->{paths}->{$type}->{'pchiequeueroot'}->{name};
+		$config->{instance}->{global}->{paths}->{$type}->{'pchiequeueroot'}->{'name'} = check_path($pathname);
+	}
+
+	if (exists $local_config->{paths}->{$parent_alias}->{module}->{options}->{mapdrive}) {
+		my $pathname = $local_config->{paths}->{$parent_alias}->{module}->{options}->{mapdrive}->{val};
+		$local_config->{paths}->{$parent_alias}->{module}->{options}->{mapdrive}->{val} = check_path($pathname);
+	}
+
+	if ($type eq 'inbound') {
+		$kernel->alarm_remove($listener_alarm{$parent_alias}) if (exists $listener_alarm{$parent_alias});
+
+		if ($alias !~ /(admin|client)/ig && $session->option('timeout')) {
+			$heap->{timeout_id} = $kernel->delay_set('shutdown session', $session->option('timeout'));
+		}
+
+		$kernel->post($alias, 'parse message');
+
+	} else {
+		## outbound
+		##
+		$heap->{'code'}    = $local_config->{paths}->{$parent_alias}->{code};
+		$heap->{'options'} = $local_config->{paths}->{$parent_alias}->{module}->{options};
+
+		if ($heap->{'code'} =~ /hie/i) {
+			$heap->{'options'}->{'intervaltype'}->{'val'}  = 'Real Time';
+			$heap->{'options'}->{'atnacachepath'}->{'val'} = check_path($heap->{'options'}->{'atnacachepath'}->{'val'});
+			## HIE Retrieve Alternate Interface what time to do the retrieve
+			##
+			if ( exists $heap->{'options'}->{'documentupdateinterval'} && $heap->{'options'}->{'documentupdateinterval'}->{'val'} ne 'OFF' ) {
+				unless ( $heap->{'patient_update_time'} ) {
+					my $update_interval;
+					if ( $hie_first_run ) {
+						$update_interval = $heap->{'options'}->{'documentupdateinterval'}->{'val'};
+					} else {
+						$hie_first_run   = 1;
+						$update_interval = 0;
+					  }
+					$heap->{'patient_update_time'} = ( time() + ( $update_interval * SECS60 ) );
+				}
+			}
+		}
+
+		## Double check here for router recovery
+		## Make sure there are files to be routed
+		## and if there are no files remove the 
+		## stored hash file
+		##
+		if ($heap->{'code'} !~ /hie/i && exists $heap->{'router_recover'} && $heap->{'router_recover'}) {
+			my $source_root = check_path($heap->{config_global}->{sourcequeue}->{name});
+			$heap->{options}->{sourcequeue}->{val} = check_path($heap->{options}->{sourcequeue}->{val});
+			my $source_queue = (-d check_path($heap->{options}->{sourcequeue}->{val}) ? $heap->{options}->{sourcequeue}->{val} : $source_root.'\\\\'.$heap->{options}->{sourcequeue}->{val});
+
+			unless(opendir(DIR,"$source_queue")) {
+				print STDERR '['.corelib::errortime()."] Error PIE outbound direct router recovery failed to read source queue $source_queue\r\n";
+			}
+
+			unless(scalar(grep{! /^\./}readdir(DIR))) {
+				corelib::remove_file($heap->{'router_recover_file'});
+				delete $heap->{'router_recover'};
+				delete $heap->{'router_recover_file'};
+				$kernel->post($alias,'schedule');
+				return;
+			}
+
+			closedir DIR;
+		}
+
+		if (-e "$paths{'config'}$instance_id.$parent_alias.trace") {
+			$heap->{preappendflag} = 1;
+			if (! exists $heap->{trace_object} || ! ref($heap->{trace_object})) {
+				$heap->{trace_object} = Pie_Trace->new($heap);
+				$heap->{'dbh'}->set_trace($heap->{'msgtrace'});
+			}
+			
+			$heap->{trace_object}->load_tracing($heap,$instance_id);
+		}
+
+		## package is needed for conditioning
+		## at lower levels
+		##
+		$heap->{path}    = $parent_alias;
+		$heap->{package} = $local_config->{paths}->{$parent_alias}->{module}->{name};
+		$sessionlist{$parent_alias}->{processing} = 1;
+		$kernel->post($alias, 'direct outbound');
+	}
+}
+
+sub init_heap {
+	my ($heap,$type) = @_;
+
+	my $local_config = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+
+	$heap->{'dbh'}           = $tped_db_object;
+	$heap->{'paths'}         = \%paths;
+	$heap->{'logger'}        = get_logger_handle($heap->{dbh});
+	$heap->{'config'}        = $local_config;
+	$heap->{'instance_id'}   = $instance_id;
+	$heap->{'session_type'}  = $type;
+	$heap->{'globalpath'}    = $config->{instance}->{global};
+	$heap->{'config_global'} = $config->{instance}->{global}->{paths}->{$type};
+	$heap->{'msgtrace'}->{'trace_on'} = 0;
+
+	if ( $type eq 'inbound' ) {
+		$heap->{'ack rules'}       = \%inbound_ack_rules;
+		$heap->{'map rules'}       = \%inbound_map_rules;
+		$heap->{'alias rules'}     = \%inbound_segalias_rules;
+		$heap->{'validate rules'}  = \%inbound_validate_rules;
+		$heap->{'transform rules'} = \%inbound_transform_rules;
+	} else {
+		## default site updated in libcore02
+		##
+		$heap->{'msh_site'}        = 1;
+		$heap->{'router_attempts'} = 1;
+
+		## Assign rule references
+		##
+		$heap->{'map rules'}       = \%outbound_map_rules;
+		$heap->{'xpath rules'}     = \%outbound_xpath_rules;
+		$heap->{'schema rules'}    = \%outbound_schema_rules;
+		$heap->{'noderep rules'}   = \%outbound_noderep_rules;
+		$heap->{'validate rules'}  = \%outbound_validate_rules;
+		$heap->{'transform rules'} = \%outbound_transform_rules;
+	  }
+
+	return $heap;
+}
+
+sub alpha_page {
+	my ($kernel,$alias) = @_[KERNEL, ARG0];
+	my $heap = {};
+	my $result;
+
+	unless($alias) {
+		print STDERR '['.corelib::errortime()."] Error alpha page failed no session name passed in\r\n";
+		return;
+	}
+
+	my ($type,$parent_alias) = split/\_/,$alias,2;
+	my $config = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+
+	## site should always be 1, no message to determine site
+	##
+	$heap->{'dbh'}          = $tped_db_object;
+	$heap->{'path'}         = $parent_alias; # adt, bil, mfu 
+	$heap->{'options'}      = $config->{paths}->{$parent_alias}->{module}->{options};
+	$heap->{'description'}  = $config->{paths}->{$parent_alias}->{description};
+	$heap->{'session_type'} = $type; # inbound or outbound
+
+	eval {
+		$result = $alpha_page->new(\%paths)->process_message($heap);
+	};
+
+	if ( $@ || ! $result ) {
+		print STDERR "[".corelib::errortime()."] Error alpha page failed for session $parent_alias\r\n";
+	}
+
+	return;
+}
+
+## process_messages_from_file() - Processes any files in the hl7 directory that contain messages that have not
+##                                been processed yet because they failed to inserted using the Logger.pm
+##                                when they were originally received.
+## parameters 2
+##   1. POE heap
+##   2. alias
+##
+## An array of hashrefs.  Each hashref contains the message, it's id, and the child alias that will process it.
+##
+sub process_messages_from_file {
+  my ($heap, $alias) = @_;
+  
+  # Verify directory exists
+  my $path = File::Spec->canonpath($heap->{'paths'}->{'hl7'});
+  if (! -d $path ) {
+    print STDERR "[".corelib::errortime()."] Unable to process files from directory ($path).  Directory does not exist.\r\n";	
+    return;
+  }
+  
+  # Open directory and find hl7 files
+  my $directory;
+  if (! opendir( $directory, $path) ) {
+    print STDERR "[".corelib::errortime()."] Unable to process files from directory ($path).  Cannot read directory: $!.\r\n";	
+    return;
+  }
+  
+  # Search for hl7 files
+  my $instance_id = $heap->{ 'instance_id' };
+  my @files = grep (/^hl7_${instance_id}_/, readdir($directory));
+  closedir($directory);
+  
+  # Read each file and load all messages for later processing
+  my @messages;
+  foreach my $file (@files) { 
+    $file = sprintf( '%s\%s' ,$path, $file);	
+    if (open(my $fh, '<', $file) ) {
+
+      # Load messages from file
+      while( <$fh> ) {
+        chomp($_);
+        my $message = (split(/::/,$_,3))[2];
+        if (defined $message) {
+          push @messages, $message;
+        }
+      }
+      close($fh);
+	
+      # Delete file after records have been read
+      if (! unlink $file) {
+        print STDERR "[".corelib::errortime()."] Unable to delete file ($file): $!.\r\n";		
+      }
+    } else {
+	print STDERR "[".corelib::errortime()."] Unable to process message from file ($file).  Cannot read file: $!.\r\n";	
+    }
+  }
+  
+  # Create Message IDs for message
+  my @message_info;
+  foreach my $message ( @messages ) {
+	my $message_id = create_message_id( $heap, $message );
+	next if ! defined $message_id;
+	
+	push @message_info, {
+	  'alias' => $alias,
+ 	  'msgid' => $message_id,
+          'msg'   => $message,
+	}
+  }
+  
+  return @message_info;
+  
+}
+
+sub handle_die {
+  my( $kernel, $signal, $exception ) = @_[ KERNEL, ARG0, ARG1 ];
+  
+  # Clear signal
+  $kernel->sig_handled();
+  
+  printf STDERR "[%s] %s\r\n",
+   corelib::errortime(), $exception->{error_str};
+  
+  # Call shutdown session 
+  $kernel->call($exception->{source_session}, 'shutdown session');
+  if ($!) {
+    printf STDERR "[%s] Unable to call 'shutdown session' event : %s",
+     corelib::errortime(), $!;
+  }
+  
+}
+
+## session_shutdown() - Performs a shutdown on POE session.  This event can be fired for multiple
+##                      types of sessions and can be called recursively.  In the event the sender is
+##                      the admin session and its attempting to shutdown a listening server, it will also
+##                      attempt to shutdown any active listening sessions to prevent any orphaned sessions.
+##    
+## parameters 4
+##   1. POE kernel
+##   2. POE heap
+##   3. POE session
+##   4. POE sender
+##   5. alias
+## no return
+##
+sub session_shutdown {
+	my ($kernel,$heap, $session, $sender, $alias) = @_[KERNEL, HEAP, SESSION, SENDER, ARG0];
+	
+	# If alias is not defined, use current
+	# session's alias.  If no alias name can be determine,
+	# report error message and exit subroutine.  If multiple alias exist,
+	# print warning message.  Both scenarios should not occur. But becauase
+	# the alias is used in several conditional its best to check them
+	# to prevent unwanted results.
+	if (! defined $alias) {
+	  my @aliases = $kernel->alias_list();
+	  if (! @aliases ) {
+	     printf STDERR "[%s] ERROR: Unable to determine alias name for current session. No aliases exist.\r\n",
+	       corelib::errortime();
+	     return;
+	  }
+	  
+	  $alias = $aliases[0];
+	  if (@aliases > 1) {	
+	     printf STDERR "[%s] WARNING: Current session has multiple aliases. Using default alias name %s.\r\n",
+	       corelib::errortime(), $alias;
+	  }
+	  
+	}
+	
+	# Perform similar sanity check on sender session alias.  The sender's alias is important
+	# because it can idenity if the admin session is calling the 'shutdown session'
+	my $sender_alias;
+	my @sender_aliases = $kernel->alias_list($sender);
+	if (! @sender_aliases ) {
+	  printf STDERR "[%s] WARNING: Unable to determine alias name for sender session. No aliases exist.\r\n",
+	    corelib::errortime();
+	} else {
+	  $sender_alias = $sender_aliases[0];
+	  if (@sender_aliases > 1) {	
+	    printf STDERR "[%s] WARNING: Current sender session has multiple aliases. Using default alias name %s.\r\n",
+	      corelib::errortime(), $sender_alias;
+	  }
+	}
+	
+	
+	# Clear session alarms and heap data for
+	# non-administrative sessions.  If no $sender_alias is defined, 
+	# it is assumed the sender is not the administrative session
+	if ( (! defined $sender_alias) || $sender_alias !~ ADMIN_SESSION() ) {
+	  
+	  # Clear heap
+	  clear_heap($heap, $alias);
+	  
+	  # Remove alarms
+	  $kernel->alarm_remove_all();
+
+	} else {
+		
+	  # If the admin session is attempting to shutdown
+	  # an inbound listener, clear any active sessions.
+	  if (exists $active_tcp_sessions{ $alias } ) {
+	    foreach my $active_session (keys %{ $active_tcp_sessions{ $alias } }) {
+	      
+	      # Skip if session no longer exists
+	      next if (! defined $kernel->alias_resolve( $active_session ) );
+	      
+	      # Call 'shutdown session' to clear session
+	      $kernel->call( $active_session, 'shutdown session');
+	      if ($!) {
+                printf STDERR "[%s] Unable to call shutdown 'shutdown session' on alias %s: %s",
+		  corelib::errortime(), $active_session, $!;
+	      }
+	      
+	    }
+	  }
+	}
+	
+	# Shutdown connection
+	if (! $kernel->post( $alias, 'shutdown') ) {
+          printf STDERR "[%s] Unable to shutdown $alias: %s", corelib::errortime(), $!;
+	}	
+	
+	return;
+}
+
+## Session direct is a method that can be changed
+## the only need for this method is simply to initiate
+## the tracing for a message being processed.  The main logic
+## of this method now is in the parser layer
+##
+sub session_direct {
+	my ($kernel, $heap, $alias) = @_;
+	my ($type,$path,$function) = (split/\_/,$alias)[0..2];
+
+	my $parent_alias = $heap->{path};
+	$alias =~ s/$path/$parent_alias/ig;
+
+	if (-e "$paths{'config'}$instance_id.$parent_alias.trace") {
+		$heap->{trace_object} = Pie_Trace->new($heap);
+		$heap->{trace_object}->load_tracing($heap,$instance_id);
+		if (! $heap->{trace_object}->set_tracefile($heap)) {
+			$heap->{msgtrace}->{trace_on} = 0;
+			$heap->{logger}->{msgtrace}->{trace_on} = 0;
+			print STDERR "[".corelib::errortime()."] Error Unable to set tracefile for $heap->{'message id'}\r\n";
+		} else {
+			$heap->{msgtrace}->{trace_on} = 1;
+			$heap->{logger}->{msgtrace}->{trace_on} = 1;
+			$heap->{'dbh'}->set_trace($heap->{'msgtrace'});
+			$heap->{'msgtrace'}->{add}->("STARTED TRACE interface: $heap->{path}",
+						     "session name: $alias","MESSAGE DIRECTED TO: $heap->{'path'}"
+			); 
+			$heap->{'msgtrace'}->{write}->((caller(0))[1..3]);
+		  }
+	} else {
+		$heap->{msgtrace}->{trace_on}           = 0;
+		$heap->{logger}->{msgtrace}->{trace_on} = 0;
+	}
+
+	## No interface path match i.e. adt, mfu, ... so do not process message
+	##	
+	unless(defined $parent_alias) {
+		## No match at all log error shutdown 
+		## 
+		$heap->{logger}->update_hl7($heap->{'message id'}, $path);
+		$heap->{'logger'}->add_info($heap->{'message id'}, 'PE_94', $path);
+		if (exists $heap->{msgtrace}->{trace_on} && $heap->{msgtrace}->{trace_on}) {
+			$heap->{'msgtrace'}->{add}->('NO INTERFACE DEFINED SHUTTING DOWN SESSION');
+			$heap->{'msgtrace'}->{write}->((caller(0))[1..3]);
+		}
+		return 0;
+	}
+
+	## HL7 message filtering PV1
+	##	
+	my $pv1value         = ( split /\^/,$heap->{'message'}->{'parsed'}->{ 'PV1' }->[0]->[2]->[0] )[0];
+	$heap->{ 'options' } = $inbound_config->{ 'paths' }->{ $parent_alias }->{ 'module' }->{ 'options' };
+	my $filterallowtypes = $inbound_config->{ 'paths' }->{ $parent_alias }->{ 'module' }->{ 'options' }->{ 'filterallowtypes' }->{ 'val' };
+
+	## Match the PV1 field 2 value against option setting filterallowtypes to see if message should be rejected
+	##
+	if (  $pv1value
+	   && $pv1value         =~ /\S/
+	   && $filterallowtypes =~ /\S/
+	   && ( $inbound_config->{ 'paths' }->{ $parent_alias }->{ 'module' }->{ 'options' }->{ 'filtersender' }->{ 'val' } eq 'Y' ) ) {
+			if ( ! check_pv1filter( $pv1value, $parent_alias ) ) {
+				$heap->{'logger'}->add_info( $heap->{'message id'}, 'PM_62' );
+				return 1;
+			}
+	}
+
+	return 0;
+}
+
+sub check_pv1filter {
+	my $msgval = shift;
+	my $path   = shift;
+	my $retval = 0;
+	my $allowedvals = $inbound_config->{paths}->{$path}->{module}->{options}->{filterallowtypes}->{val};
+	if ($msgval =~ /\S/g && $allowedvals =~ /\S/g) {
+		for my $val (split/\|/,$allowedvals) {
+			if (lc($msgval) eq lc($val)) {
+				$retval = 1;
+				last;
+			}
+		}
+	}
+
+	return $retval;
+}
+
+sub session_process {
+        my ($kernel,$heap,$alias) = @_;
+
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+	my $module_name          = $path_handlers{$heap->{path}}->{module_name};
+	my ($error,$process_object);
+
+	return '' if (check_stop($kernel,$heap->{path},$heap));
+
+	## Check DB handle 
+	##
+	unless ( check_tped_db($heap,$alias) ) {
+		return;
+	}
+
+	eval {
+
+		$process_object = $module_name->new( \%paths );
+	};
+
+	if ($@) {	
+		$logger->add_info($heap->{'message id'},'PE_97',$parent_alias);
+	} else {
+		$sessionlist{$parent_alias}->{processing} = 1;
+
+		eval {
+			$error = $process_object->process_message($heap);
+		};
+		
+		if ($@) {
+			print STDERR "[".corelib::errortime()."] Error inbound $parent_alias\r\n\t$@\r\n";
+		}
+
+		$sessionlist{$parent_alias}->{processing} = 0;
+
+		## update list so next message can process
+		##
+
+		$logger->add_info($heap->{'message id'}, $error);
+
+		map{delete $process_object->{$_};} keys %$process_object;
+	  }
+
+	if ($heap->{'msgtrace'}->{trace_on}) {
+		$heap->{'msgtrace'}->{add}->('session process ALIAS: '.$alias,'VAR $error: '.$error);
+		$heap->{'msgtrace'}->{write}->((caller(0))[1..3]);
+	}
+}
+
+## ADDS ACK TO TRANSMITTED FILE IF ACK RESPONSES WAS
+## NOT RECEIVED IN 15 SECONDS AND WILL ADD ERROR TO
+## END OF ACK FOR OUTBOUND PROCESSING
+##
+sub add_client_ack {
+	my ( $kernel, $session, $client_heap, $filename, $alias ) = (@_[ KERNEL, SESSION, HEAP, ARG0],$_[KERNEL]->alias_list($_[SENDER]));
+	my ($type,$parent_alias,$function) = split/\_/,$alias,3;
+
+	my $parent_heap = $kernel->alias_resolve("$type".'_'."$parent_alias")->get_heap();
+	my $path = ($client_heap->{path} ? $client_heap->{path} : '');
+	my $identifier      = ($path && $client_heap->{config}->{paths}->{$path}->{code} ? uc($client_heap->{config}->{paths}->{$path}->{code}) : 'NOID');
+	my $acknowledgement = "MSH||||||||ACK|".corelib::timestamp()."|\x0DMSA|AE|$identifier|PIE_ERROR_NO_CLIENT_ACK";
+
+	my $ibex =  (grep{/\d+/}(keys %{$parent_heap->{files}->{$client_heap->{outbound_file}}}))[0];
+
+	$parent_heap->{files}->{$client_heap->{outbound_file}}->{'ack'} = $acknowledgement;
+	$parent_heap->{files_acknowledged}->{$client_heap->{outbound_file}} = 1;
+
+	## this will update logging info
+	##
+	my $dbu_obj = DBUpdates->new();
+	$dbu_obj->process_dbupdates($parent_heap,$client_heap->{outbound_file});
+	$dbu_obj->requeue($parent_heap,$ibex);
+	$client_heap->{outbound_file} = '';
+
+	$kernel->yield('process stack',\%sessionlist);
+}
+
+sub ack_message {
+	my ( $kernel, $session, $heap, $alias, $error ) = @_[ KERNEL, SESSION, HEAP, ARG0, ARG1 ];
+	
+	unless($alias) {
+		$alias = $kernel->alias_list($session);
+	}
+
+	my ($type,$parent_alias,$function) = split/\_/,$alias,3;
+
+	my @mshfields;
+	my $message = $heap->{'message'}->{raw};
+	$message =~ s/\x0B//g;
+	$message =~ s/\x1C\x0D//g;
+
+	my @message_segments = split( /\x0D\s*/, $message );
+
+	for my $seg (@message_segments) {
+		if ($seg =~ /^msh/i) {
+			@mshfields = split/\|/,$seg;
+			last;
+		}
+	}
+
+	my $ackmsg;
+	my $identifier     =  uc($heap->{config}->{paths}->{$parent_alias}->{code});
+	my $default_ackmsg = "MSH||||||||ACK|".corelib::timestamp()."|\x0DMSA|AA|$identifier|";
+
+	my $ackobj = ack->new();
+
+	## Get the true path of the message
+	##
+	eval {
+		$heap->{'config'} = $inbound_config;
+		$parser_module->new()->create_parsing($heap,'ackflag');
+		$parent_alias = $heap->{'path'} || $parent_alias;
+	};
+
+	my $options = $inbound_config->{paths}->{$parent_alias}->{module}->{options};
+
+	if ( ! $@ ) {
+		if ( exists $options->{'sendackresponse'} && $options->{'sendackresponse'}->{'val'} =~ /n/i ) {
+			return SUCCESS();
+		}
+	} else {
+		print STDERR "[".corelib::errortime()."] ack() Error from parser $@ using interface name $parent_alias\r\n";
+	}
+
+	if (! defined $ackobj) {
+		print STDERR "[".corelib::errortime()."] Error failed to create ack object\r\n";
+	} else {
+		$heap->{'message'}->{'parsed'}->{'MSH'}->[0]->[9]->[1] = (split/\^/,$mshfields[8])[0];
+		$heap->{'message'}->{'parsed'}->{'MSH'}->[0]->[3]->[0] = $mshfields[2];
+
+		unless(defined $parent_alias) {
+			## Used as a default for sending a ACK
+			## but it should send a AE, ack error
+			##
+			$heap->{path} = (split/\_/,$alias)[1];
+		}
+
+		$ackmsg = $ackobj->process_message($heap,$alias);
+	  }
+
+	$ackmsg = $default_ackmsg unless($ackmsg);
+
+	$heap->{'logger'}->update_hl7($heap->{'message id'},$parent_alias,{'ack_message'  => CGI::escape($ackmsg)});
+	my $acknowledgement = "\x0B".$ackmsg."\x0D\x1C\x0D";
+
+	my $crit_error = 0;
+	if($alias =~ /client/ig) {
+		if (! ref($heap->{'server'})) {
+			$crit_error = 1;
+			print STDERR "[".corelib::errortime()."] Error Server ReadWrite wheel shutdown prior to ack being sent\r\n";
+		} else {
+			if (! defined($heap->{'server'}->put($acknowledgement))) {
+				$crit_error = 1;
+				print STDERR "[".corelib::errortime()."] Error failed to send back acknowledgment\r\n";
+			}
+		  }
+	} else {
+		if (! ref($heap->{'client'})) {
+			$crit_error = 1;
+			print STDERR "[".corelib::errortime()."] Error client ReadWrite wheel shutdown prior to ack being sent\r\n";
+		} else {
+			if (! defined($heap->{'client'}->put($acknowledgement))) {
+				$crit_error = 1;
+				print STDERR "[".corelib::errortime()."] Error failed to send back acknowledgment\r\n";
+			}
+	  	  }
+	}
+	
+	return $crit_error ? FAILURE : SUCCESS;
+	
+}
+
+sub process_hl7_messages {
+	my ($kernel,$msg_info) = @_;
+
+	my $alias    = $msg_info->{'alias'};
+	my $heap     = &init_heap({},'inbound');
+	my $filtered = 0;
+
+	$heap->{'message'} = {
+		'raw'    => $msg_info->{'msg'},
+		'parsed' => {},
+		'mapped' => {}
+	};
+
+	$heap->{'message_id'} = $heap->{'message id'} = $msg_info->{'msgid'}; 
+
+	## Parse message set correct interface path
+	##
+	eval {
+		my $po = $parser_module->new();
+		$po->parse_message($heap,$alias);
+		map{delete $po->{$_};} keys %$po;
+	};
+
+	## No path then return and let session shutdown
+	##
+	return unless ($heap->{'path'} =~ /\S/);
+
+	$heap->{'options'} =  $inbound_config->{paths}->{$heap->{'path'}}->{'module'}->{'options'};
+	$alias = 'inbound_'.$heap->{'path'}.'_child';
+
+	## Parser call
+	##
+	eval {
+		my $po = $parser_module->new();
+		$po->map_message($heap,$alias);
+		map{delete $po->{$_};} keys %$po;
+	};
+
+        ## If interface is configured to be checked, then check to see
+        ## if it is enabled for processing which is configured in the ibex2d page
+        ##
+        if ( exists ENABLED_INTERFACE_CHECK()->{ $heap->{ 'path' } } ) {
+           my $org_object = IBEX::Org->new( $heap->{ 'msh_site' } );
+           if ( $org_object->get_org_option( ENABLED_INTERFACE_CHECK()->{ $heap->{ 'path' } } ) ne 'Y' ) {
+              ## PE_36 - ## Information - message not processed
+              $logger->add_info( $heap->{ 'message_id' }, 'PE_36' , ' Site ' . $heap->{ 'msh_site' } . ' disabled for ' . $heap->{ 'path' } );
+              return;
+           } 
+        } 
+
+	## Initializes tracing checks for message filtering
+	##
+	eval {
+		$filtered = session_direct($kernel,$heap,$alias);
+	};
+
+	## If message has been filtered out then don't process
+	##
+	unless ( $filtered ) {
+		## Transform layer call
+		##
+		eval {
+			$heap->{'dbh'}     = $odbc_dbh;
+			$heap->{'tped_db'} = $tped_db_object;
+			my $to = Transform->new($paths{'transform'});
+			$to->transform_message($heap,$alias);
+			%{$to} = ();
+		};
+
+		## Add eval failure to stderr log
+		##
+		if ( $@ ) {
+			print STDERR "[".corelib::errortime()."] $@\r\n";
+		}
+
+		## reset heap database handle to TPED::DB instance
+		##
+		$heap->{'dbh'} = $tped_db_object;
+		delete $heap->{'tped_db'};
+
+		## Validation layer call
+		##
+		eval {
+			my $vo = Validate->new($paths{'validate'});
+			return unless ( $vo->validate_message($heap,$alias) );
+			%{$vo} = ();
+		};
+
+		## Process core module
+		##
+		eval {
+			$heap->{'logger'}->add_info($heap->{'message id'}, 'PM_43', $inbound_config->{paths}->{$heap->{'path'}}->{'description'});
+			&session_process($kernel,$heap,$alias);
+		};
+	}
+
+	print STDERR "[".corelib::errortime()."] $@\r\n" if $@;
+
+ 	if ( exists $heap->{msgtrace}->{trace_on} && $heap->{msgtrace}->{trace_on}) {
+		$heap->{msgtrace}->{add}->("\n* END MESSAGE TRACE *");
+		$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+		$heap->{msgtrace}->{reset_trace}->();
+		$heap->{'dbh'}->set_trace();
+		delete $heap->{msgtrace};
+		delete $heap->{trace_object};
+		$logger->{msgtrace}->{trace_on} = 0 if (exists $logger->{msgtrace}->{trace_on});
+	}
+
+	## Clear the heap keys
+	##
+	%{$heap} = ();
+}
+
+## create_message_id() - Inserts message into pie_hl7_logs using Logger.pm. In the event
+##                       it is unable to insert, it will write the message to file.
+##    
+## parameters 2
+##   1. POE heap
+##   2. HL7 message
+##
+## scalar - message id
+##
+sub create_message_id {
+	my ($heap, $message) = @_;
+	
+	my $message_id;
+	eval {
+		$message_id = $heap->{ 'logger' }->add_hl7( $message );
+	};
+	
+	# If an error occurs or if the message_id is blank
+	my @errors;
+	if ( $@ ) {
+		push @errors, $@;
+	}
+	if (! defined( $message_id ) || length($message_id) == 0 ) {
+		push @errors, 'Message id return from Logger->add_hl7 is blank.';
+	}
+	
+	# Send errors to STDERR and save the HL7 message to a recovery file
+	# for later processing
+	if (@errors) {
+		unshift @errors, sprintf('[%s] Invalid message id', localtime);
+		printf STDERR join("\r\n", @errors);
+		
+		# Write message to file and attempt to process message later
+		corelib::write_message_to_file( $heap->{'paths'}->{'hl7'},
+		  $heap->{'instance'}, $message );
+		
+		return;
+	}
+	
+	return $message_id;
+	
+}
+
+## session_reset() - Resets a session.  This is called after a message is processed
+##                   to clean up before the next message is received.  Besides clearing
+##                   the heap, it also resets any alarms associated with the session.
+## parameters 2
+##   1. POE kernel
+##   2. POE heap 
+##   3. POE session
+##   4. alias
+## no return
+##
+sub session_reset {
+        my ($kernel, $heap, $session, $alias) = @_[KERNEL, HEAP, SESSION, ARG0];
+	
+	# If alias is not defined, use current
+	# session's alias.  If no alias exists, throw an exception. 
+	# If multiple aliases exists, print a warning message
+	# to standard error.
+	if (! defined $alias) {
+	  my @aliases = $kernel->alias_list($session);
+	  if (! @aliases ) {
+	    die "Unable to determine alias name for session.  No aliases exist.";
+	  } elsif (@aliases > 1) {	
+            printf STDERR "[%s] WARNING - Unable to determine alias name for current session.  Multiple aliases exists.\r\n",
+	      corelib::errortime();
+	  }
+	  $alias = $aliases[0];
+	}
+	
+	# Get interface type from $alias and use this
+	# information to determine parent alias
+	my @fields = split(/_/, $alias);
+	if (@fields >= 2) {
+	  my $type         = $fields[0]; # inbound/outbound
+	  my $path         = $fields[1]; # adt, problemlist ...
+	  my $parent_alias = join('_', $type, $path); 
+	  
+	  # Reset processing flag
+	  if (exists $sessionlist{ $path } ) {
+	    $sessionlist{ $path }->{ 'processing' } = OFF();
+	  }
+	  
+	  # Reset inbound listener reset
+	  if ($alias !~ INBOUND_CLIENT_SESSION() && get_inbound_option($path, 'listener_reset') eq 'Y') {
+            my $schedule_time =  schedule_time(get_inbound_option($path,'listener_reset_interval'));
+	    if (! $kernel->post('admin','delay event','restart listener',$path,$schedule_time
+				,\%listener_alarm,$parent_alias)) {
+		printf STDERR "[%s] WARNING - Unable to delay 'restart listener' for alias '%s'\r\n",
+		  corelib::errortime(), $parent_alias;
+	    }
+	  }
+	  
+	}	
+	
+	# Clear heap
+	clear_heap($heap, $alias);
+	
+	# Reset session timeout alarm
+	if ( $session->option('timeout') ) {
+	  $heap->{'timeout_id'} = $kernel->delay_set('shutdown session', $session->option('timeout') );
+	}
+	
+}
+
+## clear_heap() - Removes values from heap session depending on type of session.
+##
+## parameters 2
+##   1. POE heap session
+##   2. POE session alias
+## no return
+##
+sub clear_heap {
+  my ($heap, $alias) = @_;
+	
+  # Determine what keys to delete
+  my @keys;
+  if ($alias =~ CHILD_SESSION() ) {
+    @keys = keys %{ $heap };
+  } elsif ($alias =~  INBOUND_SESSION() ) {
+    foreach my $key (keys %{ $heap }) {
+      next if ( exists PERSISTENT_INBOUND_HEAP()->{ $key } );
+      push @keys, $key;
+    }
+  }
+  
+  # Delete keys from heap
+  foreach my $key ( @keys ) {
+    delete $heap->{ $heap };
+  }
+	
+}
+
+sub load_rules {
+	## INBOUND RULES
+	##
+	for my $path (keys %{$inbound_config->{paths}}) {
+		$inbound_ack_rules{$path}       = {};
+		$inbound_map_rules{$path}       = {};
+		$inbound_segalias_rules{$path}  = {};
+		$inbound_validate_rules{$path}  = {};
+		$inbound_transform_rules{$path} = {};
+		foreach my $rule (@{$inbound_config->{paths}->{$path}->{'rule'}}) {
+			if($rule->{'type'} eq 'ack') {
+				push @{$inbound_ack_rules{$path}->{$rule->{'from'}->{'segment'}}}, $rule;
+			}
+			if($rule->{'type'} eq 'map') {
+				push @{$inbound_map_rules{$path}->{$rule->{'from'}->{'segment'}}}, $rule;
+			}
+			if($rule->{'type'} eq 'segalias') {
+				push @{$inbound_segalias_rules{$path}->{$rule->{'from'}->{'segment'}}}, $rule;
+			}
+			if($rule->{'type'} eq 'validate'){
+				push @{$inbound_validate_rules{$path}->{$rule->{'field'}->{'name'}}}, $rule;
+			}
+			if($rule->{'type'} eq 'transform'){
+				push @{$inbound_transform_rules{$path}->{$rule->{'field'}->{'name'}}}, $rule;
+			}
+		}
+	}
+
+	## OUTBOUND RULES
+	##
+	foreach my $path (keys %{$outbound_config->{paths}}) {
+		$outbound_map_rules{$path}       = {};
+		$outbound_xpath_rules{$path}     = {};
+		$outbound_schema_rules{$path}    = {};
+		$outbound_noderep_rules{$path}   = {};
+		$outbound_transform_rules{$path} = {};
+		$outbound_validate_rules{$path}  = {};
+		foreach my $rule (@{$outbound_config->{paths}->{$path}->{'rule'}}) {
+			if($rule->{'type'} eq 'map') {
+				push @{$outbound_map_rules{$path}->{$rule->{'from'}->{'segment'}}}, $rule;
+			}
+
+			if($rule->{'type'} eq 'xpath'){
+				push @{$outbound_xpath_rules{$path}->{$rule->{'type'}}}, $rule;
+			}
+
+			if($rule->{'type'} eq 'schema'){
+				push @{$outbound_schema_rules{$path}->{$rule->{'type'}}}, $rule;
+			}
+
+			if($rule->{'type'} eq 'noderep'){
+				push @{$outbound_noderep_rules{$path}->{$rule->{'type'}}}, $rule;
+			}
+
+			if($rule->{'type'} eq 'transform'){
+				push @{$outbound_transform_rules{$path}->{$rule->{'field'}->{'name'}}}, $rule;
+			}
+	
+			if($rule->{'type'} eq 'validate'){
+				push @{$outbound_validate_rules{$path}->{$rule->{'field'}->{'name'}}}, $rule;
+			}
+		}
+	}
+
+	return;
+}
+
+sub load_modules {
+	my $errors;
+
+	## PIE GLOBAL MODULES
+	##
+	$alpha_page     = $config->{'instance'}->{global}->{paths}->{main}->{'alphapage'}->{'module'}->{'name'};
+	$mllp_module    = $config->{'instance'}->{global}->{paths}->{main}->{'MLLP'}->{'module'}->{'name'};
+	$parser_module  = $config->{'instance'}->{global}->{paths}->{main}->{'parser'}->{'module'}->{'name'};
+	$router_module  = $config->{instance}->{global}->{paths}->{main}->{router}->{module}->{name};
+
+	## OUTBOUND PACKAGE NAMES
+	## used for constructors
+	##
+	$outbound_init      = $config->{'instance'}->{global}->{paths}->{outbound}->{init}->{'module'}->{'name'};
+	$outbound_qbuild    = $config->{'instance'}->{global}->{paths}->{outbound}->{'qbuild'}->{'module'}->{'name'};
+	$outbound_format    = $config->{'instance'}->{global}->{paths}->{outbound}->{'format'}->{'module'}->{'name'};
+	$outbound_validate  = 'OUT::'.$config->{'instance'}->{global}->{paths}->{outbound}->{'validate'}->{'module'}->{'name'};
+	$outbound_transform = 'OUT::'.$config->{'instance'}->{global}->{paths}->{outbound}->{'transform'}->{'module'}->{'name'};
+
+
+	## MAIN PIE MODULES 
+	##
+	for my $path (keys %{$config->{instance}->{global}->{paths}->{main}}) {
+		if (exists $config->{instance}->{global}->{paths}->{main}->{$path}->{module}) {
+			my $module_name = $config->{instance}->{global}->{paths}->{main}->{$path}->{module}->{name};
+			my $result = eval_module("$paths{'modules'}$module_name.pm");
+			if ($result) {
+				$errors .= "[".corelib::errortime()."] require failed for main module path $path $module_name.pm $result\n";
+			}
+		}
+	}
+
+	## OUTBOUND GLOBAL MODULES 
+	##
+	for my $path (keys %{$config->{instance}->{global}->{paths}->{outbound}}) {
+		if (exists $config->{instance}->{global}->{paths}->{outbound}->{$path}->{module}) {
+			my $module_name = $config->{instance}->{global}->{paths}->{outbound}->{$path}->{module}->{name};
+			my $result = eval_module("$paths{'outbound'}$module_name.pm");
+			if ($result) {
+				$errors .= "[".corelib::errortime()."] require failed for outbound module path $path $module_name.pm $result\n";
+			}
+		}
+	}
+
+	## INBOUND CORE MODULES 
+	##
+	for my $path (keys %{$inbound_config->{paths}}) {
+		my $module_name = $inbound_config->{paths}->{$path}->{'module'}->{'name'};
+		if ($module_name) {
+			if ($inbound_config->{paths}->{$path}->{'module'}->{active}->{val} eq 'YES') {
+				my $result = eval_module("$paths{'modules'}$module_name.pm");
+				if ($result) {
+					$errors .= "[".corelib::errortime()."] require failed for inbound module path $path $module_name.pm $result\n";
+				} else {
+					$path_handlers{$path}->{'module_name'} = $module_name;
+				  }
+			}
+		} else {
+			print STDERR "[".corelib::errortime()."] No module associated with interface $path\r\n";
+		  }
+	}
+
+	## OUTBOUND CORE MODULES
+	##
+	for my $path (keys %{$outbound_config->{paths}}) {
+		my $module_name = $outbound_config->{'paths'}->{$path}->{'module'}->{'name'};
+		if ($outbound_config->{'paths'}->{$path}->{'module'}->{active}->{val} eq 'YES') {
+			my $result = eval_module("$paths{'modules'}$module_name.pm");
+			if ($result) {
+				$errors .= "[".corelib::errortime()."] require failed for outbound module path $path $module_name.pm $result\n";
+			} else {
+				$path_handlers{$path}->{'module_name'} = $module_name;
+			  }
+		}
+	}
+
+	return $errors;
+}
+
+sub eval_module {
+	my $module_path = shift;
+
+	eval {
+		require "$module_path";
+	};
+
+	return $@;
+}
+
+## writes messages to the event log / application
+## only written to this log in the event that
+## stderr can't be redirected
+##
+sub _startup_errors {
+	my $message = shift;
+
+	my $handle  = Win32::EventLog->new("Application");
+
+	my %entry   = (
+		"Computer"  => $ENV{COMPUTERNAME},
+		"Source"    => 'Picis Interface',
+		"EventType" => 1,
+		"Category"  => 'none',
+		"EventID"   => '1000',
+		"Strings"   => "\n\nSource: $0\n\n-- Error --\n $message\n"
+	);
+	$handle->Report(\%entry);
+
+	exit 0;	
+}
+
+## TCP CLIENT EVENT METHODS
+##
+sub client_disconnect {
+	## only happens when host shuts down
+	##
+        my ($kernel,$session,$heap,$alias) = (@_[KERNEL, SESSION, HEAP],$_[KERNEL]->alias_list($_[SENDER]));
+	$heap->{buffer} = '';
+	$kernel->post( "$alias",'reconnect',SECS5);
+}
+
+sub client_connected {
+        my ($kernel, $heap, $alias) = (@_[KERNEL, HEAP],$_[KERNEL, ]->alias_list($_[SENDER]));
+	$kernel->post("$alias",'init session');
+}
+
+sub client_reconnect {
+        my ($kernel,$session,$heap,$alias) = (@_[KERNEL, SESSION, HEAP],($_[KERNEL]->alias_list($_[SESSION]))[0]);
+
+	if ( ! $alias && $session->option('alias') ) {
+		$alias = $session->option('alias');
+		$kernel->alias_set($alias);
+	}
+
+	my ($type,$parent_alias,$function) = split/\_/,$alias,3;
+	my $config = ($type eq 'inbound' ? $inbound_config : $outbound_config);
+
+	## Inbound
+	##
+	if ($type eq 'inbound') {
+		if ($config->{paths}->{$parent_alias}->{module}->{options}->{tcpclient}->{val} eq 'N' ) {
+			$kernel->post("$alias",'shutdown');
+		} else {
+			$kernel->delay('reconnect' => SECS5);
+		  }
+	}
+
+	## Outbound
+	##
+	if ($type eq 'outbound') {
+		if ($config->{paths}->{$parent_alias}->{module}->{options}->{intervaltype}->{val} =~ /batch/i) {
+			return;
+		} else {
+			$kernel->delay('reconnect' => SECS60);
+		  }
+	}
+}
+
+sub process_client_input {
+        my ($kernel,$session,$heap,$input,$alias) = (@_[KERNEL, SESSION, HEAP, ARG0],$_[KERNEL]->alias_list($_[SENDER]));
+
+	unless($alias) {
+		$alias = $session->option('alias');
+	}
+
+	my ($type, $parent_alias) = (split/\_/,$alias)[0..1];
+
+	## Check DB handle re-schedule event if fails
+	##
+	unless ( check_tped_db($heap,$alias) ) {
+		$kernel->delay_set('ServerInput',SECS1,$input);
+		return;
+	}
+
+        &process_server_input( @_ );
+
+
+    return;
+}
+
+sub schedule {
+	my ($kernel,$session,$heap,$alias) = (@_[KERNEL, SESSION, HEAP],$_[KERNEL]->alias_list($_[SESSION]));
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+
+	my $config       = $outbound_config->{paths}->{$parent_alias};
+	my $options      = $config->{module}->{options};
+	my $client_alias = $type.'_'.$parent_alias.'_client';
+
+	my $schedule_time = schedule_time($options->{defaultinterval}->{val});
+
+	## convert scheduled run time to seconds
+	##
+	if ( $options->{intervaltype}->{val} =~ /batch/i ) {
+	  $schedule_time = seconds_diff( $options->{ 'batchinterval' }->{ 'val' } );
+	} else {
+	    $schedule_time = schedule_time( $options->{ 'defaultinterval' }->{ 'val' } );
+        }
+
+	delete $heap->{process_object}  if exists $heap->{process_object};
+
+ 	if ($heap->{msgtrace}->{trace_on}) {
+		delete $heap->{msgtrace};
+		delete $logger->{msgtrace};
+		delete $heap->{trace_object};
+	}
+
+	$sessionlist{$parent_alias}->{processing} = 0;
+
+	## Router recovery for outbound
+	##
+	my $temppath = $paths{tempfiles}.'outbound'.$IBEX::DIR.$parent_alias;
+	my $rtr_recovery_file = $temppath.$IBEX::DIR.$instance_id.'_router_recover';
+
+	if ( -e "$rtr_recovery_file" ) {
+		$heap->{'router_recover'}      = 1;
+		$heap->{'router_recover_file'} = $rtr_recovery_file;
+		$kernel->yield('init session');
+		return;
+	} else {
+		$kernel->call($alias,'remove files',$temppath);
+	  }
+
+	## Clean up HASH keys from heap
+	##
+	if ($type eq 'outbound') {
+		for my $key (keys %$heap) {
+			unless ( $key =~ /(alphapagesent|outbound_title|protocol_error_ctr|patient_update_time)/i ||
+				 $key =~ /(protocol_error_check|init_message_id|priority_error_ctr)/i ) {
+				delete $heap->{$key};
+			}	
+		}	
+	}
+
+	$kernel->delay_set('init session',$schedule_time);
+}
+
+sub get_day {
+	return lc(substr(corelib::errortime(),0,3));
+}
+
+sub schedule_time {
+	my $time_interval = shift;
+	my ($hr,$mins,$secs) = split/\:/,$time_interval,3;
+	return ( ($hr * SECS_IN_HOUR) + ($mins * SECS60) + $secs);
+}
+
+sub seconds_diff {
+	my $batchinterval = shift;
+
+	my $return_secs;
+	my ($batchhr,$batchmin,$batchsecs) = split/\:/,$batchinterval,3;
+	my ($currsecs,$currmin,$currhr) = (localtime(time()))[0..2];
+
+	if ($currhr > $batchhr ) {
+		$return_secs =  ( ((23 - $currhr) * SECS_IN_HOUR) + ((59 - $currmin) * SECS60) + (SECS60 - $currsecs) ) +
+				( ($batchhr * SECS_IN_HOUR) + ($batchmin * SECS60) + $batchsecs );
+	}
+
+	if ($currhr < $batchhr) {
+		$return_secs =  ( ($batchhr * SECS_IN_HOUR) + ($batchmin * SECS60) + $batchsecs ) - 
+				( ($currhr * SECS_IN_HOUR) + ($currmin * SECS60) + $currsecs );
+	}
+
+	if ($currhr == $batchhr) {
+		if ($currmin == $batchmin) {
+			if ($currsecs == $batchsecs) {
+				$return_secs = SECS_IN_DAY;
+			} elsif ($currsecs > $batchsecs) {
+				$return_secs = SECS_IN_DAY - ($currsecs - $batchsecs);
+			} elsif ($currsecs < $batchsecs) {
+				$return_secs = ($batchsecs - $currsecs);
+			}
+		}
+			
+		if ($currmin > $batchmin) {
+			$return_secs = SECS_IN_DAY - ( (($currmin - $batchmin) * SECS60) + ((SECS60 - $batchsecs) + $currsecs) );
+		}
+
+		if ($currmin < $batchmin) {
+			$return_secs =   (($batchmin  * SECS60)  + $batchsecs) - (($currmin * SECS60) + $currsecs);
+		}
+	}
+
+	return $return_secs;
+}
+
+## NOTE: need to create hash/arrays of all module names with
+##	 MD5 key value and path info, key is module name
+##
+sub module_reload {
+	my $module_name = shift;
+	my $module_path = shift;
+
+	my $retval = 1;
+	for my $key (keys %INC) {
+		if ($key =~ /$module_name/ig) {
+			delete $INC{"$key"};
+		}
+	}
+
+	if (exists $INC{"$module_name"} ) {
+		print STDERR "[".corelib::errortime()."] Error module reload failed to remove $module_name from ".'%INC'."\r\n";
+		$retval = 0;
+	}
+
+	eval {
+		require "$module_path\\$module_name";
+	};
+	
+	if ($@) {
+		$retval = 0;
+		print STDERR "[".corelib::errortime()."] Error failed to reload $module_name\r\n\t$@\r\n";
+	}
+
+	return $retval;
+}
+
+## check_reload() - This method will check the instance config file modification time and if 
+## 		    it has been modified, will reload the configuration file.  If a new
+##		    interface session has been enabled it will post the event to create the session
+##		    and load the new core module if it has not been loaded already.  It will also
+##		    re-load all mapping and validation rules. If an existing session was disabled
+##		    from a configuration change it will shutdown the session.
+## parameters 1
+##   1. POE Kernel
+##
+## no return
+##
+sub check_reload {
+        my ( $kernel ) = @_[ KERNEL ];
+
+	## If the reload is enabled set next reload event check or return and don't schedule anything
+	##
+	if ( exists $config->{ 'instance' }->{ 'global' }->{'paths' }->{ 'main' }->{ 'enable_reload' }
+	     && $config->{ 'instance' }->{ 'global' }->{ 'paths' }->{ 'main' }->{ 'enable_reload' }->{ 'active' }->{ 'val' } eq 'YES') {
+		my $reload_interval = schedule_time( $config->{ 'instance' }->{ 'global' }->{ 'paths' }->{ 'main' }->{ 'reload_interval' }->{ 'val' } );
+		$kernel->delay_set( 'check reload', $reload_interval );
+	} else {
+		return;
+	}
+
+	## Full path to interface configuration file
+	##
+	my $config_file = $paths{ 'config' } . "\\" . $instance_id . '.xml';
+
+	## Get the current modtime of configuration file
+	##
+	my $current_config_modtime = ( stat( $config_file ) )[9];
+
+	## If the modify time value has changed then reload n.xml 
+	##
+	if ( $current_config_modtime > $last_config_modtime ) {
+		my $message_type  = 'ADMIN ACTION';
+		my $message_event = 'RELOAD';
+		my $message_id    = $logger->add_title( $message_type, $message_event, 'admin', $instance_id );
+
+                ## re-initialize global variables, also will set the new mtime for $last_config_modtime 
+		##
+		$config = load_config( $instance_id, $paths{ 'config' } );
+
+		## Rebuild all global mapping and validation rules
+		##
+		load_rules();
+
+		## Add touchpoint log viewer entry to indicate n.xml has been reloaded
+		##
+		$logger->add_info( $message_id, 'PM_44', $config_file );
+
+		## The n.xml file has two types of interfaces, inbound and outbound.  There is a global variable for each 
+		## type of configuration that has a value of a hash reference. The iteration below will check the individual
+		## interface settings for each type.
+		##
+		my %conf = (
+			'inbound'  => $inbound_config,
+			'outbound' => $outbound_config
+		);
+
+		## check each interface from outbound and inbound 
+		##
+		while ( my ( $type, $config_ref ) = each ( %conf ) ) {
+			for my $path ( keys %{ $config_ref->{ 'paths' } } ) {
+				if ( $config_ref->{ 'paths' }->{ $path }->{ 'module' }->{ 'active' }->{ 'val' } eq 'YES' ) {
+
+					## if just the port changes, tear down exisisting session and
+					## delete session from sessioninfo global hash
+					##
+					if ( $sessionlist{ $path }->{ 'inbound_port' } != 
+					     $config_ref->{ 'paths' }->{ $path }->{ 'listener' }->{ 'port' } ) {
+						delete $sessionlist{ $path };
+						$kernel->post( 'admin', 'shutdown session', $type . '_' . $path );
+					}
+
+					## Is this a new enabled interface if so spawn new session
+					##
+					unless( exists $sessionlist{ $path } ) {
+						$kernel->post( 'admin', 'spawn session', $path, $type );
+						## If it is a inbound interface set the reset alarm
+						##
+						if ( $type eq 'inbound' ) {
+							## Create local reference to interface options hash
+							##
+							my $options = $config_ref->{ 'paths' }->{ $path }->{ 'module' }->{ 'options' };
+							if ( $options->{ 'listener_reset' }->{ 'val' } eq 'Y' ) {
+								my $schedule_time =  schedule_time( $options->{ 'listener_reset_interval' }->{ 'val' } );
+								$listener_alarm{ $path } = $kernel->delay_set( 'restart listener', $schedule_time, $type . '_' . $path );
+							}
+						}
+					}
+
+					## Get the core module name from configuration
+					##
+					my $new_module_class = $config_ref->{ 'paths' }->{ $path}->{ 'module'}->{ 'name' };
+					my $new_module_name  = $new_module_class . '.pm';
+
+					## Add module to path global path handlers hash for session_process() layer
+					##
+					unless ( exists $path_handlers{ $path } ) {
+						$path_handlers{ $path }->{ 'module_name' } = $new_module_class;
+					}
+
+					## has the core module been required in, if not require it in 
+					##
+					unless( _is_module_loaded( 'module' => $new_module_name ) ) {
+						my $error = eval_module( $paths{ 'modules' } . $new_module_name );
+						if ( $error ) {
+							print STDERR "[" . corelib::errortime() . "] Error require for new inbound module failed $new_module_name $error\r\n";
+						}
+					}
+
+					## Update the session info hash
+					##
+					update_session_info( ON(), $type . '_' . $path );
+				} else {
+					## If an  existing active session was disabled shut it down
+					##
+					if ( $sessionlist{ $path }->{ 'active' } ) {
+						delete $sessionlist{ $path };
+						update_session_info();
+						$kernel->post( 'admin', 'shutdown session', $type.'_'.$path );
+					}
+				}
+
+			}
+		}
+	}
+
+	return;
+}
+
+## should router_core.pm have the dynamic client socket build or leave in pie
+## this is the function that calls the outbound_core module for execution
+##
+sub direct_outbound {
+        my ($kernel,$session,$heap,$alias) = (@_[KERNEL, SESSION, HEAP],$_[KERNEL]->alias_list($_[SESSION]));
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+
+	my $package       = $heap->{package};
+	my $message_type  = ($heap->{'code'} =~ /hie/i ? 'HIE ' : 'Outbound ').uc($parent_alias);
+	my $message_event = ($heap->{'code'} =~ /hie/i ? 'HIE MESSAGING' : $outbound_config->{description});
+
+	my $interval_type = $outbound_config->{paths}->{$parent_alias}->{module}->{options}->{intervaltype}->{val};
+
+	## Check DB handle re-schedule event if fails
+	##
+	unless ( check_tped_db($heap,$alias) ) {
+		$kernel->delay_set('direct outbound', SECS1);
+		return;
+	}
+
+	## Is mapdrive or ftp being used for outbound
+	## we do a connection test prior to outbound execution
+	## Create log entry and reschedule for next run if test fails
+	## Also will check HIE host service connections
+	##
+	if ( ! connection_verify($heap,$alias,$kernel,$interval_type)) {
+		$kernel->post($alias,'schedule');
+		return;
+	}
+
+	if (exists $heap->{outbound_title} && $heap->{outbound_title} ) {
+		if ($interval_type =~ /batch/i) {
+			## add_title returns message_id
+			##
+			$heap->{outbound_title} = $logger->add_title($message_type,$message_event,$parent_alias,$instance_id);
+		} else {
+			## Real time runs multiple times so only
+			## update the original title for the day
+			##
+			if ($realtime_day ne get_day() ) {
+				$heap->{outbound_title} = $logger->add_title($message_type,$message_event,$parent_alias,$instance_id);
+				$realtime_day = get_day();
+			} else {
+				$logger->update_titletime($heap->{outbound_title});
+		  	  }
+		  }
+	} else {
+		unless(exists $heap->{'router_recover'} && $heap->{'router_recover'}) {
+			$heap->{outbound_title} = $logger->add_title($message_type,$message_event,$parent_alias,$instance_id);
+	  	}
+	  }
+
+	## if hiemap.xml is missing do not execute hie retrieve 
+	if (   $heap->{ 'code' } =~ /hie/i 
+	    && $heap->{ 'options' }->{ 'interfacetype' }->{ 'val' } =~ /r/i ) {
+		unless( -e "$paths{ 'config' }\\hiemap.xml" ) {
+			## check global flag variable so only one error entry is created in log viewer
+			unless ( $hiemap_missing ) {
+				$hiemap_missing = ON();
+				$heap->{ 'logger' }->add_info( $heap->{ 'outbound_title' }, 'PE_111', "hiemap.xml configuration file is missing" );
+			}
+			$kernel->post( $alias, 'schedule' );
+			return;
+		}
+		## If it was copied in while session is running indicate that in log viewer
+		if ( $hiemap_missing ) {
+			$heap->{ 'logger' }->add_info( $heap->{ 'outbound_title' }, 'PM_59', "hiemap.xml configuration file restored" );
+		}
+		$hiemap_missing = OFF();
+	}
+
+	if ($heap->{'msgtrace'}->{'trace_on'}) {
+		$heap->{'message id'} = $heap->{outbound_title};
+		$heap->{msgtrace}->{reset} = 0;
+		if (! $heap->{trace_object}->set_tracefile($heap)) {
+			$heap->{msgtrace}->{trace_on} = 0;
+			$heap->{logger}->{msgtrace}->{trace_on} = 0;
+			print STDERR "[".corelib::errortime()."] Error unable to set tracefile for $heap->{'message id'}\r\n";
+		} else { 
+			$heap->{msgtrace}->{trace_on} = 1;
+			$heap->{logger}->{msgtrace}->{trace_on} = 1;
+			$heap->{msgtrace}->{add}->("\n* START OUTBOUND MESSAGE TRACE *");
+		  }
+	}
+
+	## processing flag can be set to off here for quicker reloads
+	##
+	$sessionlist{$parent_alias}->{processing} = 1;
+
+	$kernel->post($alias,'init outbound');
+
+}
+
+sub connection_verify {
+	my $heap     = shift; 
+	my $alias    = shift; 
+	my $kernel   = shift; 
+	my $interval = shift; 
+
+	my ($type,$parent_alias) = (split/\_/,$alias)[0..1];
+
+	## Is mapdrive or ftp is being used for outbound
+	## we do a connection test prior to outbound execution
+	## Create log entry and reschedule for next run if test fails
+	##
+	my $connection_ok = 1;
+	my ($error_message,$error_message2);
+
+	if ($heap->{'code'} !~ /hie/i) {
+		## This will check the FTP or SERVER protocol
+		## for success prior to execution
+		##
+		my $router_object 		    = $router_module->new();
+		$router_object->{options}           = $heap->{options};
+		$router_object->{outbound_globals}  = $heap->{config_global};
+
+		unless($router_object->check_connections()) {
+			$connection_ok = 0;
+			$error_message = " Initialize Layer Failed ";
+			if ($heap->{options}->{protocol}->{val} =~ /ftp/i) {
+				$error_message .= " - FTP_HOST: $heap->{options}->{ftphost}->{val} -- FTP_PORT: $heap->{options}->{ftpport}->{val}";
+			} else {	
+				$error_message .= " - OPTION (mapdrive) VALUE: $heap->{options}->{mapdrive}->{val}";
+				$error_message2 = " - $router_object->{'drive_error'}";
+			  }
+		}
+	} else {
+		## HIE connection check
+		## Checking connectivity for host HIE service for requests
+		##
+		my $ipval   = $heap->{'options'}->{'hostaddress'}->{'val'};
+		my $portval = $heap->{'options'}->{'hostport'}->{'val'};
+
+		$connection_ok = host_check($portval,$ipval,$alias);
+		my $key = $heap->{'options'}->{'interfacetype'}->{'val'};
+
+		unless($connection_ok) {
+			$error_message  = " - (Requests) HOSTIP: $ipval HOSTPORT: $portval - " if ($key =~ /t/i);
+			$error_message2 = " - (Postings) HOSTIP: $ipval HOSTPORT: $portval - " if ($key =~ /u/i);
+		}
+	}
+
+	## Connection check log update and alpha page if enabled 
+	##
+	unless($connection_ok) {
+		if ($interval =~ /real.*time/i) {
+			## Real time will make a title entry once
+			## and write the errors every 30th count and
+			## if the interval is 2 minutes then that is 1 entry per hour
+			## there will only be one title entry when there are errors
+			## but the title time will be updated for each error
+			##
+			if (exists $heap->{'protocol_error_check'}) {
+				$heap->{'protocol_error_ctr'}++;
+				$heap->{logger}->update_titletime($heap->{init_message_id});
+
+				unless($heap->{'protocol_error_ctr'} % 15) {
+					if ($heap->{'code'} =~ /hie/i &&
+					    exists $heap->{priority_error_ctr} ) {
+						$heap->{'priority_error_ctr'}++;
+						if ($heap->{priority_error_ctr} <= 3 ) {
+							$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message - Retry count: $heap->{'protocol_error_ctr'} - ".corelib::hour_min_secs());
+							$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message2 - Retry count: $heap->{'protocol_error_ctr'} - ".corelib::hour_min_secs()) if $error_message2;
+						}
+					} else {
+						$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message - Retry count: $heap->{'protocol_error_ctr'} - ".corelib::hour_min_secs());
+						$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message2 - ".corelib::hour_min_secs()) if $error_message2;
+					  }
+				}
+			} else {
+				my $title = {'lname' => 'BILLING', 'fname' => 'REPORTS'};
+				if ($heap->{'code'} =~ /hie/i) {
+					$title->{'lname'} = 'HIE';
+					$title->{'fname'} = 'MESSAGING';
+					$heap->{priority_error_ctr} = 1;
+				}
+   
+				$heap->{'protocol_error_ctr'}   = 1;
+				$heap->{'protocol_error_check'} = '';
+				$heap->{init_message_id} = $heap->{logger}->add_hl7('',$heap->{'path'}, $title );
+				$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message - ".corelib::hour_min_secs());
+				$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message2 - ".corelib::hour_min_secs()) if $error_message2;
+			  }
+		} else {
+			## Batch Entry every 24 hrs
+			##
+			$heap->{init_message_id} = $heap->{logger}->add_hl7('',$heap->{'path'}, {'lname' => 'BILLING', 'fname' => 'REPORTS'} );   
+			$heap->{logger}->update_hl7($heap->{init_message_id}, $heap->{'path'}, {'message_event' => "ROUTER ($heap->{options}->{protocol}->{val})",'site' => 0} );
+			$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message - ".corelib::hour_min_secs());
+			$heap->{logger}->add_info($heap->{init_message_id},'PE_98',"$error_message2 - ".corelib::hour_min_secs()) if $error_message2;
+		  }
+
+		unless(exists $heap->{alphapagesent}) {
+			## Only send once per incident
+			##
+			if ($heap->{options}->{alphapageinterval}->{val} =~ /\d+/) {
+				$heap->{alphapagesent} = 'Y';
+				my $seconds = ($heap->{options}->{alphapageinterval}->{val} * MINS1);
+				$heap->{logger}->add_info($heap->{init_message_id},'PE_98'," Alpha Page Alert Sent delay time $seconds seconds");
+				$kernel->post('admin','delay event','alpha page',$alias,$seconds,\%alpha_alarm,$alias);
+			}
+		}
+		return 0;
+	}
+
+	## Self maintinence, need to clear these heap entries if connection_ok succeeds
+	##
+	for my $key (qw(protocol_error_ctr priority_error_ctr protocol_error_check init_message_id alphapagesent)) {
+		delete $heap->{$key} if exists $heap->{$key};
+	}
+
+	return 1;
+}
+
+## Calls router_core and sends message
+##
+sub route_message {
+	my ($kernel,$session,$heap,$alias) = (@_[KERNEL, SESSION, HEAP],$_[KERNEL]->alias_list($_[SENDER]));
+
+	## Posted from admin session
+	## get true alias
+	##
+	$alias = ($kernel->alias_list($session))[0] if $alias =~ /admin/ig;
+
+	my ($type,$parent_alias,undef) = split/\_/,$alias,3;
+	my $client_alias = $type.'_'.$parent_alias.'_client';
+
+	my $retval;
+	my $other_data    = {'lname' => 'BILLING', 'fname' => 'REPORTS'};
+	my $router_object = $router_module->new();
+
+	$heap->{check_router}   = 0;
+	$heap->{outbound_title} = 0;
+
+	if ($heap->{msgtrace}->{trace_on} && $type eq 'outbound') {
+		$heap->{msgtrace}->{reset_trace}->();
+		if (! $heap->{trace_object}->set_custom($heap,'router')) {
+			print STDERR "[".corelib::errortime()."] Error Unable to set outbound router tracefile for message id $heap->{'message id'}\r\n";
+		} else {
+			$heap->{msgtrace}->{add}->("\n\n-- START ROUTER TRACE FOR $alias\n\n");
+			$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+		  }
+
+	}
+
+	my $router_delay = ($heap->{options}->{intervaltype}->{val} =~ /batch/i ? HOUR1 : MINS2);
+	my $client_alias = $type.'_'.$parent_alias.'_client';
+
+	eval {
+		$retval = $router_object->process_message($heap,$alias);
+	};
+
+	if ( $@ || ! $retval ) {
+		## This section for router core module execution check
+		## for module failure or false return value 
+		##
+		print STDERR "[".corelib::errortime()."] Error Router process_message failed $@\r\n";
+
+		if ($type eq 'outbound') {
+			## Checking for router execution errors
+			##
+			$heap->{check_router} = 0;
+			$heap->{router_attempts}++;
+			if (check_router_attempts($heap,$alias,$kernel,$router_object)) {
+				$kernel->delay_set('route message',$router_delay);
+				if ($heap->{msgtrace}->{trace_on}) {
+					$heap->{msgtrace}->{add}->("\t- Failed router_core execution $alias\n");
+				}
+				return;
+			}
+		} else {
+			## this is for sessions that fail routing
+			## that are not outbound sessions 
+			##
+			$kernel->post($alias,'shutdown session');
+			if ($heap->{msgtrace}->{trace_on}) {
+				$heap->{msgtrace}->{add}->("\n\n-- END ROUTER TRACE --\n\n");
+				$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+			}
+			return;
+		  }
+
+		if ($heap->{msgtrace}->{trace_on}) {
+			$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+		}
+
+		## Clear out directories and reschedule run
+		##
+		$kernel->post($alias,'remove files',$heap->{queuelist}->{sourcequeue});
+		$kernel->post($alias,'remove files',$heap->{queuelist}->{tempdir});
+		$kernel->post($alias,'schedule');
+
+		return;
+	}
+
+	## Successful router_core execution
+	##
+	if ($retval) {
+		## If server or ftp is protocol
+		## Do updates here and finish out method
+		##
+		if ($heap->{msgtrace}->{trace_on}) {
+			$heap->{msgtrace}->{add}->("\tROUTER CORE SUCCESS PROCESSING DB UPDATES\n");
+			$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+		}
+
+		if ($@) {
+			print STDERR "[".corelib::errortime()."] Error $type outbound dbupdates failed $@\r\n";
+		}
+
+		$sessionlist{$parent_alias}->{processing} = 0;
+	}
+
+	if ($heap->{msgtrace}->{trace_on}) {
+		$heap->{msgtrace}->{add}->("\n\n-- END ROUTER TRACE --\n\n");
+		$heap->{msgtrace}->{write}->((caller(0))[1..3]);
+		$heap->{msgtrace}->{reset_trace}->();
+	}
+
+	$kernel->post($alias,'remove files',$heap->{queuelist}->{tempdir});
+	$kernel->post($alias,'schedule');
+}
+
+## Used by router_method for checking amount of re-tries of routing
+## 
+sub check_router_attempts {
+	my $heap          = shift;
+	my $alias         = shift;
+	my $kernel        = shift;
+	my $router_object = shift;
+
+	my $error_code;
+	my ($type,$parent_alias,undef) = split/\_/,$alias,3;
+	my $attempt_max  = ($heap->{options}->{intervaltype}->{val} =~ /batch/i ? RETRY24 : RETRY60);
+	my $router_delay = ($heap->{options}->{intervaltype}->{val} =~ /batch/i ? HOUR1 : MINS2);
+
+	## Define error codes used with log entries
+	##
+	if ($heap->{check_router}) {
+		$error_code = 'PE_98';
+	} else {
+		$error_code = (split/\^/,$router_object->{error})[0];
+		$error_code = 'PE_27' unless($error_code =~ /_\d+/);
+	  }
+
+	if ($heap->{router_attempts} < $attempt_max) {
+		if (! $heap->{close_message_id}) {
+			$heap->{close_message_id} = $heap->{logger}->add_hl7('',$heap->{'path'}, {'lname' => 'BILLING', 'fname' => 'REPORTS'} );
+			$heap->{logger}->update_hl7($heap->{close_message_id}, $heap->{'path'}, {'message_event' => "ROUTER ($heap->{options}->{protocol}->{val})",'site' => 0} );
+			## Add log entry for socket checks
+			##
+			if ($heap->{check_router}) {
+				$heap->{logger}->add_info($heap->{close_message_id},$error_code," Router Layer HOST IP: $heap->{options}->{hostaddress}->{val} HOST PORT: $heap->{options}->{hostport}->{val}");
+			} else {
+				$heap->{logger}->add_info($heap->{close_message_id},$error_code," Router Layer core execution failure");
+			  }
+
+			$heap->{logger}->add_info($heap->{close_message_id},$error_code," Failed Attempt $heap->{router_attempts} Run Time:".corelib::hour_min_secs());
+			if ($heap->{options}->{alphapageinterval}->{val} =~ /\d+/) {
+				my $seconds = ($heap->{options}->{alphapageinterval}->{val} * MINS1);
+				$heap->{logger}->add_info($heap->{close_message_id},$error_code," Alpha Page Alert Sent delay time $seconds seconds");
+				$kernel->post('admin','delay event','alpha page',$alias,$seconds,\%alpha_alarm,$alias);
+			}
+		} else {
+			if ($heap->{options}->{intervaltype}->{val} =~ /batch/i) {
+				$heap->{logger}->add_info($heap->{close_message_id},$error_code," Failed Attempt $heap->{router_attempts} Run Time:".corelib::hour_min_secs());
+		  	} else {
+				## Real time uses modulus to keep entries to a minimal
+				##
+				unless($heap->{router_attempts} % 10) {
+					$heap->{logger}->add_info($heap->{close_message_id},$error_code," Failed Attempts $heap->{router_attempts} Run Time:".corelib::hour_min_secs());
+		  		}
+		  	}
+		  }
+
+		return 1;
+	} else {
+		## 24 hours of no connectivity
+		## no point in continuing
+		##
+		eval {
+			## Update and requeue all patient Ibex numbers
+			##
+			DBUpdates->new($heap)->update_all($heap);
+		};
+
+		if ($@) {
+			print STDERR "[".corelib::errortime()."] Error $type dbupdates failed $@\r\n";
+		}
+
+		if ($heap->{msgtrace}->{trace_on}) {
+			my $tracemsg = ($heap->{options}->{protocol}->{val} =~ /socket/i ? 'socket connection check' : 'router core module execution');
+			$heap->{msgtrace}->{add}->("\tFAILURE router failed $tracemsg for $alias\n");
+		}
+
+		$heap->{logger}->add_info($heap->{close_message_id},$error_code," Routing Failed After $heap->{router_attempts} Attempts");
+
+		return 0;
+	  }
+}
+
+## get_inbound_option() - Retrieves inbound configuration option
+## parameters 1
+##   1. path (adt, problemlist, etc ..)
+##   2. configuration option
+## 
+## scalar - value of option (if defined)
+sub get_inbound_option {
+  my ($path, $option) = @_;
+  
+  if (exists $inbound_config->{ 'paths' }->{ $path }->{module}->{options}->{ $option }->{val}) {
+	return $inbound_config->{ 'paths' }->{ $path }->{module}->{options}->{ $option }->{val};
+  }
+  return;
+}
+
+sub check_path {
+	my $path  = shift;
+
+	## substitute $$root$$
+	##
+	if ($path =~ /^\$+root/i) {
+		$path =~ s/^\$+root\$+/$root/i;
+	}
+
+	if ($path =~ /^\$+ibex/i) {
+		$path =~ s/^\$+ibex\$+/$root/i;
+	}
+
+	return corelib::format_path($path);
+}
+
+## substitute for alarm sets
+## all alarms are posted from admin session
+##
+sub delay_event {
+	my ($kernel,$event,$alarmkey,$timeout,$alarmhash,$argval) = @_[KERNEL, ARG0, ARG1, ARG2, ARG3, ARG4];
+	
+	# If alarm still exist, reset initial alarm.
+	if (exists $alarmhash->{$alarmkey} ) {
+	  unless ( $kernel->delay($event, $timeout, $argval) ) {
+		return;
+	  }
+	} 
+	  
+	$alarmhash->{$alarmkey} = $kernel->delay_set($event,$timeout,$argval);
+	return;
+}
+
+## Get DB Handle
+## $dbh is global
+## Using this for transform scripts
+##
+sub get_db_handle {
+	my $dbh;
+	eval{$dbh = new Win32::ODBC('ibex')};
+
+	if (defined $dbh) {
+		$dbh->{'DSN'} = 'ibex';
+	}
+
+	return $dbh;
+}
+
+sub get_logger_handle {
+	my $localdbh = shift;
+
+	## If heap defined use heap dbh
+	## otherwise use global dbh
+	##	
+	my $loghandle = Logger->new({'instance_id'	    => $instance_id,
+			  	     'instance_description' => $config->{'instance'}->{'description'},
+			  	     'dbh' 		    => (defined $localdbh ? $localdbh : $tped_db_object)
+	});
+
+	$loghandle->{'msgtrace'}->{'trace_on'} = 0;
+	$loghandle->{'instance_id'} = $instance_id;
+
+	return $loghandle;
+}
+
+
+## Get ORG root path from org table
+## will be local or UNC path, usually UNC
+##
+sub get_root {
+	my $results;
+
+	my $sql = "SELECT root FROM org WHERE site = '1'";
+
+	eval {
+		$results = $tped_db_object->exec_sql("$sql")
+	};
+
+	my $errmsg = 'Pie.ibx startup error'."\r\n";
+	$errmsg .= 'Failed to retreive $ROOT from ORG table';
+
+	if ( $@ ) {
+		$errmsg .= "$@";
+		_startup_errors($errmsg);
+	}
+
+	unless ( $tped_db_object->Error() ) {
+		if (scalar(@{$results}) && exists $results->[0]->{'root'}) {
+			return $results->[0]->{'root'};
+		} else {
+			$errmsg .= "Empty root column value returned from SQL query\r\nSQL: $sql\r\n";
+			_startup_errors($errmsg);
+		  }
+	}
+
+	$errmsg .= "DB Query Error query\r\nSQL: $sql\r\n";
+	_startup_errors($errmsg);
+}
+
+sub set_tped_db {
+	my $tpeddb;
+	eval {
+		$tpeddb = TPED::DB->new();
+	};
+
+	if ($@) { 
+		_startup_errors('Global TPED::DB Handle object failed'.$@."\n");
+	}
+
+	return $tpeddb;
+}
+
+sub check_tped_db {
+	my $heap  = shift;
+	my $alias = shift;
+
+	my ($flag,$reset,$now) = (0,0,localtime());
+
+	eval {
+		my $ctr = 0;
+		until ($ctr == RETRY10) {
+			## Make sure both databases are responding prior to processing
+			##
+			if ( $heap->{'dbh'}->test_connection('ibex') && $heap->{'dbh'}->test_connection('touchpoint') ) {
+				$flag = 1;
+				last;
+			} else {
+				$reset = 1;
+				print STDERR "[$now] PIE Session:$alias Failed TPED::DB connection test attempting to reset TPED::DB instance\r\n";
+				$logger->{'dbh'} = $heap->{'dbh'} = $tped_db_object = TPED::DB->new();
+				unless ( defined $heap->{'dbh'} ) {
+					print STDERR "[$now] PIE Session: $alias -- CRITICAL FAILURE -- Failed TPED::DB object request\r\n";
+					print STDERR "\tCheck ODBC connections RUN connection tests from ODBC manger for all DSN entries\r\n";
+				}
+			  }
+			$ctr++;
+		}
+		print STDERR "[$now] Global TPED::DB ".(caller(0))[3]." - $alias CRITICAL FAILURE DB connection test \r\n" unless ($flag);
+	};
+
+	if ($@) { 
+		unless ($reset) {
+			$logger->{'dbh'} = $heap->{'dbh'} = $tped_db_object = TPED::DB->new();
+		}
+
+		print STDERR "[$now] Global TPED::DB ".(caller(0))[3]." - $alias CRITICAL FAILURE DB connection test $@ \r\n";
+		return 0;
+	}
+
+	return $flag;
+}
+
+## Creates atna object and sets $atna_flag
+##
+sub _create_atna_channel {
+	my ( $options, $session ) = @_;
+
+	my $appname = 'TouchPoint'.( $session =~ /\S/ ? " - $session" : '');
+
+	my $config = {
+		'SiteID'                 => &_get_site1_hospital(),
+		'LocationID'             => 'ED',
+		'ApplicationName'        => $appname,
+		'ATNARepository'         => $options->{'atnarepository'}->{'val'},
+		'ATNACachePath'          => $options->{'atnacachepath'}->{'val'},
+		'ATNARepositoryPort'     => $options->{'atnaport'}->{'val'},
+		'ATNARepositoryProtocol' => $options->{'atnaprotocol'}->{'val'},
+		'ATNAUseTLS'             => $options->{'atnatlsusecertfiles'}->{'val'},
+		'ATNATLSVersion'         => $options->{'atnatlsversion'}->{'val'}
+	};
+
+	if ( $options->{'atnatlsusecertfiles'}->{'val'} ) {
+		## Check for certificate file
+		##
+		for my $ssl_file (qw(atnatlscertfile atnatlskeyfile atnatlscafile)) {
+			unless ( -f "$options->{$ssl_file}->{'val'}" ) {
+				$atna_flag = 1;
+				print STDERR "[".corelib::errortime()."] ATNA Error PIE::_create_atna_channel() missing certificate file option - $ssl_file\r\n";
+				if ( (time() - $atna_error_time) >= 3600 ) {
+					## only make 1 entry per hour
+					##
+					$logger->log('PE_111',"Invalid certificate file option ( $ssl_file ) - $!");
+				}
+			}
+		}
+
+		unless ( exists $options->{'atnaprotocol'}->{'val'} && $options->{'atnaprotocol'}->{'val'} =~ /tcp/i ) {
+			$atna_flag = 1;
+			print STDERR "ATNA Error PIE::create_atna ATNA Protocol must be TCP for TLS\r\n";
+			if ( (time() - $atna_error_time) >= 3600 ) {
+				## only make 1 entry per hour
+				##
+				$logger->log('PE_111',"ATNA protocol must be TCP for TLS");
+			}
+		}
+
+		$config->{'ATNATLSCiphers'}    = $options->{'atnatlscipher'}->{'val'};
+		$config->{'ATNATLSCertFile'}   = $options->{'atnatlscertfile'}->{'val'};
+		$config->{'ATNATLSKeyFile'}    = $options->{'atnatlskeyfile'}->{'val'};
+		$config->{'ATNATLSCACertFile'} = $options->{'atnatlscafile'}->{'val'};
+		$config->{'ATNATLSPassPhrase'} = $options->{'password'}->{'val'};
+	};
+
+	if ( $atna_flag ) {
+		$atna_flag = 0;
+		return $atna_flag;
+	}
+
+	eval {
+		$atna_object = new ATNA::Channel($config);
+	};
+
+	if ($@) {
+		$logger->log('PE_111',"ATNA Channel $@");
+		print STDERR "[".corelib::errortime()."] ATNA Error PIE::_create_atna_channel() ERROR ATNA Channel $@\r\n";
+	} else {
+		$atna_flag = 1;
+		&_log_atna_start();
+	  }
+
+	## global flag
+	##
+	return $atna_flag;
+}
+
+## ATNA application start
+## 
+sub _log_atna_start {
+	eval {
+		$atna_object->log_application_start({Outcome=>OUTCOME_SUCCESS});
+	};
+
+	print STDERR "[".corelib::errortime()."] ATNA Application start error $@\r\n" if ($@);
+}
+
+## ATNA application stop
+## 
+sub _log_atna_stop {
+	eval {
+		$atna_object->log_application_stop({Outcome=>OUTCOME_SUCCESS});
+	};
+
+	print STDERR "[".corelib::errortime()."] ATNA Application stop error $@\r\n" if ($@);
+}
+
+sub _get_site1_hospital {
+	my $sql = "SELECT name FROM org WHERE status ='A' AND site = '1'";
+
+	my $results;
+	eval {
+		$results = $tped_db_object->exec_sql("$sql")->[0]->{'name'};
+	};
+	
+	print STDERR "[".corelib::errortime()."] PIE::_get_site1_hospital() failed to retrieve hospital name returning 1\r\n";
+
+	return ( $@ ? 1 : $results );	
+}
+
+
+## _is_module_loaded() - this function will check the Perl %INC array to see
+##                      if the parameter module name value was already loaded
+##
+## parameters 1
+##   1. hash with 1 key/value pair
+##     a. module => name of perl module
+##
+## return boolean
+##   SUCCESS => 1
+##   FAILURE => 0
+##
+sub _is_module_loaded {
+  my ( %args ) = @_;
+
+  ## Loop through the perl INC hash, match the module names and compare against new interface module
+  ##
+  for my $module ( keys %INC ) {
+    $INC{ $module } =~ m/^.*[\\|\/](.*)$/;
+    if ( $args{ 'module' } eq $1 ) {
+      return SUCCESS();
+    }
+  }
+  return FAILURE();
+}
+
+## _get_active_site_list() - returns an array of active site numeric values
+## 
+## parameters - 0
+##
+## return array ref
+##
+sub _get_active_site_list {
+  my $sql = "SELECT site FROM org WHERE status ='A'";
+
+  my $results;
+  my $list = [];
+  eval {
+    $results = $tped_db_object->exec_sql( "$sql", 'ibex' );
+  };
+
+  for my $hash ( @ { $results } ) {
+    push @ { $list }, $hash->{ 'site' };
+  }
+
+  if ( $@ ) {
+    print STDERR "[".corelib::errortime()."] PIE::_get_active_site_list() failed to retrieve active site info $@\r\n";
+  }
+
+  return $list;
+}
+
+sub _write_fatal_log {
+	my ($msg) = @_;
+	my @lt = localtime(time);
+	my $path = "$tpedroot\\pie_fatal_".$instance_id.'.txt';
+	if (open(my $fh, '>>', $path)) {
+		printf $fh "%d%02d%02dT%02d:%02d:%02d %s\r\n\r\n",
+			$lt[5] + 1900, $lt[4] + 1, $lt[3], $lt[2], $lt[1], $lt[0], $msg;
+		close $fh;
+	}
+	my $size = -s $path;
+	if ($size >=  1048576 * FATAL_LOG_SIZE_LIMIT  ) {
+		my $cut = 1048576 * FATAL_LOG_CUT_SIZE;
+		my $temp = $path.'.'.time;
+		unlink $temp if -f $temp;
+		rename($path, $temp);
+		open(my $in, '<', $temp);
+		open(my $out, '>', $path);
+		if ($in && $out) {
+			binmode $in;
+			binmode $out;
+			my $buffer;
+			eval {
+				seek($in, $cut, 0);
+				if (read($in, $buffer, 4096)) {
+					## cut at the beginning of a record (only) if we could.
+					my $record = index($buffer, "\r\n\r\n");
+					if ($record > -1) {
+						$buffer = substr($buffer, $record + 4);
+					}
+
+					do {
+						print $out $buffer;
+					} while (read($in, $buffer, 4096));
+				}
+			};
+		}
+		$in  && close $in;
+		$out && close $out;
+		unlink $temp;
+	}
+}
+
+## Used for reporting size of objects and variables
+## to the STDERR log.  This is what is used to confirm
+## that the objects and variables are stable in size at the 
+## top layers of the application.
+##
+sub report_size {
+
+	unless ( -e "$paths{'config'}\\report.size" ) {
+		@_[KERNEL]->delay_set('check size',SECS60);
+		return;
+	}
+
+	eval {
+		require Devel::Size;
+		Devel::Size->import(qw(size total_size));
+		
+		print STDERR "######## POE KERNEL, HEAP, SESSION Sizes ########\n";
+		print STDERR "KERNEL size change:",total_size(@_[KERNEL]),"\n";
+		print STDERR "ADMIN HEAP size change:",total_size(@_[HEAP]),"\n";
+		print STDERR "ADMIN SESSION size change:",total_size(@_[SESSION]),"\n\n";
+
+		print STDERR "######## PERL ENVIRONMENT VARIABLE \%ENV, \%INC, \@INC Sizes ########\n";
+		print STDERR "\%ENV size change:",total_size(\%ENV),"\n";
+		print STDERR "\%INC size change:",total_size(\%INC),"\n";
+		print STDERR "\@INC size change:",total_size(\@INC),"\n\n";
+
+		print STDERR "######## PIE.ibx GLOBAL HASH ########\n";
+		print STDERR "HASH CONFIG XML \$config:",total_size($config),"\n";
+		print STDERR "HASH \%sessionlist:",total_size(\%sessionlist),"\n\n";
+
+		print STDERR "######## PIE.ibx GLOBAL MAPPINGS HASH ########\n";
+		print STDERR "INBOUND MAP RULES \%inbound_map_rules:",total_size(\%inbound_map_rules),"\n";
+		print STDERR "INBOUND TRANSFORM RULES \%inbound_transform_rules:",total_size(\%inbound_transform_rules),"\n";
+		print STDERR "OUTBOUND MAP RULES \%outbound_map_rules:",total_size(\%outbound_map_rules),"\n";
+		print STDERR "OUTBOUND TRANSFORM RULES \%outbound_transform_rules:",total_size(\%outbound_transform_rules),"\n\n";
+
+		
+	};
+
+	print STDERR $@ if $@;
+	print STDERR "\n###############################################################\n\n";
+
+	@_[KERNEL]->delay_set('report size',SECS60);
+}
+
+BEGIN {
+	## Dependency test for DB connections to all required dsn's.
+	## If any fail write a application event entry and shutdown 
+	## ibex pie n service
+	##
+	die "Missing configuration instance\n" unless($ARGV[0] =~ /^\d+/);
+
+	$service     = TPED::SERVICE();
+	$tpedroot    = TPED::TPEDROOT();
+	$instance_id = TPED::INSTANCE();
+
+	my $start_time          = time();
+	my $created_event_entry = 0;
+	while ( 1 ) {
+		my $bad_connection = 0;
+		for my $dsn (qw( ibex touchpoint )) {
+			my $dbh = DBI->connect("dbi:ODBC:$dsn", undef, undef, { PrintError => 0 , AutoCommit => 1});
+			unless ( $dbh ) {
+				unless ( $created_event_entry ) {
+					my $error    = $DBI::errstr;
+					my $hostname = Win32::NodeName();
+					my $message  = "DB connection Failure DSN: $dsn\n$error";
+					my $handle   = Win32::EventLog->new("Application");
+
+					my %entry    = (
+						"Computer"  => $hostname,
+						"Source"    => 'Picis Interface - '.$instance_id,
+						"EventType" => 1,
+						"Category"  => 'none',
+						"EventID"   => '1000',
+						"Strings"   => "\n\nSource: $0\n\n-- Error --\n $message\n\nService name ($service)\n"
+					);
+
+					$handle->Report(\%entry);
+				}
+
+				$bad_connection      = 1;
+				$created_event_entry = 1;
+				last;
+			}
+
+			## Close DB Handle
+			##
+			$dbh->disconnect;
+		}
+
+		last unless ( $bad_connection );
+
+		## This will only allow an event entry every 1 hour
+		## 
+		if ( ( time() - $start_time ) > 3539 ) {
+			$start_time          = time();
+			$created_event_entry = 0;
+		}
+
+		sleep(60);
+	}
+
+	$SIG{'__DIE__'} = sub {
+		_write_fatal_log ('BEGIN block die ('.@_.") caller: ".join ('->', caller(0)));
+	};
+}
+

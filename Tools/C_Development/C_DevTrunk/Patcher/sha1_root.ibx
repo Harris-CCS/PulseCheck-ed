@@ -1,0 +1,198 @@
+use strict;
+use warnings;
+use DBI;
+use File::Find;
+use CGI::Carp qw/ fatalsToBrowser /;
+use Digest::SHA1 qw(sha1_hex);
+use Data::Dumper;
+
+# List of files to skip when processing the search directories
+# Note that any filename that contains one of these strings is skipped
+# See comment to 'wanted' subroutine
+use constant  AVOID       =>  qw( \.scc fatal.log 1.xml \.orig \.log \.bak \.zip DELETE );
+
+# List of directories under the ibex directory that are to be searched
+use constant  SEARCH_DIRS =>  qw/ root link utils /;
+
+# List of directories under the ibex directory on whose files we want to calculate the hash value
+# If you do not want subdirectories, append a '/' to directory
+# If you want specific subdirectories you must list them individually
+# If you want specific files or filetypes, append a ':' to the directory followed by a regex that
+# will filter the files you want  (i.e, \.ibx|\.mpex -> get only ibx and mpex files)
+# Otherwise, files in directory and all subdirectories will be used.
+use constant  WANTED_DIRS =>  qw#
+                                  root/
+                                  root/IBEX
+                                  root/javascript
+                                  root/pcng/apache-tomcat-7.0.42/webapps/:\.war
+                                  root/pulsecheckScanner
+                                  root/res
+                                  root/stylesheet
+                                  root/tbuilder
+                                  link/pie
+                                  link/RulesEngine
+                                  root/scripts:(?:\.ibx|\.cab)
+                                  link:\.ibx
+                                  utils
+                                #;
+
+# define sql based constants
+use constant PROC_NAMES => qr/^pc_|^create_/i;
+use constant FUNC_NAMES => qr/^escape_sql$|^split$/i;
+use constant VIEW_NAMES => qr/^ord_details|^QCPR_/i;
+use constant PROC_TYPES => [ 'P' ];
+use constant FUNC_TYPES => [ 'TF', 'IF' ];
+use constant VIEW_TYPES => [ 'V' ];
+
+# Get root directory
+my $dbh  = DBI->connect( 'dbi:ODBC:ibex' ) or die "Cannot connect to ibex: $DBI::errstr: $!";
+$dbh->{ 'ChopBlanks' } = 1;
+$dbh->{ 'LongReadLen' } = 100000; # not sure minimum length needed so picked a round length
+my $sql = "SELECT root FROM org WHERE site=1";
+my $sth = $dbh->prepare( $sql ) or die $dbh->errstr;
+$sth->execute;
+my $href = $sth->fetchrow_hashref or die $sth->errstr;
+my $ROOT = $href->{'root'};
+$sth->finish;
+
+
+#
+# Traverse SEARCH_DIRS to find all regular files
+#
+# Strip off root directory path from each file name
+#
+my @find_files;
+for my $sdir (SEARCH_DIRS) {
+  find( \&wanted, $ROOT . $sdir );
+}
+
+#
+# Get previous hash values
+#
+my %PREV;
+if (-e 'hash.txt') {
+  open my $hash, 'hash.txt' or die "Cannot open hash.txt: $!";
+  while (<$hash>) {
+    chomp;
+    my ($key,$val) = split /->/;
+    $PREV{ lc $key } = [ split /\|/, $val ];
+  }
+  close $hash;
+}
+
+#
+# Calculate new hash values, store them to a file and output to STDOUT
+#
+open my $hash, '>' , 'hash.txt';
+print "Content-type: text/html\n\n";
+print scalar localtime, "\n";
+print "<PRE>\n";
+
+#
+# Process all files - do all files in root directory first,
+#   then any in subdirectories
+#
+foreach my $file (sort { lc $a cmp lc $b } @find_files ) {
+  $file = lc $file;
+  local $/;
+  $/ = undef;
+  open my $prog, '<', $file;
+  my $data = <$prog>;
+  close $prog;
+  $data =~ s/\s+//g;
+  $data =~ tr/\012\015\011//d; #skip spaces carriage returns and tabs when comparing hashes
+  my $data_hash = sha1_hex( $data );
+  push @{ $PREV{$file} }, $data_hash;
+  my $vals = join '|', @{ $PREV{$file} };
+  $file =~ s/\Q$ROOT//i;
+  my $line = $file . '->' . $vals . "\n";
+  print $hash $line;
+  print $line;
+}
+#
+# Process all sql objects - stage I is stored procedures and functions
+#
+my $sql_objs = get_sql_objects($dbh);
+foreach my $sql_name (sort { $a cmp $b } keys %{$sql_objs} ) {
+  $sql_objs->{$sql_name}->{'def'} =~ s/\s+//g;
+  $sql_objs->{$sql_name}->{'def'} =~ tr/\012\015\011//d;        #skip spaces carriage returns and tabs when comparing hashes
+  $sql_objs->{$sql_name}->{'def'} =~ s/[\[\]]//g;               # skip square brackets too!
+  my $data_hash = sha1_hex( $sql_objs->{$sql_name}->{'def'} );
+  push @{ $PREV{$sql_name} }, $data_hash;
+  my $vals = join '|', @{ $PREV{$sql_name} };
+  my $line = 'sql/' . $sql_objs->{$sql_name}->{'type'} . '/' . $sql_name . '.sql->' . $vals . "\n";
+  print $hash $line;
+  print $line;
+  
+}
+close $hash;
+$dbh->disconnect;
+
+#
+# Search for regular files that are not in the AVOID list
+#
+# Note that the exclusion of files in the AVOID list is very general such that if whatever
+# is in the AVOID list is CONTAINED in the file name, it is excluded.  That way, it is easy
+# to exclude files in a category.  For instance, fatal.log.  This routine will exclude fatal.log
+# and all the timestamped fatal.log files (i.e., fatal.log.20070305103505).
+#
+sub wanted {
+  # Determine if file is in one of the specified search directories
+  my $in_search_dirs = 0;
+  my $files;
+  for my $dir (WANTED_DIRS) {
+    $files = undef;
+    my $re = $dir;
+    # If we do not want to search subdirectories, set RE appropriately
+    if ($dir =~ m|/$|) {
+      $re =~ s|/$||;
+      $re .= '$';
+    }
+    elsif ($dir =~ /:/) {
+      ($re, $files) = split /:/, $dir, 2;
+      $re =~ s|/$||;
+      $re .= '$';
+    }
+    if ($File::Find::dir =~ /$re/) {
+      $in_search_dirs = 1;
+      last;
+    }
+  }
+  return unless $in_search_dirs;
+
+  if (-f) {
+    for my $avoid (AVOID) {
+      return if /$avoid/;
+    }
+    return if $files and $_ !~ /$files/;
+    push @find_files, $File::Find::name;
+  }
+}
+
+#
+# Get the sql objects names, types, and defs and return in hash ref
+# Stage I is stored procedures and functions
+#
+sub get_sql_objects {
+  my $dbh = shift;
+
+  my %sql_obj;
+  my $sql = 'SELECT obj.name,obj.type,mod.definition FROM sys.objects obj '
+          . 'JOIN sys.sql_modules mod ON obj.object_id=mod.object_id '
+          . 'WHERE obj.type IN (' . (join ',', ('?') x (@{PROC_TYPES()} + @{FUNC_TYPES()} + @{VIEW_TYPES()})) . ')';
+  my $sth = $dbh->prepare( $sql ) or die $dbh->errstr;
+  $sth->execute(@{PROC_TYPES()}, @{FUNC_TYPES()}, @{VIEW_TYPES()});
+  while (my $href = $sth->fetchrow_hashref) {
+    next if $href->{'name'} !~ /${\PROC_NAMES()}|${\FUNC_NAMES()}|${\VIEW_NAMES()}/;
+    if (grep {$href->{'type'} eq $_} @{PROC_TYPES()}) {
+      $sql_obj{lc $href->{'name'}} = {'type' => 'procedures', 'def' => $href->{'definition'}}; 
+    } elsif (grep {$href->{'type'} eq $_} @{FUNC_TYPES()}) {
+      $sql_obj{lc $href->{'name'}} = {'type' => 'functions',  'def' => $href->{'definition'}};
+    } elsif (grep {$href->{'type'} eq $_} @{VIEW_TYPES()}) {
+      $sql_obj{lc $href->{'name'}} = {'type' => 'views',      'def' => $href->{'definition'}};
+    }
+  }
+  $sth->finish;
+
+  return \%sql_obj;
+}

@@ -1,0 +1,1324 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CustomIndicators;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+our ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep04');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+use constant {
+  EMPTY_CODE => '****',
+  NO_CODE => 'No Code',
+};
+
+my ( $REPORT, $REPSEL, $SITALL, %STS, $ROLE, $ALLSEVPER, $SEVDRILL, $FROMDATE );
+my ( $THRUDATE, $FROMDATE_DT, $THRUDATE_DT, $DOGRID, $DOGRID1, $DEMOGRAPHICS );
+my $params = IBEX::Utils::get_params();
+my %dept_ward_criteria;
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'rep') {
+    $REPORT = $VAL;
+  } elsif ($NAM eq 'repsel') {
+    $REPSEL = $VAL;
+  } elsif ($NAM eq 'site') {
+    $VAL =~ tr/0-9//dc;
+    if ($VAL == 0) {
+      $SITALL = 1;
+    } else {
+      $STS{$VAL} = 1;
+    }
+  } elsif ($NAM eq 'person') {
+    $ROLE = substr($VAL, 0, 1);
+  } elsif ($NAM eq 'allsevloswho') {
+    $ALLSEVPER = $VAL;
+  } elsif ( $NAM eq 'sevdrill' ) {
+    $SEVDRILL = substr( $VAL, 0, 1 );
+  } elsif ($NAM eq 'dept') {
+    my ($S, $D) = split(/\|/, $VAL);
+    $S =~ tr/0-9//dc;
+    next if exists $dept_ward_criteria{$S}->{$D};
+    $dept_ward_criteria{$S}->{$D} = {};
+  } elsif ($NAM eq 'area') {
+    my ($S, $D, $W) = split(/\|/, $VAL);
+    $S =~ tr/0-9//dc;
+    $dept_ward_criteria{$S}->{$D}->{$W}++;
+  } elsif ($NAM eq 'adfrom_val') {
+    $FROMDATE = $VAL;
+  } elsif ($NAM eq 'adthru_val') {
+    $THRUDATE = $VAL;
+  } elsif ($NAM eq 'adfrom_dt') {
+    $FROMDATE_DT = $VAL;
+  } elsif ($NAM eq 'adthru_dt') {
+    $THRUDATE_DT = $VAL;
+  } elsif ($NAM eq 'dogrid') {
+    $DOGRID = 1;
+  } elsif ($NAM eq 'drillb') {
+    $SEVDRILL = 'Y';
+  } elsif ($NAM eq 'dogrid1') {
+    $DOGRID1 = 1;
+  }
+}
+
+if ($FROMDATE gt $THRUDATE) {
+  ($FROMDATE,    $THRUDATE)    = ($THRUDATE,    $FROMDATE);
+  ($FROMDATE_DT, $THRUDATE_DT) = ($THRUDATE_DT, $FROMDATE_DT);
+}
+
+foreach my $site (keys(%dept_ward_criteria)) {
+  $STS{$site} = 1;
+  foreach my $dept (keys %{$dept_ward_criteria{$site}}) {
+    my %wards = %{$dept_ward_criteria{$site}->{$dept}};
+    $EXCLUDE_SITES{$site} = 1;
+    if (%wards) {
+      foreach my $ward (keys %wards) {
+        push(@ALLAREAS, $dept . '|' . $ward);
+        push(@AREAS, {'site' => $site, 'dept' => $dept, 'ward' => $ward});
+      }
+    } else {
+      push(@ALLDEPTS, $dept);
+      push(@DEPTS, {'site' => $site, 'dept' => $dept});
+    }
+  }
+}
+
+$DRS = $MP->drs;
+my $perms = $DRS->permissions();
+$SITE = $DRS->get_field('site');
+
+if (($perms->is_exclude(IBEX::Permission::MANAGEMENT_RPTS()) && $REPORT ne 'allsevlos') ||
+    ($perms->is_exclude(IBEX::Permission::SVC_LOS_RPTS())    && $REPORT eq 'allsevlos')) {
+  IBEX::Utils::wlr('G');
+}
+my $cannot_change_site = $perms->is_exclude(IBEX::Permission::CHANGE_SITE());
+
+my $gender_system = IBEX::SitePreferences->new($IDB, $SITE)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+
+my $AUTOSCROLL = $DRS->get_field('autoscroll') eq 'Y' ? qq[onClick="reportLocationEnd()"] : '';
+
+# User cannot change sites, so limit them to their current site.
+if ($cannot_change_site) {
+  $REPORTSITE = "(site=$SITE)";
+
+# User has selected all sites.
+} elsif ($SITALL == 1) {
+
+  # When running on all sites and provided with departments and/or areas, make
+  # sure not to run on sites that are part of a department or area selection.
+  # Do this so reports do not display results for an entire site when the user
+  # has chosen departments and/or areas within that site for more specific
+  # results.  Yes, this is an extremely ridiculous selection case.
+  if (@DEPTS || @AREAS) {
+    $REPORTSITE = '(site>0 AND (site NOT IN(' . join(',', keys %EXCLUDE_SITES) . ')))';
+  } else {
+    $REPORTSITE = '(site>0)';
+  }
+} else {
+
+  # When provided with departments and/or areas, ignore site selections where
+  # the site is the same as a site in a department or area selection, for
+  # reasons explained above.
+  my @sites = grep { !$EXCLUDE_SITES{$_} } keys(%STS);
+  $REPORTSITE = (@sites) ? '(site IN(' . join(',', @sites) . '))' : '';
+}
+
+# Add in department and area criteria
+my @exitc_sites;
+if (@DEPTS || @AREAS) {
+  my @criteria;
+  foreach my $h (@DEPTS, @AREAS) {
+    next if ($cannot_change_site && $h->{'site'} != $SITE);
+    push(@criteria, '(' . join(' AND ', map { "$_='$h->{$_}'" } keys (%{$h})) . ')');
+    push(@exitc_sites, $h->{'site'});
+  }
+  my $dept_area_criteria = '(' . join(' OR ', @criteria) . ')';
+
+  if ($REPORTSITE =~ /\S/) {
+    $REPORTSITE = '(' . $REPORTSITE . ' OR ' . $dept_area_criteria . ')';
+  } else {
+    $REPORTSITE = $dept_area_criteria;
+  }
+}
+
+my $EXIT_CODE_SITE = (@exitc_sites) ? '(site IN(' . join(',', @exitc_sites) . '))' : $REPORTSITE;
+
+$REPORTSITEDATE = $REPORTSITE . " AND ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'";
+
+$ORG = $MP->org->get_all_fields();
+$ROOT   = $ORG->{'root'};
+$LOSSEL = (substr($ORG->{'opts'}, 147, 1) eq 'Y') ? 'gtime' : 'losmins';
+
+my $QFILE = $ROOT . 'temp' . $IBEX::DIR . 'rep03$' . $USER . '.txt';
+open my $QFL, '<', $QFILE;
+my @SELS = <$QFL>;
+close $QFL;
+chomp @SELS;
+open $QFL, '>', $QFILE;
+foreach (@SELS) {
+  if (substr($_, 0, length($REPSEL) + 1) ne $REPSEL . '|') {
+    print $QFL $_ . "\n";
+  }
+}
+print $QFL $REPSEL . '|' . $params . "\n";
+close $QFL;
+
+my $drill_stat = 1;
+if ($SITALL == 1 || %STS > 1 || (%STS == 1 && !$STS{$SITE})) {
+  $drill_stat = 0;
+}
+
+$GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep04' . $REPORT . '.grid';
+$BASEURL  = "rep04.ibx?dogrid=rep04&adfrom_val=$FROMDATE&adthru_val=$THRUDATE"
+             . "&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&rep=$REPORT&";
+$BASEURL .= ($SITALL) ? 'site=0' : join('&', map { "site=$_" } keys(%STS));
+$BASEURL .= '&' . join('&', map { "dept=" . join('|', @{$_}{'site','dept'}) } @DEPTS);
+$BASEURL .= '&' . join('&', map { "area=" . join('|', @{$_}{'site','dept','ward'}) } @AREAS);
+
+my %report_hash = (
+  'doctor'     => [ 'doctor',       'Attending',          'D' ],
+  'drextender' => [ 'drextender',   'Attending Extender', 'D' ],
+  'resident'   => [ 'resident',     'Resident',           'D' ],
+  'nurse'      => [ 'primarynurse', 'Nursing',            'N' ],
+  'extender'   => [ 'extender',     'Nursing Extender',   'N' ],
+);
+
+
+# Acuity score report
+my $IBEX_Report_Dynamic = IBEX::Report::Dynamic->new($GRIDFILE);
+if ($REPORT eq 'acuity') {
+  title('Acuity Score');
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my @results;
+    $IBEX_Report_Dynamic->set_header([ "Acuity", "Cases", "Percent" ]);
+
+    my $SQL_QRY = "SELECT acuity,COUNT(acuity) as cnt FROM hst WHERE $REPORTSITEDATE GROUP BY acuity ORDER BY acuity";
+    while (my $res = $IDB->select_rows($SQL_QRY)) {
+      push(@results,
+        { 'name' => ($res->{'acuity'} =~ /\S/ ? $res->{'acuity'} : EMPTY_CODE),
+          'cnt'  => $res->{'cnt'},
+        }
+      );
+      $TOT += $res->{'cnt'};
+    }
+
+    $DIV = $TOT > 0 ? $TOT : 1;
+    @LABS = map { $_->{'name'} } @results;
+    @NUMS = map { $_->{'cnt'} } @results;
+
+    foreach (@results) {
+      $VAL = $_->{'name'} =~ /\S/ ? $_->{'name'} : '';
+      $AVG = $_->{'cnt'} == 0 ? 0 : ($_->{'cnt'} / $DIV) * 100;
+      my $new_row = $IBEX_Report_Dynamic->add_row($_->{'name'}, $_->{'cnt'}, sprintf("%.3f", $AVG));
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="acuity" VALUE="' . $VAL . '" ' . $AUTOSCROLL . '>');
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", "", "");
+    $new_foot->get_cell(1)->set_calculation(IBEX::Report::SUM);
+    $IBEX_Report_Dynamic->add_submit("Drill Down", "acuity", $drill_stat) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Activity Hourly and Discharge by Hour reports
+} elsif ($REPORT eq 'hour' || $REPORT eq 'dbhour') {
+  my $SQL_QRY;
+  if ($REPORT eq 'hour') {
+    $TITLE   = 'Hourly Triage Activity';
+    $SQL_QRY = "SELECT ibex as hrchk FROM hst WHERE $REPORTSITEDATE ORDER BY ibex";
+  } elsif ($REPORT eq 'dbhour') {
+    $TITLE = 'Hourly Discharge Activity';
+    $REPORTSITEDATE =~ s/ibex_dt/exitdate_sdt/;
+    $SQL_QRY = "SELECT exitdate as hrchk FROM hst WHERE $REPORTSITEDATE ORDER BY exitdate";
+  }
+  title($TITLE);
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    @LABS = map { sprintf("%02d", $_) } (0 .. 23);
+    @NUMS = (0) x 24;
+
+    $IBEX_Report_Dynamic->set_header([ "Hour", "Cases", "Percent" ]);
+
+    while (my $res = $IDB->select_rows($SQL_QRY)) {
+      $NUMS[ substr($res->{'hrchk'}, 8, 2) ]++;
+      $TOT++;
+    }
+    $DIV = $TOT > 0 ? $TOT : 1;
+
+    foreach (0 .. 23) {
+      $AVG = $NUMS[$_] == 0 ? 0 : ($NUMS[$_] / $DIV) * 100;
+      my $new_row = $IBEX_Report_Dynamic->add_row($LABS[$_], $NUMS[$_], sprintf("%.3f", $AVG));
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="adhour" VALUE="' . $LABS[$_] . '" ' . $AUTOSCROLL . '>');
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", '', '');
+    $new_foot->get_cell(1)->set_calculation(IBEX::Report::SUM);
+    $IBEX_Report_Dynamic->add_submit("Drill Down", "adhour") if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Activity Daily, Activity Weekday, and Activity Monthly reports
+} elsif ($REPORT eq 'daily' || $REPORT eq 'day' || $REPORT eq 'month') {
+
+  my ($field, $radio_name, %results);
+  if ($REPORT eq 'day') {
+    $field = $radio_name = 'admitday';
+    $TITLE = 'Weekday Triage Activity';
+  } elsif ($REPORT eq 'daily') {
+    $field      = 'substring(ibex,1,8)';
+    $radio_name = 'addaily';
+    $TITLE      = 'Daily Triage Activity';
+  } elsif ($REPORT eq 'month') {
+    $field      = 'substring(ibex,1,6)';
+    $radio_name = 'admonth';
+    $TITLE      = 'Monthly Triage Activity';
+  }
+  title($TITLE);
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my (%EXITCS, %CIDX, %headings);
+
+    $headings{NO_CODE()} = 1;
+
+    # Need to handle code sharing here.  Get the site that each site uses for
+    # idx type 'E codes
+    my $SQL = "SELECT site,exitcs FROM org WHERE $EXIT_CODE_SITE";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $EXITCS{ $res->{'site'} } = $res->{'exitcs'};
+    }
+
+    # Get all of the idx type 'E' codes and the sites that they come from.  Store
+    # them such that we can have the same code multiple times but on different sites
+    $SQL = "SELECT id,name,site FROM idx WHERE type='E' and site in(" . join(',', values(%EXITCS)) . ')';
+    while (my $res = $IDB->select_rows($SQL)) {
+      $CIDX{ $res->{'site'} }->{ $res->{'id'} } = $res->{'name'};
+      $headings{ $res->{'name'} } = 1;
+    }
+
+    $TOT = $DIV = 0;
+
+    my $SQL_QRY = "SELECT site,$field AS field,exitcode FROM hst WHERE $REPORTSITEDATE";
+    while (my $res = $IDB->select_rows($SQL_QRY)) {
+      my $code_key = $CIDX{ $EXITCS{ $res->{'site'} } }->{ $res->{'exitcode'} };
+      $code_key = ($code_key =~ /\S/) ? $code_key : NO_CODE;
+      $results{ $res->{'field'} }->{$code_key}++;
+      $headings{$code_key}++;
+      $TOT++;
+    }
+    $TOT ||= 1;
+
+    my @headings_list = sort { ($a eq NO_CODE) ? -1 : ($b eq NO_CODE) ? 1 : ($a cmp $b) } grep { $headings{$_} > 1 } keys(%headings);
+
+    my @FOOTR = ('Totals');
+    push(@FOOTR, (('') x @headings_list), '', '');
+    $IBEX_Report_Dynamic->set_header([ (($REPORT eq 'month') ? "Month" : "Day"), @headings_list, 'Cases', 'Percent' ]);
+
+    foreach my $row_key (sort keys(%results)) {
+      my (@FLDS, $total);
+      if ($REPORT eq 'daily') {
+        push(@FLDS, $row_key);
+        push(@LABS, IBEX::Time::abbrev_months(substr($row_key, 4, 2) - 1) . substr($row_key, 6, 2));
+      } elsif ($REPORT eq 'day') {
+        # Sorting kludge...  Put day number before day.
+        my $day_num = sprintf("%02d", $row_key + 1);
+        my $LAB = $day_num . ". " . IBEX::Time::abbrev_days($row_key);
+        push(@FLDS, $LAB);
+        push(@LABS, $LAB);
+      } elsif ($REPORT eq 'month') {
+        push(@FLDS, $row_key);
+        push(@LABS, IBEX::Time::date2str($row_key));
+      }
+
+      foreach (@headings_list) {
+        my $count = $results{$row_key}->{$_} || 0;
+        push(@FLDS, $count);
+        $total += $count;
+      }
+      my $AVG = $total == 0 ? 0 : ($total / $TOT) * 100;
+      push(@FLDS, $total, sprintf("%.3f", $AVG));
+      push(@NUMS, $total);
+
+      my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="' . $radio_name . '" VALUE="' . $row_key . '" ' . $AUTOSCROLL . '>');
+    }
+
+    my $new_foot = $IBEX_Report_Dynamic->add_footer(@FOOTR);
+    for (my $x = 1; $x < $#FOOTR; $x++) {
+      $new_foot->get_cell($x)->set_calculation(IBEX::Report::SUM);
+    }
+    $IBEX_Report_Dynamic->add_submit("Drill Down", $radio_name) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Record Counts report
+} elsif ($REPORT eq 'reccount') {
+  $DRILL = 'N';
+  title('Monthly Record Counts');
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my %results;
+
+    # Get case counts
+    $SQL = "SELECT convert(varchar(6),ibex_dt,112) AS yearmonth, count(ibex) AS cnt FROM hst WHERE $REPORTSITEDATE GROUP BY convert(varchar(6),ibex_dt,112)";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $results{ $res->{'yearmonth'} }->{'cases'} = $res->{'cnt'};
+    }
+
+    # Get transaction counts
+    $SQL = "SELECT convert(varchar(6),ibex_dt,112) AS yearmonth, count(ibex) AS cnt FROM trx WHERE $REPORTSITEDATE GROUP BY convert(varchar(6),ibex_dt,112)";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $results{ $res->{'yearmonth'} }->{'transactions'} = $res->{'cnt'};
+    }
+
+    $IBEX_Report_Dynamic->set_header([ "Month", "Cases", "Transactions", "Average" ]);
+    foreach (sort keys(%results)) {
+      my $cases        = $results{$_}->{'cases'}        || 0;
+      my $transactions = $results{$_}->{'transactions'} || 0;
+      my $AVG          = $cases == 0 || $transactions == 0 ? 0 : $transactions / $cases;
+      push(@LABS, IBEX::Time::abbrev_months((substr($_, 4, 2) - 1)));
+      push(@NUMS, $cases);
+      $IBEX_Report_Dynamic->add_row($_, $cases, $transactions, sprintf("%.3f", $AVG));
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", "", "", "");
+    $new_foot->get_cell(1)->set_calculation(IBEX::Report::SUM);
+    $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Service LOS comparison report
+} elsif ($REPORT eq 'allsevlos') {
+  $DRILL    = 'N';
+  $NO_GRAPH = 1;
+  if ($ROLE eq 'd') {
+    $PERSON  = 'Attending Doctor';
+    $HSTROLE = 'doctor';
+  } elsif ($ROLE eq 'r') {
+    $PERSON  = 'Resident';
+    $HSTROLE = 'resident';
+  } elsif ($ROLE eq 'n') {
+    $PERSON  = 'Primary Nurse';
+    $HSTROLE = 'primarynurse';
+  }
+
+  unless($DOGRID) {
+    $IX = 1;
+    $SIDX{0} = 'No Entry';
+    my $SQL = 'SELECT num,first,last FROM drs WHERE site=?';
+    while (my $res = $IDB->select_rows($SQL, $SITE)) {
+      $SIDX{ $res->{'num'} } = $res->{'last'} . ' ' . $res->{'first'};
+    }
+
+    $SQL = 'SELECT id,name FROM idx WHERE site=? AND type=? AND status=?';
+    while (my $res = $IDB->select_rows($SQL, $ORG->{'urgcs'}, 'Z', 'A')) {
+      $UIDX{ $res->{'id'} } = $res->{'name'};
+    }
+
+    $SQL = 'SELECT type,id,name FROM idx WHERE site=? AND type IN(?, ?) AND status=?';
+    while (my $res = $IDB->select_rows($SQL, $ORG->{'exitcs'}, 'E', 'ET', 'A')) {
+      $EIDX{ $res->{'id'} }  = $res->{'name'} if $res->{'type'} eq 'E';
+      $ETIDX{ $res->{'id'} } = $res->{'name'} if $res->{'type'} eq 'ET';
+    }
+  }
+
+  # Drill down display
+  if ($SEVDRILL eq 'Y') {
+    $REPORT   = $REPORT . 'drill';
+    $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep04' . $REPORT . '.grid';
+    $IBEX_Report_Dynamic->set_grid_file($GRIDFILE);
+
+    $TITLE = 'Service Length of Stay Comparison Drill Down';
+    title('Service LOS Comparison', $TITLE);
+    print '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST onSubmit="return window.CheckPatient ? CheckPatient() : true;">';
+
+    if ($DOGRID) {
+      $IBEX_Report_Dynamic->extract($params);
+    } else {
+      require IBEX::Patient;
+
+      sub dispat {
+        my ($ibex, $pat_data) = @_;
+
+        my $pat = IBEX::Patient->new({'ibex' => $pat_data});
+
+        my @FLDS = ($pat->get_name(), $pat->get_gender(1));
+        if ($pat_data->{'age'} > 0) {
+          push(@FLDS, $pat_data->{'age'} . $pat_data->{'ageunits'});
+        } else {
+          push(@FLDS, '');
+        }
+        push(@FLDS,
+          $UIDX{ $pat_data->{'eun'} }, $pat_data->{'acuity'}, $pat_data->{'complaint'},
+          IBEX::Escape::html_escape($pat_data->{'diagnosis'}),
+          $pat_data->{'medrec'}, $pat_data->{'acctnum'},
+          $SIDX{ $pat_data->{$HSTROLE} }, $ETIDX{ $pat_data->{'exittype'} }, $EIDX{ $pat_data->{'exitcode'} },
+          IBEX::Time::minutes_to_los($pat_data->{$LOSSEL}),
+        );
+        push(@FLDS, "Lab & Radiology") if ($RAD && $LAB);
+        push(@FLDS, "Radiology") if ($RAD && !$LAB);
+        push(@FLDS, "Lab") if (!$RAD && $LAB);
+        push(@FLDS, "Neither") if (!$RAD && !$LAB);
+
+        my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+        $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="ibex" VALUE="' . $ibex . '" ' . $AUTOSCROLL . '>');
+      }
+
+      sub fce {
+        $RAD = 1 if ($_[0] eq 'X');
+        $LAB = 1 if ($_[0] eq 'L');
+      }
+
+      $IBEX_Report_Dynamic->set_header([ 'Patient', $gender_system_label, 'Age', $ORG->{'urglabel'}, 'Acuity', 'Complaint', 'Diagnosis', 'Medrec', 'Account', "$PERSON", 'Disposition Type', 'Disposition', 'LOS', 'Type' ]);
+      $IBEX_Report_Dynamic->set_column_type('Account', IBEX::Report::CHAR);
+      $IBEX_Report_Dynamic->set_column_type('Medrec',  IBEX::Report::CHAR);
+
+      my $SQL_QRY =
+        "SELECT hst.lname,hst.fname,hst.mname,hst.suffix,hst.ibex,trx.face,
+                hst.$HSTROLE,hst.$LOSSEL,hst.eun,hst.medrec,hst.acctnum,
+                hst.exittype,hst.exitcode,hst.gender,hst.gender_system,hst.age,hst.ageunits,
+                hst.complaint,hst.acuity,hst.diagnosis
+         FROM trx,hst
+         WHERE trx.type IN ('Q','O') AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND
+               '$THRUDATE_DT' AND hst.site = $SITE AND trx.site = $SITE
+               AND trx.ibex_dt = hst.ibex_dt AND hst.$HSTROLE=$ALLSEVPER
+         ORDER BY hst.$HSTROLE,hst.ibex_dt";
+      my $PAT = $IDB->select_rows($SQL_QRY);
+      $PREV = $PAT->{'ibex'};
+      $RAD = $LAB = $IX = 0;
+      fce($PAT->{'face'});
+
+      while (my $res = $IDB->select_rows($SQL_QRY)) {
+        $CURR = $res->{'ibex'};
+        if ($PREV ne $CURR) {
+          dispat($PREV, $PAT, $IX);
+          $IX++;
+          $RAD = $LAB = 0;
+        }
+        fce($res->{'face'});
+        $PREV = $CURR;
+        $PAT  = $res;
+      }
+      dispat($PREV, $PAT, $IX);
+    }
+
+    $IBEX_Report_Dynamic->html_render($BASEURL . '&site=' . $SITE . '&person=' . $ROLE . '&sevdrill=Y');
+    if ($IBEX_Report_Dynamic && $IBEX_Report_Dynamic->row_count() > 0) {
+      print '<TR CLASS="entry_row"><TD CLASS="grid" colspan=14>';
+      print IBEX::Report::enter_and_display_dropdowns($perms->get_string(), $ORG);
+      print '</TD></TR>';
+    }
+
+  # Summary display
+  } else {
+    $TITLE = 'Service Length of Stay Comparison';
+    title('Service LOS Comparison', $TITLE);
+    print '<FORM ACTION=rep04.ibx METHOD=POST>', "\n";
+    print '<TR CLASS="grid_header"><TH>&nbsp;</TH>';
+    atr('Lab',             'Radiology');
+    atr('Lab & Radiology', 'Neither');
+    print "</TR>\n";
+
+    if ($DOGRID1) {
+      $IBEX_Report_Dynamic->extract($params);
+    } else {
+      my (%losx, %losy, %lostime, %losdoc);
+
+      sub runtots {
+        if ($losx{ $IBNUM[$X] } || $losy{ $IBNUM[$X] }) {
+          if ($losx{ $IBNUM[$X] } && $losy{ $IBNUM[$X] }) {
+            $RBOTHTOT++;
+            $RBOTHMIN += $lostime{ $IBNUM[$X] };
+          } elsif ($losx{ $IBNUM[$X] } && !$losy{ $IBNUM[$X] }) {
+            $RRADTOT++;
+            $RRADMIN += $lostime{ $IBNUM[$X] };
+          } elsif ($losy{ $IBNUM[$X] } && !$losx{ $IBNUM[$X] }) {
+            $RLABTOT++;
+            $RLABMIN += $lostime{ $IBNUM[$X] };
+          }
+        } else {
+          $RNTHRTOT++;
+          $RNTHRMIN += $lostime{ $IBNUM[$X] };
+        }
+      }
+
+      sub printots {
+        my $fldvals = $SIDX{ $losdoc{ $IBNUM[ $X - 1 ] } };
+        return if ($fldvals eq '');
+        $IX++;
+        my @FLDS = ($fldvals);
+        asl($RLABTOT,  $RLABMIN,  \@FLDS);
+        asl($RRADTOT,  $RRADMIN,  \@FLDS);
+        asl($RBOTHTOT, $RBOTHMIN, \@FLDS);
+        asl($RNTHRTOT, $RNTHRMIN, \@FLDS);
+        my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+        $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="allsevloswho" VALUE="' . $losdoc{ $IBNUM[ $X - 1 ] } . '" ' . $AUTOSCROLL . ' >');
+      }
+
+      sub asl {
+        $FLDS = $_[2];
+        push(@$FLDS, ($_[0]?IBEX::Time::minutes_to_los(int($_[1]/$_[0])) : 0));
+        push(@$FLDS, ($_[0]?$_[0] : 0));
+      }
+
+      sub atr {
+        print "<TH COLSPAN=2>$_[0]</TH><TH COLSPAN=2>$_[1]</TH>";
+      }
+
+      my $SQL_QRY = "select distinct hst.ibex_dt,hst.ibex,trx.face,hst.$HSTROLE,hst.$LOSSEL from trx,hst
+                     where trx.type in ('Q','O')
+                     and hst.ibex_dt BETWEEN '$FROMDATE_DT' and '$THRUDATE_DT'
+                     and hst.site = $SITE and trx.site=$SITE
+                     and trx.ibex_dt = hst.ibex_dt
+                     order by hst.$HSTROLE,hst.ibex_dt";
+
+      while (my $res = $IDB->select_rows($SQL_QRY)) {
+        $CURR = $res->{'ibex'};
+        if ($PREV ne $CURR) {
+          push(@IBNUM, $CURR);
+          $losdoc{$CURR}  = $res->{$HSTROLE};
+          $lostime{$CURR} = $res->{$LOSSEL};
+          $PREV           = $CURR;
+        }
+        if ($res->{'face'} eq 'X') {
+          $losx{$CURR} = 1;
+        } elsif ($res->{'face'} eq 'L') {
+          $losy{$CURR} = 1;
+        }
+      }
+      $PREV = $losdoc{ $IBNUM[0] };
+
+      $IBEX_Report_Dynamic->set_header([ $PERSON, "Average LOS", "Patients", "Average LOS", "Patients", "Average LOS", "Patients", "Average LOS", "Patients" ]);
+      $IBEX_Report_Dynamic->set_grid_file($GRIDFILE);
+      for ($X = 0; $X < @IBNUM; $X++) {
+        $CURR = $losdoc{ $IBNUM[$X] };
+        if ($PREV ne $CURR) {
+          printots();
+          $PREV = $losdoc{ $IBNUM[$X] };
+          $RNTHRTOT = $RLABTOT = $RBOTHTOT = $RRADTOT = $RNTHRMIN = $RLABMIN = $RBOTHMIN = $RRADMIN = 0;
+        }
+        runtots();
+      }
+      printots();
+      $IBEX_Report_Dynamic->add_submit("Drill Down", "allsevloswho") if $drill_stat;
+    }
+
+    print $IBEX_Report_Dynamic->html_render('rep04.ibx?dogrid1=rep04&adfrom_val=' . $FROMDATE . '&adthru_val=' . $THRUDATE . '&adfrom_dt=' . $FROMDATE_DT . '&adthru_dt=' . $THRUDATE_DT . '&rep=' . $REPORT . '&title=' . $TITLE . '&site=' . $SITE . '&person=' . $ROLE);
+  }
+
+# E/Code Log Report
+} elsif ($REPORT eq 'repecode') {
+  $DRILL = 'N';
+  title('E/Code Log Report');
+  print '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST onSubmit="return window.CheckPatient ? CheckPatient() : true;">';
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    require IBEX::Patient;
+
+    my %status_names;
+    my $sql = "SELECT id,name FROM idx WHERE type=? AND site=?";
+    while (my $res = $IDB->select_rows($sql, 'LB', 1)) {
+      $status_names{ $res->{'id'} } = $res->{'name'};
+    }
+
+    my %site_names;
+    $sql = "SELECT site,name FROM org";
+    while (my $res = $IDB->select_rows($sql)) {
+      $site_names{ $res->{'site'} } = $res->{'name'};
+    }
+
+    $IBEX_Report_Dynamic->set_header([ 'Patient Name', 'Site', 'Triage Date', 'Date of Status', 'Status Type', 'Status', 'Comment', 'MR #', 'Acct #' ]);
+    $IBEX_Report_Dynamic->set_column_type('MR #',  IBEX::Report::CHAR);
+    $IBEX_Report_Dynamic->set_column_type('Acct #', IBEX::Report::CHAR);
+    $REPORTSITEDATE =~ s/ibex/hst\.ibex/g;
+    $REPORTSITEDATE =~ s/site/hst\.site/g;
+
+    my $SQL_QRY = "SELECT bilstatus.ibex, bilstatus.site, bilstatus.status,
+                     bilstatus.type, bilstatus.comment, bilstatus.statusdate,
+                     hst.medrec, hst.acctnum, hst.lname, hst.mname,
+                     hst.fname, hst.suffix from bilstatus,hst
+                   WHERE $REPORTSITEDATE AND
+                     bilstatus.ibex = hst.ibex";
+
+    while (my $h = $IDB->select_rows($SQL_QRY)) {
+      my $pat = IBEX::Patient->new({'ibex' => $h});
+      my $new_row = $IBEX_Report_Dynamic->add_row(
+        $pat->get_name(),
+        $site_names{ $h->{'site'} },
+        $h->{'ibex'},
+        $h->{'statusdate'},
+        ($h->{'type'} eq 'F' ? 'Facility' : 'Profee'),
+        ($status_names{ $h->{'status'} } || $h->{'status'}),
+        $h->{'comment'}, $h->{'medrec'}, $h->{'acctnum'}
+      );
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="ibex" VALUE="' . $h->{'ibex'} . '" ' . $AUTOSCROLL . '>');
+    }
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+  if ($IBEX_Report_Dynamic && $IBEX_Report_Dynamic->row_count() > 0) {
+    print '<TR CLASS="entry_row"><TD CLASS="grid" colspan=9>';
+    print IBEX::Report::enter_and_display_dropdowns($perms->get_string(), $ORG);
+    print '</TD></TR>';
+  }
+
+# Caregiver caseload reports
+} elsif ($REPORT =~ /caseload$/) {
+  $REPORTKEY = $REPORT;
+  $REPORTKEY =~ s/caseload$//;
+  ($CASELOAD, $HEADING, $TYPE) = @{ $report_hash{$REPORTKEY} };
+  title("$HEADING Case Load");
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my $SQL = "SELECT usr,count(ibex) AS cnt FROM trx WHERE $REPORTSITEDATE
+              AND type='I' AND status<>'I' AND service>399 GROUP BY usr";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $CHARTS{ $res->{'usr'} } = $res->{'cnt'};
+      $WHO{ $res->{'usr'} }    = 1;
+    }
+
+    my $first_clause;
+    if ($CASELOAD eq 'doctor' || $CASELOAD eq 'resident' || $CASELOAD eq 'drextender') {
+      $first_clause = " AND ((first$CASELOAD=0 AND $CASELOAD=0) OR ($CASELOAD>0))";
+    }
+
+    $SQL = "SELECT $CASELOAD,COUNT($CASELOAD) AS cnt FROM hst WHERE
+              $REPORTSITEDATE$first_clause GROUP BY $CASELOAD ORDER BY $CASELOAD";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $TOT += $res->{'cnt'};
+      $CASES{ $res->{$CASELOAD} } = $res->{'cnt'};
+      $WHO{ $res->{$CASELOAD} }   = 1;
+    }
+    $DIV = $TOT > 0 ? $TOT : 1;
+
+    my $whokeys = join ',', keys %WHO;
+    my @DRS     = @{ drs($whokeys) };
+    my $SQL_QRY = "SELECT usr,count(ibex) AS cnt FROM trx WHERE $REPORTSITEDATE
+                   AND type='I' AND status<>'I' AND service>399 GROUP BY usr\n
+                   SELECT $CASELOAD,COUNT($CASELOAD) AS cnt FROM hst WHERE
+                   $REPORTSITEDATE GROUP BY $CASELOAD ORDER BY $CASELOAD";
+    $IBEX_Report_Dynamic->set_header([ "Initials", $HEADING, "Cases", "Percent", "Total Charts" ]);
+    foreach (@DRS) {
+      my $cases = $CASES{ $_->{'num'} };
+      next unless $cases;
+      push(@LABS, $_->{'ini'});
+      push(@NUMS, $cases);
+      $AVG = ($cases == 0) ? 0 : ($cases / $DIV) * 100;
+      $DRT = $CHARTS{ $_->{'num'} } || 0;
+      my $new_row = $IBEX_Report_Dynamic->add_row(($_->{'ini'}, $_->{'name'}, $cases, sprintf("%.3f", $AVG), $DRT));
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="' . $CASELOAD . '" VALUE="' . $_->{'num'} . '" ' . $AUTOSCROLL . '>');
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", "", "", "", "");
+    $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+    $IBEX_Report_Dynamic->add_submit("Drill Down", $CASELOAD) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Caregiver Acuity reports
+} elsif ($REPORT =~ /acuity$/) {
+  $REPORTKEY = $REPORT;
+  $REPORTKEY =~ s/acuity$//;
+  ($ACUITY, $HEADING, $TYPE) = @{ $report_hash{$REPORTKEY} };
+  title("$HEADING Acuity");
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my $first_clause;
+    if ($ACUITY eq 'doctor' || $ACUITY eq 'resident' || $ACUITY eq 'drextender') {
+      $first_clause = " AND ((first$ACUITY=0 AND $ACUITY=0) OR ($ACUITY>0))";
+    }
+    my $SQL_QRY = "SELECT $ACUITY,COUNT($ACUITY) as cnt,sum(cast(acuity as int))
+                   as act FROM hst WHERE $REPORTSITEDATE$first_clause GROUP BY $ACUITY ORDER
+                   BY $ACUITY";
+    while (my $res = $IDB->select_rows($SQL_QRY)) {
+      $TOT += $res->{'cnt'};
+      $CASES{ $res->{$ACUITY} } = $res->{'cnt'};
+      $SCORE{ $res->{$ACUITY} } = $res->{'act'};
+    }
+    my $casekeys = join ',', keys %CASES;
+    my @DRS = @{ drs($casekeys) };
+
+    $IBEX_Report_Dynamic->set_header([ "Initials", $HEADING, "Cases", "Avg Acuity" ]);
+    foreach (@DRS) {
+      my $cases = $CASES{ $_->{'num'} };
+      next unless $cases;
+      push(@LABS, $_->{'ini'});
+      push(@NUMS, $cases);
+      $AVG = ($cases == 0) ? 0 : $SCORE{ $_->{'num'} } / $cases;
+      my $new_row = $IBEX_Report_Dynamic->add_row(($_->{'ini'}, $_->{'name'}, $cases, sprintf("%.3f", $AVG)));
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="' . $ACUITY . '" VALUE="' . $_->{'num'} . '" ' . $AUTOSCROLL . '>');
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", "", "", "");
+    $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+    $new_foot->get_cell(3)->set_calculation(IBEX::Report::AVERAGE);
+    $IBEX_Report_Dynamic->add_submit("Drill Down", $ACUITY) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+# Caregiver LOS reports
+} elsif ($REPORT =~ /los$/) {
+  $REPORTKEY = $REPORT;
+  $REPORTKEY =~ s/los$//;
+  ($LOS, $HEADING, $TYPE) = @{ $report_hash{$REPORTKEY} };
+
+  title($HEADING . ' Length of Stay');
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+    my $SQL_QRY = "SELECT $LOS,COUNT($LOS) as cnt,SUM($LOSSEL) as mins FROM hst
+                     WHERE $REPORTSITEDATE GROUP BY $LOS ORDER BY $LOS";
+    while (my $res = $IDB->select_rows($SQL_QRY)) {
+      $CASES{ $res->{$LOS} } = $res->{'cnt'};
+      $TIMES{ $res->{$LOS} } = $res->{'mins'};
+    }
+
+    my $casekeys = join ',', keys %CASES;
+    my @DRS = @{ drs($casekeys) };
+
+    $IBEX_Report_Dynamic->set_header([ "Initials", $HEADING, "Cases", "Avg LOS" ]);
+    foreach (@DRS) {
+      my $cases = $CASES{ $_->{'num'} };
+      next unless $cases;
+      push(@LABS, $_->{'ini'});
+      push(@NUMS, $cases);
+      $AVG = int($TIMES{ $_->{'num'} } / $cases);
+      my $new_row = $IBEX_Report_Dynamic->add_row(($_->{'ini'}, $_->{'name'}, $cases, sprintf("%.3f", $AVG)));
+      $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="' . $LOS . '" VALUE="' . $_->{'num'} . '" ' . $AUTOSCROLL . '>');
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", '', '', '');
+    $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+    $new_foot->get_cell(3)->set_calculation(IBEX::Report::AVERAGE);
+    $IBEX_Report_Dynamic->add_submit("Drill Down", $LOS) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+
+  # Custom Indicators
+} elsif ($REPORT =~ /^ci_/) {
+
+  my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+  my $ci_vals = $ci_obj->get_all_active_ci();
+
+  if ($REPORT eq 'ci_other') {
+
+    my $other_ci;
+	my @ci_arr;
+	my $sql = "select * from custom_indicators where code not in ('" . join( "','", keys %{$ci_vals} )  . "') and $REPORTSITE";
+	while (my $res = $IDB->select_rows($sql)) {
+	  $other_ci->{$res->{'code'}} = $res;
+	  push @ci_arr, 'ci_' . $res->{'code'};
+	}
+	my $ci_str = join('^', @ci_arr);
+
+    title('Other Indicators');
+
+	print '
+      <script type="text/javascript">
+      function checkStatus(ci_id, ci_class) {
+
+		$(\'.\' + ci_class).each(function() {
+		  if (this.id != ci_id) {
+		    $(this).prop("checked", false);
+		  }
+		});
+      }
+      </script>';
+
+	my @HEADER = ('Title', 'Code', 'Code Description', 'Cases', 'Percent');
+    $IBEX_Report_Dynamic->set_header(\@HEADER);
+
+	foreach my $type (keys %{$other_ci}) {
+	  my $type_desc = IBEX::Escape::html_escape($other_ci->{$type}->{'description'});
+      ci_other_report('ci_'.$type, $type_desc, $SITE, $ci_str);
+	}
+    $IBEX_Report_Dynamic->add_submit("Drill Down", 'ci_other', $ci_str) if $drill_stat;
+    $IBEX_Report_Dynamic->html_render($BASEURL);
+
+  } else {
+
+    foreach my $type (keys %{$ci_vals}) {
+      if ($REPORT eq 'ci_'.$type) {
+        my $type_desc = IBEX::Escape::html_escape($ci_vals->{$type}->{'description'});
+        ci_report($REPORT, $type_desc, $SITE);
+	  }
+    }
+
+  }
+
+# Custom code reports
+} elsif ($REPORT =~ /\S/) {
+  adt('admitcode',   'admitcode',  'Admission Source Summary',    'Source',           'A',  'admitcs');
+  adt('exittype',    'exittype',   'Disposition Type Summary',    'Disposition Type', 'ET', 'exitcs');
+  adt('exitcode',    'exitcode',   'Disposition Summary',         'Disposition',      'E',  'exitcs');
+  adt('lang',        'language',   'Preferred Language Summary',  'Preferred Language','L',  'langcs');
+  adt('race',        'race',       'Race Summary',                'Race',             'R',  'racecs');
+  adt('ethnicity',   'ethnicity',  'Ethnicity Summary',           'Ethnicity',        'EC', 'ethnicitycs');
+  adt('pay',         'paycode',    'Payment Summary',             'Payment',          'F',  'paycs');
+  adt('triage',      'ttranscode', 'Triage Transport',            'Transport',        6,    'ttrancs');
+  adt('disposition', 'dtranscode', 'Disposition Transport',       'Transport',        5,    'dtrancs');
+  adt('urgency',     'eun',        'Last ' . $ORG->{'urglabel'},  $ORG->{'urglabel'}, 'Z',  'urgcs');
+  adt('furgency',    'feun',       'First ' . $ORG->{'urglabel'}, $ORG->{'urglabel'}, 'Z',  'urgcs');
+
+# Should not get here
+} else {
+  title();
+}
+
+print "</TABLE>\n<!--Output Stop--><BR>\n";
+
+$TOT = $IBEX_Report_Dynamic->row_count();
+if (($DRILL ne 'N') && !$SITALL && $TOT > 0) {
+  $IBEX_Report_Dynamic->drill_selects('rep02', $USER, $ORG);
+}
+print "</FORM>\n";
+
+if ($REPORT eq 'repecode') {
+  $TOT ||= "No";
+  print '<DIV CLASS="select_info">', $TOT;
+  print ' case' . ($TOT != 1 ? 's' : '');
+  print "<DIV>\n";
+}
+
+if ($TOT > 0) {
+  unless($perms->is_exclude(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('rep04.ibx', undef, substr($ORG->{'opts'}, 58, 1), 'rep04' . $REPORT);
+  }
+  print "<BR>\n";
+}
+
+if ($DOGRID) {
+  $IBEX_Report_Dynamic = $IBEX_Report_Dynamic->read_from_file($GRIDFILE);
+
+  my %LABS_HASH;
+
+  for ($i = 0; $i < $IBEX_Report_Dynamic->row_count(); $i++) {
+    my $offset = 2;
+
+    my $cell = $IBEX_Report_Dynamic->fetch_row($i)->get_cell_by_name("Cases");
+    next unless $cell;
+    my $cur_num = $cell->get_eval_value();
+    next unless $cur_num;
+
+    my $cur_lab = $IBEX_Report_Dynamic->fetch_row($i)->get_cell(0)->get_eval_value();
+
+    # If this label already exists, we're going to need to make this new one unique
+    if (exists($LABS_HASH{$cur_lab})) {
+      $offset++ while (exists($LABS_HASH{ $cur_lab . "; instance #" . $offset }));
+      $cur_lab .= "; instance #" . $offset;
+    }
+    $LABS_HASH{$cur_lab} = $cur_num;
+  }
+  @NUMS = values(%LABS_HASH);
+  @LABS = keys(%LABS_HASH);
+}
+
+if ($TOT > 0 && $REPORT ne 'repecode' && !$NO_GRAPH) {
+  my @sets;
+  for(my $i=0; $i<@LABS; $i++) {
+    push(@sets, {
+      'label' => IBEX::Escape::xml_escape($LABS[$i]),
+      'value' => $NUMS[$i],
+    });
+  }
+
+  my @charts = (
+    {'swf' => 'Pie3D.swf',    'type' => 'pie',    'id' => 'PieChart'},
+    {'swf' => 'Line.swf',     'type' => 'line',   'id' => 'LineChart'},
+    {'swf' => 'Column3D.swf', 'type' => 'column', 'id' => 'ColumnChart'},
+  );
+
+  # Do not graph the pie chart if a demographic type report
+  # The reason is that the sum total is incorrect and it messes up the percentages
+  shift @charts if $DEMOGRAPHICS;
+
+  my $height = 200;
+  my $width  = 250;
+  foreach my $chart(@charts) {
+    print '
+      <span id="', $chart->{'id'}, 'Container">FusionCharts will load here</span>
+      <script type="text/javascript">
+      var repChart = new FusionCharts("/fusion/FusionCharts/Charts/', $chart->{'swf'}, '", "', $chart->{'id'}, 'ChartId", "', $width, '", "', $height, '", "0", "1");
+      repChart.setXMLData(
+      \'<chart', ($chart->{'type'} eq 'pie' ? ' showlabels="0"' : ''), ' basefontcolor="000000" bgalpha="100" autoscale="1" showpercentvalues="1" bgcolor="FFFFFF" origh="', $height, '" origw="', $width, '" showborder="0" basefontsize="12" showlegend="0">';
+    foreach my $set (@sets) {
+      print '<set value="', $set->{'value'}, '" label="', $set->{'label'}, '"', ($chart->{'type'} eq 'line' ? ' color="6480ac"' : ''), ' />';
+    }
+    print
+      '</chart>\'',"\n",'); repChart.render("', $chart->{'id'}, 'Container");
+      </script>';
+  }
+}
+
+print $MP->bottom();
+
+sub hid {
+  my ($name, $value) = @_;
+
+  print '<input type="hidden" name="', $name, '" value="', IBEX::Escape::html_escape($value), '">', "\n";
+}
+
+sub drs {
+  my $num_list = shift;
+
+  my @DR = ({ 'name' => 'No ' . $HEADING,
+              'num'  => 0,
+              'ini'  => EMPTY_CODE
+            }
+  );
+  my $SQL = "SELECT num,init,first,last FROM drs WHERE num IN ($num_list) AND type=? ORDER BY last,first";
+  while (my $res = $IDB->select_rows($SQL, $TYPE)) {
+    push(@DR, {
+           'name' => $res->{'last'} . ' ' . $res->{'first'},
+           'num'  => $res->{'num'},
+           'ini'  => $res->{'init'}
+         }
+    );
+  }
+  return \@DR;
+}
+
+sub ci_other_report {
+  my ($type, $type_desc, $site, $ci_str) = @_;
+
+#  title('Other Indicators');
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+
+    # Get results.  Group "No [custom indicator name]" results into one result, but
+    # split out all other results to their respective site.
+    my @results;
+    my $no_code = { 'name' => "No $type_desc",
+                    'id'   => EMPTY_CODE,
+                    'cnt'  => 0,
+                    'site' => '0'
+    };
+
+	my $rep = $type;
+	$type =~ s/ci_//;
+
+	my $ci_obj = IBEX::CustomIndicators->new($IDB, $site);
+
+	my $TOT = $IDB->select_row("SELECT COUNT(*) AS cnt FROM hst WHERE $REPORTSITE AND ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'")->{'cnt'};
+
+	if ($TOT) {
+	  $REPORTSITEDATE =~ s/site/h\.site/g;
+      my $sql = "SELECT COUNT(DISTINCT h.ibex) AS cnt FROM pat_indicators i JOIN hst h ON i.ibex=h.ibex WHERE $REPORTSITEDATE AND i.type = '" . $type ."' AND i.code>''";
+      my $total_indicator_cnt = $IDB->select_row($sql)->{'cnt'};
+
+	  $sql = "SELECT code,h.site,COUNT(code) as cnt FROM pat_indicators i JOIN hst h ON i.ibex=h.ibex WHERE
+              type='" . $type . "' AND $REPORTSITEDATE GROUP BY code,h.site";
+
+	  my @ci_results;
+	  while (my $res = $IDB->select_rows($sql)) {
+	    push @ci_results, $res;
+	  }
+
+	  foreach my $res (@ci_results) {
+	    my $code = $res->{'code'};
+		if ($code =~ /\S/) {
+	      my $template = $ci_obj->get_code_data($type, $code);
+	      my $code_desc = IBEX::Escape::html_escape($template->{'description'});
+		  push(@results, {
+                 'name' => $code_desc,
+                 'id'   => $code,
+                 'cnt'  => $res->{'cnt'},
+                 'site' => $res->{'site'}
+               }
+          );
+		}
+	  }
+	  $no_code->{'cnt'} = $TOT - $total_indicator_cnt;
+	}
+
+	# No [custom indicator] result goes at the top.
+    unshift(@results, $no_code);
+
+	my $COL = $IBEX_Report_Dynamic->drill_columnlinks( 'rep02', $USER, $ORG );
+	#my $LINK = "rep02.ibx?dogrid=rep02&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&rep=$rep&title=$type_desc&site=$site";
+
+    $DIV = $TOT > 0 ? $TOT : 1;
+
+	my $type_cnt = 0;
+    foreach (sort { lc $a->{'id'} cmp lc $b->{'id'} } @results) {
+      if ($_->{'cnt'} > 0) {
+        my $label = $_->{'id'};
+        push(@LABS, $label);
+        push(@NUMS, $_->{'cnt'});
+        $AVG = $_->{'cnt'} == 0 ? 0 : ($_->{'cnt'} / $DIV) * 100;
+        my @FLDS = ($type_desc, $_->{'id'}, $_->{'name'}, $_->{'cnt'}, sprintf("%.3f", $AVG));
+        my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+		my $OTHERSCROLL = 'onClick="checkStatus(\'ci_' . $type . '\', \'ci_other\');' . ($AUTOSCROLL ?  ' location.replace(\'\\#end\')"' : '"');
+        $new_row->get_cell(1)->set_html_prefix('<INPUT TYPE=RADIO class="ci_other" ID="ci_' . $type . '" NAME="ci_' . $type . '" VALUE="' . $_->{'id'} . '" ' . $OTHERSCROLL . '>');
+		my $LINK = "rep02.ibx?dogrid=rep04&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&rep=$rep&title=$type_desc&site=$site&drillb=" . IBEX::Escape::url_escape('Drill Down') . "&$rep=" . IBEX::Escape::url_escape($_->{'id'});
+		$new_row->get_cell(1)->set_html_href( $LINK . $COL ) if $LINK;
+		$type_cnt += $_->{'cnt'};
+      }
+    }
+	my @ci_foot = ("Totals", '', '', $type_cnt, '');
+	my $ci_foot = $IBEX_Report_Dynamic->add_row(@ci_foot);
+	$ci_foot->set_class( "grid_footer" );
+	$REPORTSITEDATE =~ s/h\.site/site/g;
+  }
+}
+
+sub ci_report {
+  return if $REPORT ne $_[0];
+  my ($type, $type_desc, $site) = @_;
+
+  title($type_desc);
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+
+    # Get results.  Group "No [custom indicator name]" results into one result, but
+    # split out all other results to their respective site.
+    my @results;
+    my $no_code = { 'name' => "No $type_desc",
+                    'id'   => EMPTY_CODE,
+                    'cnt'  => 0,
+                    'site' => '0'
+    };
+
+	$type =~ s/ci_//;
+
+	my $ci_obj = IBEX::CustomIndicators->new($IDB, $site);
+
+	my $TOT = $IDB->select_row("SELECT COUNT(*) AS cnt FROM hst WHERE $REPORTSITEDATE")->{'cnt'};
+
+	if ($TOT) {
+	  $REPORTSITEDATE =~ s/site/h\.site/g;
+      my $sql = "SELECT COUNT(DISTINCT h.ibex) AS cnt FROM pat_indicators i JOIN hst h ON i.ibex=h.ibex WHERE $REPORTSITEDATE AND i.type = '" . $type ."' AND i.code>''";
+      my $total_indicator_cnt = $IDB->select_row($sql)->{'cnt'};
+
+	  $sql = "SELECT code,h.site,COUNT(code) as cnt FROM pat_indicators i JOIN hst h ON i.ibex=h.ibex WHERE
+              type='" . $type . "' AND $REPORTSITEDATE GROUP BY code,h.site";
+
+	  my @ci_results;
+	  while (my $res = $IDB->select_rows($sql)) {
+	    push @ci_results, $res;
+	  }
+
+	  foreach my $res (@ci_results) {
+	    my $code = $res->{'code'};
+		if ($code =~ /\S/) {
+	      my $template = $ci_obj->get_code_data($type, $code);
+	      my $code_desc = IBEX::Escape::html_escape($template->{'description'});
+		  push(@results, {
+                 'name' => $code_desc,
+                 'id'   => $code,
+                 'cnt'  => $res->{'cnt'},
+                 'site' => $res->{'site'}
+               }
+          );
+		}
+	  }
+	  $no_code->{'cnt'} = $TOT - $total_indicator_cnt;
+	}
+
+    # No [custom indicator] result goes at the top.
+    unshift(@results, $no_code);
+
+    $DIV = $TOT > 0 ? $TOT : 1;
+
+    my @HEADER = ('Code', $type_desc, 'Cases', 'Percent');
+    $IBEX_Report_Dynamic->set_header(\@HEADER);
+
+    foreach (sort { lc $a->{'id'} cmp lc $b->{'id'} } @results) {
+      if ($_->{'cnt'} > 0) {
+        my $label = $_->{'id'};
+        push(@LABS, $label);
+        push(@NUMS, $_->{'cnt'});
+        $AVG = $_->{'cnt'} == 0 ? 0 : ($_->{'cnt'} / $DIV) * 100;
+        my @FLDS = ($_->{'id'}, $_->{'name'}, $_->{'cnt'}, sprintf("%.3f", $AVG));
+        my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+        $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="ci_' . $type . '" VALUE="' . $_->{'id'} . '" ' . $AUTOSCROLL . '>');
+      }
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", '', '', '');
+    unless ($DEMOGRAPHICS) {
+      $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+    } else {
+      $new_foot->get_cell(2)->set_value($TOT);
+    }
+
+    $IBEX_Report_Dynamic->add_submit("Drill Down", 'ci_'.$type) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+}
+
+sub adt {
+  return if $REPORT ne $_[0];
+
+  ($REPORT, $ADT, $TITLE, $HEADING, $TYPE, $CS) = @_;
+
+  title($TITLE);
+
+  if ($DOGRID) {
+    $IBEX_Report_Dynamic->extract($params);
+  } else {
+
+    # Get code sharing site for each site being pulled in this report
+    my %site_names;
+    my $SQL = "SELECT site,name,$CS FROM org WHERE status='A'";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $sharesites{ $res->{'site'} } = $res->{$CS};
+      $site_names{ $res->{'site'} } = $res->{'name'};
+    }
+
+    my $sites = join(',', keys(%sharesites));
+    $SQL = "SELECT id,name,site FROM idx WHERE site in (" . $sites . ") AND type='$TYPE'";
+    while (my $res = $IDB->select_rows($SQL)) {
+      $CODES{ $res->{'site'} }->{ $res->{'id'} } = $res->{'name'};
+    }
+
+    # Get results.  Group "No [custom code name]" results into one result, but
+    # split out all other results to their respective site.
+    my @results;
+    my $no_code = { 'name' => "No $HEADING",
+                    'id'   => EMPTY_CODE,
+                    'cnt'  => 0,
+                    'site' => '0'
+    };
+
+    require IBEX::Patient::Constants;
+    if ( IBEX::Patient::Constants::DEMOGRAPHICS_LIST()->{$ADT} ) {
+      $DEMOGRAPHICS = 1;
+      $TOT = $IDB->select_row("SELECT COUNT(*) AS cnt FROM hst WHERE $REPORTSITEDATE")->{'cnt'};
+      if ($TOT) {
+        $REPORTSITE =~ s/site/h\.site/g;
+        my $sql = "SELECT COUNT(DISTINCT h.ibex) AS cnt FROM hst h JOIN demographics d ON d.ibex=h.ibex WHERE $REPORTSITE AND d.type=? AND d.id != '' AND h.ibex BETWEEN ? AND ?";
+        my $total_demo_cnt = $IDB->select_row($sql,$TYPE,$FROMDATE,$THRUDATE)->{'cnt'};
+        $sql = 'SELECT id,h.site,COUNT(id) as cnt FROM demographics d JOIN hst h ON d.ibex=h.ibex WHERE '
+             . 'type=? AND ' . $REPORTSITE . ' AND h.ibex BETWEEN ? AND ? GROUP BY id,h.site';
+        while (my $res = $IDB->select_rows($sql,$TYPE,$FROMDATE,$THRUDATE)) {
+          my $code_name = $CODES{ $sharesites{ $res->{'site'} } }->{$res->{'id'}} ||
+            "$res->{'id'} [No description available]";
+          push(@results, {
+                 'name' => $code_name,
+                 'id'   => $res->{'id'},
+                 'cnt'  => $res->{'cnt'},
+                 'site' => $res->{'site'}
+               }
+          );
+        }
+        $no_code->{'cnt'} = $TOT - $total_demo_cnt;
+      }
+    }
+    else {
+      $SQL = "SELECT site,$ADT as ac,COUNT($ADT) as cnt FROM hst
+            WHERE $REPORTSITEDATE GROUP BY $ADT,site";
+
+      while (my $res = $IDB->select_rows($SQL)) {
+        $TOT += $res->{'cnt'};
+        my $code = $res->{'ac'} =~ /\S/ ? $res->{'ac'} : EMPTY_CODE;
+        if ($code eq EMPTY_CODE) {
+          $no_code->{'cnt'} += $res->{'cnt'};
+        } else {
+          my $code_name = $CODES{ $sharesites{ $res->{'site'} } }->{$code} ||
+            "$code [No description available]";
+          push(@results, {
+                 'name' => $code_name,
+                 'id'   => $code,
+                 'cnt'  => $res->{'cnt'},
+                 'site' => $res->{'site'}
+               }
+          );
+        }
+      }
+    }
+
+    # No [custom code name] result goes at the top.
+    unshift(@results, $no_code);
+
+    $DIV = $TOT > 0 ? $TOT : 1;
+    my $show_site_name = (keys(%sharesites) > 1);
+
+    my @HEADER = ('Code', $HEADING, 'Cases', 'Percent');
+    push(@HEADER, 'Site') if ($show_site_name);
+    $IBEX_Report_Dynamic->set_header(\@HEADER);
+
+    foreach (sort { (lc $site_names{ $a->{'site'} } cmp lc $site_names{ $b->{'site'} }) || (lc $a->{'name'} cmp lc $b->{'name'}) } @results) {
+      if ($_->{'cnt'} > 0) {
+        my $label = $_->{'id'};
+        if ($site_names{ $_->{'site'} } =~ /\S/) {
+          $label .= ' - ' . $site_names{ $_->{'site'} };
+        }
+        push(@LABS, $label);
+        push(@NUMS, $_->{'cnt'});
+        $AVG = $_->{'cnt'} == 0 ? 0 : ($_->{'cnt'} / $DIV) * 100;
+        my @FLDS = ($_->{'id'}, $_->{'name'}, $_->{'cnt'}, sprintf("%.3f", $AVG));
+        push(@FLDS, $site_names{ $_->{'site'} }) if $show_site_name;
+        my $new_row = $IBEX_Report_Dynamic->add_row(@FLDS);
+        $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="' . $ADT . '" VALUE="' . $_->{'id'} . '" ' . $AUTOSCROLL . '>');
+      }
+    }
+    my $new_foot = $IBEX_Report_Dynamic->add_footer("Totals", '', '', '');
+    unless ($DEMOGRAPHICS) {
+      $new_foot->get_cell(2)->set_calculation(IBEX::Report::SUM);
+    } else {
+      $new_foot->get_cell(2)->set_value($TOT);
+    }
+
+    $IBEX_Report_Dynamic->add_submit("Drill Down", $ADT) if $drill_stat;
+  }
+  $IBEX_Report_Dynamic->html_render($BASEURL);
+}
+
+sub title {
+  my ($header_title, $page_title) = @_;
+
+  my $hdrtitle = $header_title || 'Management Reports';
+  $page_title ||= $header_title;
+
+  $MP->set_all_params(
+    'screen_name' => $hdrtitle,
+    'javascript'  => {
+      '/fusion/FusionCharts/Charts/FusionCharts.js' => 'load',
+      '/javascript/dashboards.js' => 'load',
+    },
+    'unload' => ['disposeAllFusionCharts()'],
+  );
+
+  if ($REPORT !~ /\S/) {
+    $MP->editchecks('Choose a report');
+    print $MP->get_display();
+    exit;
+  }
+
+  print $MP->get_display();
+  print "<CENTER>$page_title<BR>\n";
+  print IBEX::Time::date2str($FROMDATE) . ' - ' . IBEX::Time::date2str($THRUDATE) . "\n";
+  if (($REPORT ne 'allsevlos' && $REPORT ne 'allsevlosdrill' && $REPORT ne 'repecode') ||
+      $DRILL eq 'Y') {
+    print '<FORM ACTION=rep02.ibx METHOD=POST>', "\n"
+      unless $REPORT eq 'allsevlosdrill';
+    hid('disrept', '1') if $REPORT eq 'dbhour';
+    hid('acuityck', 'e');
+    hid('depts',    join('|', @ALLDEPTS)) if (@ALLDEPTS);
+    hid('areas',    join('&', @ALLAREAS)) if (@ALLAREAS);
+    hid('title',    $page_title);
+  }
+  print qq[<!--Output Start-->\n<TABLE CLASS="grid highlightable">\n];
+}

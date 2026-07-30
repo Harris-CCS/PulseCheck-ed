@@ -1,0 +1,2567 @@
+#################################################################
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AlgMed;
+use IBEX::AlgMed::Allergies;
+use IBEX::AlgMed::CurrentMeds;
+use IBEX::AlgMed::CurrentMeds::Reconciliation;
+use IBEX::AUTH;
+use IBEX::DataItems;
+use IBEX::Drug::Search;
+use IBEX::DrugDB;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Tabs;
+use IBEX::Time;
+use IBEX::Utils;
+
+use JSON;
+
+use constant {
+  CURRENT_MEDS       => IBEX::AlgMed::CURRENT_MEDICATIONS(),
+  ALLERGIES          => IBEX::AlgMed::ALLERGIES(),
+  FREE_TEXT          => IBEX::AlgMed::FREE_TEXT(),
+  MED_RECONCILIATION => 'R',
+  NOTE_EDITOR        => 'N',
+
+  ALL_VISITS             => IBEX::AlgMed::CurrentMeds::ALL_VISITS(),     # 'av'
+  CLASSES_AND_CATEGORIES => 'b',
+  EDIT                   => 'e',
+  PREVIOUS_VISIT         => IBEX::AlgMed::CurrentMeds::PREVIOUS_VISIT(), # 'pv'
+  QUICK_LIST             => IBEX::AlgMed::QUICK_LIST(),                  # 'l'
+  SEARCH                 => 's',
+
+  DRUG_DB_SEARCH   => 'dd',
+  PICK_LIST_SEARCH => 'pl',
+  PICK_LIST_TEXT   => 'This drug is on the Pick List',
+
+  PULSECHECK => IBEX::AlgMed::PULSECHECK_SOURCE(),
+  EXTERNAL   => IBEX::AlgMed::EXTERNAL_SOURCE(),
+  INTERFACE  => IBEX::AlgMed::INTERFACE_SOURCE(),
+  ERX_SOURCE => IBEX::AlgMed::ERX_SOURCE(),
+
+  CCD_STATUS_LABEL => 'Status',
+  COMMENT_LABEL    => 'Comment',
+  CONFIRM_LABEL    => 'Add to Visit',
+  CONFIRMED_LABEL  => 'See&nbsp;Above',
+  DATE_LABEL       => 'Date',
+  NO_FORMULATION   => 'No Formulation',
+  PICK_LIST_REQ    => 'Only Pick List entries are allowed',
+  REJECT_LABEL     => 'Not Applicable',
+  SOURCE_LABEL     => 'Source',
+  TAKEN_LABEL      => 'Last Taken',
+  USER_LABEL       => 'User',
+  ERX_LABEL        => 'e-Rx',
+  MORE_INFO        => 'More Information',
+
+};
+
+use constant PERMISSIONS_MAP => {
+  ALLERGIES()          => IBEX::Permission::ALLERGIES(),
+  CURRENT_MEDS()       => IBEX::Permission::CHANGE_PATIENT(),
+  MED_RECONCILIATION() => IBEX::Permission::MED_RECONCILIATION(),
+  NOTE_EDITOR()        => IBEX::Permission::MED_RECONCILIATION(),
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex1s');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my ($IBEX, $GOTTAB, $tab, $previous_tab, $AORM, $ANUM, $TRIAGE,
+    $RECID, $RECDRUG, $RECNOTE, $HIDE_SHOW, $RXSEARCH, $BRAND,
+    $MEDSCH, $got_previous_data,
+);
+
+my $s_type = PICK_LIST_SEARCH;
+
+our (%dupcheck, %drs, %pick_list) = ();
+
+# parse user input
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'p')          { $IBEX              = $VAL; }
+  elsif ($NAM eq 'aorm')       { $AORM              = uc $VAL; }
+  elsif ($NAM eq 'anum')       { $ANUM              = $VAL; }
+  elsif ($NAM eq 'tr')         { $TRIAGE            = $VAL; }
+  elsif ($NAM eq 'ri')         { $RECID             = $VAL; }
+  elsif ($NAM eq 'rd')         { $RECDRUG           = $VAL; }
+  elsif ($NAM eq 're')         { $RECEDIT           = $VAL; }
+  elsif ($NAM eq 'rn')         { $RECNOTE           = $VAL; }
+  elsif ($NAM eq 'hs')         { $HIDE_SHOW         = $VAL; }
+  elsif ($NAM eq 'gpd')        { $got_previous_data = $VAL; }
+  elsif ($NAM eq 'previous_tab' && $VAL =~ /\S/) {
+    $previous_tab = $VAL;
+  }
+  elsif ($NAM eq 'tab' && $VAL =~ /\S/) {
+    $GOTTAB = 1;
+    $tab = lc $VAL;
+  }
+
+  # The following is used for the keyboard search utility
+  elsif ( $NAM eq 's_type' )   { $s_type   = $VAL; }
+  elsif ( $NAM eq 'rxsearch' ) { $RXSEARCH = $VAL; }
+  elsif ( $NAM eq 'brand' )    { $BRAND    = (split( /\|/, $VAL ))[0]; }
+  elsif ( $NAM eq 'medsch' )   { $MEDSCH   = $VAL; }
+}
+
+# Initialize parms requiring values
+$AORM ||= ALLERGIES();
+$tab ||= PREVIOUS_VISIT();
+
+our $DO_CM       = ($AORM eq CURRENT_MEDS);
+our $DO_ALG      = ($AORM eq ALLERGIES);
+our $DO_MEDRECON = ($AORM eq MED_RECONCILIATION);
+
+my $ORG = $MP->org()->get_all_fields();
+my $DRS = $MP->drs();
+my $user_grid = $DRS->permissions();
+my $perm = PERMISSIONS_MAP()->{$AORM};
+IBEX::Utils::wlr('K') unless $perm;
+IBEX::Utils::wlr('G') if $user_grid->is_exclude( $perm );
+
+my $drugdb  = IBEX::DrugDB->new();
+
+our $OPTS = $MP->org()->org_options();
+
+my $show_erx = $MP->org()->org_options()->is_ERX_HX(IBEX::OrgOptions::ERX) || $MP->org()->org_options()->is_ERX_BOTH(IBEX::OrgOptions::ERX);
+my $has_erx  = ! $MP->org()->org_options()->is_OFF(IBEX::OrgOptions::ERX);
+
+my $show_search_cbx = 0;
+my $s_type_default = PICK_LIST_SEARCH;
+my ( $search_site, $search_table, $search_field, $alt_field, $pl_required, $picklist_optional, $check_both ) = ( '', '', 'med_name', 0, 0);
+if ($DO_ALG) {
+  if ($OPTS->is_OFF( IBEX::OrgOptions::ALG_PICK_LIST() )) {
+    $s_type_default = $s_type = DRUG_DB_SEARCH;
+  } elsif ($OPTS->is_OPTIONAL( IBEX::OrgOptions::ALG_PICK_LIST() )) {
+    $show_search_cbx = 1;
+
+    # If the site has an optional pick list and the user has picked a result
+    # from a non-PL search, check for matches in the multum DB and the
+    # appropriate pick list table. This should only be done *after* the user
+    # has picked a super search result.
+    $check_both = ($MEDSCH && $BRAND =~ /\S/ && $s_type ne PICK_LIST_SEARCH);
+    $picklist_optional = 1;
+  } else {
+    $pl_required = 1;
+  }
+  if ($s_type eq PICK_LIST_SEARCH || $check_both) {
+    $search_site  = $ORG->{'algpicklistcs'};
+    $search_table = 'ibex..alg_picklist';
+    $search_field = 'med_name';
+    $alt_field    = 'alt_name';
+  }
+} elsif ($DO_CM) {
+  if ($OPTS->is_OFF( IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST() )) {
+    $s_type_default = $s_type = DRUG_DB_SEARCH;
+  } elsif ($OPTS->is_OPTIONAL( IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST() )) {
+    $show_search_cbx = 1;
+    $check_both = ($MEDSCH && $BRAND =~ /\S/ && $s_type ne PICK_LIST_SEARCH);
+    $picklist_optional = 1;
+  } else {
+    $pl_required = 1;
+  }
+  if ($s_type eq PICK_LIST_SEARCH || $check_both) {
+    $search_site  = $ORG->{'currentmedspicklistcs'};
+    $search_table = 'ibex..med_picklist';
+    $alt_field    = 'alt_name';
+  }
+}
+
+if ($AORM eq NOTE_EDITOR()) {
+  my $title = 'Medication Reconciliation Note Editor';
+  $MP->set_all_params(
+    'no_fixed_header' => 1,
+    'screen_name'     => $title,
+    'focus'           => 'notes',
+  );
+
+  my $tmpl = IBEX::HTML::TEMPLATE::create('ibex1s.noteedit.tmpl');
+  $tmpl->param(
+    'title'       => $title,
+    'id'          => $RECID,
+    'drug'        => IBEX::Escape::html_escape($RECDRUG),
+    'edit_info'   => IBEX::Escape::html_escape($RECEDIT),
+    'confirm_msg' => 'If saved, the note will be truncated as:',
+    'enter_label' => 'Enter',
+    'close_label' => 'Close'
+  );
+
+  print $MP->get_display(), $tmpl->output();
+  exit;
+}
+
+my $SITE = $MP->site();
+
+# Handle the standard windows operations
+# First, create a data items object
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::TRIAGE()});
+my $reason_data_item = $DO_ALG ? $di_obj->get(IBEX::DataItems::ALLERGY_REASON()) : 'A';
+my $GOTHIE = $ORG->{'gothie'} eq 'Y';
+
+$IBEX ||= $DRS->get_field('ibex');
+my $PAT = $MP->pat($IBEX);
+my $MEDREC  = $PAT->get_field('medrec');
+my $PERSON  = $PAT->get_field('person');
+my $ACCTNUM = $PAT->get_field('acctnum');
+$MEDREC =~ s/^\s+//;
+$MEDREC =~ s/\s+$//;
+
+# Removes the N/A column when gothie is off and you are looking at current meds
+my $show_NA_col = (!$GOTHIE && $DO_CM ? 0 : 1);
+
+# Create the template object
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex1s.tmpl');
+
+my $write_ok = $user_grid->is_write( $perm );
+
+our ($most_recent_visit_ibex) = ();
+# For archived patients, check if this is the most recent visit
+if ($MEDREC =~ /\S/ && $DO_ALG && $PAT->archived()) {
+  my $most_recent_visit = IBEX::AlgMed::most_recent_visit($IDB, $SITE, $MEDREC);
+  if ($IBEX ne $most_recent_visit) {
+    $most_recent_visit_ibex = $most_recent_visit;
+    $write_ok = 0;
+  }
+}
+
+my %args = (
+  'style'         => 'table',
+  'table_width'   => 3,
+  'ibex'          => $IBEX,
+  'org'           => $ORG,
+  'drs'           => $DRS->get_all_fields(),
+  'pat'           => $PAT->get_all_fields(),
+  'site'          => $SITE,
+  'show_given'    => 1,
+  'rx_hold_check' => 2,
+  'medrec'        => $MEDREC,
+  'db'            => $IDB,
+  'mode'          => $tab,
+  'person'        => $PERSON,
+  'acctnum'       => $ACCTNUM,
+);
+
+# Generate the information for the table rows for the 3 sections of table displays in the template
+#
+# @allergies is the array containing the fields for Known Allergies
+# @MPAL is the array containing the fields for Current Medications
+# @PPAL is the array containing the fields for Previous Visit Medications/Prescriptions
+# @FPAL is the array containing the fields for freetext Medications
+# @FPAL_C is the array containing the field for freetext medications converted from multum to FDB
+# @erx_drug_history is the array containing the fields s-Rx Medications
+my ($AlgMed, $TTL, @items, @FPAL, @erx_drug_history, $erx_drug_hist_indicator);
+if ($DO_ALG) {
+  $TTL = 'Allergies';
+  $MP->screen_name('Known Allergies');
+
+  $AlgMed = IBEX::AlgMed::Allergies->new(\%args);
+
+  @items = @{ $AlgMed->get_patient_allergies() };
+
+  $args{'order_by_alg'}     = 'dateadd';
+  $args{'order_by_hie_alg'} = 'name, statusdt DESC';
+}
+elsif ($DO_CM) {
+  $TTL = 'Medications';
+  $MP->screen_name('Current Medications');
+
+  $args{'order_by_meds'} = 'dateadd';
+  $AlgMed = IBEX::AlgMed::CurrentMeds->new(\%args);
+  @items = @{ $AlgMed->get_patient_meds() };
+
+  if ( $show_erx
+       && $tab eq PREVIOUS_VISIT
+       && $PAT->get_field('erx_med_hst_consent') ne 'Y'
+  ) {
+    $MP->javascript({'/javascript/erx.js' => 'load', '/javascript/erx/update_drug_history.js' => 'load'});
+
+    if ( $PAT->get_field('rcopia_drug_history') eq 'Y' ) {
+      for ( @{ $AlgMed->get_patient_erx_history() } ) {
+        my @cmt;
+        push @cmt, $_->{'comments'} if $_->{'comments'};
+        push @cmt, $_->{'patient_notes'} if $_->{'patient_notes'};
+        push @cmt, $_->{'other_notes'} if $_->{'other_notes'};
+        $_->{'ccd_med'}     = 1;
+        $_->{'unit_text'}   = $_->{'unit_sel'}  = $_->{'dose_unit'};
+        $_->{'route_text'}  = $_->{'route_sel'} = $_->{'route'};
+        $_->{'sched_text'}  = $_->{'sched_sel'} = $_->{'schedule'};
+        $_->{'cmt'}         = join ( ' / ', @cmt );
+        $_->{'erx_date'}    = $_->{'fill_date'};
+        push @items, $_;
+      }
+    } else {
+      require IBEX::RenderObject::Element;
+      my $display = IBEX::RenderObject::Element->new('div', {
+        'id' => 'update_drug_history_update',
+        'text' => 'e-Rx Drug History: ',
+        'children' => [
+          ['img', {
+            'src' => 'rmi/images/progress_indicator.gif', ## set this as the source, even though it will be replaced
+            'id' => 'update_drug_history_indicator',
+          }],
+        ],
+      });
+      $erx_drug_hist_indicator = $display->get_html();
+    }
+  }
+}
+elsif ($DO_MEDRECON) {
+  $TTL = 'Reconciliation';
+  $MP->screen_name('Medication Reconciliation');
+  $tab = MED_RECONCILIATION;
+
+  $args{'order_by_meds'} = 'dateadd';
+  $AlgMed = IBEX::AlgMed::CurrentMeds->new(\%args);
+  @items = @{ $AlgMed->get_patient_meds() };
+
+  $args{'recnote'} = $RECNOTE;
+  $args{'order_by_meds'} = 'dateadd';
+  $AlgMed = IBEX::AlgMed::CurrentMeds::Reconciliation->new(\%args);
+
+  $tmpl->param('hie_confirmation' => $AlgMed->hie_confirmation());
+}
+
+# Get all the previous visit ibexes and then find the most recent previous one
+my $prev_visit_ibexes = $AlgMed->get_ibex_hst();
+my $prev_visit_ibex;
+if (@{$prev_visit_ibexes}) {
+  # Use the current ibex to determine the previous visit ibex
+  # If it is greater than the first previous visit ibex, then use the first one
+  if ($IBEX gt $prev_visit_ibexes->[0]) {
+    $prev_visit_ibex = $prev_visit_ibexes->[0];
+  }
+  else {
+    # Currently on a previous visit. Find the visit prior to the current one
+    foreach my $cnt (0 .. $#prev_visit_ibexes) {
+      if ($prev_visit_ibexes->[$cnt] eq $IBEX) {
+        # Found the visit. Now use the prior one if it exists
+        if ($cnt < $#prev_visit_ibexes) {
+          $prev_visit_ibex = $prev_visit_ibexes->[$cnt+1];
+        }
+        last;
+      }
+    }
+  }
+}
+
+$MP->focus('rxsearch') unless $BRAND =~ /\S/;
+
+my $inactive_exists = 0;
+my ($hide_show_sel, $hide_show);
+if ($DO_ALG || $DO_CM) {
+  require IBEX::DisplayOptions;
+  if ($HIDE_SHOW) {
+    $DRS->set_display_option(IBEX::DisplayOptions::INACTIVE_CURRENT_MED_DISPLAY(), $HIDE_SHOW);
+    $DRS->save_display_options;
+  }
+  else {
+    $HIDE_SHOW = $DRS->get_display_option(IBEX::DisplayOptions::INACTIVE_CURRENT_MED_DISPLAY());
+  }
+  $hide_show_sel = ($HIDE_SHOW eq 'S' ? 'H'             : 'S'),
+  $hide_show     = ($HIDE_SHOW eq 'S' ? 'Hide Inactive' : 'Show Inactive'),
+}
+
+my $SEL = 0;
+my ($got_ccd_data, @active_new, @aborted, @canceled, @completed, @held, @inactive, @suspended, @unknown);
+if ($PERSON =~ /\S/ && $ACCTNUM =~ /\S/ && $GOTHIE && $tab eq PREVIOUS_VISIT) {
+  my @items;
+  my $item_order = [[IBEX::AlgMed::ACTIVE(), IBEX::AlgMed::NEW()], [IBEX::AlgMed::ABORTED()], [IBEX::AlgMed::CANCELLED()], [IBEX::AlgMed::COMPLETED()], [IBEX::AlgMed::HELD()], [IBEX::AlgMed::INACTIVE()], [IBEX::AlgMed::SUSPENDED()] ];
+
+  if ($DO_CM) {
+    @items = @{ $AlgMed->get_patient_hie_meds($item_order) };
+  } elsif ($DO_ALG) {
+    @items = @{ $AlgMed->get_patient_hie_allergies($item_order) };
+  }
+
+  foreach my $info (@items) {
+    foreach my $sub_info (@{$info}) {
+      $sub_info->{'sel'}   = $SEL++;
+      $sub_info->{'db'}    = $IDB;
+      $sub_info->{'site'}  = $SITE;
+      $sub_info->{'user'}  = $USER;
+      $sub_info->{'org'}   = $ORG;
+      $sub_info->{'js_name'} = IBEX::Escape::js_html_escape($sub_info->{'name'});
+      IBEX::AlgMed::convert_alg_info($sub_info);
+      $sub_info->{'ccd_date'} = $sub_info->{'statusdt'};
+      $got_ccd_data = 1;
+    }
+  }
+
+  if (@items) {
+    @active_new = @{ $items[0] };
+    @aborted    = @{ $items[1] };
+    @canceled   = @{ $items[2] };
+    @completed  = @{ $items[3] };
+    @held       = @{ $items[4] };
+    @inactive   = @{ $items[5] };
+    @suspended  = @{ $items[6] };
+    @unknown    = @{ $items[7] };
+  }
+}
+
+my %current;
+my %state = ( 'A' => 'Active', 'I' => 'Inactive' );
+my ( @allergies, @confirmed_allergies, @component_alergies, %parent_allergies );
+my $obsolete = $AlgMed->get_obsolete_drugs();
+my $external_medications;
+foreach my $info (sort { $b->{'ibex'} <=> $a->{'ibex'} } @items) {
+  $info->{'sel'} = $SEL++ unless defined $info->{'sel'};
+  if ($DO_ALG || ($DO_CM && $info->{'type'} eq CURRENT_MEDS && ($info->{'ibex'} ne $IBEX || ($info->{'ibex'} eq $IBEX && $info->{'actionstatus'} && $info->{'actionstatus'} ne IBEX::AlgMed::CONFIRMED())))) {
+    if ($info->{'type'} eq CURRENT_MEDS) {
+      # Don't display/check medications from the previous visits in the
+      # current list unless they are active and confirmed.
+      if ($info->{'ibex'} ne $IBEX) {
+        unless($info->{'status'} eq IBEX::AlgMed::ACTIVE() && $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED()) {
+          next;
+        }
+
+      } else {
+        # Entries that are rejected on this visit but came from PulseCheck need
+        # to be kept in the top (confirmed) table. They were added to this visit
+        # but rejected on a later visit. This is a design flaw. Same with entries
+        # that were entered by an interface but changed by a user. As of 5.3,
+        # users can no longer reject previous visit current meds on the current
+        # visit, but this code should remain for backwards compatibility when viewing
+        # older visits.
+        if ($info->{'actionstatus'} eq IBEX::AlgMed::REJECTED() && (
+            $info->{'provider'} eq PULSECHECK || ($info->{'provider'} ne PULSECHECK && $info->{'usrchg'} && !$info->{'usr'}))) {
+          $info->{'actionstatus'} = IBEX::AlgMed::CONFIRMED();
+        }
+      }
+    }
+    $external_medications = 1 if $info->{'provider'} ne PULSECHECK;
+
+    # Set flag to show that we have previous vists data for meds
+    if ($DO_CM || ($DO_ALG && $info->{'actionstatus'} eq IBEX::AlgMed::UNCONFIRMED())) {
+      $got_previous_data = 1;
+    }
+  }
+  # Set person id
+  $info->{'person'} = $PERSON;
+
+  # Set data items value for inactivation reason
+  $info->{'reason_data_item'} = $reason_data_item;
+
+  # Store whether inactives exist to be hidden/shown
+  if ($info->{'status'} ne IBEX::AlgMed::ACTIVE() && $info->{'type'} eq $AORM && $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED()) {
+    $inactive_exists = 1;
+  }
+
+  # Force entries without a 'dnum', 'cat' or 'class' to be free text
+  $info->{'drug'} = FREE_TEXT if !$info->{'drug'} && !$info->{'alg_drug_id'} && !$info->{'cat'} && !$info->{'class'} && !$info->{'med_drug_id'};
+
+  $info->{'class'} = $info->{'cat'} = 0 if $info->{'drug'};
+  $info->{'class'} = 0 if $info->{'cat'};
+
+  # Don't display a link if the user lacks permission
+  $info->{'no_link'} = !$write_ok;
+
+  if ( $DO_ALG ) {
+    $info->{'drug'} = $info->{'alg_drug_id'} unless $info->{'drug'};
+    $info->{'alg_drug_id'} = '' if $info->{'drug'} eq FREE_TEXT;
+  }
+
+  my ( $dname, $cmt ) = ( split / -- /, $info->{'cmt'}, 2 ); # only split into 2 part
+  if (  $dname =~ /^Entered (?:brand|class|category):.+$/ ) {
+    $info->{'entered_brand'} = $dname;
+    $info->{'cmt'} = $cmt;
+  } elsif ( $info->{'entered_name'} && $info->{'entered_name'} ne $info->{'name'} ) {
+    my $brand_or_comp = $info->{'parent_id'} ? 'component' : 'brand';
+    $info->{'entered_brand'}  = 'Entered ';
+    $info->{'entered_brand'} .= $info->{'drug'} ? $brand_or_comp : $info->{'cat'} ? 'category' : 'class';
+    $info->{'entered_brand'} .= ': ' .$info->{'entered_name'};
+  }
+
+  # The checkbox should display unless the patient already has a matching allergy or current meds entry.
+  if ($info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED() &&
+     ($info->{'type'} eq ALLERGIES || ($info->{'type'} eq CURRENT_MEDS && $info->{'ibex'} eq $IBEX))) {
+    $current{get_key($info)} = $info;
+    if ($info->{'type'} eq ALLERGIES) {
+      $current{lc $info->{'name'}} = $info;
+      if ($info->{'parent_id'}) {
+        my $key_data = {
+          'name' => $info->{'parent_name'},
+          'drug' => $info->{'parent_id'},
+        };
+        $current{lc $key_data->{'name'}} = $key_data;
+        if ($info->{'entered_parent_name'} =~ /\S/) {
+          $current{lc $info->{'entered_parent_name'}} = $info;
+        }
+      }
+    }
+    mark_obsolete($info, $obsolete);
+  }
+
+  IBEX::AlgMed::resolve_codes($info, $SITE, $IDB);
+
+  $info->{'recnotes'} =~ s/<LF>/\n/g;
+  $info->{'recnotes'} = IBEX::Escape::html_escape($info->{'recnotes'});
+  $info->{'aorm'}          = $AORM;
+  $info->{'tab'}           = $tab;
+  $info->{'previous_tab'}  = ($previous_tab =~ /\S/ ? $previous_tab : $tab);
+  $info->{'tab_' . $tab}   = 1;
+  $info->{'write_ok'}      = $write_ok;
+  $info->{'type_' . $AORM} = 1;
+  $info->{'set_cmd'}    = 'undela';
+  $info->{'make_state'} = 'Make active';
+
+  if ($info->{'status'} eq IBEX::AlgMed::ACTIVE()) {
+    $info->{'active'}     = 1;
+    $info->{'set_cmd'}    = 'dela';
+    $info->{'make_state'} = 'Make inactive';
+  }
+
+  $info->{'sort_usr'} = $info->{'usr'};
+  $info->{'usr'} = $info->{'usrchg'} if ($info->{'usrchg'});
+  item_dates($info);
+  $AlgMed->add_provider($info->{'usr'});
+
+  $info->{'html_name'} = IBEX::Escape::html_escape($info->{'name'} || $info->{'entered_name'});
+  $info->{'js_name'}   = IBEX::Escape::js_html_escape($info->{'name'} || $info->{'entered_name'});
+  $info->{'html_cmt'}  = IBEX::Escape::html_escape($info->{'cmt'});
+  if ($info->{'alt_name'} =~ /\S/) {
+    $info->{'html_alt_name'} = IBEX::Escape::html_escape($info->{'alt_name'});
+    $info->{'disp_alt_name'} = ' ('.$info->{'html_alt_name'}.')';
+  }
+  $info->{'sel'} = $SEL++ unless defined $info->{'sel'};
+
+  if ($info->{'type'} eq ALLERGIES) {
+    $info->{'drug_title'} = '  ' . $info->{'name'};
+
+    if ($info->{'drug'} !~ /^${\FREE_TEXT}/) {
+      $info->{'is_link'} = 1;
+      if ( $info->{'is_parent'} || lc $info->{'parent_name'} eq lc $info->{'name'} ) {
+        $info->{'drug_title'} .= "\nEntered brand: ".$info->{'entered_parent_name'} if $info->{'entered_parent_name'} =~ /\S/;
+      }
+      if ( $info->{'entered_name'} && $info->{'entered_name'} ne $info->{'name'} ) {
+        my $brand_or_comp = $info->{'parent_id'} ? 'component' : 'brand';
+        $info->{'drug_title'} .= "\nEntered ";
+        $info->{'drug_title'} .= $info->{'drug'} ? $brand_or_comp : $info->{'cat'} ? 'category' : 'class';
+        $info->{'drug_title'} .= ': ' .$info->{'entered_name'};
+      }
+      $info->{'drug_title'} .= "\nClick $info->{'name'} to display allergy reaction warnings";
+    }
+
+    # Create tiptext for each row in the current visit section
+    $info->{'current_tiptext'} = $info->{'drug_title'};
+    $info->{'current_tiptext'} .= "\n" . drs_lookup($info->{'usr'}) if $info->{'usr'};
+    $info->{'current_tiptext'} .= "\nInactivation Reason: $info->{'inactivation_reason'}" if $info->{'inactivation_reason'} =~ /\S/;
+    $info->{'current_tiptext'} = IBEX::Escape::html_escape($info->{'current_tiptext'});
+
+    my $edit_info = $info->{'cmt'};
+    $info->{'js_edit_info'} = IBEX::Escape::js_escape($edit_info);
+    $info->{'js_edit_info'} = IBEX::Escape::html_escape($info->{'js_edit_info'});
+    $info->{'edit_info'}    = IBEX::Escape::html_escape($edit_info);
+
+    if ($DO_ALG && $OPTS->is_ENTERED_COMPONENT( IBEX::OrgOptions::ALG_COMPONENT_ENTRY() )) {
+      my $prev_visit = $info->{'previous_visit_num'} ? 'Y' : 'N';
+      if ( $info->{'parent_name'} && $info->{'parent_id'} ) {
+        if ( $parent_allergies{$info->{'sort_usr'}}{$info->{'parent_name'}}{$prev_visit} ) {
+          my $parent = $parent_allergies{$info->{'sort_usr'}}{$info->{'parent_name'}}{$prev_visit};
+          $parent->{'num'}    .= '_'. $info->{'num'}; # used when addind a drug to the patients allergies
+          if ($info->{'status'} eq IBEX::AlgMed::ACTIVE()) {
+            $parent->{'dodel'}  .= '_'. $info->{'num'};
+          } else {
+            $parent->{'doudel'} .= '_'. $info->{'num'};
+          }
+          # in case data is corrupted, when the parent doesn't have a previous visit associated, don't try to add any others
+          push @{$parent->{'previous_visit_num'}}, $info->{'previous_visit_num'} if $info->{'previous_visit_num'} && $parent->{'previous_visit_num'};
+          add_component_alg_info($parent, $info);
+          $parent->{'component_list'} .= "\n  $info->{'name'} ($state{$info->{'status'}})" .
+                                         ( $info->{'entered_name'} && $info->{'entered_name'} ne $info->{'name'} ?  "\n Entered component : $info->{'entered_name'}" : '' ),  ;
+
+          $parent->{'actionstatus'} = IBEX::AlgMed::CONFIRMED() if $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED();
+          if ($info->{'status'} eq IBEX::AlgMed::ACTIVE()) {
+            $parent->{'active'}     = 1;
+            $parent->{'set_cmd'}    = 'dela';
+            $parent->{'make_state'} = 'Make inactive';
+          }
+          push @{$parent->{'component'}}, $info;
+          push @component_allergies, $info;
+          $info = undef;
+        } else {
+          push @component_allergies, $info;
+          my %parent_info = (
+            'is_parent'          => 1,
+            # all components of a parent eithet have or not have a previous visit number. No array when there is no previous visit.
+            'prev_visit'         => $prev_visit,
+            'data_source'        => $info->{'data_source'},
+            'provider'           => $info->{'provider'},
+            'previous_visit_num' => ( $info->{'previous_visit_num'} ? [ $info->{'previous_visit_num'} ] : '' ),
+            'status'             => $info->{'status'},
+            'name'               => $info->{'parent_name'},
+            'parent_name'        => $info->{'parent_name'},
+            'html_name'          => IBEX::Escape::html_escape($info->{'parent_name'}),
+            'js_name'            => IBEX::Escape::js_html_escape($info->{'parent_name'}),
+            'alg_drug_id'        => $info->{'parent_id'},
+            'class'              => $info->{'class'},
+            'cat'                => $info->{'cat'},
+            'drug'               => $info->{'parent_id'} || $info->{'drug'},
+            'active'             => $info->{'active'},
+            'reaction_text_link' => $info->{'reaction_text_link'},
+            'severity_text_link' => $info->{'severity_text_link'},
+            'source_text_link'   => $info->{'source_text_link'},
+            'edit_info_link'     => $info->{'edit_info_link'},
+            'actionstatus'       => $info->{'actionstatus'},
+            'alt_name'           => $info->{'alt_name'},
+            'num'                => $info->{'num'},
+            'is_link'            => 1,
+            'component'          => [ $info ],
+            'aorm'               => $AORM,
+            'tab'                => $tab,
+            'previous_tab'       => ($previous_tab =~ /\S/ ? $previous_tab : $tab),
+            'tab_' . $tab        => 1,
+            'write_ok'           => $write_ok,
+            'type_' . $AORM      => 1,
+            'no_text_box'        => 1,
+            'make_state'         => $info->{'make_state'},
+            'dodel'              => $info->{'status'} eq IBEX::AlgMed::ACTIVE() ? $info->{'num'} : 0, # inactivate
+            'doudel'             => $info->{'status'} ne IBEX::AlgMed::ACTIVE() ? $info->{'num'} : 0, # activate
+            'set_cmd'            => $info->{'set_cmd'},
+            'drug_title'         => $info->{'parent_name'},
+            'reason_data_item'   => $reason_data_item,
+            'title_end'          => "Click $info->{'parent_name'} to display allergy reaction warnings",
+            'component_list'     => "  $info->{'name'} ($state{$info->{'status'}})" .
+                                    ( $info->{'entered_name'} && $info->{'entered_name'} ne $info->{'name'} ?  "\n Entered component : $info->{'entered_name'}" : '' ),
+          );
+
+          add_component_alg_info(\%parent_info, $info);
+          if ($info->{'entered_parent_name'} =~ /\S/ && lc $info->{'entered_parent_name'} ne lc $info->{'parent_name'}) {
+            $parent_info{'drug_title'} .= "\n Entered brand: $info->{'entered_parent_name'}";
+          }
+          $parent_info{'drug_title'} .= "\nClick $info->{'parent_name'} to display allergy reaction warnings";
+          $parent_allergies{$info->{'sort_usr'}}{$parent_info{'name'}}{$parent_info{'prev_visit'}} = \%parent_info;
+          $info = \%parent_info;
+        }
+      }
+    }
+
+    if ( defined $info ) {
+      if ( $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED() ) {
+        push @confirmed_allergies, $info;
+
+        # Previous visit allergies need to be copied into the list used for the bottom table,
+        # so that the entry stays at the bottom with previous visit info.
+        if ($info->{'previous_visit_num'} || $info->{'data_source'} eq INTERFACE) {
+          my %see_above_copy = %{$info};
+          push @allergies, \%see_above_copy;
+        }
+      } else {
+        push @allergies, $info;
+      }
+    }
+  } else {
+    if ($info->{'ibex'} eq $IBEX && $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED()) {
+      my $ROUTE      = IBEX::AlgMed::get_medication_route_name($info->{'route'}, $SITE, $IDB);
+      my $SCHED      = IBEX::AlgMed::get_prescription_schedule_name($info->{'sched'}, $SITE, $IDB);
+      my $UNIT_DISPLAY = IBEX::AlgMed::get_medication_unit_name($info->{'unit'}, $SITE, $IDB);
+      my $edit_info  = "$info->{dose} $UNIT_DISPLAY $ROUTE $SCHED";
+
+      $info->{'js_edit_info'} = IBEX::Escape::js_escape($edit_info);
+      $info->{'js_edit_info'} = IBEX::Escape::html_escape($info->{'js_edit_info'});
+      $info->{'edit_info'} = $info->{'dose_info'} = IBEX::Escape::html_escape($edit_info);
+
+      my @title;
+      push @title, $info->{'entered_brand'}     if ($info->{'entered_brand'} =~ /\S/);
+      push @title, TAKEN_LABEL . ": $info->{taken}" if ($info->{'taken'} =~ /\S/);
+      push @title, $info->{'cmt'}               if ($info->{'cmt'} =~ /\S/);
+      $info->{'drug_title'}  = '  ' . $info->{'name'} . ( $info->{'alt_name'} =~ /\S/ ? " ($info->{'alt_name'})" : '' ) . "\n" . join("\n", @title) if (@title);
+      $info->{'title_notes'} = 1 if $info->{'drug_title'} =~ /\S/;
+
+      if ($info->{'drug'} =~ /^${\FREE_TEXT}/ && $info->{'nonmed'} eq 'Y') {
+        $info->{'drug_title'} .= "\n" if $info->{'drug_title'} =~ /\S/;
+        $info->{'drug_title'} .= IBEX::AlgMed::NONMED_TEXT();
+      }
+
+      $info->{'notes_lbl'} = 'Notes';
+      $info->{'drug_title'} = IBEX::Escape::html_escape($info->{'drug_title'});
+      if ($DO_MEDRECON) {
+        $info->{'rec_stat_list'} = $AlgMed->build_list_str([IBEX::AlgMed::get_reconciliation_options($SITE, $IDB)], $info->{'recstat'});
+      }
+      if (($DO_MEDRECON && $info->{'nonmed'} ne 'Y') || ($DO_CM && $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED())) {
+        push @MPAL, $info;
+      }
+    }
+
+    if ($DO_CM &&
+        ((($tab eq ALL_VISITS || $tab eq PREVIOUS_VISIT) && ($info->{'ibex'} ne $IBEX || $info->{'ibex'} eq $IBEX && $info->{'actionstatus'} ne IBEX::AlgMed::CONFIRMED())) ||
+        ($info->{'ibex'} eq $IBEX && ($tab eq EDIT && $info->{'num'} eq $ANUM)))) {
+
+      next if is_duplicate($info);
+
+      $info->{'tab_v'}   = 1;
+      if ($tab ne EDIT) {
+        $info->{'checkbox'} = 1;
+        $info->{'taken'} = '';
+      }
+      $info->{'sel'} = $SEL++ unless defined $info->{'sel'};
+
+      # Treat previous visit confirmed current meds as unconfirmed so checkboxes will work properly
+      if ($info->{'ibex'} ne $IBEX && $info->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED()) {
+        $info->{'actionstatus'} = IBEX::AlgMed::UNCONFIRMED();
+      }
+
+      $info->{'disp_data_source'} = $info->{'provider'};
+      if ($info->{'provider'} eq ERX_LABEL) {
+        $info->{'disp_data_source'} = ( split ' - ', $info->{'data_source'} )[0];
+        $info->{'data_source_title'} = 'title="e-Rx Source: ' . $info->{'data_source'} . '"' if $info->{'data_source'};
+        $info->{'drug'} = '' if $info->{'drug'} eq FREE_TEXT;
+        $info->{'is_erx'} = 1;
+		$info->{'erx_entry'} = 1;
+        $info->{'show_NA_col'} = $show_NA_col;
+        $info->{'more_info'} = MORE_INFO;
+        push @erx_drug_history, $info;
+      }
+      elsif ($info->{'drug'} =~ /^${\FREE_TEXT}/) {
+        push @FPAL, $info;
+      }
+      elsif ($info->{'drug'} eq 'ftm') {
+        push @FPAL_C, $info;
+      }
+      else {
+        push @TPAL, $info;
+      }
+    }
+  }
+}
+
+# Insert prescriptions for Current Medications when viewing Previous visit or All visits.
+if ($DO_CM && ($tab eq ALL_VISITS || $tab eq PREVIOUS_VISIT)) {
+  my %RX = %{ $AlgMed->get_previous_visit_prescriptions() };
+  foreach my $pibex (sort { lc $a cmp lc $b } keys %RX) {
+    $got_previous_data = 1;
+    foreach my $dinfo (@{$RX{$pibex}}) {
+
+      $dinfo->{'name'} = $dinfo->{'dname'};
+      $dinfo->{'html_name'} = IBEX::Escape::html_escape($dinfo->{'name'});
+      $dinfo->{'js_name'} = IBEX::Escape::js_escape($dinfo->{'name'});
+      $dinfo->{'doseform'} = " : $dinfo->{'form'} : $dinfo->{'base_unit'} : $dinfo->{'route'}";
+      $dinfo->{'html_doseform'} = IBEX::Escape::html_escape($dinfo->{'doseform'});
+      $dinfo->{'sched'} = $dinfo->{'schedule'};
+      $dinfo->{'cmt'} = $dinfo->{'short_notes'};
+      $dinfo->{'html_cmt'} = IBEX::Escape::html_escape($dinfo->{'cmt'});
+
+      next if is_duplicate($dinfo);
+
+      $AlgMed->add_provider($dinfo->{'usr'});
+      $dinfo->{'tab_v'}    = 1;
+      $dinfo->{'checkbox'} = 1;
+      $dinfo->{'sel'}      = $SEL++ unless defined $dinfo->{'sel'};
+      $dinfo->{'date'}     = IBEX::Time::short_date_time($dinfo->{'sysdate'});
+      $dinfo->{'cat'}      = '0';
+      $dinfo->{'class'}    = '0';
+      $dinfo->{'status'}   = IBEX::AlgMed::ACTIVE();
+      $dinfo->{'ibex'}     = $pibex;
+      $dinfo->{'type'}     = CURRENT_MEDS;
+      $dinfo->{'multi'}    = '';
+      $dinfo->{'ccd_date'} = $dinfo->{'sysdate'};
+      $dinfo->{'disp_data_source'} = $dinfo->{'provider'};
+      $dinfo->{'type_' . $AORM} = 1;
+
+      IBEX::AlgMed::resolve_codes($dinfo, $SITE, $IDB);
+
+      if ($dinfo->{'ndc'}) {
+        push @TPAL, $dinfo;
+      } elsif ($dinfo->{'status'} eq 'C') {
+        # @TPAL_FT_C holds freetext drugs converted to FDB from Multum
+        $dinfo->{'no_link'} = 1;
+        push @TPAL_FT_C, $info;
+      } else {
+        # @TPAL_FT holds true freetext drugs from trx table
+        $dinfo->{'no_link'} = 1;
+        $dinfo->{'true_freetext'} = 1;
+        push @TPAL_FT, $dinfo;
+      }
+    }
+  }
+}
+
+if (($DO_CM || $DO_ALG) && !$got_previous_data && !$got_ccd_data && !$GOTTAB) {
+  $tab = QUICK_LIST;
+  $AlgMed->process_quicklist_entries();
+  my $obsolete = $AlgMed->get_obsolete_drugs();
+  foreach(@confirmed_allergies, @allergies, @MPAL) {
+    mark_obsolete($_, $obsolete);
+  }
+}
+
+my @col_labels;
+my @column_headings;
+my @ft_column_headings;
+if ($DO_CM) {
+  @ft_column_headings = @column_headings = (
+    { 'lbl'  => 'Dose',     'size' =>  3, 'type' => 'dose', 'text' => 1, 'maxlength' => 8 },
+    { 'lbl'  => 'Unit',     'size' =>  9, 'type' => 'unit' },
+    { 'lbl'  => 'Route',    'size' =>  9, 'type' => 'route' },
+    { 'lbl'  => 'Schedule', 'size' => 17, 'type' => 'sched' },
+  );
+  if ($tab eq PREVIOUS_VISIT) {
+    push @column_headings,  { 'lbl' => DATE_LABEL, 'no_input' => 1 };
+    push @ft_column_headings, { 'lbl' => '&nbsp;', 'empty_cell' => 1 };
+  }
+  push @column_headings, { 'lbl'  => TAKEN_LABEL, 'size' => 9, 'type' => 'taken', 'text' => 1, 'maxlength' => 20 };
+  push @ft_column_headings, { 'lbl'  => TAKEN_LABEL, 'size' => 9, 'type' => 'taken', 'text' => 1, 'maxlength' => 20 };
+} elsif ($DO_ALG) {
+  my $apply_to_all = ($tab eq EDIT);
+  @ft_column_headings = @column_headings = (
+    { 'lbl' => 'Reaction', 'apply_to_all' => $apply_to_all, 'type' => 'reaction', 'size' =>  9 },
+    { 'lbl' => 'Severity', 'apply_to_all' => $apply_to_all, 'type' => 'severity', 'size' =>  9 },
+    { 'lbl' => 'Source',   'apply_to_all' => $apply_to_all, 'type' => 'source',   'size' => 19 },
+  );
+  if ($tab  eq PREVIOUS_VISIT) {
+    push @column_headings, { 'lbl' => 'Date', 'apply_to_all' => $apply_to_all, 'no_input' => 1, 'type' => 'modified', 'size' =>  20 };
+    push @ft_column_headings, { 'lbl' => '&nbsp;', 'empty_cell' => 1 };
+  }
+  @col_labels = (
+    DATE_LABEL,
+    USER_LABEL,
+    'Allergy',
+    'Reaction',
+    'Severity',
+    'Source',
+    COMMENT_LABEL,
+  );
+}
+
+# Sort the @TPAL by name and store in @PPAL
+my @PPAL = (sort { lc $a->{'name'} cmp lc $b->{'name'} } @TPAL);
+@erx_drug_history = (sort { lc $a->{'name'} cmp lc $b->{'name'} } @erx_drug_history);
+
+my (@active_new_pc, @free_text);
+if ($DO_CM) {
+  my @PCPAL;
+
+  # Sort the @TPAL by date and store in @PCPAL for CCD info listing
+  foreach (sort { $a->{'ccd_date'} cmp $b->{'ccd_date'} } @TPAL) {
+    push @PCPAL, $_;
+  }
+
+  foreach my $item (sort { lc $a->{'name'} cmp lc $b->{'name'} || $b->{'ccd_date'} <=> $a->{'ccd_date'} } (@active_new, @PCPAL)) {
+    next if $item->{'status'} eq IBEX::AlgMed::INACTIVE();
+    my %ccd_item = %{$item};
+    push @active_new_pc, \%ccd_item;
+  }
+} elsif ($DO_ALG) {
+  my @PCAPAL;
+
+  # Sort the @allergies by date and store in @PCAPAL for CCD info listing
+  foreach (sort { $a->{'ccd_date'} cmp $b->{'ccd_date'} } @allergies) {
+    push @PCAPAL, $_;
+  }
+
+  foreach my $item (sort { lc $a->{'name'} cmp lc $b->{'name'} || $b->{'ccd_date'} <=> $a->{'ccd_date'} } (@active_new, @PCAPAL)) {
+    my %ccd_item = %{$item};
+
+    if ( $ccd_item{'drug'} =~ /^${\FREE_TEXT}/ && ($ccd_item{'status'} eq IBEX::AlgMed::ACTIVE() || $ccd_item{'status'} eq IBEX::AlgMed::NEW() || $ccd_item{'status'} eq IBEX::AlgMed::INACTIVE()) ) {
+      push @free_text, \%ccd_item;
+    } elsif ( $ccd_item{'status'} eq IBEX::AlgMed::INACTIVE() ) {
+      push @inactive, \%ccd_item;
+    } else {
+      push @active_new_pc, \%ccd_item;
+    }
+  }
+}
+
+drs_lookup($AlgMed->get_providers());
+
+my @erx_column_headings;
+my $erx_history_fetch;
+# set up the lookup for e-Rx that will occur right after the active PulseCheck entries
+if ( $DO_CM && $show_erx
+     && $tab eq PREVIOUS_VISIT
+     && $PAT->get_field('erx_med_hst_consent') ne 'Y') {
+  @erx_column_headings = @column_headings;
+  $erx_column_headings[4] = {'lbl' => 'Filled', 'no_input' => 1, 'sort' => 1 };
+  if ( $PAT->get_field('rcopia_drug_history') ne 'Y' ) {
+    $erx_history_fetch = 1;
+    $MP->onload( "updateDrugHistory('CM',$SEL)" );
+    @erx_drug_history = ( {
+      'erx_entry'         => 1,
+      'data_source'       => ERX_LABEL,
+      'indicator'          => $erx_drug_hist_indicator,
+    } );
+  }
+  $erx_drug_history[0]->{'sort'} = 1;
+  if ( @erx_drug_history ) {
+    make_header_row ( $erx_drug_history[0], {
+        'source_lbl'      => ( 'e-Rx ' . SOURCE_LABEL() ),
+        'column_headings' => \@erx_column_headings,
+      }
+    );
+  }
+}
+
+# Prepare the ccd data that will be displayed in the Previous Visit/External & Historical tab of the Allergy screen
+my (%shown_checkbox, %js_hash, @hie_alg, @hie_alg_ft, @hie_meds, @hie_meds_ft, @hie_alg_inactive, @hie_alg_other);
+
+my @hie_items = (@inactive, @free_text, @aborted, @canceled, @completed, @held, @suspended, @unknown);
+make_header_row($hie_items->[0], {}) if @hie_items;
+
+my @all_items = (@active_new_pc, @erx_drug_history, @hie_items);
+
+my %pv_info;
+
+# For allergies, look up all necessary previous visit information and store it for use later.
+# Doing it here in one statement instead of the loop below as single repeated statements.
+if ($DO_ALG) {
+  my @lookups;
+
+  foreach(@all_items) {
+    next unless ($_->{'data_source'} eq PULSECHECK && $_->{'previous_visit_num'} =~ /\S/);
+    if ( $_->{'is_parent'} ) {
+      push @lookups, @{$_->{'previous_visit_num'}};
+    } else {
+      push @lookups, $_->{'previous_visit_num'};
+    }
+  }
+  my $sql = 'SELECT * FROM alg WHERE num in(' . join(',', (('?') x @lookups)) . ')';
+  while(my $res = $IDB->select_rows($sql, @lookups)) {
+    $pv_info{$res->{'num'}} = $res;
+  }
+}
+
+my %hiddens = (
+  'anum'        => 'num',
+  'rxcui'       => 'rxcui',
+  'ndc'         => 'ndc',
+  'form_id'     => 'form_id',
+  'drug'        => ( $drugdb->allow_alg_drug_id_as_med() ? 'alg_drug_id' : 'drug' ),
+  'alg_drug_id' => 'alg_drug_id',
+  'form_str'    => 'html_doseform',
+  'alt_name'    => 'html_alt_name',
+  'is_parent'   => 'is_parent',
+  'parent_name' => 'html_parent_name',
+  'parent_id'   => 'parent_id',
+);
+my @hidden_order = keys %hiddens;
+
+foreach my $data (@all_items) {
+  my $lc_name = lc $data->{'name'};
+  $data->{'show_NA_col'} = $show_NA_col;
+
+  $data->{'sel'} = $SEL++ unless defined $data->{'sel'};
+  add_hiddens($data, 'sel', \@hidden_order);
+
+  $data->{'aorm'} ||= $AORM;
+  my $key = get_key($data);
+  my $checkbox_key = ( $data->{'alg_drug_id'} || $data->{'drug'} ). '|' . $lc_name;
+
+  $data->{'status'} = IBEX::AlgMed::get_status_description($data->{'status'});
+  $data->{'reject_txt'} = 'N/A' if $data->{'actionstatus'} eq IBEX::AlgMed::REJECTED();
+
+  if (exists $current{$key} ||            # This exact entry has already been added OR
+     (exists $current{$lc_name} && (  # Something with this name has been added AND
+       # It has a drug num that matches this entry OR
+       ($current{$lc_name}->{$dnum} =~ /\S/ && $current{$lc_name}->{$dnum} eq $_->{$dnum}) ||
+
+       # The numbers do not match, but they're both structured
+       ($current{$lc_name}->{'drug'} ne FREE_TEXT && $current{$lc_name}->{'drug'} =~ /\S/ &&
+        $_->{'drug'} ne FREE_TEXT)
+     ))) {
+    $data->{'see_above_title'} = defined $current{$key} ? $current{$key}->{'name'} : undef;
+    $data->{'see_above_txt'} = CONFIRMED_LABEL;
+  }
+
+  item_dates($data);
+  $data->{'acctnum'} = $ACCTNUM;
+
+  # Create tiptext for each row in the historical section
+  my $tt_info = $data;
+
+  if ($DO_ALG) {
+    if ($data->{'is_parent'} && $data->{'previous_visit_num'}) {
+      $data->{'component_list'} = $data->{'reaction_text'} = $data->{'severity_text'} = $data->{'source_text'} = $data->{'edit_info'} = '';
+      $data->{'comp_info'} = {};
+      $data->{'active_comp_info'} = {};
+      $data->{'_seen_comp_info'} = {};
+      for ( @{$data->{'previous_visit_num'}} ) {
+        my $sel = $pv_info{$_};
+        $data->{'component_list'} .= $sel->{'name'}.' ('.IBEX::AlgMed::get_status_description($sel->{'status'}).")\n" .
+                                     ( $sel->{'entered_name'} ? " Entered component: $sel->{'entered_name'}\n" : '' );
+        IBEX::AlgMed::resolve_codes($sel, $SITE, $IDB);
+        add_component_alg_info($data, $sel);
+      }
+      group_alg_fields ( $data );
+    }
+    else {
+      if (exists $pv_info{$data->{'previous_visit_num'}}) {
+        # For PulseCheck previous visit allergies, substitute info to be displayed
+        # from the previous visit for the historical section.
+        $tt_info = $pv_info{$data->{'previous_visit_num'}};
+        $tt_info->{'status'} = IBEX::AlgMed::get_status_description($tt_info->{'status'});
+        item_dates($tt_info);
+
+        $data = merge_visit_info($tt_info, $data);
+      }
+    }
+  }
+
+  $data->{'drug_title'}  = $tt_info->{'name'} unless exists $data->{'drug_title'};
+  $data->{'tiptext'}     = join("\n", $data->{'drug_title'}, IBEX::Time::date2str($tt_info->{'ccd_date'}));
+  my $user_display = $tt_info->{'datechg'} ? $tt_info->{'usrchg'} : $tt_info->{'usr'};
+  $data->{'tiptext'}    .= "\n" . $data->{'component_list'} if $data->{'component_list'};
+  $data->{'tiptext'}    .=  "\n" . drs_lookup($user_display) if $user_display;
+  $data->{'tiptext'}    .=  "\nInactivation Reason: $tt_info->{'inactivation_reason'}" if $tt_info->{'inactivation_reason'} =~ /\S/;
+  $data->{'tiptext'}    .=  "\n$data->{'title_end'}" if $data->{'title_end'} =~ /\S/ && ! $data->{'component_list'};
+
+  $data->{'tiptext'}   = IBEX::Escape::html_escape($data->{'tiptext'});
+  $data->{'html_name'} = IBEX::Escape::html_escape($data->{'name'});
+  $data->{'html_doseform'} = IBEX::Escape::html_escape($data->{'doseform'});
+  if ($data->{'alt_name'} =~ /\S/) {
+    $data->{'html_alt_name'} = IBEX::Escape::html_escape($data->{'alt_name'});
+    $data->{'disp_alt_name'} = ' ('.$data->{'html_alt_name'}.')';
+  }
+  $data->{'html_cmt'}  = IBEX::Escape::html_escape($data->{'cmt'});
+
+  $data->{'type_' . $AORM} = 1;
+  $data->{'med_alg'} = $data->{'data_source'} eq PULSECHECK || $data->{'data_source'} eq INTERFACE ? 'alg'
+                     : $data->{'data_source'} eq ERX_LABEL ? 'rcopia_drug_history'
+                     : ($DO_ALG ? 'hie_alg' : 'hie_meds');
+
+  IBEX::AlgMed::resolve_codes($data, $SITE, $IDB);
+
+  if ($DO_ALG) {
+    ## Skip PulseCheck allergies confirmed from an HIE allergy because the
+    ## HIE info will be used for the historical section
+    if ($data->{'actionstatus'} eq IBEX::AlgMed::CONFIRMED() && $data->{'data_source'} eq PULSECHECK ) {
+      next if $data->{'previous_visit_num'} !~ /\S/;
+    }
+    my $last_modified_date = $data->{'datechg'} || $data->{'dateadd'};
+    $data->{'modified'} = IBEX::Time::date2str($last_modified_date);
+
+    if (!exists $current{$key} || (exists $current{$key} && $data->{'actionstatus'} eq IBEX::AlgMed::UNCONFIRMED())) {
+      if ((($data->{'status'} eq 'Active' || $data->{'status'} eq 'New' || $data->{'status'} eq 'Inactive') &&
+           $data->{'actionstatus'} eq IBEX::AlgMed::UNCONFIRMED()) ||
+          ($data->{'data_source'} eq PULSECHECK && $data->{'actionstatus'} eq IBEX::AlgMed::UNCONFIRMED())) {
+
+        # Only display check boxes to the most recent allergies that are not active in PulseCheck
+        my $data_key = get_key($data);
+        $data->{'show_sel_checkboxes'} = (exists $current{$data_key} || exists $current{lc $data->{'name'}}) ? 0 : 1;
+        $data->{'see_above_title'} =  defined $current{$data_key} ? $current{$data_key}->{'name'} : undef;
+        $data->{'show_rej_checkboxes'} = 1;
+        push @{ $js_hash{$checkbox_key} }, "sel|$data->{'sel'}", "reject|$data->{'sel'}";
+      }
+    }
+
+    $data->{'no_text_box'} = 1 unless $data->{'show_sel_checkboxes'};
+    $data->{'is_link'} = ($data->{'drug'} !~ /^${\FREE_TEXT}/) ? 1 : 0;
+
+    if ( $data->{'drug'} =~ /^${\FREE_TEXT}/ && ($data->{'status'} eq 'Active' || $data->{'status'} eq 'New') ) {
+      push @hie_alg_ft, $data;
+    } elsif ( $data->{'status'} eq 'Inactive' ) {
+      push @hie_alg_inactive, $data;
+    } elsif ( $data->{'status'} eq 'Active' || $data->{'status'} eq 'New' ) {
+      push @hie_alg, $data;
+    } else {
+      push @hie_alg_other, $data;
+    }
+  } elsif ($DO_CM) {
+    $data->{'sel_id'}  = $PERSON;
+
+    if ( $pl_required || $picklist_optional ) {
+      # attempt to adjust the NDC to a pick list selection
+      $data->{'ndc'} = $drugdb->get_picklist_ndc_by_ndc_match( $ORG->{'currentmedspicklistcs'}, $data->{'ndc'} );
+    }
+
+    if ($data->{'actionstatus'} ne IBEX::AlgMed::CONFIRMED() && $data->{'actionstatus'} ne IBEX::AlgMed::REJECTED()) {
+      if ($data->{'status'} eq 'Active' || $data->{'status'} eq 'New' || ($data->{'actionstatus'} eq IBEX::AlgMed::UNCONFIRMED && $data->{'ibex'} eq $IBEX)) {
+        $data->{'show_sel_checkboxes'} = 1 unless exists $current{$key};
+        # Users can only reject entries receives from an HIS.
+        if ( $data->{'provider'} eq INTERFACE ) {
+          $data->{'show_rej_checkboxes'} = 1;
+        }
+        push @{ $js_hash{$checkbox_key} }, "sel|$data->{'sel'}";
+        push @{ $js_hash{$checkbox_key} }, "reject|$data->{'sel'}" unless exists $data->{'trx_prescription'};
+      }
+    }
+
+    if ($DO_CM) {
+      if ( $data->{'is_erx'} ) {
+        $data->{'html_name'} = IBEX::Escape::html_escape($data->{'name'});
+        $data->{'html_doseform'} = '';
+        if ( $data->{'source_not_selectable'} eq 'Y' ) {
+          $data->{'show_sel_checkboxes'} = 0;
+          $data->{'see_above_txt'} = '';
+        }
+      }
+      elsif ( ! ( $data->{'form_id'} || ( $drugdb->allow_alg_drug_id_as_med() && $data->{'alg_drug_id'} ) ) ) {
+        $data->{'see_above_txt'} = NO_FORMULATION unless $erx_history_fetch;
+        delete $data->{'show_sel_checkboxes'};
+      }
+    }
+
+    $data->{'no_text_box'} = 1 unless $data->{'show_sel_checkboxes'};
+
+    if ($data->{'drug'} =~ /^${\FREE_TEXT}/) {
+      $data->{'status'} = IBEX::AlgMed::get_status_description($data->{'status'});
+      push @hie_meds_ft, $data;
+    } else {
+      push @hie_meds, $data;
+    }
+  }
+}
+
+
+# Combine the free text meds for displaying on the Previous Visit/External & Historical
+foreach my $ft (@FPAL) {
+  IBEX::AlgMed::resolve_codes($ft, $SITE, $IDB);
+
+  my %ft_meds = %{$ft};
+
+  item_dates(\%ft_meds);
+  $ft_meds{'status'}    = IBEX::AlgMed::get_status_description($ft_meds{'status'});
+  $ft_meds{'html_name'} = IBEX::Escape::html_escape($ft_meds{'name'});
+  $ft_meds{'html_cmt'}  = IBEX::Escape::html_escape($ft_meds{'cmt'});
+
+  push @hie_meds_ft, \%ft_meds;
+}
+set_group_row_colors (\@FPAL);
+
+# Sort by date and set row colors
+my (@active, @other);
+foreach(@hie_meds, @hie_alg) {
+  if ($_->{'status'} eq 'Active' || $_->{'status'} eq 'New' || $_->{'data_source'} eq PULSECHECK) {
+    push(@active, $_);
+  } else {
+    push(@other, $_);
+  }
+}
+set_group_row_colors(\@active);
+set_group_row_colors(\@other);
+
+@hie_meds_ft = sort { $b->{'ccd_date'} <=> $a->{'ccd_date'} } @hie_meds_ft;
+@hie_alg_ft = sort { lc $a->{'name'} cmp lc $b->{'name'} || $b->{'ccd_date'} <=> $a->{'ccd_date'} } @hie_alg_ft;
+set_group_row_colors(\@hie_meds_ft, \@hie_alg_ft);
+
+@hie_alg_inactive = sort { lc $a->{'name'} cmp lc $b->{'name'} || $b->{'ccd_date'} <=> $a->{'ccd_date'} } @hie_alg_inactive;
+set_group_row_colors(\@hie_alg_inactive);
+
+@hie_alg_other = sort { lc $a->{'name'} cmp lc $b->{'name'} || $b->{'ccd_date'} <=> $a->{'ccd_date'} } @hie_alg_other;
+set_group_row_colors(\@hie_alg_other);
+
+# Update all the CCD info if necessary
+if ($GOTHIE && $tab eq PREVIOUS_VISIT && ($DO_ALG || $DO_CM)) {
+  $AlgMed->update_ccd_info();
+}
+
+my $drug_xref = ($DO_CM) ? $AlgMed->get_drug_xref() : {};
+foreach my $entry (@confirmed_allergies, @component_allergies, @allergies, @MPAL, @PPAL) {
+  # Roll up component information into the parent row. If there are any active
+  # component entries, take only the active component information. But if all entries are
+  # inactive, take every entry instead of no entries.
+  if ($DO_ALG && ref $entry->{'component'} eq ref []) {
+    # If there is only one component and it matches the name of the
+    # parent, compress the parent->child into a single entry
+    if (@{$entry->{'component'}} == 1 && lc $entry->{'name'} eq lc $entry->{'component'}->[0]->{'name'}) {
+      $entry = $entry->{'component'}->[0];
+    } else {
+      group_alg_fields($entry);
+    }
+  }
+  $entry->{'got_previous_data'} = $got_previous_data;
+  $entry->{'date_lbl'}          = DATE_LABEL;
+  $entry->{'user_lbl'}          = USER_LABEL;
+  $entry->{'user_inits'}        = IBEX::Escape::html_escape($drs{ $entry->{'usr'} }->{'init'});
+  $entry->{'user_name'}         = IBEX::Escape::html_escape($drs{ $entry->{'usr'} }->{'name'});
+  $entry->{'html_parent_name'}  = IBEX::Escape::html_escape($entry->{'parent_name'});
+  $entry->{'html_parent_id'}    = IBEX::Escape::html_escape($entry->{'parent_id'});
+  $entry->{'html_doseform'}     = IBEX::Escape::html_escape($entry->{'doseform'});
+  if ($entry->{'alt_name'} =~ /\S/) {
+    $entry->{'html_alt_name'} = IBEX::Escape::html_escape($entry->{'alt_name'});
+    $entry->{'disp_alt_name'} = ' (' . $entry->{'html_alt_name'} . ')';
+  }
+  if ($entry->{'drug'} !~ /\S/) {
+    $entry->{'drug'} = $drug_xref->{ $entry->{'dname'} };
+  }
+  default_links($entry, 'edit_info', 'reaction_text', 'severity_text', 'source_text');
+}
+foreach (@hie_meds) {
+  $_->{'drug'} = $drug_xref->{ $_->{'dname'} } unless $_->{'drug'} =~ /\S/;
+}
+
+my $categories_and_classes = [];
+my $ql_link_type;
+my ( $cat_list,  $class_list ) = get_classes_and_categories();
+if ($write_ok || $DO_MEDRECON) {
+  if ($tab eq CLASSES_AND_CATEGORIES) {
+    if ( $drugdb->has_allergy_category() ) {
+      push @{$categories_and_classes}, {
+        'lbl' => 'Categories',
+        'list' => $cat_list,
+        'column_headings' => \@column_headings,
+        'comment_lbl' => COMMENT_LABEL,
+        'sel' => 1,
+      };
+    }
+    push @{$categories_and_classes}, { 'lbl' => 'Classes',
+      'list' => $class_list,
+      'column_headings' => \@column_headings,
+      'comment_lbl' => COMMENT_LABEL,
+      'sel' => 2,
+    };
+
+  } elsif ($tab eq QUICK_LIST) {
+    generate_quick_list($AlgMed, \@ITEM_LIST);
+    $ql_link_type = ($DO_ALG ? 'A' : $DO_CM ? 'C' : undef);
+    $tmpl->param('ql_link_type' => $ql_link_type);
+
+  } elsif ($tab eq EDIT) {
+    $tab_hdr = 'Edit ' . ($DO_ALG ? 'Allergy' : 'Current Medication');
+    $sel = 0;
+    my %seen;
+    for my $num ( split ( /_/, $ANUM ) ) {
+      foreach (grep { $_->{'num'} eq $num } ($DO_ALG ? (@confirmed_allergies, @component_allergies) : (@PPAL, @FPAL))) {
+        next if $_->{'is_parent'} || $seen{$_->{'num'}}++;
+        $_->{'sel'} = $sel;
+        if ($_->{'status'} eq IBEX::AlgMed::INACTIVE()) {
+          $_->{'no_text_box'} = 1;
+          $_->{'no_sel'} = 1;
+        }
+        push @ITEM_LIST, $_;
+        $sel++;
+      }
+    }
+
+    $edit_parent = $ITEM_LIST[0]->{'parent_name'} =~ /\S/ ? $ITEM_LIST[0]->{'parent_name'} : $ITEM_LIST[0]->{'name'};
+
+  } elsif ( $tab eq PREVIOUS_VISIT || $tab eq ALL_VISITS ) {
+    @ITEM_LIST = @PPAL;
+
+  } elsif ($tab eq MED_RECONCILIATION) {
+    @ITEM_LIST = grep { $_->{'status'} eq IBEX::AlgMed::ACTIVE() } @MPAL;
+
+  } else {
+    $tab = SEARCH;
+    if ( $DO_ALG || $DO_CM ) {
+      $tmpl->param('medsch' => 1);
+      if ( $MEDSCH ) {
+        do_search($BRAND, \@ITEM_LIST) if ($BRAND =~ /\S/);
+      }
+    }
+  }
+}
+
+set_group_row_colors(\@ITEM_LIST);
+pick_list_lookup(@ITEM_LIST);
+
+# Mark the items already selected so that the checkbox will not be displayed
+foreach (@ITEM_LIST) {
+  my $lc_name = lc $_->{'name'};
+  $_->{'type_' . $AORM} = 1;
+  pick_list_icon($_);
+  add_hiddens($_, 'sel', \@hidden_order);
+  my $see_above_txt;
+  if ( $DO_CM && $drugdb->allow_alg_drug_id_as_med() && $_->{'drug'} && ! $_->{'ndc'} ) {
+    $_->{'alg_drug_id'} = ($drugdb->get_drug_info_by_drug_id($_->{'drug'})->[0])->{'alg_drug_id'};
+  }
+  my $key = get_key($_);
+  my $dnum  = $_->{'alg_drug_id'} || $_->{'dnum'} || $_->{'drug'} || '';
+  if (exists $current{$key} ||            # This exact entry has already been added OR
+     (exists $current{$lc_name} && (  # Something with this name has been added AND
+       # It has a drug num that matches this entry OR
+       ($current{$lc_name}->{$dnum} =~ /\S/ && $current{$lc_name}->{$dnum} eq $_->{$dnum}) ||
+
+       # The numbers do not match, but they're both structured
+       ($current{$lc_name}->{'drug'} ne FREE_TEXT && $current{$lc_name}->{'drug'} =~ /\S/ &&
+        $_->{'drug'} ne FREE_TEXT)
+  ))) {
+    $see_above_txt = CONFIRMED_LABEL;
+  }
+  if ( $_->{'type'} eq CURRENT_MEDS ) {
+		if ( $_->{'source_not_selectable'} eq 'Y' ) {
+			$_->{'show_sel_checkboxes'} = 0;
+			$_->{'see_above_txt'} = '';
+		}
+	  elsif ( ! ( $_->{'form_id'} || ( $drugdb->allow_alg_drug_id_as_med() && $_->{'alg_drug_id'} ) ) ) {
+			$see_above_txt = NO_FORMULATION;
+		}
+	}
+  if ($see_above_txt) {
+    $_->{'hidebox'} = 1;
+    $_->{'see_above_txt'} = $see_above_txt;
+    $_->{'see_above_title'} = defined $current{$key} && lc $current{$key}->{'name'} ne lc $lc_name ? $current{$key}->{'name'} :
+                              defined $current{$lc_name} && $current{$lc_name}->{$dnum} eq $_->{$dnum} && lc $current{$lc_name}->{'name'} ne $lc_name ? $current{$lc_name}->{'name'} :
+                              undef;
+    $_->{'no_text_box'} = 1 if $tab ne EDIT;
+  }
+  $_->{'tab_pv'}  = ($tab eq PREVIOUS_VISIT || $DO_MEDRECON);
+}
+
+my @FT_OPTIONS = @{ $AlgMed->get_free_text_options() };
+unless ($tab eq MED_RECONCILIATION) {
+  my $last_ft_sel;
+  if (@FT_OPTIONS) {
+    $last_ft_sel = $FT_OPTIONS[-1]->{'sel'}; # We need to give the new ft entry box its own 'sel' value (after the other options), otherwise it
+                                             # will be assigned the next value of $SEL++ below; this value could collide with the other ft options.
+  } else {
+    $last_ft_sel = IBEX::AlgMed::FREE_TEXT_OPTIONS_START;
+  }
+  push(@FT_OPTIONS, {'input' => 1, 'sel' => $last_ft_sel+1}); # Free text input at the bottom of the list
+}
+
+foreach my $opt (@FT_OPTIONS) {
+  my @inputs = @{IBEX::Utils::copy_struct(\@column_headings)};
+  $opt->{'cat'} = 0;
+  $opt->{'class'} = 0;
+  $opt->{'drug'} = FREE_TEXT;
+  $opt->{'sel'} = $SEL++ unless defined $opt->{'sel'};
+
+  foreach(@inputs) {
+    $_->{'sel'} = $opt->{'sel'};
+    $_->{'tab_' . $tab} = 1;
+  }
+  if ( $DO_CM && $tab eq PREVIOUS_VISIT ) {
+    my $tmp_input = pop @inputs;
+    push @inputs, {'empty_cell' => 1}, $tmp_input;
+  }
+  if ($DO_ALG && $tab eq PREVIOUS_VISIT) {
+    push @inputs, {'empty_cell' => 1};
+  }
+  $opt->{'tab_' . $tab} = 1;
+  $opt->{'inputs'} = \@inputs;
+  $opt->{'type_' . $AORM} = 1;
+  $opt->{'write_ok'} = $write_ok;
+  $opt->{'html_name'} = IBEX::Escape::html_escape($opt->{'name'});
+  if ((exists $current{get_key($opt)} || (exists $current{lc $opt->{'name'}} && $current{lc $opt->{'name'}}->{'drug'} eq FREE_TEXT)) && !$DO_MEDRECON) {
+    $opt->{'hide_sel_checkboxes'} = 1;
+    $opt->{'see_above_txt'} = CONFIRMED_LABEL;
+    $opt->{'no_text_box'} = 1;
+  }
+}
+set_group_row_colors(\@FT_OPTIONS);
+
+my $hidden_alert;
+if ($HIDE_SHOW ne 'S' && $inactive_exists) {
+  $hidden_alert = "Click 'Show Inactive' to view all entries above.<br>";
+}
+
+# Do not show "Apply to All" unless the Edit tab shows multiple active items.
+if ($tab eq EDIT && (grep { $_->{'status'} eq IBEX::AlgMed::ACTIVE() } @ITEM_LIST) < 2) {
+  foreach(@column_headings) {
+    delete $_->{'apply_to_all'};
+  }
+}
+
+my $json_text = JSON::objToJson(\%js_hash);
+# General information
+$tmpl->param(
+  'write_ok'       => $write_ok,
+  'previous_tab'   => $previous_tab,
+  'type_' . $AORM  => 1,
+  'tab_' .  $tab   => 1,
+  'tab_v'          => ($tab eq ALL_VISITS || $tab eq PREVIOUS_VISIT),
+  'tab_pv'         => ($tab eq PREVIOUS_VISIT),
+  'user_lbl'       => USER_LABEL,
+  'date_lbl'       => DATE_LABEL,
+  'confirm_lbl'    => CONFIRM_LABEL,
+  'reject_lbl'     => REJECT_LABEL,
+  'ccd_status_lbl' => CCD_STATUS_LABEL,
+  'source_lbl'     => ( @active_new_pc || ! @erx_column_headings ? SOURCE_LABEL : 'e-Rx ' . SOURCE_LABEL ),
+  'name_lbl'       => ($DO_ALG ? 'Allergy' : 'Drug Name'),
+  'column_headings'=> ( @active_new_pc || ! @erx_column_headings ? \@column_headings : \@erx_column_headings ),
+  'ft_column_headings'=> \@ft_column_headings,
+  'comment_lbl'    => COMMENT_LABEL,
+  'order_lbl'      => 'Dose/Route/Schedule',
+  'taken_lbl'      => TAKEN_LABEL,
+
+  'ft_hdr'         => 'Free Text',
+  'ft_lbl'         => 'Free Text: (these entries do not trigger interaction warnings!)',
+
+  'item_list'      => ($tab ne PREVIOUS_VISIT ? \@ITEM_LIST : []),
+  'empty_list'     => ($tab eq QUICK_LIST ? 'There are no items in your quick list.' : $DO_MEDRECON ? 'No recorded medications' : ''),
+
+  'show_search_cbx'=> $show_search_cbx,
+  "s_type_$s_type" => 1,
+  'drug_pl_lbl'    => 'Pick List Only',
+  'ft_list'        => ($tab ne EDIT ? \@FPAL : []),
+  'ft_list_c'      => [@FPAL_C, @TPAL_FT_C, @TPAL_FT],
+  'ft_options'     => \@FT_OPTIONS,
+
+  # TODO: Get/set for this
+  'ft_note'        => $AlgMed->{'free_text_note'},
+
+  'show_NA_col'            => $show_NA_col,
+  'categories_and_classes' => $categories_and_classes,
+);
+
+my $ccd_items;
+if ($DO_ALG && $tab eq PREVIOUS_VISIT) {
+  pick_list_lookup(@hie_alg, @hie_alg_inactive, @hie_alg_other);
+  foreach(@hie_alg, @hie_alg_inactive, @hie_alg_other) {
+    pick_list_icon($_);
+  }
+  $ccd_items = \@hie_alg;
+  $tmpl->param(
+    'ccd_items_ft'     => \@hie_alg_ft,
+    'hie_alg_inactive' => \@hie_alg_inactive,
+    'hie_alg_other'    => \@hie_alg_other,
+  );
+} elsif ($DO_CM && ($tab eq PREVIOUS_VISIT || $tab eq ALL_VISITS)) {
+  pick_list_lookup(@hie_meds);
+  pick_list_icon($_) foreach(@hie_meds);
+  $ccd_items = \@hie_meds;
+  $tmpl->param(
+    'ccd_items_ft'     => \@hie_meds_ft,
+    'hie_alg_inactive' => [],
+    'hie_alg_other'    => [],
+  );
+}
+
+# If Current Meds and on the previous visit tab, then remove any non-previous visits
+if ($DO_CM && $tab eq PREVIOUS_VISIT && $prev_visit_ibex && @{$ccd_items}) {
+  $ccd_items = remove_previous_visits($prev_visit_ibex, $ccd_items);
+}
+
+if (@{$ccd_items}) {
+  make_header_row ( $ccd_items->[0], {} ) unless $ccd_items->[0]->{'do_header_row'};
+  foreach(@{$ccd_items}) {
+    $_->{'sel'} = $SEL++ unless defined $_->{'sel'};
+    add_hiddens($_, 'sel', \@hidden_order) unless $_->{'hiddens'};
+  }
+  $tmpl->param('ccd_items' => $ccd_items);
+}
+
+my @submit_buttons;
+
+if ($write_ok && ! ( $tab eq SEARCH && @ITEM_LIST == 0 )) {
+  $submit_type = $tab eq EDIT() ? 'Update' : 'Enter';
+  @submit_buttons = (
+    {'name'=>'submit', 'value'=> $submit_type},
+  );
+  if ($DO_MEDRECON) {
+    if ($user_grid->is_write( IBEX::Permission::INSTRUCTIONS() )) {
+      push @submit_buttons, {'name'=>'submit','value'=>$submit_type.'/DCI'};
+    }
+    if ($user_grid->is_write( IBEX::Permission::DISPOSITION() )) {
+      push @submit_buttons, {'name'=>'submit','value'=>$submit_type.'/Dispo'};
+    }
+  }
+  else {
+    if ($DO_ALG) {
+      if ($ORG->{'gotmeds'} eq 'Y' && $user_grid->is_at_least_read( IBEX::Permission::CHANGE_PATIENT() )) {
+        push @submit_buttons, {'name'=>'submit','value'=>$submit_type.'/Current Meds'};
+      }
+    }
+    elsif ($DO_CM) {
+      if ($user_grid->is_at_least_read( IBEX::Permission::ALLERGIES() )) {
+        push @submit_buttons, {'name'=>'submit','value'=>$submit_type.'/Allergies'};
+      }
+    }
+    if ($OPTS->get_option( IBEX::OrgOptions::PROBLEM_LIST() ) eq IBEX::OrgOptions::YES() &&
+        $user_grid->is_at_least_read( IBEX::Permission::PROBLEM_LIST() )) {
+      push @submit_buttons, {'name'=>'submit','value'=>$submit_type.'/Problem List'};
+    }
+    if (($tab ne QUICK_LIST && ($tab eq CLASSES_AND_CATEGORIES || @ITEM_LIST) && ! $ANUM)) {
+      push @submit_buttons, {'name'=>'ql','value'=>'Add to Quick List'};
+    }
+  }
+  $tmpl->param('submit_buttons'=>\@submit_buttons);
+}
+
+my @dropdown_list;
+if ($DO_ALG) {
+  @dropdown_list = (
+      {'name' => 'reaction_list', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_reaction_options($SITE, $IDB)])},
+      {'name' => 'severity_list', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_severity_options($SITE, $IDB)])},
+      {'name' => 'source_list',   'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_source_options($SITE, $IDB)])},
+  );
+  if ($tab eq EDIT) {
+    push(@dropdown_list,
+      {'name' => 'reaction_list_w_blank', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_reaction_options($SITE, $IDB)], 1, {'name' => 'Apply to All', 'id' => ''})},
+      {'name' => 'severity_list_w_blank', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_severity_options($SITE, $IDB)], 1, {'name' => 'Apply to All', 'id' => ''})},
+      {'name' => 'source_list_w_blank',   'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_allergy_source_options($SITE, $IDB)], 1, {'name' => 'Apply to All', 'id' => ''})},
+    );
+  }
+} else {
+  @dropdown_list = (
+      {'name' => 'sched_list', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_prescription_schedule_options($SITE, $IDB)])},
+      {'name' => 'route_list', 'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_medication_route_options($SITE, $IDB)])},
+      {'name' => 'unit_list',  'data' => IBEX::AlgMed::build_option_list([$AlgMed->get_medication_unit_options($SITE, $IDB)])},
+  );
+  if ($DO_MEDRECON) {
+    $tmpl->param(
+      'rec_stat_lbl'   => 'Reconciliation Status',
+      'rec_stat_list'  => $AlgMed->build_list_str([IBEX::AlgMed::get_reconciliation_options($SITE, $IDB)], $info{'recstat'}, { 'id' => '', 'name' => 'Apply to all' }),
+      'rec_notes_lbl'  => 'Reconciliation<BR>Notes',
+      'rec_note_all'   => 'Note: Entries below apply to all medications',
+    );
+  }
+}
+
+our($print_lbl, $no_medrec_msg_end) = ();
+if ($DO_MEDRECON && $ORG->{'exitcopy'} > 0 && $user_grid->is_at_least_read(IBEX::Permission::MED_RECONCILIATION())) {
+  $print_lbl = 'Print Reconciliation Record';
+} else {
+  my $ALGREQ = ($di_obj->get(IBEX::DataItems::ALLERGY()) eq 'R');
+  if ($ORG->{'trcopy'} > 0
+      && ($user_grid->is_at_least_read(IBEX::Permission::PHYSICIAN_CHART())
+          || $user_grid->is_at_least_read(IBEX::Permission::TRIAGE()))
+      && !($TRIAGE == 1 && $ALGREQ && @confirmed_allergies == 0) ) {
+    $print_lbl = 'Print Triage Record';
+  }
+}
+
+# Message displayed by template when there is no value in 'medrec' or
+# 'person' or 'acctnum'
+my @missing;
+push(@missing, 'Medical Record Number') if $MEDREC !~ /\S/;
+push(@missing, 'Person ID')             if $GOTHIE && $PERSON !~ /\S/;
+push(@missing, 'Account Number')        if $GOTHIE && $ACCTNUM !~ /\S/;
+if (@missing) {
+  my $word           = 'is';
+  $missing_fields = $missing[0];
+  if (@missing > 1) {
+    $word           = 'are';
+    $missing_fields = join('&nbsp;and&nbsp;', @missing[ -2, -1 ]);
+    $missing_fields = $missing[0] . ',&nbsp;' . $missing_fields if @missing == 3;
+  }
+
+  my $pat_data_needed = $GOTHIE ? "Medical Record Number, Person ID, and Account Number" : "Medical Record Number";
+  $no_medrec_msg_end   = "$word not assigned. The patient needs a $pat_data_needed before you can view all allergy and medication entries.";
+}
+
+my $cur_tab = $DO_CM ? IBEX::Tabs::MEDICATIONS(): $DO_MEDRECON ? IBEX::Tabs::RECONCILIATION() : IBEX::Tabs::ALLERGIES();
+my $tab_obj = IBEX::Tabs->new(
+  'mp'     => $MP,
+  'active' => $cur_tab,
+  'ibex'   => $IBEX,
+  'type'   => IBEX::Tabs::ALL_MED_PRO_TABS(),
+);
+$tab_obj->set_header_content();
+
+#
+# Output the HTML for the page
+#
+
+$MP->stylesheets('/stylesheet/ibex1s.css', '/stylesheet/Charting.css', '/stylesheet/index.css');
+$MP->javascript({
+    '/javascript/forms.js'       => 'load',
+    '/client06.js'               => 'load',
+    '/javascript/ibex1s.js'      => 'load',
+    '/javascript/char_filter.js' => 'queue',
+    '/javascript/cookie.js'      => 'queue',
+});
+$MP->javascript({'/javascript/popup_iframe.js' => 'queue'}) if $DO_ALG;
+
+unless ($DO_MEDRECON) {
+  ## if we have eRx on, we need to check the eligibility demographics data
+  if ($has_erx) {
+    require IBEX::WS::ERx::Helper;
+    IBEX::WS::ERx::Helper::eligibility_check($MP);
+  }
+}
+
+print  $MP->get_display();
+do_js();
+print '<center>', "\n\n";
+
+if ( $DO_MEDRECON ) {
+  do_med_recon_summaries();
+} else {
+  do_confirmed();
+}
+
+print '<br>', $hidden_alert if $hidden_alert;
+
+if ( $DO_ALG ) {
+  print
+    '<div align="right" style="border-bottom:0px;text-align:right;padding-right:4px;display:none;position:absolute;border-width:2px;border-color:#808080 #c0c0c0 #000000 #404040;background-color:#6480AC;" id="closeReport">',
+    '  <a href="" style="color:#FFF;text-decoration:underline;" onclick="closeIframe(); return false"><b>Close</b></a>' ,
+    '  &nbsp;&nbsp;&nbsp;',
+    '</div>';
+}
+
+print '<br>';
+
+if ( $DO_MEDRECON || $write_ok ) {
+  unless ($tab eq SEARCH) {
+    print '<form method="post" name="list" id="listForm" onsubmit="return sub_check(this.id)" action="ibex1t.ibx">';
+  }
+
+  print '<table class="grid headerTab" id="unconfirmedTable">', "\n";
+
+  do_tabs();
+
+  if ($tab eq SEARCH) {
+    # current meds, allergies, & picklist supersearch
+    do_super_search();
+  }
+
+  print '</table>';
+  print
+    '<form method="post" name="list" id="listForm" onsubmit="return sub_check(this.id)" action="ibex1t.ibx">',
+    '<input type="hidden" name="p" value="', $IBEX, '">',
+    '<input type="hidden" name="aorm" value="', $AORM, '">',
+    '<input type="hidden" name="tab" value="', $tab, '">',
+    '<input type="hidden" name="tr" value="', $TRIAGE, '">',
+    '<!-- The tables used for selections -->',
+    '<table class="grid headerTab" id="unconfirmedTable">';
+
+  do_selections();
+
+  print
+    '</table></form>', "\n";
+
+} else {
+  if ( $DO_ALG ) {
+    print '<a href="javascript:displayReport(', $IBEX, ');">Allergy Audit&nbsp;</a>';
+  }
+}
+
+do_print_button() if $print_lbl;
+
+print '</center>';
+print $MP->bottom();
+
+# Meaningful Use (MU) - Access logging
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+if ($DO_ALG) {
+  $EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'ALLERGIES ACCESSED',
+  'data'     => [],
+      }));
+ }
+if($DO_CM) {
+    $EMR->write_lines(IBEX::EMR::Line->new({
+     'sys_time' => IBEX::Time::timestamp(),
+     'user'     => $USER,
+     'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+     'section'  => IBEX::EMR::SECT_ADMIN(),
+     'part'     => 'CURRENT MEDICATIONS ACCESSED',
+     'data'     => [],
+    }));
+ }
+
+sub add_component_alg_info {
+  my ($parent, $child) = @_;
+
+  for ( 'reaction_text', 'severity_text', 'source_text', 'edit_info' ) {
+    $parent->{$_} = $child->{$_} unless exists $parent->{$_};
+    if ($child->{$_} =~ /\S/ && !$parent->{'_seen_comp_info'}->{$_}->{lc($child->{$_})}++) {
+      push(@{$parent->{'comp_info'}->{$_}}, $child->{$_});
+      if ($child->{'status'} eq IBEX::AlgMed::ACTIVE()) {
+        push(@{$parent->{'active_comp_info'}->{$_}}, $child->{$_});
+      }
+    }
+  }
+
+  return;
+}
+
+sub add_hiddens {
+  my ($item, $unique_id, $hidden_order) = @_;
+  my @hidden_list;
+  foreach my $hidden_name (@{$hidden_order}) {
+    my $key = $hiddens{$hidden_name};
+    if ($item->{$key} =~ /\S/) {
+      push(@hidden_list, {'name' => "$hidden_name|$item->{$unique_id}", 'value' => $item->{$key}});
+    }
+  }
+
+  $item->{'hiddens'} = \@hidden_list;
+}
+
+sub allergy_sort {
+  my ($sort_field, $list, $direction) = @_;
+
+  if ($direction eq 'd') { # Descending
+    @{$list} = sort { lc $b->{$sort_field} cmp lc $a->{$sort_field} } @{$list};
+  } else {
+    @{$list} = sort { lc $a->{$sort_field} cmp lc $b->{$sort_field} } @{$list};
+  }
+
+  return;
+}
+
+# Given a hashref and a list of keys within that hashref, create the links
+# that go in the confirmed table for each of the keys.  Handles defaulting
+# empty links to "____", and making links non-clickable based on settings.
+sub default_links {
+  my $h = shift;
+
+  foreach(@_) {
+    my $link_key = $_ . '_link';
+    $h->{$link_key} = ($h->{$_} =~ /\S/ ? $h->{$_} : '____');
+    unless ($h->{'no_link'}) {
+      if ($h->{'active'} && $write_ok && $h->{$link_key} =~ /\S/) {
+        $h->{$link_key} = qq[<a onclick="event.cancelBubble=true" href="ibex1s.ibx?aorm=$AORM&p=$IBEX&tab=e&previous_tab=] . ($previous_tab =~ /\S/ ? $previous_tab : $tab) . qq[&anum=$h->{'num'}&gpd=$got_previous_data">] . $h->{$link_key} . '</a>';
+      }
+    }
+  }
+
+  return;
+}
+
+sub do_confirmed {
+  # The 'Alg/Meds' information that is documented for the current visit
+
+  allergy_sort('name', $DO_ALG ? \@confirmed_allergies : \@MPAL);
+  my @info_list = $DO_ALG ? @confirmed_allergies : sort { lc $a->{'name'} cmp lc $b->{'name'} } @MPAL;
+
+  my $none_documented;
+  if (!@info_list) {
+    $none_documented = $DO_ALG ? 'No recorded allergies' : 'No recorded medications';
+  }
+
+  my $hide_inactives = ($HIDE_SHOW ne 'S');
+  my (@pl_lookups, @new_list);
+  foreach(@info_list) {
+    next if ($hide_inactives && $_->{'status'} ne IBEX::AlgMed::ACTIVE());
+    push(@new_list, $_);
+    push(@pl_lookups, $_);
+    my @components;
+    foreach(@{$_->{'component'}}) {
+      next if ($hide_inactives && $_->{'status'} ne IBEX::AlgMed::ACTIVE());
+      $_->{'disp_alt_name'} = '';
+      push(@components, $_);
+      push(@pl_lookups, $_);
+    }
+    $_->{'component'} = \@components;
+  }
+  @info_list = @new_list;
+
+  pick_list_lookup(@pl_lookups);
+  pick_list_icon($_) foreach(@pl_lookups);
+
+  print '<table width="100%" id="subPages">';
+  if ($missing_fields) {
+    print
+      '<tr><td colspan="5" class="required_field centered" style="padding:0px 10px 0px 10px">',
+      '<span class="larger">NOTE: </span>',
+      'You may not be viewing all entered allergies and medications for this patient because ',
+      '<span class="strong_info">', $missing_fields, '</span> ',
+      $no_medrec_msg_end,
+      '</td></tr>';
+   }
+  if ($DO_CM && $show_erx) {
+    if ($PAT->get_field('erx_med_hst_consent') ne 'Y') {
+      print <<"END";
+<tr>
+  <td colspan="5" class="centered" style="padding:0px 10px 0px 10px">
+  Certain information may not be available or accurate. Independently verify medication history.
+  </td>
+</tr>
+END
+    }
+    else {
+      require IBEX::WS::ERx::Constants;
+      print '<tr><td colspan="5" class="required_field centered" style="padding:0px 10px 0px 10px">',
+            IBEX::WS::ERx::Constants::WITHDREW_ERX_HX_CONSENT(),
+            '</td></tr>';
+    }
+  }
+  if ($most_recent_visit_ibex) {
+    print '<tr><td colspan="5" class="required_field centered" style="padding:0px 10px 0px 10px">';
+    print '<br>' if $missing_fields;
+    print '<span class="larger">NOTE: </span>';
+    print 'You may not be viewing all patient allergies because this patient has a more recent visit: <a style="border-right:0px" class="toolbar" href="ibex1s.ibx?p=', $most_recent_visit_ibex, '&aorm=', $AORM, '">Most recent visit allergies</a>';
+    print '<br>' unless $none_documented;
+    print '</td></tr>';
+  }
+  print '</table>';
+  print '<br>' if $none_documented;
+
+  my $colspan = $DO_ALG ? 8 : 4;
+  my $act_inact = $inactive_exists
+    ? qq[<a style="color:white;text-decoration:underline" href="ibex1s.ibx?aorm=$AORM&p=$IBEX&tab=$tab&hs=$hide_show_sel">$hide_show</a>]
+    : '&nbsp';
+
+  # Either a message for nothing documented or the table for the current visit
+  print
+    $none_documented, '<br>';
+  unless ($none_documented) {
+    print
+      '<table class="grid" id="confirmedTable" style="background-color:#e5e5e5">',
+      '<tr class="grid_header">',
+      (@info_list ? "<th colspan=$colspan>" . ( $DO_ALG ? 'Known' : 'Current' ) . ' ' . $TTL . '</th>' : ''),
+      (($HIDE_SHOW ne 'S' && !@info_list) || $DO_CM ? "<th>$act_inact</th>" : ''),
+      '</tr>';
+
+    if ($DO_ALG && @info_list) {
+      print "<tr>\n";
+      for ( @col_labels ) {
+        if ($_ eq 'Allergy' && grep { $_->{'is_parent'} } @info_list) {
+          print '<th style="cursor:pointer" onclick="accordianAll(document.getElementById(\'accAll\'))"><img src="/rmi/images/up.gif" id="accAll" title="Expand all multi-component allergies" style="float:left;margin-top:4px;margin-left:-3px">', $_, '</th>';
+        } else {
+          print "<th>$_</th>";
+        }
+      }
+      print "<th>$act_inact</th>";
+      print "</tr>\n";
+    }
+  }
+
+  my $sel = 1;
+  for my $drug(@info_list) {
+    do_confirmed_row($drug, $sel, 0, scalar @{$drug->{'component'}});
+    $sel++;
+    next unless ($DO_ALG && $OPTS->is_ENTERED_COMPONENT(IBEX::OrgOptions::ALG_COMPONENT_ENTRY()));
+    foreach(@{$drug->{'component'}}) {
+      do_confirmed_row($_, $sel, 1, 0);
+      $sel++;
+    }
+  }
+
+  print "</table>\n";
+}
+
+sub do_confirmed_row {
+  my $info = shift;
+  my $sel  = shift;
+  my $type = shift;
+  my $hide = shift;
+
+  my $title = $info->{'current_tiptext'} ? qq[ title="$info->{'current_tiptext'}"] : '';
+  my $parent_row = ($DO_ALG && $info->{'is_parent'});
+  my $cell_class = $type && !$info->{'is_parent'} ? ' hiddenCell' : $parent_row ? ' no_bottom_border' : '';
+
+  print
+    '<tr', ($parent_row ? qq[ style="cursor:pointer" onclick="accordian($sel, $hide);"] : ''),
+    ' onmouseover="highlightRow(this)" class="data_row', ($info->{'active'} ? $type : '_inactive' ), '" id="row', $sel, '"',">\n",
+    '<td class="grid_bordered', $cell_class, '">', $info->{'date'}, "</td>\n",
+    '<td class="grid_bordered', $cell_class, '"', ( $info->{'current_tiptext'} ? '' : qq[ title="$info->{'user_name'}"] ), ">$info->{'user_inits'}</td>\n";
+
+  my $drug_ids = "'$info->{'class'}','$info->{'cat'}','$info->{'drug'}','$info->{'js_name'}'";
+  $drug_ids .= ",'$info->{'alg_drug_id'}'" if $DO_CM && $drugdb->allow_alg_drug_id_as_med && ! $info->{'alg_drug_id'};
+  my $do_nums;
+  if ( $info->{'is_parent'} ) {
+    $do_nums = 'p' . ( ( $info->{'active'} ? $info->{'dodel'} : $info->{'doudel'} ) || $info->{'num'} );
+  } else {
+    $do_nums = $info->{'num'};
+  }
+
+  if ( $DO_ALG ) {
+    print '<td class="grid_bordered', $cell_class, '" id="name', $sel, '"', ( $info->{'current_tiptext'} ? qq[ title="$info->{'current_tiptext'}"]: qq[ title="$info->{'drug_title'}"] ), '>';
+    if ( $info->{'is_parent'} ) {
+      print qq[<img src="/rmi/images/up.gif" class="icon" id="rowImg_$sel" title="Expand multi-component allergy">&nbsp;];
+    } elsif ($type) {
+      print '&nbsp;' x 5;
+    }
+    my $icon = $info->{'pick_list_icon'};
+    if ($cell_class && !$info->{'is_parent'}) {
+      $icon =~ s/<img/<img style="display:none"/i;
+    }
+    my $from_name;
+    unless ( $OPTS->is_ENTERED_COMPONENT( IBEX::OrgOptions::ALG_COMPONENT_ENTRY() ) ) {
+      if ($info->{'parent_name'} =~ /\S/ && lc $info->{'name'} ne lc $info->{'parent_name'}) {
+        $from_name = " (From: $info->{'html_parent_name'})";
+      }
+    }
+    print '<a onclick="event.cancelBubble=true"', ( $info->{'is_link'} ? qq[ href="javascript:drugdet($drug_ids)">] : '>' ),
+          $info->{'html_name'}, '</a>', $info->{'disp_alt_name'}, $from_name, $icon, "</td>\n";
+    print
+      '<td class="grid_bordered', $cell_class, '" id="reaction', $do_nums, '">', $info->{'reaction_text_link'}, "</td>\n",
+      '<td class="grid_bordered', $cell_class, '" id="severity', $do_nums, '">', $info->{'severity_text_link'}, "</td>\n",
+      '<td class="grid_bordered', $cell_class, '" id="source',   $do_nums, '">', $info->{'source_text_link'},  "</td>\n",
+      '<td class="grid_bordered', $cell_class, '" id="comment',  $do_nums, '">', $info->{'edit_info_link'}, "</td>\n";
+  } else {
+    print
+      '<td class="grid_bordered', $cell_class, '" title="', $info->{'drug_title'}, '">',
+      '  <span', ( $info->{'title_notes'} ? ' class="moderate_info2"' : '' ), ">\n",
+      '    <a style="color:black;cursor:default" href="javascript:druginfo(', $drug_ids, ')">', $info->{'html_name'}, $info->{'html_doseform'}, '</a>',
+      '  </span>', $info->{'disp_alt_name'}, $info->{'pick_list_icon'}.
+      "</td>\n",
+      '<td class="grid_bordered', $cell_class, '" title="', $info->{'drug_title'}, '">', $info->{'edit_info_link'}, "</td>\n";
+  }
+
+  my $style;
+  my $class = 'grid_bordered';
+  if ($info->{'doudel'} && $info->{'is_parent'} && grep { $_->{'status'} eq IBEX::AlgMed::ACTIVE } @{$info->{'component'}}) {
+    $style = ' style="border-bottom-width:1px;border-top-width:1px;background-image:url(\'/rmi/images/InactiveHash.gif\');background-position:center center;background-repeat:repeat"';
+    $class .= ' grid_inactive';
+  }
+  print '<td class="', $class, $cell_class, '" id="inactReason', $do_nums, '"', $style, '>';
+  if ( $info->{'write_ok'} ) {
+    my $parms = "'$IBEX','$AORM','$do_nums','$info->{'set_cmd'}','$info->{'previous_tab'}','$info->{'reason_data_item'}'";
+    print
+      '  <a id="make_state', $do_nums, '" href="#" onclick="event.cancelBubble=true; inactivationReason(', $parms, ');">', $info->{'make_state'}, "</a>\n";
+  }
+  print "</td></tr>\n";
+}
+
+
+sub do_js {
+  print '<script type="text/javascript">';
+
+  for ( @dropdown_list ) {
+    print "var $_->{'name'} = new Array($_->{'data'});\n";
+  }
+
+  if ( $DO_ALG ) {
+    print "var checks = new Array('reaction', 'severity', 'source', 'cmt');\n";
+  } else {
+    print "var checks = new Array('dose', 'unit', 'route', 'sched', 'taken', 'cmt');\n";
+  }
+
+  # Globals used in ibex1s.js
+  print
+    "var checkboxHash = $json_text;\n",
+    'var pick_list_search = "', PICK_LIST_SEARCH, '";',
+    'var drug_db_search = "', DRUG_DB_SEARCH, '";',
+    'var search_url = "', $drugdb->get_search_url(), '";',
+    '</script>', "\n\n";
+
+}
+
+sub do_med_recon_summaries {
+  print
+    '<!-- Output the 3 summaries for Medication Reconciliation -->',
+    '<table>',
+    $AlgMed->hie_confirmation(),
+    '<tr valign="top">',
+    $AlgMed->alg_hist(),
+    $AlgMed->curr_med_serv(),
+    $AlgMed->curr_rx(),
+    '</tr>',
+    '</table>';
+}
+
+sub do_print_button {
+  if ( $DO_MEDRECON ) {
+    print
+      '<form method="post" name="print" action="ibex94.ibx">',
+      '  <input type="hidden" name="p" value="', $IBEX, '">',
+      '  <input type="hidden" name="prn" value="', $DRS->get_field('disprn') || $DRS->get_field('prn') , '">',
+      '  <input type="submit" value="', $print_lbl, '" name="mr_only" onclick="return notClicked()">',
+      '</form>';
+  } else {
+    print
+      '<form method="get" action="ibex4h.mpex">',
+      '  <input type="hidden" name="p" value="', $IBEX, '">',
+      '  <input type="hidden" name="w" value="B">',
+      '  <input type="hidden" name="n" value="2">',
+      '  <input type="submit" value="', $print_lbl, '" name="printrn" onclick="return notClicked()">',
+      '</form>';
+  }
+}
+
+sub do_selections {
+  print
+    '<input type="hidden" name="p" value="', $IBEX, '">', "\n",
+    '<input type="hidden" name="aorm" value="', $AORM, '">', "\n",
+    '<input type="hidden" name="tab" value="', $tab, '">', "\n",
+    '<input type="hidden" name="tr" value="', $TRIAGE, '">', "\n\n";
+
+  my $output = $tmpl->output();
+  $output =~ s/^\s+$//gm;
+  $output =~ s/>\s*\n+(\s*)</>\n$1</gm;
+  $output =~ s/ value=""//gi;
+  print $output;
+
+  print '<!-- The appropriate entry footer for the selected mode -->';
+  if ( $write_ok ) {
+    print
+      '<tbody class="tablesorter-no-sort"><tr class="grid_footer">',
+      '<th colspan="12">';
+    for ( @submit_buttons ) {
+      print '<input type="submit" name="', $_->{'name'}, '" value="', $_->{'value'}, '">',
+    }
+    print '</th></tr></tbody>';
+  }
+
+  return;
+}
+
+sub do_search {
+  my ($search_text, $item_list) = @_;
+  my $result_count = 0;
+  my %picklist_entry;
+  my $code_type = $DO_CM ? 'ndc' : 'drug';
+
+  # Add in a pick list search to be performed first if the user is not
+  # specifically searching the pick list but the site has one that is optional
+  # The PICK_LIST_SEARCH must be first so that checks for duplicate entries
+  # from the drug database query will be the entries skipped.
+  my @s_types = $check_both ? ( PICK_LIST_SEARCH, $s_type ) : ( $s_type );
+
+  foreach my $s_type (@s_types) {
+    my ($parms, $from, $where, $order);
+
+    my $results;
+    if ($DO_CM) {
+      $results = $drugdb->get_current_meds_search( $s_type, $search_text, $search_site );
+    } else {
+      my $med_filter = $s_type ne PICK_LIST_SEARCH && $OPTS->is_MED_IDS_ONLY(IBEX::OrgOptions::LIMIT_ALLERGY_SEARCH());
+      $results = $drugdb->get_known_allergies_search( $s_type, $search_text, $search_site, $med_filter );
+    }
+
+    for my $info ( @{$results} ) {
+      $info->{'base_name'} = $info->{'name'} if $info->{'alt_name'} =~ /\S/;
+      if ($DO_ALG) {
+        $info->{'is_link'} = 1;
+      } else {
+        if ( $info->{'form_id'} ) {
+          my $doseform = IBEX::Escape::html_escape(join(' : ', '', @{$info}{'doseform','strength','route'}));
+          $doseform =~ s/[:\s]+$//;
+          $info->{'html_doseform'} = $doseform;
+        }
+      }
+      $info->{'js_name'}   = IBEX::Escape::js_html_escape($info->{'name'});
+      $info->{'html_name'} = IBEX::Escape::html_escape($info->{'name'}) ;
+      if ($info->{'alt_name'} =~ /\S/) {
+        $info->{'html_alt_name'} = IBEX::Escape::html_escape($info->{'alt_name'});
+        $info->{'disp_alt_name'} = ' (' . $info->{'html_alt_name'} . ')';
+      }
+      $info->{'dose'}           = $info->{'med_dose'};
+      $info->{'unit'}           = $info->{'med_unit'};
+      $info->{'route'}          = $info->{'med_route'};
+      $info->{'sched'}          = $info->{'med_sched'};
+      $info->{'reaction'}       = $info->{'reaction'};
+      $info->{'severity'}       = $info->{'severity'};
+      $info->{'source'}         = $info->{'source'};
+      $info->{'aorm'}           = $AORM;
+      $info->{'type'}           = $AORM;
+      $info->{'type_' . $AORM } = 1;
+      $info->{'checkbox'}       = 1;
+      $info->{'no_icon'}        = $s_type ne PICK_LIST_SEARCH;
+      $info->{'sel'}            = $result_count++;
+
+      next if exists $picklist_entry{$info->{'name'}.$info->{$code_type}};
+      $picklist_entry{$info->{'name'}.$info->{$code_type}} = 1;
+
+      push @{$item_list}, $info;
+    }
+  }
+  IBEX::AlgMed::resolve_codes($_, $SITE, $IDB) foreach(@{$item_list});
+
+  return;
+}
+
+sub do_super_search {
+  ## Future fix of removing the lib51 template
+  my $search_tmpl = IBEX::HTML::TEMPLATE::create( 'lib51_step1_bar.tmpl' );
+  my $pl_search   = $pl_required || $s_type eq PICK_LIST_SEARCH;
+  my $drug_search = IBEX::Drug::Search->new(
+    'getcookie' => 's_type',
+    'pcng'      => 1,
+    'printout'  => 1,
+    'template'  => $search_tmpl,
+    'stype'     => $AORM eq ALLERGIES ? 'allergies' : 'currentmeds',
+    'limit'     => 100,
+    'brand'     => $BRAND,
+    'simple'    => 1,
+  );
+  my $rendering = $drug_search->step1_bar_search();
+  my $checked   = $s_type eq PICK_LIST_SEARCH ? ' checked' : '';
+  print
+    '<!-- The Search selector -->',
+    '  <tr class="grid">',
+    '    <td colspan="12" style="padding:0 0 10px 0">',
+    '      <form method="post" name="search" id="searchForm" onsubmit="return sub_check(this.id)" action="ibex1s.ibx">',
+    '      <input type="hidden" name="p" value="', $IBEX, '">',
+    '      <input type="hidden" name="aorm" value="', $AORM, '">',
+    '      <input type="hidden" name="tab" value="', $tab, '">',
+    '      <input type="hidden" name="tr" value="', $TRIAGE, '">',
+    '      <input type="hidden" name="stype" value="', ($pl_search ? PICK_LIST_SEARCH : DRUG_DB_SEARCH), '">',
+    '      <div class="entry_row">Search</div>',
+    '      <div class="centered bordered">',
+             $rendering,
+    '      </div>',
+    '      <span'. ($show_search_cbx ? '' : ' class="cloaked"') . '>',
+    qq[    <input type="checkbox" style="overflow:hidden;height:13px;width:13px;position:relative;vertical-align:top;top:6px;margin:0;margin-left:2px" name="s_type"$checked onclick="setSearch('rxsearch', this)">],
+    qq[    <span style="position:relative;vertical-align:top;top:5px;padding-left:3px">Pick List Only</span></span>],
+    '     </form>',
+    '    </td>',
+    '  </tr>';
+  return;
+}
+
+sub do_tabs {
+  my $colspan = $DO_ALG ? ( $tab eq CLASSES_AND_CATEGORIES ? 3 : $tab eq PREVIOUS_VISIT ? 8 : $tab eq EDIT ? 6 : 7 ) : 12;
+  print
+    '<!-- The selection header -->', "\n";
+    '<table style="padding-bottom:2px"><tr>';
+
+  if ( $DO_MEDRECON ) {
+    print
+      '<tr><th>Current Medications</th></tr>';
+  }
+  else {
+    my $count;
+    print '<tbody><tr><td colspan="', $colspan, '">';
+    for ( @{generate_link_list()} ) {
+      $count++;
+      print
+        '<span style="white-space: nowrap;height:26px',($count==1?';border-left:#cccccc 1px solid':''),'" class="title_info',
+        ( $_->{'is_link'} ? ' headerTab' : ' Tab_Selected' ),'">',
+        ( $_->{'is_link'} ? '<a class="headerTab" href="ibex1s.ibx?aorm='.$AORM.'&tr='.$TRIAGE.'&tab='.$_->{'tab'}.
+        '&p='.$_->{'p'}.'&gpd='.$_->{'gpd'}.'" target="_top">'.$_->{'name'}.'</a>' : $_->{'name'} ),
+        '</span>';
+    }
+    print
+      ( $ql_link_type ? '      &nbsp;<img class="hand icon-small" style="filter:alpha(opacity=20);opacity:.2;margin-right:3px"'.
+      ' src="/rmi/images/cog.gif" title="Quick List Manager" onclick="window.location=\'ibex2w.ibx?t='.$ql_link_type.'\';">'.'</img>'."\n" : '' );
+    print '  </td><td>',
+      ( $DO_ALG ? '<td align="right"><a style="white-space: nowrap;float:right" href="javascript:displayReport('.$IBEX.');">Allergy Audit&nbsp;</a>'."\n" : '' ),
+      '</td></tr></tbody>';
+  }
+  if ( $tab_hdr ) {
+    print
+      '<tr class="grid_header">',
+      '<th colspan="12" style="text-align: left">', $tab_hdr, ': ', $edit_parent, '</th>',
+      '</tr>';
+  }
+  print '</tr>';
+
+  return;
+}
+
+sub drs_lookup {
+  my @providers = @_;
+
+  return unless @providers;
+
+  my @lookups;
+  foreach(@providers) {
+    unless (exists $drs{$_}) {
+      push(@lookups, $_);
+      $drs{$_} = {'init' => '', 'name' => ''};
+    }
+  }
+  if (@lookups) {
+    $sql = 'SELECT num,last,first,init FROM drs WHERE num IN (' . join(',', @lookups) . ')';
+    while (my $res = $IDB->select_rows($sql)) {
+      $drs{ $res->{'num'} } = {
+        'init' => $res->{'init'},
+        'name' => $res->{'last'} . ', ' . $res->{'first'},
+      };
+    }
+  }
+
+  return (@providers == 1) ? $drs{$providers[0]}->{'name'} : 1;
+}
+
+# Generate the output for the selection section of the form
+sub generate_link_list {
+
+  my @links = (
+    {'tab' => QUICK_LIST, 'name' => 'Quick List'},
+    {'tab' => SEARCH,     'name' => 'Search'},
+  );
+
+  if ($DO_ALG) {
+	  if ( $pl_required ) {
+		  if ( @{$cat_list} || @{$class_list} ) {
+				push @links, {
+					'tab' => CLASSES_AND_CATEGORIES,
+					'name' =>
+					  @{$cat_list} && @{$class_list} ? 'Classes & Categories' :
+					  @{$cat_list} || $drugdb->has_allergy_category()  ? 'Categories' :
+					  'Classes'
+				};
+			}
+		}
+		else {
+			push @links, {
+				'tab' => CLASSES_AND_CATEGORIES,
+				'name' => 'Classes' . ( $drugdb->has_allergy_category() ? ' & Categories' : '' ),
+			};
+		}
+  } elsif ($DO_MEDRECON) {
+    @links = ({'tab' => MED_RECONCILIATION, 'name' => 'Current Medications'});
+  }
+  my $visit_count = scalar @{$prev_visit_ibexes};
+  if ($MEDREC =~ /\S/ && $DO_CM && $visit_count) {
+    unshift @links, {'tab' => ALL_VISITS, 'name' => ($visit_count == 10 ? 'Last 10 Visits' : 'All Visits')};
+  }
+  unless ($DO_MEDRECON) {
+    unshift @links, {'tab' => PREVIOUS_VISIT, 'name' => 'Previous Visit' .  ($GOTHIE || $external_medications ?  ' / External' : '')};
+  }
+
+  foreach (@links) {
+    $_->{'type_' . $AORM} = 1;
+    $_->{'aorm'}    = $AORM;
+    $_->{'is_link'} = ($_->{'tab'} ne $tab);
+    $_->{'tr'}      = $TRIAGE;
+    $_->{'p'}       = $IBEX;
+    $_->{'gpd'}     = $got_previous_data,
+  }
+
+  return \@links;
+}
+
+sub generate_quick_list {
+  my ($AlgMed, $item_list) = @_;
+
+  my $sel  = 0;
+  my $qlfs = $AlgMed->get_quicklist_entries();
+  foreach (sort keys %{$qlfs}) {
+    my $qlsel = $qlfs->{$_};
+    $qlsel->{'aorm'}       = $AORM;
+    $qlsel->{'name'}       = $qlsel->{'brand'};
+    $qlsel->{'html_name'}     = IBEX::Escape::html_escape($qlsel->{'brand'});
+    $qlsel->{'html_doseform'} = IBEX::Escape::html_escape(' '.$qlsel->{'doseform'}) if $qlsel->{'doseform'};
+    if ($qlsel->{'alt_name'} =~ /\S/) {
+      $qlsel->{'html_alt_name'} = IBEX::Escape::html_escape($qlsel->{'alt_name'});
+      $qlsel->{'disp_alt_name'} = ' ('.$qlsel->{'html_alt_name'}.')';
+    }
+    $qlsel->{'js_name'}    = IBEX::Escape::js_html_escape($qlsel->{'brand'});
+    $qlsel->{'drug'}       = IBEX::Escape::js_html_escape($qlsel->{'dnum'});
+    $qlsel->{'dose'}       = $qlsel->{'qty'};
+    $qlsel->{'sel'}        = $sel++;
+    $qlsel->{'delete_lbl'} = 'Delete this entry';
+    $qlsel->{'trash'}      = $qlsel->{'trash'};
+    $qlsel->{'form_id'}    = $qlsel->{'multum'};
+    if ( $qlsel->{'type'} eq ALLERGIES ) {
+      $qlsel->{'html_med_name'} = $qlsel->{'html_name'};
+    } else {
+      $qlsel->{'html_med_name'} =  IBEX::Escape::html_escape($qlsel->{'brand'}.' : '.$qlsel->{'dose'});
+    }
+    push @{$item_list}, $qlsel;
+  }
+
+  return;
+}
+
+sub get_classes_and_categories {
+  my (@category_list, @class_list, $sql);
+
+  my @s_types = ($s_type);
+  my $hide_non_pl_icon;
+  # Add in a pick list search to be performed first if the user is not
+  # specifically searching the pick list but the site has one that is optional
+  if ($OPTS->is_OPTIONAL(IBEX::OrgOptions::ALG_PICK_LIST()) && $s_type ne PICK_LIST_SEARCH) {
+    $hide_non_pl_icon = 1;
+    unshift(@s_types, PICK_LIST_SEARCH);
+  }
+
+  my $do_pick_list = 1;
+  foreach my $s_type (@s_types) {
+    my $no_icon;
+    if ( $s_type ne PICK_LIST_SEARCH ) {
+      $do_pick_list = 0;
+      $no_icon = $hide_non_pl_icon;
+    }
+
+    foreach my $info (@{$drugdb->get_allergy_info($ORG->{'algpicklistcs'}, $do_pick_list)}) {
+      $info->{'drug'} = '';
+      $info->{'class'} = 0 if $info->{'cat'} > 0;
+      $info->{'brand'} = $info->{'name'};
+
+      next if (exists $current{get_key($info)} || ($AORM eq ALLERGIES && exists $current{lc $info->{'name'}} && $current{lc $info->{'name'}}{'drug'} ne FREE_TEXT));
+
+      $info->{'html_name'} = IBEX::Escape::html_escape($info->{'name'});
+      $info->{'no_icon'} = $no_icon;
+      if ($info->{'alt_name'} =~ /\S/) {
+        $info->{'html_alt_name'} = IBEX::Escape::html_escape($info->{'alt_name'});
+        $info->{'disp_alt_name'} = ' ('.$info->{'html_alt_name'}.')';
+      }
+
+      if ($info->{'cat'}) {
+        $info->{'sel'} = 1;
+        push @category_list, $info;
+      }
+      else {
+        $info->{'sel'} = 2;
+        push @class_list, $info;
+      }
+    }
+  }
+
+  @category_list = sort { lc $a->{'name'} cmp lc $b->{'name'} } @category_list;
+  @class_list    = sort { lc $a->{'name'} cmp lc $b->{'name'} } @class_list;
+
+  pick_list_lookup(@category_list, @class_list);
+  foreach(@category_list, @class_list) {
+    next unless pick_list_icon($_);
+    my $type = $_->{'cat'} ? 'category' : 'class';
+    $_->{'pl_text'} = PICK_LIST_TEXT;
+    $_->{'pl_text'} =~ s/ drug / $type /i;
+    $_->{'pick_list_icon'} = ' (P)';
+  }
+
+  return (\@category_list, \@class_list);
+}
+
+sub get_key {
+  my $data = shift;
+  my ($key, $dnum);
+  if ( $DO_CM ) {
+    $dnum = $data->{'drug'};
+    if ( $drugdb->allow_alg_drug_id_as_med() ) {
+      if ( $data->{'ndc'} ) {
+        $key = $data->{'ndc'} . '|' . $data->{'drug'};
+      }
+      else {
+        $key = '|' . $data->{'alg_drug_id'};
+      }
+    }
+    else {
+      $key = $data->{'form_id'};
+    }
+  } else {
+    $dnum  = $data->{'alg_drug_id'} || $data->{'dnum'} || $data->{'drug'} || '';
+    my $cat   = $dnum =~ /\S/ ? 0 : $data->{'cat'};
+    my $class = $dnum =~ /\S/ || $cat ? 0 : $data->{'class'};
+    $key = join('|', $class, $cat, $dnum);
+  }
+
+  # Always need to include the name as part of the key for FT entries
+  # so that checkboxes do not get removed when they should still be present.
+  if ($dnum =~ /^${\FREE_TEXT}/) {
+    $key .= '|' . lc($data->{'name'});
+  }
+
+  return $key;
+}
+
+sub group_alg_fields {
+  my $data = shift;
+
+  my $active_entries = grep { $_->{'status'} eq IBEX::AlgMed::ACTIVE() } @{$data->{'component'}};
+  foreach my $text ('reaction_text', 'severity_text', 'source_text', 'edit_info') {
+    if ($active_entries) {
+      $data->{$text} = join(' / ', @{$data->{'active_comp_info'}->{$text}});
+    } else {
+      $data->{$text} = join(' / ', @{$data->{'comp_info'}->{$text}});
+    }
+  }
+}
+
+sub is_duplicate {
+  my $info = shift;
+
+  my $key = lc("$info->{name}'$info->{form_id}'$info->{dose}'$info->{unit}'$info->{route}'$info->{sched}'");
+  return $dupcheck{$key}++;
+}
+
+sub item_dates {
+  my $item = shift;
+
+  $item->{'ccd_date'} ||= ($item->{'datechg'} || $item->{'dateadd'});
+  $item->{'date'} = $item->{'erx_date'} || IBEX::Time::short_date_time($item->{'ccd_date'});
+
+  return;
+}
+
+sub make_header_row {
+  my ( $info, $override ) = @_;
+  $info->{'do_header_row'}     = 1;
+  $info->{'show_NA_col'}       = $show_NA_col,
+  $info->{'confirm_lbl'}       = CONFIRM_LABEL;
+  $info->{'reject_lbl'}        = REJECT_LABEL;
+  $info->{'ccd_status_lbl'}    = CCD_STATUS_LABEL;
+  $info->{'source_lbl'}        = SOURCE_LABEL;
+  $info->{'name_lbl'}          = 'Drug Name';
+  $info->{'comment_lbl'}       = COMMENT_LABEL;
+  $info->{'column_headings'}   = \@column_headings unless exists $data->{'column_headings'};
+  for ( keys %{$override} ) {
+    $info->{$_} = $override->{$_};
+  }
+}
+
+
+sub mark_obsolete {
+  my ($info, $obsolete) = @_;
+
+  return unless exists $obsolete->{$info->{'drug'}};
+
+  foreach my $drg (@{ $obsolete->{ $info->{'drug'} } }) {
+    next unless exists $info->{'entered_brand'};
+    $current{get_key({'name' => $drg, 'drug' => $info->{'drug'}})} = $info;
+    if ($info->{'type'} eq ALLERGIES) {
+      $current{lc $info->{'name'}} = $info;
+    }
+  }
+
+  return;
+}
+
+sub merge_visit_info {
+  my ($previous, $current) = @_;
+
+  my %skip_prev = (
+    'num'                => 1,
+    'ibex'               => 1,
+    'class'              => 1,
+    'cat'                => 1,
+    'drug'               => 1,
+    'actionstatus'       => 1,
+    'previous_visit_num' => 1,
+    'rxcui'              => 1,
+    'alg_drug_id'        => 1,
+    'med_drug_id'        => 1,
+    'parent_name'        => 1,
+    'parent_id'          => 1,
+    'parent_rxcui'       => 1,
+  );
+
+  foreach my $pv_key (keys %{$previous}) {
+    next if exists $skip_prev{$pv_key};
+    $current->{lc $pv_key} = $previous->{lc $pv_key};
+  }
+
+  return $current;
+}
+
+sub pick_list_icon {
+  my $entry = shift;
+
+  pick_list_lookup($entry);
+
+  my $key = pick_list_key($entry);
+  my $icon_html = '';
+  if (exists $pick_list{$key} && $pick_list{$key} && !$entry->{'no_icon'}) {
+    my $base_name;
+    if ($entry->{'base_name'} =~ /\S/) {
+      $base_name = ' (' . IBEX::Escape::html_escape($entry->{'base_name'}) . ')';
+    }
+    $icon_html = '&nbsp;<img class="icon" src="/rmi/images/pick_list.gif" title="' . PICK_LIST_TEXT . $base_name . '">';
+
+  # When Pick List use is required and this entry does not exist in the pick
+  # list, set a few attributes to make the template display this information.
+  } elsif ($pl_required) {
+    $entry->{'show_sel_checkboxes'} = 0;
+    $entry->{'see_above_txt'} = PICK_LIST_REQ;
+    $entry->{'no_text_box'} = 1 if $tab ne EDIT;
+    $entry->{'hidebox'} = 1;
+  }
+  $entry->{'pick_list_icon'} = $icon_html;
+
+  return $icon_html;
+}
+
+sub pick_list_key {
+  my $entry = shift;
+
+  if ($DO_CM) {
+    return $entry->{'ndc'};
+  } else {
+    my $name  = $entry->{'alt_name'} =~ /\S/ ? $entry->{'alt_name'} : $entry->{'alg_name'};
+    my $class = $entry->{'class'};
+    my $cat   = $entry->{'cat'};
+    my $dnum  = $entry->{'alg_drug_id'} || $entry->{'dnum'} || $entry->{'drug'};
+    $dnum = '' unless $dnum;
+
+    if ($dnum) {
+      $class = 0;
+      $cat = 0;
+    } elsif ($cat) {
+      $class = 0;
+    } elsif ($class) {
+      $cat = 0;
+    }
+    return join('|', $class, $cat, $dnum, $name);
+  }
+}
+
+sub pick_list_lookup {
+  my @entries = @_;
+
+  my %lookups;
+  if ($DO_ALG && !$OPTS->is_OFF(IBEX::OrgOptions::ALG_PICK_LIST())) {
+    foreach(@entries) {
+      $_->{'alg_name'} = $_->{'name'};
+      my $key = pick_list_key($_);
+      next if exists $pick_list{$key};
+      $pick_list{$key} = 0;
+      my ($class, $cat, $dnum) = split(/\|/, $key);
+      next unless ($class || $cat || $dnum);
+      my $criteria = "(class=$class)";
+      if ($dnum) {
+        $criteria = "(alg_drug_id='$dnum')";
+      } elsif ($cat) {
+        $criteria = "(cat=$cat)";
+      }
+      $lookups{$criteria} = 1;
+    }
+    if (%lookups) {
+      my $sql = "SELECT class,cat,alg_drug_id,alg_name,alt_name FROM alg_picklist WHERE (" . join(' OR ', keys %lookups) . ') AND site=?';
+      while(my $res = $IDB->select_rows($sql, $ORG->{'algpicklistcs'})) {
+        my $key = pick_list_key($res);
+        $pick_list{$key} = 1;
+
+        my $alt = delete $res->{'alt_name'};
+        my $key2 = pick_list_key($res);
+        $pick_list{$key2} = 1;
+      }
+    }
+  } elsif ($DO_CM && !$OPTS->is_OFF(IBEX::OrgOptions::CURRENT_MEDS_PICK_LIST())) {
+    foreach(@entries) {
+      my $key = pick_list_key($_);
+      next if exists $pick_list{$key};
+      $pick_list{$key} = 0;
+      $lookups{$_->{'ndc'}} = 1;
+    }
+    if (%lookups) {
+      my $sql = "SELECT DISTINCT ndc FROM med_picklist WHERE ndc IN('" . join("','", keys %lookups) . "') AND site=?";
+      while(my $res = $IDB->select_rows($sql, $ORG->{'currentmedspicklistcs'})) {
+        my $key = pick_list_key($res);
+        $pick_list{$key} = 1;
+      }
+    }
+  }
+
+  return;
+}
+
+sub set_group_row_colors {
+  my %row_colors;
+  my $data_row = 1;
+  foreach (@_) {
+    foreach(@{$_}) {
+      my $key = "$_->{'drug'}$_->{'name'}";
+      if (exists $row_colors{$key}) {
+        $_->{'data_row'} = 'data_row' . ($row_colors{$key} % 2);
+      } else {
+        $_->{'data_row'} = 'data_row' . (++$data_row %2);
+        $row_colors{$key} = $data_row;
+      }
+    }
+  }
+
+  return;
+}
+
+
+sub remove_previous_visits {
+  my $curr_ibex = shift;
+  my $items = shift;
+
+  my (@temp_items, @result_items);
+  # Loop through all items and discard any non-previous visit ones
+  for my $item (@{$items}) {
+    # If it doesn't have an ibex, don't remove
+    # ...or if it is from eRx, which is always pulled in with the current ibex number (by AlgMed::CurrentMeds->get_patient_erx_history)
+    next if $item->{'ibex'} && $curr_ibex ne $item->{'ibex'} && ! $item->{'is_erx'} && $item->{'provider'} ne INTERFACE();
+    push @temp_items, $item;
+  }
+
+  return \@temp_items if @temp_items < 2;
+  # In the event there are two seemingly identical 'See Above' entries, display only one. This is a quirk in the code that should someday be fixed upstream.
+  # Since the newly added med entry (current visit) is the one that will be displayed going forward, we need to remove the original (previous visit) med entry
+  # Look for any matches where the scenario is the form_id and name match, the ibexes are different, and see_above_txt is being used
+  # In the case of a match, remove the previous visit entry
+  @result_items = @temp_items;
+  my $last_pos = $#temp_items - 1;
+  foreach my $cnt ( 0 .. $last_pos ) {
+    my $found;
+    my $cnt2 = $cnt + 1;
+    foreach my $inner_cnt ( $cnt2 .. $#temp_items ) {
+      if (   $temp_items[$inner_cnt]->{'form_id'} eq $temp_items[$cnt]->{'form_id'} && $temp_items[$inner_cnt]->{'name'} eq $temp_items[$cnt]->{'name'}
+          && $temp_items[$inner_cnt]->{'ibex'} ne $temp_items[$cnt]->{'ibex'} && $temp_items[$cnt]->{'see_above_txt'} && $temp_items[$inner_cnt]->{'see_above_txt'} ) {
+        if ( $temp_items[$cnt]->{'usr'} == 0 && $temp_items[$inner_cnt]->{'usr'} != 0 ) {
+          $result_items[$inner_cnt] = {};
+        } else {
+          $result_items[$cnt] = {};
+        }
+        last;
+      }
+    }
+  }
+  @temp_items = grep { keys $_ } @result_items;
+  $items = \@temp_items;
+
+  return $items;
+}

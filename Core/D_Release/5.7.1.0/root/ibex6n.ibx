@@ -1,0 +1,466 @@
+############################################################################
+## INTERFACE LOG VIEWER
+## Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved.
+############################################################################
+# use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+############################################################################
+## CONSTANT
+############################################################################
+use constant LGVR_PAGESIZE => 1000;
+
+# Defines order of report columns, their codes, and their column types
+use constant COLUMNS => [
+    { 'code' => 'PL_12', 'col_type' => IBEX::Report::CHAR() },
+    { 'code' => 'PL_15', 'col_type' => undef },
+    { 'code' => 'PL_4',  'col_type' => undef },
+    { 'code' => 'PL_6',  'col_type' => undef },
+    { 'code' => 'PL_13', 'col_type' => undef },
+    { 'code' => 'PL_11', 'col_type' => undef },
+    { 'code' => 'PL_9',  'col_type' => undef },
+    { 'code' => 'PL_5',  'col_type' => undef },
+    { 'code' => 'PL_10', 'col_type' => IBEX::Report::CHAR() },
+    { 'code' => 'PL_1',  'col_type' => IBEX::Report::CHAR() },
+];
+
+############################################################################
+## VARIABLES
+############################################################################
+my ($querystring, %sites, @pages, $pindex, $show_info, $xml, $instance, $path,
+    $site_all, $date_from, $date_thru, $do_grid, $last_update_time,$prev_page_querystring);
+
+my $title = 'TouchPoint Logs';
+my $script = 'ibex6n.ibx';
+my $script_id = substr($script, 0, rindex($script, '.'));
+
+my ($user_id, undef, $db, $mp) = IBEX::AUTH::ibexinit($script_id);
+
+##--------------------------------------------------------------------------
+## query user and organization info
+##--------------------------------------------------------------------------
+my $drs = $mp->drs();
+my $org = $mp->org();
+
+my $user_grid = $drs->permissions();
+
+IBEX::Utils::wlr('G') if $user_grid->is_exclude(IBEX::Permission::INTERFACES());
+
+##--------------------------------------------------------------------------
+## process parameters
+##--------------------------------------------------------------------------
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params($params)) {
+    my $name = $_->{'name'};
+    my $value = $_->{'val'};
+
+    if ($name eq 'page') {
+        ## the first message ids in each page are stored in the format of:
+        ## page0_page1_page2_page3_(current index)
+        ## e.g. 3022_4057_5189_1 means current page index is 1 (the 2nd from left),
+        ##      the first message_id in this page is 4057, the first message id in
+        ##      next page is 5189.
+
+        @pages = split(/_/,$value);
+        next;
+    } elsif ( $name eq 'lastupdatetime' ) {
+        $last_update_time = $value;
+        next;
+    } elsif ( $name eq 'ttl' ) {
+        $grand_total = $value;
+        next;
+    } elsif ( $name eq 'sttl' ) {
+        $sub_total = $value;
+        next;
+    } elsif ( $name =~ /^ad....(.+)$/ && $1 ne '_val') {
+        ## clean up useless parameters
+        next;
+    } elsif ( $name eq 'dogrid' ) {
+        $do_grid = 1;
+        next;
+    } elsif ( $name eq 'msgdisplay' ) {
+        $show_info = $value;
+    } elsif ( $name eq 'd' ) {
+        $xml      = $value;
+        $instance = substr($xml, 0, rindex($xml, '.'));
+    } elsif ( $name eq 'path' ) {
+        $path = $value;
+    } elsif ($name eq 'title' && $value =~ /\S/) {
+        $title .= ' - '.$value;
+    } elsif ( $name eq 'adfrom_val' ) {
+        $date_from = $value;
+    } elsif ( $name eq 'adthru_val' ) {
+        $date_thru = $value;
+    } elsif ( $name eq 'site' ) {
+        $value =~ tr/0-9//dc;
+        if ( $value == 0 ) {
+            $site_all = 1;
+        }
+        $sites{$value}++;
+    }
+    $querystring .= $name.'='.IBEX::Escape::url_escape($value).'&';
+}
+
+my $grid_file = $org->get_field('root') . 'temp' . $IBEX::DIR . $user_id . "$script.log.grid";
+
+##--------------------------------------------------------------------------
+## validate parameters
+##--------------------------------------------------------------------------
+($date_from, $date_thru) = sort { $a <=> $b } ($date_from, $date_thru);
+my $str_from = IBEX::Time::date2str($date_from);
+my $str_thru = IBEX::Time::date2str($date_thru);
+
+my $date_line = $str_from . ($date_from ne $date_thru ? " through $str_thru" : '');
+
+@pages = (0, 0) unless @pages;
+
+## always show site 0
+$sites{0}++;
+
+##--------------------------------------------------------------------------
+## print the header
+##--------------------------------------------------------------------------
+$mp->set_all_params('screen_name' => $title);
+
+print $mp->get_display(),
+      "<center>$date_line\n",
+      "<table class='grid'><form name=forma action=$script method=POST>\n",
+      "<!--Output Start-->\n";
+
+##--------------------------------------------------------------------------
+## construct the log data
+##--------------------------------------------------------------------------
+my $REPORT = IBEX::Report->new($grid_file);
+if ( $do_grid ) {
+    $REPORT->extract( $params );
+} else {
+    ## create new table
+    $REPORT->set_header(_get_table_header_and_style());
+
+    $pindex = pop @pages || 0;
+    while ($#pages > $pindex) {
+        ## there is next page, pop it out since we are going to recalculate it anyway
+        pop @pages;
+    }
+    
+    # this is the query for previous page
+    $prev_page_querystring = $querystring;
+
+    if ( defined $last_update_time ) {
+      $querystring =~ s/(^.*adthru_val\=)(\d{14})(.*$)/$1$last_update_time$3/;
+      $date_thru = $last_update_time;
+    }
+
+    # need for separating multiple interface types
+    my $path_cond = ( $path =~ /\S/ ? "AND (path='$path' OR path is null OR path='' OR path='Admin')" : "" );
+
+    my $condition = sprintf (
+        "instance_id=%d
+            $path_cond
+            AND message_id IN 
+	      ( SELECT DISTINCT top 1001 message_id FROM pie_info_log WHERE
+	  		instance_id = $instance
+	  		AND info_date_time >= $date_from
+	  		AND info_date_time <= $date_thru ORDER BY message_id DESC
+	       ) 
+	    OR message_id IN 
+	      ( SELECT DISTINCT top 1001 message_id FROM pie_hl7_log WHERE
+	  		instance_id = $instance
+                        $path_cond
+	  		AND received_datetime >= $date_from
+	  		AND received_datetime <= $date_thru ORDER BY message_id DESC
+	       ) 
+            AND site%s %s %s",
+            $instance,
+            $site_all ?
+                '>=0'
+                : ' IN ('.(join(',', keys %sites) || $org->get_field('site')).')');
+
+    my $sql = sprintf (
+        $show_info eq 'n' ?
+        "SELECT M.*, I.info_date_time, I.message_code, P.message FROM
+            (SELECT TOP %d message_id, received_datetime, CASE WHEN raw_message IS NULL THEN 0 ELSE 1 END as raw_message, patient_fname, patient_lname, patient_medrec,
+                           patient_acctnum, path, message_event, message_type, status, instance_id
+                FROM pie_hl7_log
+                WHERE %s
+                ORDER BY  message_id DESC) AS M
+                LEFT JOIN pie_info_log AS I ON
+                 I.message_id=M.message_id AND 
+                 I.instance_id=M.instance_id 
+                LEFT JOIN pie_messages AS P ON I.message_code=P.code
+             I.info_date_time DESC, M.message_id DESC, M.received_datetime DESC, I.sequence ASC OPTION(MAXDOP 1) "
+     :
+        "SELECT M.*, I.info_date_time, I.message_code, I.additional_info, P.message FROM
+            (SELECT TOP %d message_id, received_datetime, CASE WHEN raw_message IS NULL THEN 0 ELSE 1 END as raw_message, patient_fname, patient_lname, patient_medrec,
+                           patient_acctnum, path, message_event, message_type, status, instance_id
+                FROM pie_hl7_log
+                WHERE %s
+                ORDER BY message_id DESC) AS M
+                LEFT JOIN pie_info_log AS I ON 
+                 I.message_id=M.message_id AND 
+                 I.instance_id=M.instance_id 
+                LEFT JOIN pie_messages AS P ON I.message_code=P.code
+            ORDER BY 
+           I.info_date_time DESC, M.message_id DESC,  M.received_datetime DESC, I.sequence ASC OPTION(MAXDOP 1)",
+        LGVR_PAGESIZE + 1,
+        $condition,
+        $condition);
+
+    my (%msgs, $id_nextpage, @msg_id_list_order, %last_update_msg, $last_updatetime);
+    $db->execute( "USE touchpoint" );
+
+    my $rows  = [];
+    while(my $row = $db->select_rows($sql)) {
+	push(@{$rows},$row);
+    }
+
+    ## Total of unique message ids
+    my $total = 0;
+    my $unique_ids = {};
+    for my $row ( @ {$rows} ) {
+      unless( exists $unique_ids->{ $row->{message_id} } ) {
+        $unique_ids->{ $row->{message_id} } = 1;
+        $total++;
+      }
+    }
+
+    for my $row ( @ {$rows} ) {
+        my $id = $row->{'message_id'};
+
+        # used to display and indicate when entry was last updated
+        unless ( exists $last_update_msg{$id} ) {
+          if ( $row->{'info_date_time'} =~ /\S/ && $row->{'info_date_time'} > $row->{'received_datetime'} ) {
+            $last_update_msg{$id} = 'Last updated: ' . sprintf("%s-%s-%s %s:%s:%s", substr($row->{'info_date_time'},0,4), substr($row->{'info_date_time'},4,2),substr($row->{'info_date_time'},6,2), substr($row->{'info_date_time'},8,2), substr($row->{'info_date_time'},10,2), substr($row->{'info_date_time'},12,2) );
+          }
+        }
+
+        if (scalar(keys %msgs) == LGVR_PAGESIZE && ! exists $msgs{$id}) {
+            $id_nextpage = $id;
+            $db->finish();
+            last;
+        }
+        unless( exists $msgs{$id} ) {
+          push(@msg_id_list_order,$id);
+        }
+        if ($row->{'status'} eq 'E') {
+            $msgs{$id}->{'status'} ||= 'Error';
+            $msgs{$id}->{'style'} ||= 'results';
+        }
+        $msgs{$id}->{'received_datetime'}   ||= $row->{'received_datetime'};
+        $msgs{$id}->{'path'}                ||= $row->{'path'};
+        # holds the last date/time 
+        $last_update_time                   = ( $row->{'info_date_time'} ? $row->{'info_date_time'} : $row->{'received_datetime'} );
+        $msgs{$id}->{'message_type'}        ||= $row->{'message_type'};
+        $msgs{$id}->{'message_event'}       ||= $row->{'message_event'};
+        $msgs{$id}->{'patient_lname'}       ||= $row->{'patient_lname'};
+        $msgs{$id}->{'patient_fname'}       ||= $row->{'patient_fname'};
+        $msgs{$id}->{'patient_medrec'}      ||= $row->{'patient_medrec'};
+        $msgs{$id}->{'patient_acctnum'}     ||= $row->{'patient_acctnum'};
+        $msgs{$id}->{'link'}                ||= $row->{'raw_message'};
+        $grand_total ||= $total;
+
+        my $error = ($row->{'message_code'} =~ /^PE/);
+        unless ($show_info eq 'a' || ($show_info eq 'e' && $error)) {
+            next;
+        }
+
+        $row->{'message'} =~ s/\s+$//;
+        my $line = $row->{'message'};
+        if($row->{'additional_info'} =~ /\S/) {
+            $line .= " $row->{'additional_info'}";
+        }
+
+        if ($error) {
+            $line = '<font name="' . $line . '" color="#ff0000">' . $line . '</font>';
+        }
+
+        if ( defined $line ) {
+          push @{$msgs{$id}->{'info'}}, $line;
+        }
+    }
+
+    if (defined($id_nextpage)) {
+        push @pages, $id_nextpage;
+       $querystring .= sprintf("&lastupdatetime=%s", $last_update_time);
+    }
+
+    push @pages, $pindex;
+    $sub_total = scalar(@msg_id_list_order);
+
+    ## add logs or an empty row to the grid
+    foreach my $id (@msg_id_list_order) {
+        my @cols = (
+          $id,                                ## Message Id
+          $msgs{$id}->{'status'},             ## Status
+          $msgs{$id}->{'received_datetime'},  ## Entry Date
+          $msgs{$id}->{'path'},               ## Interface
+          $msgs{$id}->{'message_type'},       ## Message Type
+          $msgs{$id}->{'message_event'},      ## Message Event
+          $msgs{$id}->{'patient_lname'},      ## Last Name
+          $msgs{$id}->{'patient_fname'},      ## First Name
+          $msgs{$id}->{'patient_medrec'},     ## Medical Record
+          $msgs{$id}->{'patient_acctnum'},    ## Account Number
+        );
+
+        my $row = $REPORT->add_row(@cols);
+        if ($msgs{$id}->{'link'}) {
+            $row->get_cell(0)->set_html_href(
+                sprintf "ibex6o.ibx?s=v&f=%s&hl7=%d&%s&ttl=%d&page=%s",
+                $path, $id, $querystring, $grand_total, join('_', @pages)
+            );
+        }
+        $row->get_cell(1)->set_html_class($msgs{$id}->{'style'});
+
+        # add last update time stamp
+        if ( exists $last_update_msg{$id} && $show_info eq 'a' ) {
+            push(@{$msgs{$id}->{'info'}},$last_update_msg{$id});
+        }
+
+        if($msgs{$id}->{'info'}) {
+            $row->add_display_row(join ('<br>', @{$msgs{$id}->{'info'}}));
+        }
+    }
+}
+
+##--------------------------------------------------------------------------
+## print the main table
+##--------------------------------------------------------------------------
+$querystring .= sprintf("&ttl=%d&sttl=%d", $grand_total, $sub_total);
+
+# All kinds of parameters may be stored in $querystring, including filtering/
+# sorting parameters that should not be included again when rendering, lest
+# bad things happen.  Instead of having to remember to add new parameters to
+# the base URL when something changes, we will just strip out known
+# IBEX::Report filtering/sorting parameters from the query string.
+my $baseurl = $querystring;
+$baseurl =~ s/&?ig_\w+=[^&]*//g;
+$baseurl =~ tr/&//s;
+
+$REPORT->html_render(
+    sprintf("%s?dogrid=1&%s&page=%s", $script, $baseurl, join('_', @pages))
+);
+
+print "<!--Output Stop-->\n</form></table>\n";
+
+##--------------------------------------------------------------------------
+## print the page navigation links
+##--------------------------------------------------------------------------
+my ($prev, $next);
+$pindex = pop @pages;
+if (scalar(@pages) - 1 > $pindex) {
+    $next = sprintf(
+        "<a href='%s?%s&page=%s' style='font-weight:bold;'>Next &gt;</a>\n",
+        $script, $querystring, join('_', @pages, $pindex + 1)
+    );
+}
+if ($pindex) {
+    pop @pages;
+    push @pages, $pindex - 1;
+    $prev = sprintf(
+        "<a href='%s?%s&page=%s' style='font-weight:bold;'>&lt; Previous</a>\n",
+        $script, $prev_page_querystring , join('_', @pages)
+    );
+}
+
+printf "<table sytle='width:400px;'>%s
+    <tr><td colspan='3' style='text-align:center;'>%d of %d cases %s displayed in this page</td></tr>
+    <tr><td>%s</td>
+    <td style='text-align:center;width:200px;'>Page %d of %d</td>
+    <td>%s</td></tr>
+    </table>",
+    _filtered_count(),
+    $sub_total,
+    $grand_total,
+    $sub_total == 1? 'is' : 'are',
+    $prev,
+    $pindex + 1,
+    ## poor man's ceiling function
+    int($grand_total/LGVR_PAGESIZE + 0.999)|| 1,
+    $next;
+
+##--------------------------------------------------------------------------
+## print the export options
+##--------------------------------------------------------------------------
+if ($sub_total > 0 && $user_grid->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form($script, undef, undef, "$script.log");
+}
+print '</center>', $mp->bottom();
+
+############################################################################
+## SUBROUTINES
+############################################################################
+##--------------------------------------------------------------------------
+## sub _get_table_header_and_style
+##--------------------------------------------------------------------------
+sub _get_table_header_and_style {
+    my (%hdr, @header_codes, @column_types);
+    foreach(@{COLUMNS()}) {
+      push(@header_codes, $_->{'code'});
+      push(@column_types, $_->{'col_type'});
+    }
+
+    my $sql = "SELECT * FROM touchpoint..pie_messages WHERE code IN(" . join(',', (('?') x @header_codes)) . ')';
+    while(my $row = $db->select_rows($sql, @header_codes)) {
+        $hdr{$row->{'code'}} = $row->{'message'};
+    }
+
+    my @hdrs = @hdr{@header_codes};
+
+    return (\@hdrs, \@column_types);
+}
+
+## _filtered_count - Returns a string containing the number of filtered messages
+## parameters 0
+##
+## string
+##
+sub _filtered_count {
+  if ($do_grid && $querystring =~ /&?ig_\w+=[^&]/) {
+    return sprintf "<tr><td colspan='3' style='text-align:center;'>Number of filtered messages: %d</td></tr>",
+      $REPORT->row_count();
+  }
+  return '';
+}
+
+__END__
+
+=head1 NAME
+
+Interface Log Viewer
+
+=head1 TODO
+
+in SQL Server 2005 and later, it is way more efficient to use the query:
+
+SELECT
+    hi=MAX(message_id) OVER(),
+    lo=MIN(message_id) OVER(),
+    *
+    FROM (
+        SELECT
+            row=ROW_NUMBER() OVER (ORDER BY message_id DESC),
+            total=COUNT(*) OVER (),
+            message_id, received_datetime,
+            patient_fname, patient_lname, patient_medrec, patient_acctnum,
+            path, message_event, message_type, status
+            FROM pie_hl7_log
+            WHERE
+                instance_id=%d
+                AND received_datetime>%s
+                AND received_datetime<%s
+                AND site%s
+                %s
+            ) AS M
+    WHERE row>%d AND row<%d OPTION(MAXDOP 1)
+
+=head1 KNOWN ISSUE
+
+Due to the limitation of IBEX::Report, if there are multiple pages, only the current page
+can be re-sorted.

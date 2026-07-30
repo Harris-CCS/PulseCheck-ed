@@ -1,0 +1,15 @@
+ALTER TABLE pat ALTER COLUMN rcopia VARCHAR(20);
+ALTER TABLE pat ALTER COLUMN pharmacy VARCHAR(20);
+ALTER TABLE pat ALTER COLUMN insurance VARCHAR(20);
+ALTER TABLE hst ALTER COLUMN rcopia VARCHAR(20);
+ALTER TABLE hst ALTER COLUMN pharmacy VARCHAR(20);
+ALTER TABLE hst ALTER COLUMN insurance VARCHAR(20);
+ALTER TABLE rcopia_drug_history ALTER COLUMN drug_rcopia VARCHAR(20);
+ALTER TABLE rcopia_drug_history ALTER COLUMN patient_rcopia VARCHAR(20);
+ALTER TABLE rcopia_drug_history ALTER COLUMN pharmacy_rcopia VARCHAR(20);
+ALTER TABLE rcopia_drug_history ALTER COLUMN provider_rcopia VARCHAR(20);
+ALTER TABLE rcopia_formularies ALTER COLUMN formulary_rcopia_id VARCHAR(20);
+ALTER TABLE rcopia_formularies ALTER COLUMN insurance_check_id VARCHAR(20);
+ALTER TABLE rcopia_erx_events ALTER COLUMN rcopia VARCHAR(20);
+ALTER TABLE rx ALTER COLUMN pharmacy VARCHAR(20);
+ALTER TABLE rx ALTER COLUMN rcopia VARCHAR(20);

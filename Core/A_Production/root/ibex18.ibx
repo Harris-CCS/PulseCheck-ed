@@ -1,0 +1,236 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::Event;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Permission::Admin;
+use IBEX::Time;
+use IBEX::Toolbar::Constants qw(:all);
+use IBEX::Utils;
+
+use constant {
+  PASSWORDS    => IBEX::Permission::PASSWORD_ADMIN(),
+  TOOLBAR_TYPE => 'BF',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex18');
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $SITE = $DRS->get_field('site');
+
+my %TYPE_TEMPLATE_MAP = (
+  'D' => 'docgrid',
+  'N' => 'nurgrid',
+  'S' => 'ascgrid',
+  'A' => 'admgrid',
+);
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT   = $ORG->{'root'};
+my $ROLECS = $ORG->{'rolecs'};
+
+my (
+  $PASS,  %RWX, $AUDITINPUT, $gridchange, $ACT,
+  $FORCE, $CTR, $NUM,        $SUBROLE,    $STAT,
+);
+my ($barchange, $barmisc, $barmisc2);
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'password') {
+    require IBEX::Constants;
+    $PASS = substr($VAL, 0, IBEX::Constants::PASSWORD_MAXLENGTH());
+    $PASS =~ tr/ //d;
+    if ($PASS =~ /\S/) {
+      require 'lib52.pm';
+      unless(substr($ORG->{'opts'}, IBEX::OrgOptions::CASE_SENSITIVE_PWD(), 1) eq IBEX::OrgOptions::YES()) {
+        $PASS =~ tr/a-z/A-Z/; ##only translate if not using case-sensitive passwords
+      }
+      $PASS = IBEX::LOGIN::CRYPT::encrypt_pw($PASS, $PASS);
+      $VAL = $PASS;
+    } else {
+      next;
+    }
+  }
+  if (substr($NAM, 0, 1) eq 'g') {
+    my $AX = substr $NAM, 1;
+    $RWX{$AX} = $VAL;
+    $AUDITINPUT .= $AX . '=' . $VAL . '|';
+    $gridchange = 1;
+    next;
+  }
+  if ($NAM eq 'epass' or $NAM eq 'eperm') {
+    $ACT = $NAM;
+    next;
+  }
+  if ($NAM eq 'force') { $FORCE = 'Y'; }
+  if ($NAM eq 'ctr')   { $CTR   = 'Y'; }
+  my $auditadd = $NAM;
+  $auditadd =~ tr/|//d;
+  $AUDITINPUT .= $auditadd . '=';
+  $auditadd = $VAL;
+  $auditadd =~ tr/|//d;
+  $AUDITINPUT .= $auditadd . '|';
+  if ($NAM eq 'n')      { $NUM     = $VAL; }
+  if ($NAM eq 'r')      { $SUBROLE = substr $VAL, 0, 4; }
+  if ($NAM eq 'status') { $STAT    = substr $VAL, 0, 1; }
+
+  if ($NAM eq 'role_list_vals') {
+    $barchange = 1;
+    my $barvals = $VAL;
+    $barmisc  = substr $barvals, 0,  80;
+    $barmisc2 = substr $barvals, 80, 80;
+  }
+}
+
+IBEX::Utils::wlr('K')
+  if (($ACT ne 'epass' and $ACT ne 'eperm') or $NUM eq '');
+
+chop $AUDITINPUT;
+my $AUDITDATE = IBEX::Time::timestamp;
+
+my $user_grid = $DRS->permissions();
+if (    $ACT eq 'eperm'
+     and !$user_grid->is_write(IBEX::Permission::PERMISSIONS())
+     or $ACT eq 'epass'
+     and !$user_grid->is_write(PASSWORDS))
+{
+  IBEX::Utils::wlr('G');
+}
+
+my $AUDITPROG = 'ibex18';
+
+# User permissions
+if ($NUM ne '*' and not $TYPE_TEMPLATE_MAP{$NUM}) {
+  $NUM =~ tr/0-9//dc;
+  my $res = $IDB->select_row('SELECT num,grid FROM drs WHERE num=? AND site=?', $NUM, $SITE);
+  IBEX::Utils::wlr('K') unless $res->{'num'};
+  my $perm_change = IBEX::Permission::Admin->new($res->{'grid'});
+
+  # Updating permissions
+  if ($ACT eq 'eperm') {
+    
+    #Don't change permission 96 (password permission is changed elsewhere)
+    delete $RWX{PASSWORDS()};
+    
+    my $new_grid = apply_perms($perm_change);
+    $perm_change->update_user_db($IDB, $USER, $NUM);
+    
+    # Update toolbar, and other static displays that are based on permissions
+    require 'lib23.ibx';
+    IBEX::PREBUILD::delete_user_tb_files($ROOT, $SITE, $NUM);
+    IBEX::PREBUILD::links($IDB, $NUM);
+    
+  # Updating password and possibly password permissions
+  } elsif ($ACT eq 'epass') {
+    $AUDITPROG = 'ibex18p';
+    $STAT = 'A' if $STAT ne 'I';
+    if ($FORCE ne 'Y') {
+      $FORCE      = 'N';
+      $AUDITINPUT = 'force=N|' . $AUDITINPUT;
+    }
+    my $CTRSQL;
+    if ($CTR eq 'Y') {
+      $CTRSQL = ',ctr=0';
+    } else {
+      $CTRSQL     = '';
+      $AUDITINPUT = 'ctr=N|' . $AUDITINPUT;
+    }
+
+    # Only change permission 96 (password permission)
+    $perm_change->set_perm(PASSWORDS, $RWX{PASSWORDS()});
+    $perm_change->update_user_db($IDB, $USER, $NUM);
+
+    $IDB->execute("UPDATE drs SET status=?,forcepw=? $CTRSQL WHERE num=? AND site=?", $STAT, $FORCE, $NUM, $SITE);
+    if ($PASS =~ /\S/) {
+      $IDB->execute("UPDATE drs SET password=? WHERE num=? AND site=?", $PASS, $NUM, $SITE);
+      my $myrow = $IDB->select_row('SELECT first,last FROM drs WHERE num=?', $USER);
+      my $first = $myrow->{'first'};
+      my $last  = $myrow->{'last'};
+      IBEX::Event::log($NUM, $SITE, 'ibex18.ibx', 'N', 0, 0, "Password change by $first $last");
+    }
+  }
+}
+my $AUDITKEY = $NUM;
+
+# Subroles
+if ($SUBROLE) {
+  $AUDITKEY .= $SUBROLE;
+
+  # Subroles permissions
+  if ($gridchange) {
+    my $gridfile =
+        $ROOT . 'inc'
+      . $IBEX::DIR
+      . $ROLECS
+      . $IBEX::DIR . 'grid'
+      . $SUBROLE . '.txt';
+    open my $fh, '<', $gridfile;
+    my $sub_perms = IBEX::Permission::Admin->new(<$fh>);
+    close $fh;
+    my $new_perms = apply_perms($sub_perms);
+    open $fh, '>' , $gridfile;
+    print $fh $new_perms;
+    close $fh;
+  }
+  
+  # Sub role toolbar
+  if ($barchange) {
+    my $SQL = 'SELECT id FROM idx WHERE type=? AND id=? AND site=?';
+    my $res = $IDB->select_row($SQL, TOOLBAR_TYPE, $SUBROLE, $SITE);
+    
+    # Create subrole based toolbar
+    if ($res->{'id'} eq '') {
+      $SQL = 'SELECT name FROM idx WHERE site=? AND type=? AND id=?';
+      $res = $IDB->select_row($SQL, $SITE, '7', $SUBROLE);
+      my $rolename = $res->{'name'};
+      $SQL = 'INSERT INTO idx(site, type, id, name, status, misc, misc2) VALUES (?, ?, ?, ?, ?, ?, ?)';
+      $IDB->execute($SQL, $SITE, TOOLBAR_TYPE, $SUBROLE, $rolename, 'A', $barmisc, $barmisc2);
+      my $ERR = $IDB->error();
+      if ($ERR->num() > 0) {
+        IBEX::Utils::dtfl($SQL, $ERR->text(), $ROOT, $SITE);
+        IBEX::Utils::wlr('F');
+      }
+
+    # Update subrole based toolbar
+    } else {
+      $SQL = 'UPDATE idx SET misc=?, misc2=? WHERE site=? AND type=? AND id=?';
+      $IDB->execute($SQL, $barmisc, $barmisc2, $SITE, TOOLBAR_TYPE, $SUBROLE);
+    }
+  }
+
+# Main role permssions
+} elsif ($TYPE_TEMPLATE_MAP{$NUM}) {
+  my $grid_type = $TYPE_TEMPLATE_MAP{$NUM};
+  my $perm_obj  = IBEX::Permission::Admin->new($ORG->{$grid_type});
+  my $new_grid  = apply_perms($perm_obj);
+  if ($gridchange) {
+    $IDB->execute("UPDATE org SET $grid_type=? WHERE site=?", $new_grid, $SITE);
+  }
+  
+  # Role-based toolbar
+  if ($barchange) {
+    my $SQL = 'UPDATE idx SET misc=?, misc2=? WHERE site=? AND type=? AND id=?';
+    $IDB->execute($SQL, $barmisc, $barmisc2, $SITE, TOOLBAR_TYPE, $NUM);
+  }
+}
+IBEX::Audit::audit($IDB, $SITE, $AUDITDATE, $USER, $ENV{'REMOTE_ADDR'}, $AUDITPROG, $AUDITKEY, $AUDITINPUT, $STAT eq 'I' ? 'status=A' : '' );
+IBEX::Utils::loc('ibex49.mpex');
+
+# Using permission object, set the permissions of the permission grid
+# Return new permission string
+sub apply_perms {
+  my $perm_obj = shift;
+  
+  foreach(keys %RWX) {
+    $perm_obj->set_perm($_, $RWX{$_});
+  }
+  return $perm_obj->get_string();
+}

@@ -1,0 +1,440 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Results;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+my( $user, undef, $idb, $page ) = IBEX::AUTH::ibexinit('rep77');
+
+my( $fromdate, $thrudate,  $dogrid, $legend,   $criteria, %drill_downs,
+    $drilling, @main_role, $chart,  @sub_role, @dispos,   $limited,
+    $exit_col );
+my $params = IBEX::Utils::get_params();
+
+my %main_role_names = (
+  'D' => 'Physician',
+  'N' => 'Nurse',
+  'S' => 'Associate',
+  'A' => 'Administrator',
+);
+
+foreach ( IBEX::Utils::parse_params($params) ) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+
+  if ( $name eq 'adfrom_dt' ) {
+    $fromdate = $value;
+  }
+  elsif ( $name eq 'adthru_dt' ) {
+    $thrudate = $value;
+  }
+  elsif ( $name eq 'dogrid' ) {
+    $dogrid = $value;
+  }
+  elsif ( $name eq 'drillb' ) {
+    $drilling = $value;
+  }
+  elsif ( substr( $name, -2 ) eq 'rp' ) {
+    $drill_downs{ substr( $name, 0, -2 ) } = 1;
+  }
+  elsif ( $name eq 'criteria' ) {
+    $criteria = $value;
+  }
+  elsif ( $name eq 'legend' ) {
+    $legend = $value;
+  }
+  elsif ( $name eq 'post_to_chart' ) {
+    $chart = $value;
+  }
+  elsif ( $name eq 'role' ) {
+    if ( exists $main_role_names{$value} ) {
+      push @main_role, $value;
+    }
+    else {
+      push @sub_role, $value;
+    }
+  }
+  elsif ($name eq 'exittype' || $name eq 'exitcode') {
+    $exit_col = $name;
+    push @dispos, $value;
+  }
+}
+
+my $grid_file_name = 'rep77' . ($drilling ? 'drill' : '');
+my $gridfile = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $baseurl =
+  "rep77.ibx?adfrom_dt=$fromdate&adthru_dt=$thrudate&$exit_col=" . ( join "&$exit_col=", @dispos ) . '&role=' .
+  ( join "&role=", ( @main_role, @sub_role ) ) . "&post_to_chart=$chart";
+
+my $report = IBEX::Report::Dynamic->new($gridfile);
+
+my $main_role_placeholders = join( ',', ( ('?') x @main_role ) );
+my $sub_role_placeholders  = join( ',', ( ('?') x @sub_role ) );
+my $dispos_placeholders    = join( ',', ( ('?') x @dispos ) );
+
+my $drs_sql = 'SELECT DISTINCT(num) FROM drs WHERE ';
+if ( $sub_role_placeholders && $main_role_placeholders ) {
+  $drs_sql .= "role IN ($sub_role_placeholders) OR type IN ($main_role_placeholders)";
+}
+elsif ( !$sub_role_placeholders && $main_role_placeholders ) {
+  $drs_sql .= "type IN ($main_role_placeholders)";
+}
+elsif ( $sub_role_placeholders && !$main_role_placeholders ) {
+  $drs_sql .= "role IN ($sub_role_placeholders)";
+}
+
+my $hst_sql = "SELECT ibex FROM hst WHERE ibex_dt BETWEEN ? AND ? AND $exit_col IN ($dispos_placeholders) AND site = ?";
+my $svc_sql = 'SELECT code FROM svc WHERE lab = ? AND site = ?';
+my $code_values = join(',', map { "'$_'" } keys (%{IBEX::Results::LOINC_IDENTIFIERS()}));
+
+if ( !$drilling ) {
+  my $denominator_sql = <<EOS;
+SELECT COUNT(*) AS denominator FROM ord_info
+WHERE usrorder IN ( $drs_sql ) AND
+      alienkey IN ( $svc_sql ) AND
+      ibex IN ( $hst_sql ) AND
+      site = ?
+EOS
+
+  my $denominator = $idb->select_row(
+    $denominator_sql, @sub_role, @main_role, 'Y',         $page->org->get_field('svccs'),
+    $fromdate,        $thrudate, @dispos,    $page->site, $page->site
+  )->{'denominator'};
+
+  $denominator ||= 0;
+
+  my $numerator_sql = <<EOS;
+SELECT COUNT(order_number) AS numerator FROM ord_results
+WHERE ( (alternate_code_system_name IN ( $code_values ) AND alternate_code IS NOT NULL AND alternate_code > '') OR
+        (tests_code_system_name IN ( $code_values ) AND tests_code IS NOT NULL AND tests_code > '') OR
+        (tests_alternate_code_system_name IN ( $code_values ) AND tests_alternate_code IS NOT NULL AND tests_alternate_code > '') ) AND
+	  tests_range IS NOT NULL AND tests_range > '' AND
+      site = ? AND
+      order_number IN (
+        SELECT unit FROM ord_info
+        WHERE usrorder IN ( $drs_sql ) AND alienkey IN ( $svc_sql ) AND
+          ibex IN ( $hst_sql ) AND site = ?
+      )
+EOS
+
+  my ($numerator, $total_results);
+  if ( $chart eq 'E' ) {
+    $numerator_sql .=
+      "AND order_number IN ( SELECT order_number FROM ord_results_post WHERE ibex IN ( $hst_sql ) AND site = ? )";
+
+    $numerator = $idb->select_row(
+                                     $numerator_sql, $page->site, @sub_role,   @main_role, 'Y',
+                                     $page->org->get_field('svccs'),           $fromdate,
+                                     $thrudate,      @dispos,     $page->site, $page->site,
+                                     $fromdate,      $thrudate,   @dispos,     $page->site,
+                                     $page->site
+    )->{'numerator'};
+
+	my $result_sql = "SELECT count(*) as total_results FROM ord_results WHERE ibex IN ( $hst_sql ) AND site = ? AND
+	                  segment = ? AND tests_range IS NOT NULL AND tests_range > '' AND
+	                  order_number IN (
+                        SELECT ord_results_post.order_number FROM ord_results_post, ord_info
+                        WHERE usrorder IN ( $drs_sql ) AND alienkey IN ( $svc_sql ) AND
+                        ord_results_post.ibex IN ( $hst_sql ) AND ord_results_post.site = ? AND
+						ord_results_post.order_number = ord_info.unit and ord_results_post.site = ord_info.site
+                      )";
+    $total_results = $idb->select_row($result_sql, $fromdate, $thrudate, @dispos, $page->site, $page->site,
+	                                  'OBX', @sub_role, @main_role, 'Y', $page->org->get_field('svccs'),
+									  $fromdate, $thrudate, @dispos, $page->site, $page->site)->{'total_results'};
+  }
+  else {
+    $numerator = $idb->select_row(
+                                   $numerator_sql, $page->site, @sub_role, @main_role,
+                                   'Y',            $page->site, $fromdate, $thrudate,
+                                   @dispos,        $page->site, $page->site
+    )->{'numerator'};
+
+	my $result_sql = "SELECT count(*) as total_results FROM ord_results WHERE ibex IN ( $hst_sql ) AND site = ? AND
+	                  segment = ? AND tests_range IS NOT NULL AND tests_range > '' AND
+					  order_number IN (
+                        SELECT unit FROM ord_info
+                        WHERE usrorder IN ( $drs_sql ) AND alienkey IN ( $svc_sql ) AND
+                        ibex IN ( $hst_sql ) AND site = ?
+                      )";
+    $total_results = $idb->select_row($result_sql, $fromdate, $thrudate, @dispos, $page->site, $page->site,
+	                                  'OBX', @sub_role, @main_role, 'Y', $page->org->get_field('svccs'),
+									  $fromdate, $thrudate, @dispos, $page->site, $page->site)->{'total_results'};
+  }
+
+  $numerator ||= 0;
+
+  ## get the archive counts if the report is needing archived data
+  my $archive_sql = <<EOS;
+SELECT ISNULL(SUM(numerator_rec), 0) AS numerator_rec, ISNULL(SUM(numerator_post), 0) AS numerator_post
+ FROM mu_results_report
+ WHERE ibex IN ( $hst_sql ) AND ordered_by IN ( $drs_sql ) AND site = ?
+EOS
+
+  my ( $numerator_rec, $numerator_post );
+  while ( my $archive_results = $idb->select_rows( $archive_sql, $fromdate,  $thrudate, @dispos, $page->site,
+                                                   @sub_role,    @main_role, $page->site ) ) {
+    $numerator_rec    += $archive_results->{'numerator_rec'};
+    $numerator_post   += $archive_results->{'numerator_post'};
+  }
+
+  if ( $chart eq 'E' ) {
+    $numerator += $numerator_post;
+  }
+  else {
+    $numerator += $numerator_rec;
+  }
+
+  if ( $denominator ) {
+    $report->set_header( [ '', qw(Numerator Denominator Percent) ] );
+
+    my $numerator_pcnt = $denominator == 0 ? 0 : ( $numerator / $denominator ) * 100;
+    my $denominator_pcnt = ( ( $total_results - $numerator ) / $denominator ) * 100;
+
+    my $new_row = $report->add_row( 'Meets Criteria', $numerator, $denominator, $numerator_pcnt );
+    $new_row->get_cell(0)->set_html_prefix('<input type=radio name="criteria" checked value="mc">');
+
+    $new_row =
+      $report->add_row( 'Does not meet Criteria', ( $total_results - $numerator ), $denominator, $denominator_pcnt );
+    $new_row->get_cell(0)->set_html_prefix('<input type=radio name="criteria" value="dnmc">');
+
+    $report->add_submit('Drill Down');
+  }
+
+  # hide filter and sort
+  $report->hide_filter();
+  $report->hide_sort();
+}
+else {
+  if ($dogrid) {
+    $report->extract($params);
+  }
+  else {
+    my( $dnmc_sql, $mc_sql, @ibex );
+
+    $dnmc_sql = <<EOS;
+SELECT DISTINCT(ibex) FROM ord_results
+WHERE ( (alternate_code_system_name IS NULL AND alternate_code IS NULL) OR
+        (tests_code_system_name IS NULL AND tests_code IS NULL) OR
+        (tests_alternate_code_system_name IS NULL AND tests_alternate_code IS NULL) ) AND
+	  tests_range IS NOT NULL AND tests_range > '' AND
+      site = ? AND
+      order_number IN (
+        SELECT unit FROM ord_info
+        WHERE usrorder IN ( $drs_sql ) AND alienkey IN ( $svc_sql ) AND
+          ibex IN ( $hst_sql ) AND site = ?
+      )
+EOS
+
+    $mc_sql = <<EOS;
+SELECT DISTINCT(ibex) FROM ord_results
+WHERE ( (alternate_code_system_name IN ( $code_values ) AND alternate_code IS NOT NULL AND alternate_code > '') OR
+        (tests_code_system_name IN ( $code_values ) AND tests_code IS NOT NULL AND tests_code > '') OR
+        (tests_alternate_code_system_name IN ( $code_values ) AND tests_alternate_code IS NOT NULL AND tests_alternate_code > '') ) AND
+	  tests_range IS NOT NULL AND tests_range > '' AND
+      site = ? AND
+      order_number IN (
+        SELECT unit FROM ord_info
+        WHERE usrorder IN ( $drs_sql ) AND alienkey IN ( $svc_sql ) AND
+        ibex IN ( $hst_sql ) AND site = ?
+      )
+EOS
+
+	if ( $chart eq 'E' ) {
+        $dnmc_sql .= "AND order_number IN ( SELECT order_number FROM ord_results_post WHERE ibex IN ( $hst_sql ) AND site = ? )";
+		$mc_sql   .= "AND order_number IN ( SELECT order_number FROM ord_results_post WHERE ibex IN ( $hst_sql ) AND site = ? )";
+    }
+
+	if ( $criteria eq 'dnmc' ) {    ## Denominator drill down
+
+	  if ( $chart eq 'E' ) {
+        while (
+                my $res_ibex = $idb->select_rows(
+				  $dnmc_sql, $page->site, @sub_role, @main_role, 'Y', $page->org->get_field('svccs'),
+                  $fromdate, $thrudate, @dispos, $page->site, $page->site,
+				  $fromdate, $thrudate, @dispos, $page->site, $page->site
+                )
+          ) {
+          push @ibex, $res_ibex->{'ibex'};
+        }
+      }
+      else {
+        while (
+				my $res_ibex = $idb->select_rows(
+                  $dnmc_sql, $page->site, @sub_role, @main_role, 'Y', $page->org->get_field('svccs'),
+                  $fromdate, $thrudate, @dispos, $page->site, $page->site
+                )
+          ) {
+          push @ibex, $res_ibex->{'ibex'};
+        }
+      }
+	} else {     ## Numerator drill down
+	  if ( $chart eq 'E' ) {
+        while (
+                my $res_ibex = $idb->select_rows(
+                  $mc_sql, $page->site, @sub_role, @main_role, 'Y', $page->org->get_field('svccs'),
+				  $fromdate, $thrudate, @dispos, $page->site, $page->site,
+                  $fromdate, $thrudate, @dispos, $page->site, $page->site
+                )
+          ) {
+          push @ibex, $res_ibex->{'ibex'};
+        }
+      }
+      else {
+        while (
+                my $res_ibex = $idb->select_rows(
+                   $mc_sql, $page->site, @sub_role, @main_role, 'Y', $page->site,
+                   $fromdate, $thrudate, @dispos, $page->site, $page->site
+                )
+          ) {
+          push @ibex, $res_ibex->{'ibex'};
+        }
+      }
+	}
+
+    ## get the archive counts if the report is needing archived data
+    my $archive_ibex_sql = <<EOS;
+SELECT ibex FROM mu_results_report
+WHERE ibex IN ( $hst_sql ) AND ordered_by IN ( $drs_sql ) AND site = ?
+EOS
+    while ( my $archive_ibex_results = $idb->select_rows( $archive_ibex_sql, $fromdate,  $thrudate, @dispos, $page->site,
+                                                          @sub_role,         @main_role, $page->site ) ) {
+      push @ibex, $archive_ibex_results->{'ibex'};
+    }
+
+	my @req_header = ('Orders count', 'Results count');
+	my @req_vals   = ('orders_count', 'results_count');
+
+	my (%orders, %results);
+	my $ord_sql = "SELECT count(ibex) as orders_count, ibex FROM ord_info WHERE ibex IN (" . join( ',', ( ('?') x @ibex ) ) . ")
+				   AND site = ? AND unit IS NOT NULL
+				   GROUP BY ibex";
+
+    while (my $res = $idb->select_rows($ord_sql, @ibex, $page->site)) {
+	  $orders{$res->{'ibex'}} = $res->{'orders_count'};
+    }
+
+	my $result_sql;
+	if ($criteria eq 'mc') {
+	  $result_sql = "SELECT COUNT(ibex) as results_count, ibex FROM ord_results
+						WHERE ( (alternate_code_system_name IN ( $code_values ) AND alternate_code IS NOT NULL AND alternate_code > '') OR
+						(tests_code_system_name IN ( $code_values ) AND tests_code IS NOT NULL AND tests_code > '') OR
+						(tests_alternate_code_system_name IN ( $code_values ) AND tests_alternate_code IS NOT NULL AND tests_alternate_code > '') ) AND
+						tests_range IS NOT NULL AND tests_range > '' AND
+						ibex in (" . join( ',', ( ('?') x @ibex ) ) . ") AND site = ? ";
+	} else {
+	  $result_sql = "SELECT COUNT(ibex) as results_count, ibex FROM ord_results
+                        WHERE ( (alternate_code_system_name IS NULL AND alternate_code IS NULL) OR
+                       (tests_code_system_name IS NULL AND tests_code IS NULL) OR
+                       (tests_alternate_code_system_name IS NULL AND tests_alternate_code IS NULL) ) AND
+					   tests_range IS NOT NULL AND tests_range > '' AND
+                       ibex in (" . join( ',', ( ('?') x @ibex ) ) . ") AND site = ? ";
+	}
+	if ($chart eq 'E') {
+	  $result_sql .= "AND order_number IN ( SELECT order_number FROM ord_results_post WHERE ibex IN (" . join( ',', ( ('?') x @ibex ) ) . ") AND site = ?)";
+	  $result_sql .= " group by ibex";
+
+	  while (my $res = $idb->select_rows($result_sql, @ibex, $page->site, @ibex, $page->site)) {
+	    $results{$res->{'ibex'}} = $res->{'results_count'};
+	  }
+    } else {
+	  $result_sql .= " group by ibex";
+	  while (my $res = $idb->select_rows($result_sql, @ibex, $page->site)) {
+	    $results{$res->{'ibex'}} = $res->{'results_count'};
+	  }
+    }
+
+    $report->drill_header( $idb, \%drill_downs, $page->site, \$legend, 'N', \@req_header, 'rep77',
+                           { 'exittype' => 1, 'exitcode' => 1 } );
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit    = $sqllimit;
+    $limit =~ tr/0-9//dc;
+
+    my $cnt = 0;
+    foreach my $ibex (@ibex) {
+      if ( $limit > 0 && $cnt >= $limit ) {
+        $limited = $sqllimit;
+        last;
+      }
+
+      my $res = $idb->select_row( 'SELECT * FROM hst WHERE ibex = ? AND site = ?', $ibex, $page->site );
+	  $res->{'orders_count'} = $orders{$res->{'ibex'}} if ($orders{$res->{'ibex'}});
+	  $res->{'results_count'} = $results{$res->{'ibex'}} if ($results{$res->{'ibex'}});
+      $report->drill_output( $res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, \@req_vals, 'rep77' );
+      $cnt++;
+    }
+  }
+
+  $baseurl .= "&dogrid=rep77&drillb=$drilling&criteria=$criteria";
+  $baseurl .= "&legend=$legend" if $legend;
+}
+
+my $msg;
+if ( !$drilling ) {
+  my @placed_roles = @main_role_names{@main_role};
+  my $idx_sql = "SELECT name FROM idx WHERE site = ? AND type = ? AND id IN ( $sub_role_placeholders )";
+  while ( my $res = $idb->select_rows( $idx_sql, $page->org->get_field('rolecs'), '7', @sub_role ) ) {
+    push @placed_roles, $res->{'name'};
+  }
+  my $placed = (join ', ', @placed_roles);
+
+  my $usr_type;
+  my $sub_msg = 'received';
+  $sub_msg = 'entered on the chart' if $chart eq 'E';
+
+  $msg = <<MSG;
+<br><br><b>Numerator (Meets Criteria)</b>:
+Number of lab results* with one or more LOINC codes $sub_msg <br>
+<b>Denominator</b>: Total number of lab orders*<br>
+* = Orders/Results for which the expected result/result is numeric or a positive or
+negative affirmation placed by<br>$placed
+MSG
+}
+
+print $page->get_display, '<center>', IBEX::Time::date2str(IBEX::Time::sql_datetime_to_timestamp($fromdate)), ' - ', IBEX::Time::date2str(IBEX::Time::sql_datetime_to_timestamp($thrudate)), $msg,
+  '<br><br>', "<!--Output Start-->\n", '<form name="forma" action="', ( $drilling ? 'ibex37.mpex' : 'rep77.ibx' ),
+  '" method="POST">', '<table class="grid highlightable">', "\n";
+
+my $row_count = ( $report && $report->row_count() ) ? $report->row_count() : 0;
+
+$report->html_render($baseurl);
+
+if ( $drilling && $row_count ) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns( $page->drs->get_field('grid'), $page->org->get_all_fields() );
+  print '</td></tr>', "\n";
+}
+
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if $legend =~ /\S/;
+
+if ( $drilling || !$row_count ) {
+  my $cases = '1 case';
+  if ( $row_count > 1 ) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ( $row_count < 1 ) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited . ' rows are displayed</SPAN>', "\n";
+}
+
+if ( !$drilling && $row_count ) {
+  $report->drill_selects( 'rep77', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ( $row_count && $page->drs->permissions->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() ) ) {
+  IBEX::Report::extract_form('rep77.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

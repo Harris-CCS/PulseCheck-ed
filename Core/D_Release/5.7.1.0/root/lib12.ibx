@@ -1,0 +1,1038 @@
+# Package: IBEX::OE
+#
+# Purpose: Order Entry
+#
+# Methods: close_debug
+#          debug
+#          fatal_error
+#          format_time
+#          get_indicator
+#          get_restricted_codeset_list
+#          load_codes
+#          load_doctor_initials
+#          load_instructions
+#          load_ord_defaults
+#          load_order_codes
+#          load_order_defaults
+#          load_prompts
+#          load_query_defaults
+#          load_query_info
+#          load_query_instructions
+#          load_site_settings
+#          load_user_settings
+#          mfu_complete
+#          open_database
+#          open_debug
+#          redirect
+#          save_ord_defaults
+#          save_order_defaults
+#          save_query_defaults
+#          save_query_info
+#          time_elapsed
+#          update_order_indicators
+#          _ord_or_adreq
+#
+# Tests: lib12_codeset.t
+#        lib12_mfu.t
+#        lib12_save_query_defaults.t
+#        lib12_save_query_info.t
+#
+# Notes:
+# *** this library is used by site programs, interfaces and core programs ***
+#
+#  WARNING:
+#    This file cannot be made 'modperl' compliant.
+#
+#           ** STRICT is turned OFF at points within the code **
+#
+#    There is a global referenced HASH passed into
+#    this program, "$config" and it is set from
+#    many other ED and site programs differently
+#
+#    Due to the way $config is set strict cannot be used
+
+use strict;
+
+use IBEX::Time;
+use IBEX::Utils;
+
+*open_database           = *IBEX::OE::open_database;
+*load_user_settings      = *IBEX::OE::load_user_settings;
+*load_site_settings      = *IBEX::OE::load_site_settings;
+*load_order_defaults     = *IBEX::OE::load_order_defaults;
+*save_order_defaults     = *IBEX::OE::save_order_defaults;
+*load_ord_defaults       = *IBEX::OE::load_ord_defaults;
+*save_ord_defaults       = *IBEX::OE::save_ord_defaults;
+*load_prompts            = *IBEX::OE::load_prompts;
+*load_codes              = *IBEX::OE::load_codes;
+*redirect                = *IBEX::OE::redirect;
+*load_doctor_initials    = *IBEX::OE::load_doctor_initials;
+*load_order_codes        = *IBEX::OE::load_order_codes;
+*time_elapsed            = *IBEX::OE::time_elapsed;
+*format_time             = *IBEX::OE::format_time;
+*update_order_indicators = *IBEX::OE::update_order_indicators;
+*load_instructions       = *IBEX::OE::load_instructions;
+*open_debug              = *IBEX::OE::open_debug;
+*close_debug             = *IBEX::OE::close_debug;
+*debug                   = *IBEX::OE::debug;
+*fatal_error             = \&IBEX::Utils::wlr;
+
+use IBEX::die_handler;
+
+package IBEX::OE;
+*fatal_error = \&IBEX::Utils::wlr;
+
+use IBEX::DB;
+
+use Time::Local;
+use FileHandle;
+use File::Copy;
+
+use constant QUERY_INFO_COLS => qw(
+  status
+  adreq_default
+  adreq_maledefault
+  adreq_femaledefault
+  display_on_chart
+  req
+  mnemonic
+  description
+  maxlength
+  displaytype
+  position
+  orderspage
+  ordersonce
+  genderdefaults
+  codeset
+  instruction
+);
+
+use constant QUERY_DEFAULTS_COLS => qw(
+  svccode
+  mnemonic
+  defvalue
+  req
+  maledefault
+  femaledefault
+  display_on_chart
+);
+
+use constant {
+  # Interface types (ord_info.face value)
+  ADMISSION_REQ_INTERFACE    => 'A',
+  CONSULTS_INTERFACE         => 'Z',
+  CVT_INTERFACE              => 'C',
+  EEG_INTERFACE              => 'N',
+  EKG_INTERFACE              => 'E',
+  LABORATORY_INTERFACE       => 'L',
+  MED_ORDERS_INTERFACE       => 'M',
+  NURSING_ORDERS             => 'Q',
+  NUTRITION_INTERFACE        => 'D',
+  PHYSICAL_THERAPY_INTERFACE => 'H',
+  RADIOLOGY_INTERFACE        => 'X',
+  RESPIRATORY_INTERFACE      => 'R',
+
+  # Order status codes
+  OUTSTANDING                => 'O',
+  QUEUED                     => 'I',
+  RESULTED_OR_STATUS_UPDATED => 'D',
+  SENT_AND_ACKNOWLEDGED      => 'S',
+  SPECIMEN_RECEIVED          => 'A',
+
+  # Numeric order status codes
+  CANCELED_ORDER_1 => '50',
+  CANCELED_ORDER_2 => '52',
+  PENDING_ORDER    => '10',
+  RECEIVED_ORDER   => '30',
+  REPEATING_ORDER  => '21',
+  RESULTED_ORDER   => '40',
+  SENT_ORDER       => '20',
+
+  # Identify this query as an order query (instead of an admission
+  # request) query. This constant is used for the value of
+  # query_info.ord_or_adreq when saving queries to the database, if a value is
+  # not provided.
+  ORDER_QUERY_ID => 'O',
+
+  # Identify this query as an admission request query.
+  ADMISSION_REQUEST_QUERY_ID => 'A',
+
+  # Maximum query position value. Smallint storage in database.
+  MAX_QUERY_POSITION => 32767,
+};
+
+# Pat table columns used to store indicator value for each type of interface
+use constant INDICATOR_COLUMNS => {
+  ADMISSION_REQ_INTERFACE()    => 'ord56',
+  CONSULTS_INTERFACE()         => 'ord46',
+  CVT_INTERFACE()              => 'ord20',
+  EKG_INTERFACE()              => 'ord3',
+  PHYSICAL_THERAPY_INTERFACE() => 'ord26',
+  LABORATORY_INTERFACE()       => 'ord1',
+  MED_ORDERS_INTERFACE()       => 'ord30',
+  EEG_INTERFACE()              => 'ord22',
+  NURSING_ORDERS()             => 'ord4',
+  NUTRITION_INTERFACE()        => 'ord25',
+  RADIOLOGY_INTERFACE()        => 'ord0',
+  RESPIRATORY_INTERFACE()      => 'ord2',
+};
+
+# ord.face value => Indicator text
+use constant INDICATOR_TEXT => {
+  CONSULTS_INTERFACE()          => 'Z',
+  CVT_INTERFACE()               => 'C',
+  EEG_INTERFACE()               => 'G',
+  EKG_INTERFACE()               => 'E',
+  LABORATORY_INTERFACE()        => 'L',
+  NURSING_ORDERS()              => 'N',
+  NUTRITION_INTERFACE()         => 'D',
+  PHYSICAL_THERAPY_INTERFACE()  => 'P',
+  RADIOLOGY_INTERFACE()         => 'X',
+  RESPIRATORY_INTERFACE()       => 'R',
+};
+
+# Status code for each order indicator color
+use constant STATUS_CODES => {
+  'blank'  => ' ', # Needs to be a space
+  'blue'   => SENT_AND_ACKNOWLEDGED(),
+  'green'  => RESULTED_OR_STATUS_UPDATED(),
+  'grey'   => 'C', # ???
+  'orange' => SPECIMEN_RECEIVED(),
+  'purple' => QUEUED(),
+  'red'    => OUTSTANDING(),
+};
+
+use constant TYPE_CODES => {
+  'aerosol'       => '9',
+  'blood'         => 'O',
+  'body'          => 'U',
+  'collectmethod' => 'AM',
+  'frequency'     => 'AA',
+  'priority'      => '2',
+  'reason'        => 'AB',
+  'specimen'      => 'I',
+  'transport'     => '0',
+};
+
+my $debug_handle;
+
+sub close_debug {
+  $debug_handle->close() if $debug_handle;
+}
+
+sub debug {
+  no strict;
+  if ($config->{'debug'}) {
+    use strict;
+    my ($package, $filename, $line) = caller();
+
+    # strip off any drive letter and directories in the path
+    if ($filename =~ /.*[\\|\/](.*)$/) {
+      $filename = $1;
+    }
+    my $now = IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1);
+    my $message_header = "[$now] Process ID: $$ File Name: $filename Line: $line\n";
+    $message_header .= '-' x (length($message_header) - 1);
+    $message_header .= "\n";
+    foreach my $debug_line (@_) {
+      print {$debug_handle} $message_header;
+      print {$debug_handle} "$debug_line\n\n";
+    }
+  }
+}
+
+sub fatal_error {
+  my ($error_type, $page) = @_;
+
+  redirect("ibex00.ibx?r=$page&t=$error_type");
+}
+
+sub format_time {
+  my $date   = shift;
+  my $hour   = substr($date, 8, 2);
+  my $minute = substr($date, 10, 2);
+
+  return (int($hour) . ":$minute");
+}
+
+sub get_indicator {
+  my $face_value = shift;
+
+  return INDICATOR_TEXT()->{$face_value} ? INDICATOR_TEXT()->{$face_value} : $face_value;
+}
+
+sub get_restricted_codeset_list {
+  my ($idb, $site, $svc_mnem_list) = @_;
+
+  my $svc_mnem_where = join ' OR ', map { "(mnemonic = ? AND svccode = ? AND gender = ?)" } @{$svc_mnem_list};
+
+  my %rethash;
+  my $sql = "SELECT svccode,mnemonic,codevalue FROM query_restricted_codeset WHERE site = ? AND ($svc_mnem_where) ORDER BY codevalue";
+  while (my $res = $idb->select_rows($sql, $site, map { $_->{'mnemonic'}, $_->{'svccode'}, $_->{'gender'} } @{$svc_mnem_list})) {
+    push @{ $rethash{ $res->{'svccode'} }{ $res->{'mnemonic'} } }, $res->{'codevalue'};
+  }
+
+  return \%rethash;
+}
+
+sub load_codes {
+  my ($site, $type) = @_;
+
+  return 0 unless ($site && $type);
+  my $db = IBEX::DB->allocate();
+  my $type_code = TYPE_CODES->{$type};
+  my %codes;
+  my $sql = 'SELECT id, name, misc FROM idx WHERE type=? AND status=? AND site=?';
+  while (my $res = $db->select_rows($sql, $type_code, 'A', $site)) {
+    $codes{ $res->{'id'} } = $res;
+  }
+
+  return \%codes;
+}
+
+sub load_doctor_initials {
+  my $site = shift;
+  my %doctor_initials;
+  my $db = IBEX::DB->allocate();
+
+  my $sql = "SELECT num, init FROM drs WHERE site=? AND status=?";
+  while (my $res = $db->select_rows($sql, $site, 'A')) {
+    $doctor_initials{ $res->{'num'} } = $res->{'init'};
+  }
+
+  return %doctor_initials;
+}
+
+
+## Method: load_instructions - load the order instruction for a given site
+##
+## Params: 0 - the 'root' directory
+##         1 - the current site
+##
+## Return: a reference to a hash with the instructions info
+
+sub load_instructions {
+  my ($root, $site) = @_;
+
+  my $instruction_file = "${root}inc\\$site\\orderinstructions.txt";
+  my %instructions;
+  if (open(my $INSTRUCT, $instruction_file)) {
+    while (<$INSTRUCT>) {
+      chomp;
+      my ($code, $text) = split(/\|/);
+      $instructions{$code} = $text;
+    }
+    close($INSTRUCT);
+  }
+
+  return \%instructions;
+}
+
+sub load_ord_defaults {
+  my ($root, $site, $alienkey) = @_;
+
+  return 0 unless ($root && $site);
+  my %ord_defaults;
+
+  my $ord_defaults_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "ORDdefaults.txt";
+  if (open(my $DEFAULTS, $ord_defaults_file)) {
+    while (<$DEFAULTS>) {
+      chomp;
+      my @ord_default_record = split(/\|/, $_);
+
+      next if $alienkey and !$alienkey->{ $ord_default_record[1] };
+
+      $ord_defaults{ $ord_default_record[1] }{ $ord_default_record[2] } = {
+        'service_id'           => $ord_default_record[0],
+        'default_value'        => $ord_default_record[3],
+        'required'             => $ord_default_record[4],
+        'default_value_male'   => $ord_default_record[5],
+        'default_value_female' => $ord_default_record[6],
+      }
+    }
+    close($DEFAULTS);
+  } else {
+    return 0;
+  }
+
+  return \%ord_defaults;
+}
+
+sub load_order_codes {
+  # When sites have large ord_codes tables (like Meditech sites), this routine
+  # can be incredibly slow. Use an IBEX::OE::Codeset object instead.
+  my ($root, $site, $code_sets) = @_;
+
+  my %order_codes;
+  my $db = IBEX::DB->allocate();
+  unless (defined($root)) {
+    my %code_types;
+    my $sql = 'SELECT typeid, name FROM ord_code_set WHERE site=? AND flag=?';
+    while (my $res = $db->select_rows($sql, $site, ORDER_QUERY_ID)) {
+      $code_types{ $res->{'typeid'} } = $res->{'name'};
+    }
+    $sql = 'SELECT id, type, name FROM ord_codes WHERE site=? AND flag=? AND status=?';
+    while (my $res = $db->select_rows($sql, $site, ORDER_QUERY_ID, 'A')) {
+      $order_codes{ $code_types{ $res->{'type'} } }{ $res->{'id'} } = {
+        'name' => $res->{'name'},
+        'misc' => undef,
+      };
+    }
+
+    return \%order_codes;
+  }
+
+  foreach my $code_set (keys %{$code_sets}) {
+    my $type_code = TYPE_CODES->{$code_set};
+    if (defined($type_code)) {
+      my $site = $code_sets->{$code_set};
+      my $sql  = "SELECT id, name, misc FROM idx WHERE type=? AND status=? AND site=?";
+      while (my $res = $db->select_rows($sql, $type_code, 'A', $site)) {
+        $order_codes{$code_set}{ $res->{'id'} } = $res;
+      }
+    }
+  }
+
+  my $order_codes_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "ordercodes.txt";
+  my %order_code_depend;
+  if (open(my $CODES, $order_codes_file)) {
+    while (<$CODES>) {
+      chomp;
+      my ($code_set, $code, $value, $limits_code_set, $possible_values) = split(/\|/);
+      next unless (exists($code_sets->{$code_set}));
+      $order_codes{$code_set}{$code} = { 'name' => $value, 'misc' => '' };
+      if ($limits_code_set) {
+        $order_code_depend{$code_set}{$limits_code_set}{$code} = $possible_values;
+      }
+    }
+    close($CODES);
+  }
+
+  return (wantarray() ? (\%order_codes, \%order_code_depend) : \%order_codes);
+}
+
+sub load_order_defaults {
+  my ($root, $site) = @_;
+
+  return 0 unless ($root && $site);
+  my %order_defaults;
+  my $order_defaults_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "orderdefaults.txt";
+  if (open(my $DEFAULTS, $order_defaults_file)) {
+    while (<$DEFAULTS>) {
+      chomp;
+      my @order_default_record = split(/\|/, $_);
+      my ($type, $type_options) = split(/:/, $order_default_record[5]);
+      $order_defaults{ $order_default_record[0] } = {
+        'name'            => $order_default_record[1],
+        'charge_codes'    => $order_default_record[2],
+        'max_length'      => $order_default_record[3],
+        'javascript'      => $order_default_record[4],
+        'type'            => $type,
+        'type_options'    => $type_options,
+        'priority'        => $order_default_record[6],
+        'display_site01'  => $order_default_record[7],
+        'display_once'    => $order_default_record[8],
+        'gender_defaults' => $order_default_record[9],
+      }
+    }
+    close($DEFAULTS);
+  } else {
+    return 0;
+  }
+
+  return \%order_defaults;
+}
+
+sub load_prompts {
+  my ($root, $site) = @_;
+
+  return 0 unless ($root && $site);
+  my $db = IBEX::DB->allocate();
+  my %prompts;
+  my $prompts_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "prompt.txt";
+  if (open(my $PROMPTS, $prompts_file)) {
+    while (<$PROMPTS>) {
+      chomp;
+      my @prompt_record = split(/\|/, $_);
+      if ($prompt_record[1] eq 'A') {
+        $prompts{ $prompt_record[0] } = $prompt_record[2];
+      }
+    }
+    close($PROMPTS);
+  } else {
+    my $sql = "SELECT id, name FROM idx WHERE type=? AND status=? AND site=?";
+    while (my $res = $db->select_rows($sql, 'G', 'A', $site)) {
+      $prompts{ $res->{'id'} } = $res->{'name'};
+    }
+  }
+
+  return \%prompts;
+}
+
+
+## Method: load_query_defaults - load the query defaults for given svc codes
+##
+## Params: 0 - the current site
+##         1 - a database handle
+##         2 - (optional) a hash reference of svc codes to get the defaults for
+##
+## Return: a reference to a multi-level hash, which first uses the svc code for
+##         the key, then the mnemonic for the next level's key
+##
+## Note: Nothing is returned if the site and a database handle are passed in.
+##       While it is not necessary to send the svc codes (param 3), it helps
+##       limit the SQL query, and would be more efficient to do so.
+sub load_query_defaults {
+  my ($site, $db, $svckeys) = @_;
+
+  return unless $site && $db;
+
+  $db = IBEX::DB->allocate($db);
+  my $inclause;
+  if ($svckeys) {
+    my $querykeys = join ',', map { "'$_'" } keys %{$svckeys};
+    $inclause = "AND svccode in ($querykeys)";
+  }
+
+  my %ord_defaults;
+  my $sql = "SELECT * FROM query_defaults WHERE site = ? AND req <> ? $inclause";
+  while (my $res = $db->select_rows($sql, $site, 'A')) {
+    ## each service (svc code) can have multiple mnemonics (which means multiple queries attached),
+    ## but the combination of svc code + mnemonic (per site) is unique
+    $ord_defaults{ $res->{'svccode'} }{ $res->{'mnemonic'} } = {
+      'default_value'            => $res->{'defvalue'},
+      'required'                 => $res->{'req'},
+      'default_value_male'       => $res->{'maledefault'},
+      'default_value_female'     => $res->{'femaledefault'},
+      'default_display_on_chart' => $res->{'display_on_chart'},
+    };
+  }
+
+  return \%ord_defaults;
+}
+
+## Method: load_query_info - loads the basic information for
+##
+## Params: 0 - the current site
+##         1 - a database handle
+##         2 - (optional) array reference containing the mnemonics to retrieve
+##         3 - (optional) a flag indicating to only get the queries which
+##             display on the orders screen
+##
+## Return: Reference to a hash containing the basic information about the query
+##
+## Note: Nothing is returned if the site and a database handle are passed in.
+sub load_query_info {
+  my ($site, $db, $mnemlist, $ordersonly) = @_;
+
+  return unless $site && $db;
+
+  $db = IBEX::DB->allocate($db);
+  my $inclause;
+  if ($mnemlist) {
+    my $mnemonics = join ',', map { "'$_'" } @{$mnemlist};
+    $inclause = "AND mnemonic in($mnemonics)";
+  }
+
+  # Orders should only get active queries
+  $inclause .= " AND orderspage = 'Y' AND status = 'A'" if $ordersonly;
+
+  my %order_defaults;
+  my $sql = "SELECT * FROM query_info WHERE site=? AND ord_or_adreq=? $inclause";
+  while (my $res = $db->select_rows($sql, $site, ORDER_QUERY_ID)) {
+    $order_defaults{ $res->{'mnemonic'} } = {
+      'req'              => $res->{'req'},
+      'name'             => $res->{'description'},
+      'max_length'       => $res->{'maxlength'},
+      'type'             => $res->{'displaytype'},
+      'type_options'     => $res->{'codeset'},
+      'priority'         => $res->{'position'},
+      'orderspage'       => $res->{'orderspage'},
+      'display_once'     => $res->{'ordersonce'},
+      'gender_defaults'  => $res->{'genderdefaults'},
+      'status'           => $res->{'status'},
+      'display_on_chart' => $res->{'display_on_chart'},
+    };
+  }
+  return \%order_defaults;
+}
+
+
+## Method: load_query_instructions - load the instruction for a given query
+##         (or queries)
+##
+## Params: 0 - the current site
+##         1 - a database handle
+##         2 - an array reference containing the mnemonics to retrieve
+##
+## Return: a reference to a hash with the instructions set for each mnemonic
+##
+## Note: Nothing is returned if the site and a database handle are passed in.
+sub load_query_instructions {
+  my ($site, $db, $mnemlist) = @_;
+
+  return unless $site && $db;
+
+  $db = IBEX::DB->allocate($db);
+  my $inclause;
+  if ($mnemlist) {
+    my $mnemonics = join ',', map { "'$_'" } @{$mnemlist};
+    $inclause = "AND mnemonic IN($mnemonics)";
+  }
+
+  my %instructions;
+  my $sql = "SELECT instruction, mnemonic FROM query_info WHERE site=? AND displaytype=? $inclause";
+  while (my $res = $db->select_rows($sql, $site, 'instruction')) {
+    $instructions{ $res->{'mnemonic'} } = $res->{'instruction'};
+  }
+
+  return \%instructions;
+}
+
+sub load_site_settings {
+  my $site         = shift;
+  my @columns = @_;
+  my $columns = '*';
+  my $db           = IBEX::DB->allocate();
+  if (@columns) {
+    $columns = join(', ', @columns);
+  }
+
+  my $results = $db->select_row("SELECT $columns FROM org WHERE site=?", $site);
+
+  return (%{$results});
+}
+
+sub load_user_settings {
+  my $num  = shift;
+  my @columns = @_;
+  my $columns = '*';
+  my $db           = IBEX::DB->allocate();
+
+  if (@columns) {
+    $columns = join(', ', @columns);
+  }
+
+  my $results = $db->select_row("SELECT $columns FROM drs WHERE num=?", $num);
+
+  return (%{$results});
+}
+
+# This routine is to be used by the mfu_core.ibx or other interface files to
+# update the 'searchable' parameter to the 'svc' table entries to provide the
+# 'default' value that is specified in the MFU interface options.
+#
+# Input parameter:
+#  site - the code shared site value that tue MFU uses to store the 'svc' info.
+#  searchable - default value for searchable flag from MFU interface options
+sub mfu_complete {
+  my ($site, $searchable) = @_;
+
+  my $db = IBEX::DB->create();
+  $db->execute("UPDATE svc SET searchable=? WHERE site=? AND NOT ( face IN ('S','') OR searchable IN ('Y','N') )", $searchable, $site);
+}
+
+sub open_database {
+  my $page = shift;
+  my $dbh  = IBEX::DB->create();
+
+  return $dbh;
+}
+
+sub open_debug {
+  no strict;
+  if ($config->{'debug'}) {
+    use strict;
+    my $root       = shift;
+    my $site       = shift;
+    my $debug_file = "${root}inc" . $IBEX::DIR . "$site" . $IBEX::DIR . "debug.txt";
+    $debug_handle = new FileHandle;
+    $debug_handle->open(">> $debug_file");
+    $debug_handle->autoflush();
+  }
+}
+
+sub redirect {
+  my $location = shift;
+
+  print 'Location: ', $location, "\n";
+  print 'Content-type: text/html', "\n\n";
+  exit 0;
+}
+
+sub save_ord_defaults {
+  my ($root, $site, $ord_defaults) = @_;
+
+  return 0 unless ($root && $site && $ord_defaults);
+
+  my $DEFAULTS;
+  my $ord_defaults_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "ORDdefaults.txt";
+
+  return 0 unless (copy($ord_defaults_file, "$ord_defaults_file.bak"));
+  return 0 unless (open($DEFAULTS, "> $ord_defaults_file"));
+
+  foreach my $service_code (keys %{$ord_defaults}) {
+    foreach my $mnemonic (keys %{ $ord_defaults->{$service_code} }) {
+      my $default = $ord_defaults->{$service_code}{$mnemonic};
+      print $DEFAULTS "$default->{'service_id'}|$service_code|$mnemonic|$default->{'default_value'}|$default->{'required'}|$default->{'default_value_male'}|$default->{'default_value_female'}\n";
+    }
+  }
+  close $DEFAULTS;
+  return 1;
+}
+
+sub save_order_defaults {
+  my ($root, $site, $order_defaults) = @_;
+
+  return 0 unless ($root && $site && $order_defaults);
+
+  my $DEFAULTS;
+  my $order_defaults_file = "${root}inc" . $IBEX::DIR . "${site}" . $IBEX::DIR . "orderdefaults.txt";
+
+  return 0 unless (copy($order_defaults_file, "$order_defaults_file.bak"));
+  return 0 unless (open $DEFAULTS, '>', $order_defaults_file);
+
+  my $header     = $order_defaults->{'Mnemonic:15'};
+  my $type_field = $header->{'type'};
+  if (length($header->{'type_options'})) {
+    $type_field .= ":$header->{'type_options'}";
+  }
+  print $DEFAULTS
+    "Mnemonic:15|$header->{'name'}|$header->{'charge_codes'}|$header->{'max_length'}|$header->{'javascript'}|$type_field|$header->{'priority'}|$header->{'display_site01'}|$header->{'display_once'}|$header->{'gender_defaults'}\n";
+  delete $order_defaults->{'Mnemonic:15'};
+  foreach my $mnemonic (keys %{$order_defaults}) {
+    my $query      = $order_defaults->{$mnemonic};
+    my $type_field = $query->{'type'};
+    if (length($query->{'type_options'})) {
+      $type_field .= ":$query->{'type_options'}";
+    }
+    print $DEFAULTS "$mnemonic|$query->{'name'}|$query->{'charge_codes'}|$query->{'max_length'}|$query->{'javascript'}|$type_field|$query->{'priority'}|$query->{'display_site01'}|$query->{'display_once'}|$query->{'gender_defaults'}\n";
+  }
+  close $DEFAULTS;
+  return 1;
+}
+
+## Method: save_query_defaults - either insert or update query_defaults with
+##         new information for the given site, svccode, and mnemonic
+##
+## Params: 0 - a database handle
+##         1 - a hash reference with the new values to insert into/update the
+##             table
+##         2 - (optional) a Y/N flag indicating the site uses Meditech, in
+##             which case we should not update default_queries
+##
+## Return: flag indicating whether the table was updated or not
+##
+## Note: Nothing is returned if site, svccode, and mnemonic are not set in the
+##       hash reference (param 2). Meditech sites should not update their
+##       default values, as it could throw off the interface. Setting the flag
+##       (param 3) will not update the table to prevent this from happening.
+sub save_query_defaults {
+  my ($db, $queryhash, $gotmeditech) = @_;
+
+  return unless $queryhash->{'site'} && $queryhash->{'svccode'} && $queryhash->{'mnemonic'};
+
+  ##if we weren't given a DBI handle, we need to make one, so we can use placeholders
+  unless (ref($db) eq 'IBEX::DB' && $db->is_DBI) {
+    $db = IBEX::DB->allocate(IBEX::DB::opendb_DBI(IBEX::DB::get_dsn));
+  }
+
+  $queryhash->{'req'} ||= 'N';
+  $queryhash->{'display_on_chart'} ||= 'N';
+
+  ##if we already had the given site/svc code/mnemonic, we want to update that row
+  if ($db->select_row('SELECT mnemonic FROM query_defaults WHERE site = ? AND svccode = ? AND mnemonic = ?', $queryhash->{'site'}, $queryhash->{'svccode'}, $queryhash->{'mnemonic'})->{'mnemonic'}) {
+    my $updates = join ', ', map { "$_ = ?" } (QUERY_DEFAULTS_COLS);
+    return $db->execute("UPDATE query_defaults SET $updates WHERE site = ? AND mnemonic = ? AND svccode = ?", @{$queryhash}{ (QUERY_DEFAULTS_COLS) }, $queryhash->{'site'}, $queryhash->{'mnemonic'}, $queryhash->{'svccode'});
+  }    ##for meditech sites, we need to make sure that we don't insert new defaults for the query
+  ##we didn't have the site/svc code/mnemonic, so let's insert them!
+  elsif ($gotmeditech ne 'Y') {
+    my $insertcols = join ',', (QUERY_DEFAULTS_COLS);
+    my $placeholders = join ',', map { '?' } (QUERY_DEFAULTS_COLS);
+    my @inserts = map { $queryhash->{$_} } (QUERY_DEFAULTS_COLS);
+
+    return $db->execute("INSERT INTO query_defaults (site,$insertcols) VALUES(?,$placeholders)", $queryhash->{'site'}, @inserts);
+  }
+}
+
+## Method: save_query_info - save the basic information for a given query
+##
+## Params: 0 - a DBI database handle
+##         1 - (optional) a hash reference of svc codes to get the defaults for
+##
+## Return: True/false flag indicating success of insert
+##
+## Note: Nothing is returned if the the database handle is not a DBI handle
+##       site, mnemonic, description, and displaytype are required in the hash
+sub save_query_info {
+  my ($db, $queryhash) = @_;
+
+  ##the required fields for the queries (based on the database table)
+  return
+    unless $queryhash->{'site'} &&
+      $queryhash->{'mnemonic'} &&
+      $queryhash->{'description'} &&
+      $queryhash->{'displaytype'};
+
+  my $ord_or_adreq = _ord_or_adreq($queryhash->{'ord_or_adreq'});
+
+  ##query_info.req is required for Admission Request.
+  if ($ord_or_adreq eq ADMISSION_REQUEST_QUERY_ID) {
+    return unless $queryhash->{'req'};
+  }
+
+  unless (ref($db) eq 'IBEX::DB' && $db->is_DBI) {
+    $db = IBEX::DB->allocate(IBEX::DB::opendb_DBI(IBEX::DB::get_dsn));
+  }
+
+  # Even though these columns have a default specified, DBI/MS SQL is
+  # sometimes requiring us to set it.
+  $queryhash->{'status'} = 'A' unless $queryhash->{'status'};
+  $queryhash->{'req'} ||= 'N';
+  $queryhash->{'display_on_chart'} ||= 'N';
+
+  my $existingquery = $db->select_row('SELECT mnemonic,position FROM query_info WHERE site = ? AND mnemonic = ? AND ord_or_adreq = ?', $queryhash->{'site'}, $queryhash->{'mnemonic'}, $ord_or_adreq);
+
+  if ($existingquery->{'mnemonic'}) {
+    my $updates = join ',', map { "$_ = ?" } (QUERY_INFO_COLS);
+
+    # Leave this here just in case.  We've seen quirky errors with DB/MS SQL
+    # when position is not provided and an attempt is made to cast the value
+    # to a smallint.
+    unless ($queryhash->{'position'}) {
+      $queryhash->{'position'} = $existingquery->{'position'};
+    }
+
+    my $sql = "UPDATE query_info SET $updates WHERE site = ? AND mnemonic = ? AND ord_or_adreq = ?";
+    $db->execute($sql, @{$queryhash}{ (QUERY_INFO_COLS) }, $queryhash->{'site'}, $queryhash->{'mnemonic'}, $ord_or_adreq);
+  } else {
+    my @query_insert_cols = (QUERY_INFO_COLS);
+    push @query_insert_cols, 'site';
+    my $inserts = join ',', @query_insert_cols;
+    my $placeholders = join(',', (('?') x @query_insert_cols));
+
+    unless ($queryhash->{'position'} =~ /^\d+$/ && $queryhash->{'position'} <= MAX_QUERY_POSITION) {
+      my $max_pos = $db->select_row('SELECT max(position) AS maxpos FROM query_info WHERE site = ?', $queryhash->{'site'})->{'maxpos'};
+      $queryhash->{'position'} = $max_pos >= MAX_QUERY_POSITION ? $max_pos : $max_pos + 1;    ##try to not overflow the db column
+    }
+
+    my $sql = "INSERT INTO query_info ($inserts,ord_or_adreq) VALUES($placeholders, ?)";
+    $db->execute($sql, @{$queryhash}{@query_insert_cols}, $ord_or_adreq);
+  }
+}
+
+#usage:
+#
+# $foo = time_elapsed( <units>, <date>, <date> );
+#
+# units can be 'seconds', 'minutes', 'hours', or 'days'
+# dates should be in the format YYYYMMDDHHMM, will ignore additional characters
+sub time_elapsed {
+  my ($units, $date1, $date2) = @_;
+
+  return 0 unless ($units && $date1 && $date2);
+
+  my ($year1, $month1, $day1, $hour1, $minute1) = ($date1 =~ /(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/);
+  eval { $date1 = timelocal(0, $minute1, $hour1, $day1, ($month1 - 1), ($year1 - 1900)); };
+  return 0 if $@;
+  my ($year2, $month2, $day2, $hour2, $minute2) = ($date2 =~ /(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/);
+  eval { $date2 = timelocal(0, $minute2, $hour2, $day2, ($month2 - 1), ($year2 - 1900)); };
+  return 0 if $@;
+  my $difference = abs($date1 - $date2);
+  return $difference              if $units eq 'seconds';
+  return int($difference / 60)    if $units eq 'minutes';
+  return int($difference / 3600)  if $units eq 'hours';
+  return int($difference / 86400) if $units eq 'days';
+}
+
+sub update_order_indicators {
+  my ($ibex, $site, $interfaces) = @_;
+
+  return 0 unless ($ibex && $site && $interfaces);
+
+  my %indicators;
+  my $db = IBEX::DB->allocate();
+
+  foreach my $interface (keys %{$interfaces}) {
+    my $face_color  = $interfaces->{$interface};
+    my $indicator   = INDICATOR_COLUMNS->{$interface};
+    my $status_code = STATUS_CODES->{$face_color};
+
+    if ($face_color =~ /\|/) {
+      my ($color, $deptnumber, $deptletter) = split(/\|/, $face_color);
+      $deptnumber += 47;
+      $status_code = STATUS_CODES->{$color} . $deptletter;
+      $indicator   = 'ord' . $deptnumber;
+    }
+	next unless $indicator =~ /\S/;
+
+    $indicators{$indicator} = $status_code;
+  }
+
+  my $sql = 'UPDATE pat SET ' . join(',', map { "$_=?" } keys %indicators) .
+            ' WHERE ibex=? AND site=?';
+  $db->execute($sql, values %indicators, $ibex, $site);
+}
+
+# Verify that a value passed in for query_info.ord_or_adreq matches one of the
+# allowed values for that column.  If it does not match, default it to the
+# value for order queries.
+#
+# Params: 0 - ord_or_adreq column value
+#
+# Return: Provided value or the default if provided value does not match
+#         one of the allowed column values
+sub _ord_or_adreq {
+  my $ord_or_adreq = shift;
+
+  if ($ord_or_adreq ne ORDER_QUERY_ID && $ord_or_adreq ne ADMISSION_REQUEST_QUERY_ID) {
+    $ord_or_adreq = ORDER_QUERY_ID;
+  }
+
+  return $ord_or_adreq;
+}
+
+# Package: IBEX::OE::Codeset
+#
+# Purpose:
+#
+# Methods: new
+#          add_new_values
+#          get_values
+#          _set_values
+# Tests:
+package IBEX::OE::Codeset;
+
+## Method: new - Creates a new IBEX::OE::Codeset object.
+##
+## Params: 0 - site used to identify where to get the codes from (either the
+##             hosp site or the svccs site)
+##
+## Return: Nothing if site was not passed, or a new IBEX::OE::Codeset object
+sub new {
+  my $class = shift;
+  my $site  = shift;
+
+  return unless $site;
+
+  my $self = {};
+
+  $class = ref($class) || $class;
+  bless $self, $class;
+
+  $self->{'site'} = $site;
+  return $self;
+}
+
+## Method: add_new_values - Pre-populates an IBEX::OE::Codeset object.  While
+##         it is not necessary to call this method, calling it saves time as
+##         the number of codes grows.
+##
+## Params: 0 - an IBEX::OE::Codeset object
+##         1 - an array of names to look up in ord_code_set to key to the name
+##             values in ord_codes
+##
+## Return: None
+sub add_new_values {
+  my ($self, @valstoadd) = @_;
+
+  my @valsarr;
+  foreach my $value (@valstoadd) {
+    ##don't need to add values that already exist
+    next if !$value || $self->{'values'}{$value};
+    push @valsarr, $value;
+  }
+
+  ##if we were only sent empty values or ones we already have, no reason to continue
+  return unless @valsarr;
+
+  ##Check if we were given an array of hash refs or just an array.
+  ##This is to make sure any files which use this can work the
+  ## either original way or the new way.
+  my ($codes, $vals);
+  if (ref $valsarr[0] eq ref {}) {
+    $codes = join ',', map { "'$_->{'codeset'}'" } @valsarr;
+    $vals  = join ',', map { "'$_->{'value'}'" } @valsarr;
+  } else {
+    $vals = join ',', map { "'$_'" } @valsarr;
+  }
+
+    my $sql = qq[SELECT
+                oc.id, oc.name, ocs.name AS ocsname
+               FROM
+                ord_codes oc
+			   JOIN ord_code_set ocs ON oc.site = ocs.site
+			    AND oc.type = ocs.typeid
+               WHERE
+                ocs.name IN ($vals)
+                AND oc.site=? 
+                AND oc.status=?
+                AND oc.flag=?
+                AND ocs.flag=?];
+
+  $sql .= " AND oc.id IN ($codes)" if $codes;
+
+  $self->{'database'} ||= IBEX::DB->allocate();
+
+  my %codehash;
+  while (my $res = $self->{'database'}->select_rows($sql, $self->{'site'}, 'A', IBEX::OE::ORDER_QUERY_ID(), IBEX::OE::ORDER_QUERY_ID())) {
+    $codehash{ $res->{'ocsname'} }{ $res->{'id'} } = {
+      'name' => $res->{'name'}
+    };
+  }
+
+  $self->_set_values($_, $codehash{$_}) foreach keys %codehash;
+}
+
+## Method: get_values - Returns a list of order codes based off ord_code_set.name.
+##
+## Params: 0 - an IBEX::OE::Codeset object
+##         1 - ord_code_set.name used to look up the list of ord_codes.name values
+##
+## Return: a hash reference with a list of ord_codes.name values (order codes)
+sub get_values {
+  my ($self, $name) = @_;
+
+  return $self->{'values'}->{$name} if $self->{'values'}->{$name};
+
+ my $sql = qq[SELECT
+                oc.id, oc.name
+               FROM
+                ord_codes oc
+			   JOIN
+			    ord_code_set ocs ON oc.site = ocs.site
+				AND oc.type = ocs.typeid
+               WHERE
+                ocs.name=?
+                AND oc.site=?
+                AND oc.status=?
+                AND oc.flag=?
+                AND ocs.flag=?];
+
+  $self->{'database'} ||= IBEX::DB->allocate();
+
+  my %codehash;
+  while (my $res = $self->{'database'}->select_rows($sql, $name, $self->{'site'}, 'A', IBEX::OE::ORDER_QUERY_ID(), IBEX::OE::ORDER_QUERY_ID())) {
+    $codehash{ $res->{'id'} } = { 'name' => $res->{'name'}, 'misc' => undef };
+  }
+
+  $self->_set_values($name, \%codehash);
+
+  return \%codehash;
+}
+
+## Method: set_values - Sets a name to an order codes list (hash ref) for an
+##         IBEX::OE::Codeset object.
+##
+## Params: 0 - an IBEX::OE::Codeset object
+##         1 - name whose value is getting set (an ord_code_set.name)
+##         2 - value
+##
+## Return: None
+sub _set_values {
+  my ($self, $name, $values) = @_;
+
+  $self->{'values'}->{$name} = $values;
+}
+
+1;

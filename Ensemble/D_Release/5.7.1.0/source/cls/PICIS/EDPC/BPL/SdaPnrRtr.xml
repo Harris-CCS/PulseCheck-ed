@@ -1,0 +1,398 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="Cache" version="25" zv="Cache for Windows (x86-64) 2015.2 (Build 664_3_15892U)" ts="2018-06-26 21:12:05">
+<Class name="PICIS.EDPC.BPL.SdaPnrRtr">
+<Description>
+Main logic for building SDA3, iterating through documents from trigger and dispatching to PNR operation</Description>
+<Super>Ens.BusinessProcessBPL,PICIS.EDPC.BPL.Utilities</Super>
+<TimeChanged>64825,76300.540792</TimeChanged>
+<TimeCreated>62978,45082.740167</TimeCreated>
+
+<XData name="BPL">
+<Description>
+BPL Definition</Description>
+<XMLNamespace>http://www.intersystems.com/bpl</XMLNamespace>
+<Data><![CDATA[
+<process language='objectscript' request='PICIS.EDPC.Messages.Trigger' response='Ens.Response' height='2000' width='2000' >
+<context>
+<property name='SDA3' type='%Stream.GlobalCharacter' instantiate='0' >
+<annotation>Place holder for SDA3 stream</annotation>
+</property>
+<property name='SiteId' type='%Integer' instantiate='0' >
+</property>
+<property name='PatientInfo' type='PICIS.EDPC.Messages.GetPatientInfoResponse' instantiate='0' >
+</property>
+</context>
+<sequence xend='200' yend='550' >
+<code name='SetPatientInfo' xpos='200' ypos='350' >
+<![CDATA[  
+  // Set context.PatientInfo 
+  #dim tPatientInfo As PICIS.EDPC.Messages.GetPatientInfoResponse
+    
+  set tPatientInfoRequest = ##class(PICIS.EDPC.Messages.GetPatientInfoRequest).%New()
+  set tPatientInfoRequest.IBEX = request.GetValueAt("/Trigger/Patient/IBEX")
+  set tPatientInfoRequest.RetrieveRegistrationMessage = 1
+	   
+  set tSC = process.SendRequestSync( process.ToEdpcOpr, tPatientInfoRequest, .tPatientInfo )
+    
+  if $$$ISERR(tSC) $$$ThrowOnError($$$EnsError("Failed to retrieve Patient XML Chart info"))
+    
+  set tPatientInfo.Router      = request.Router
+  set tPatientInfo.EventType   = request.EventType
+  set tPatientInfo.InterfaceId = request.InterfaceId
+  set tPatientInfo.Trigger     = request
+  set tPatientInfo.TriggerID   = request.%Id()
+    
+  set context.SiteId      = tPatientInfo.GetValueAt("ibex_medical_chart.site")
+  set context.PatientInfo = tPatientInfo
+  ]]]]><![CDATA[>
+</code>
+<code name='SetSDA3Stream' xpos='200' ypos='350' >
+<![CDATA[  
+  // create new SDA3 format
+  // If destination is repository and there is no personid "MRN", "EMPI" then abort
+  if ( ( ..%Process.VerifyMRN ) && ( ' ..%Process.CheckMRN(context.PatientInfo) ) ) {
+	  $$$ThrowOnError($$$EnsError(" Invalid personid value missing from patient XML "))
+  }
+  
+  set MUVersion = ##class(PICIS.Core.Util.EdpcFunctionSet).ReturnOptionValue( "MUVersion", context.SiteId, context.PatientInfo.InterfaceId )
+  if ( MUVersion = "MU3" ) {  
+     set tSC = ##class(PICIS.EDPC.DTL.OutHiePnr.Sda3v21).Transform(context.PatientInfo,.sda)
+  } else {
+     set tSC = ##class(PICIS.EDPC.DTL.OutHiePnr.EdpcOutSda3Dtl).Transform(context.PatientInfo,.sda)
+  }
+  set tSC = sda.XMLExportToStream(context.SDA3)
+  
+  // Validate SDA content stream
+  if ( context.SDA3.Read(32000) = "" ) {
+     $$$ThrowOnError($$$EnsError("No SDA document body"))
+  }
+
+  // reset to beginning
+  Do context.SDA3.Rewind()]]]]><![CDATA[>
+</code>
+<code name='DocumentLoopDispatch' xpos='200' ypos='450' >
+<![CDATA[ 
+
+ set CdaStyleSheet = ""
+
+ // Check if patient has withdrawn consent to send CCD / CCDA
+ set tWithdrawConsentOption = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "WithdrawConsent", context.SiteId, context.PatientInfo.InterfaceId )
+
+ if (tWithdrawConsentOption){
+	 
+	 set tPatientWithdrawConsent = context.PatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/patient_info/withdraw_consent")
+	 if ( tPatientWithdrawConsent = "Y" ){	 
+		$$$TRACE("Patient withdrew consent to send patient information. Aborting sending")
+		
+		// Do not process patient any further
+		Set logSC  = ..%Process.SendTpedUpdate(context.PatientInfo.TriggerID,0,,"Document not sent, patient withdrew consent")
+		Quit:$$$OK
+	 }
+ }
+ 	 
+ // Method of delivery option File, TCP or Repository 
+ set tDispatchType = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "DispatchType", context.SiteId, context.PatientInfo.InterfaceId )
+ 
+ if ( tDispatchType = "" ) {
+ 	$$$ThrowOnError($$$EnsError("Error option ( CDA Dispatch Type ) is set to blank must be TCP, File or Repository"))
+ } ElseIf ( tDispatchType = "Repository" ) {
+	// If the endpoint is a repository then the PnR needs option site settings
+	set ContentTypeCode = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "ContentTypeCode", context.SiteId, context.PatientInfo.InterfaceId )
+	set SourceOid       = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "SourceOid", context.SiteId, context.PatientInfo.InterfaceId )
+ }
+
+ // iterate through all HIE trigger document entries
+ // Default dispatch is PnR
+ for index=1:1:context.PatientInfo.Trigger.GetValueAt( "/Trigger/Data/ProvideAndRegister/Document.*" )  {
+ 	set DocumentType = context.PatientInfo.Trigger.GetValueAt("/Trigger/Data/ProvideAndRegister/Document["_index_"]/@Type")
+   
+ 	if (  DocumentType = "CCD" ) {
+   		set CdaStyleSheet = "SDA-to-C32v25.xsl"
+  	} 
+   
+    set MUVersion = ##class(PICIS.Core.Util.EdpcFunctionSet).ReturnOptionValue( "MUVersion", context.SiteId, context.PatientInfo.InterfaceId )
+ 	if (( DocumentType = "CCDA" ) && ( MUVersion = "MU3" )) {
+		$$$TRACE("Calling CCDA StyleSheet PICIS-SDA-to-CCDAV21-CCD")
+		set CdaStyleSheet = "PICIS-SDA-to-CCDAv21-CCD.xsl"
+	} Elseif ( DocumentType = "CCDA" ) {
+		$$$TRACE("Calling CCDA StyleSheet PICIS-SDA-to-CCDA-CCD")
+		set CdaStyleSheet = "PICIS-SDA-to-CCDA-CCD.xsl"
+	}
+   
+	if ( CdaStyleSheet '= "" ) {
+	 	// What type of dispatch File, TCP or PNR ?	 
+	 	if ( tDispatchType = "File" ) {
+	   		$$$ThrowOnError( process.CDAFileProcess(CdaStyleSheet,DocumentType) )
+	 	} Elseif ( tDispatchType = "TCP" ) {
+	    	$$$ThrowOnError( process.CDATCPProcess(CdaStyleSheet,DocumentType) )
+   	 	} else {
+			// Default PnR process if option is blank or set to Repository		 
+			// set new object for each document
+		 	set pnrMessage = ##CLASS(HS.Message.IHE.XDSb.ProvideAndRegisterRequest).%New()
+		 	
+		 	// ByPass PIX and use local EMPI "personid" plus local AA
+		 	if (process.ByPassPIX(context.SiteId, context.PatientInfo.InterfaceId)) {
+				set tSiteObj = ##class(PICIS.Data.PulseCheckSites).%OpenId(context.SiteId)
+				if ($IsObject(tSiteObj)) {
+	     			set tPersonId = context.PatientInfo.GetValueAt( "/ibex_medical_charts/ibex_medical_chart/@person")
+	     			set pnrMessage.PatientId = tPersonId_"^^^&"_tSiteObj.LocalAAOID_"&ISO"
+	     			kill tSiteObj
+				} Else {
+					$$$ThrowOnError($$$EnsError("Invalid PICIS.Data.PulseCheckSites object ID:"_context.SiteId))
+				}
+			}
+	     
+	     	// Add properties to XDSB instance 		
+	     	set pnrMessage.SourceId = SourceOid
+	     	set pnrMessage.ContentTypeCode = ##class(HS.IHE.XDSb.Types.CodedValue).%New($p(ContentTypeCode,"|",1),$p(ContentTypeCode,"|",2),$p(ContentTypeCode,"|",3))
+	     
+	     	// create new document object
+	     	Set Document = ##class(HS.Message.IHE.XDSb.Document).%New()  
+	     
+	     	// Add document properties 
+	     	$$$ThrowOnError(##CLASS(PICIS.Core.Util.EdpcFunctionSet).PopulateDocument(context.PatientInfo.Trigger, context.SDA3, Document, CdaStyleSheet))
+	     
+	     	// Add new document object to XDSB message instance            
+	     	Do pnrMessage.Documents.Insert(Document)
+	  
+	  	 	// Dispatch PnR operation
+		 	set tOperation = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "DocumentSource", context.SiteId, context.PatientInfo.InterfaceId )
+	
+	     	// send to business PNR document source operation
+	     	do process.SendRequestSync(tOperation, pnrMessage,.pnrResponse)
+	   
+	     	// make sure SDA3 stream is re-set to beginning for next CDA document
+	     	do context.SDA3.Rewind()
+	 
+	     	// check response from business operation call
+	     	if ( '$IsObject(pnrResponse) ) {
+	       		set pError = "Document Provide And Register failed for trigger id:  "_context.PatientInfo.TriggerID_" document type: "_DocumentType
+	       		$$$ThrowOnError($$$EnsError(pError))
+	     		}
+	 		}
+	} else {
+   		set pError = "Processing failed for trigger id:  "_context.PatientInfo.TriggerID_"No Style Sheet associated with Document Type: "_DocumentType
+   		$$$ThrowOnError($$$EnsError(pError))
+	}
+}
+ ]]]]><![CDATA[>
+</code>
+</sequence>
+</process>
+]]></Data>
+</XData>
+
+<Property name="VerifyMRN">
+<Description>
+Pre-check the patients MRN ( personId ) value from patients XML chart prior to processing</Description>
+<Type>%Boolean</Type>
+<InitialExpression>1</InitialExpression>
+</Property>
+
+<Property name="ToEdpcOpr">
+<Description>
+Operation to retrieve information from ED PulseCheck's REST API </Description>
+<Type>Ens.DataType.ConfigName</Type>
+<InitialExpression>"ToEdpcOpr"</InitialExpression>
+</Property>
+
+<Parameter name="SETTINGS">
+<Default>VerifyMRN,ToEdpcOpr</Default>
+</Parameter>
+
+<Method name="ByPassPIX">
+<Description>
+Bypass the PIX query for patient use local EMPI "personId" plus LocalAA</Description>
+<FormalSpec>pSiteId:%Integer,pInterfaceId:%Integer</FormalSpec>
+<ReturnType>%Boolean</ReturnType>
+<Implementation><![CDATA[
+	set tPIXByPass = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "ByPassPIX", pSiteId, pInterfaceId) 
+ 	return $SELECT(tPIXByPass=1:1,tPIXByPass="":0,1:0)
+]]></Implementation>
+</Method>
+
+<Method name="CDATCPProcess">
+<Description>
+Create CDA document and send to TCP operation</Description>
+<FormalSpec>pStyleSheet:%String,pDocumentType:%String</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	#dim tCdaXML As %FileCharacterStream;
+	
+	set tSC = ..CreateCDADocument(pStyleSheet,.tCdaXML)
+	if $$$ISERR(tSC) return tSC
+	
+	set tSiteId      = ..%Context.SiteId
+	set tInterfaceId = ..%Context.PatientInfo.InterfaceId
+	
+	// create cda message container
+	set tOutputToTCP = ##class(PICIS.EDPC.Messages.OutputToOperation).%New()
+	
+	// Create filename extension
+	set tExtension = pDocumentType_".xml"
+
+	// Use patient billing formatting for file naming
+	set tSC = ..CreateFilename("PatientFilename", tInterfaceId, ..%Context.PatientInfo, .tFilename, tExtension)
+	If $$$ISERR(tSC) return tSC
+
+	// Assign filename 
+	Set tOutputToTCP.Filename = tFilename
+	
+	// Added for naming on TCP receiver
+	set tOutputToTCP.OriginalFilename = tFilename
+	
+	// Get start/end characters from options
+	set tFirstStartChar  = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "FirstStartCharacter", tSiteId, tInterfaceId )
+	set tSecondStartChar = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "SecondStartCharacter", tSiteId, tInterfaceId )
+	
+	set tFirstEndChar    = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "FirstEndCharacter", tSiteId, tInterfaceId )
+	set tSecondEndChar   = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "SecondEndCharacter", tSiteId, tInterfaceId )
+		
+	// Store line terminator
+	set tLineTerminator = tOutputToTCP.Stream.LineTerminator
+	set tOutputToTCP.Stream.LineTerminator = ""
+	
+	// Add a first header start character to stream with no line terminator
+	if ( tFirstStartChar '= "" ) {
+		set tValue = $SELECT($MATCH(tFirstStartChar,"\d+"):$CHAR(tFirstStartChar),1:tFirstStartChar)
+		set tSC = tOutputToTCP.Stream.WriteLine(tValue)
+	}
+	
+	// Add a second header start character to stream with no line terminator
+	if ( tSecondStartChar '= "" ) {
+		set tValue = $SELECT($MATCH(tSecondStartChar,"\d+"):$CHAR(tSecondStartChar),1:tSecondStartChar)
+		set tSC = tOutputToTCP.Stream.WriteLine(tValue)
+	}
+	set tOutputToTCP.Stream.LineTerminator = tLineTerminator
+	
+	// Add CDA XML content to message
+	set tSC = tOutputToTCP.Stream.CopyFrom(tCdaXML)
+	
+	set tOutputToTCP.Stream.LineTerminator = ""
+	
+	// Add end tail character to stream with no line terminator
+	if ( tFirstEndChar '= "" ) {	
+		set tValue = $SELECT($MATCH(tFirstEndChar,"\d+"):$CHAR(tFirstEndChar),1:tFirstEndChar)
+		set tSC = tOutputToTCP.Stream.WriteLine(tValue)
+	}
+	
+	if ( tSecondEndChar '= "" ) {	
+		set tValue = $SELECT($MATCH(tSecondEndChar,"\d+"):$CHAR(tSecondEndChar),1:tSecondEndChar)
+		set tSC = tOutputToTCP.Stream.WriteLine(tValue)
+	}
+	set tOutputToTCP.Stream.LineTerminator = tLineTerminator
+	
+	// return status if any error from stream content creation
+	If $$$ISERR(tSC) Return tSC
+	
+	// Dispatch to operation
+	set tOperation = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "DocumentSource", tSiteId, tInterfaceId )
+	
+	// send to operation
+    return ..SendRequestSync( tOperation, tOutputToTCP, .pResponse )
+]]></Implementation>
+</Method>
+
+<Method name="CDAFileProcess">
+<Description>
+Create CDA document and send to File operation</Description>
+<FormalSpec>pStyleSheet:%String,pDocumentType:%String</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	#dim tCdaXML As %FileCharacterStream;
+	
+	set tSC = ..CreateCDADocument(pStyleSheet,.tCdaXML)
+	if $$$ISERR(tSC) return tSC
+	
+	set tSiteId      = ..%Context.SiteId
+	set tInterfaceId = ..%Context.PatientInfo.InterfaceId
+	
+	// create cda file message
+	set tOutputToFile = ##class(PICIS.EDPC.Messages.OutputToFile).%New()
+	set tOutputToFile.InterfaceID = tInterfaceId
+	set tOutputToFile.SiteID      = tSiteId
+	
+	// Create filename extension
+	set tExtension = pDocumentType_".xml"
+
+	// Use patient billing formatting for file naming
+	set tSC = ..CreateFilename("PatientFilename", tInterfaceId, ..%Context.PatientInfo, .tFilename, tExtension)
+	If $$$ISERR(tSC) return tSC
+
+	// Assign filename 
+	Set tOutputToFile.Filename = tFilename
+	
+	// Add CDA XML content to message
+	set tSC = tOutputToFile.Stream.CopyFrom(tCdaXML)
+	If $$$ISERR(tSC) Return tSC
+	
+	// Dispatch to operation
+	set tOperation = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "DocumentSource", tSiteId, tInterfaceId )
+	
+	// send to operation
+    return ..SendRequestSync( tOperation, tOutputToFile, .pResponse )
+]]></Implementation>
+</Method>
+
+<Method name="CreateCDADocument">
+<Description>
+Transform SDA3 to CDA document</Description>
+<FormalSpec>pStyleSheet:%String,pCdaXML:%FileCharacterStream</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	set tSC = $$$OK
+	
+	// Transform SDA3 to CDA XML	
+	set Transformer = ##class(HS.Util.XSLTTransformer).%New()
+	set tSC = Transformer.Transform( ..%Context.SDA3,"SDA3//"_pStyleSheet,.pCdaXML )
+	
+	// Validate CDA content stream
+    if ( pCdaXML.Read(32000) = "" ) {
+      Set tStatus = $$$EnsError("No CDA document body")
+	  set tSC = ##class(%Exception.StatusException).CreateFromStatus(tStatus)
+    }
+
+	return tSC
+]]></Implementation>
+</Method>
+
+<Method name="CheckMRN">
+<Description>
+If property VerifyMRN is selected check to see that the value exists in the patient chart XML</Description>
+<FormalSpec>pRequest:PICIS.EDPC.Messages.GetPatientInfoResponse</FormalSpec>
+<ReturnType>%Status</ReturnType>
+<Implementation><![CDATA[
+	// Method of delivery option File, TCP or Repository 
+ 	set tDispatchType = ##class(PICIS.Core.Util.EdpcFunctionSet).GetOptionValue( "DispatchType",..%Context.SiteId, ..%Context.PatientInfo.InterfaceId )
+ 	if ( tDispatchType = "Repository" ) {
+	 	set tChartPersonId = ..%Context.PatientInfo.GetValueAt("/ibex_medical_charts/ibex_medical_chart/@person")
+	 	if ( tChartPersonId = "" ) {
+	 		return 0
+	 	} 	
+ 	} 
+ 	
+ 	return 1
+]]></Implementation>
+</Method>
+
+<Storage name="Default">
+<Type>%Library.CacheStorage</Type>
+<DefaultData>SdaPnrRtrDefaultData</DefaultData>
+<Data name="SdaPnrRtrDefaultData">
+<Subscript>"SdaPnrRtr"</Subscript>
+<Value name="1">
+<Value>MangementPortalSSL</Value>
+</Value>
+<Value name="2">
+<Value>VerifyMRN</Value>
+</Value>
+<Value name="3">
+<Value>ToEDPCOperation</Value>
+</Value>
+<Value name="4">
+<Value>ToEdpcOpr</Value>
+</Value>
+</Data>
+</Storage>
+</Class>
+</Export>

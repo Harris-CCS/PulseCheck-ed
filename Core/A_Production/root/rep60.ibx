@@ -1,0 +1,203 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep60');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, @dispos, $legend, %dispo_mapping, @dispo_types);
+
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')     { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')     { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')         { $DOGRID      = $VAL; }
+  elsif ($NAM eq 'drillb')         { $drilling = $VAL; }
+  elsif (substr($NAM, -2) eq 'rp') { $drill_downs{substr( $NAM, 0, -2)} = 1; }
+  elsif ($NAM eq 'exitcode') {
+    push @dispos, $VAL;
+  }
+  elsif ($NAM eq 'exittype') {
+    push @dispo_types, $VAL;
+  }
+  elsif ($NAM =~ /^exittype_(.+)$/) {
+    push @{$dispo_mapping{$1}}, $VAL;
+  }
+  elsif ($NAM eq 'legend')         { $legend = $VAL; }
+}
+
+unless (@dispos || @dispo_types) {
+  $page->editchecks('Disposition Type or Disposition is required.');
+}
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), '<br><br>',
+      'Median time from admit decision to ED departure for patients with a Disposition Type or Disposition as selected on the previous page.',
+      "<!--Output Start-->\n";
+
+my $grid_file_name = 'rep60' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep60.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&drillb=$drilling";
+if (@dispos) {
+  $BASEURL .= "&exitcode=" . join "&exitcode=", @dispos;
+}
+if (@dispo_types) {
+  $BASEURL .= "&exittype=" . join "&exittype=", @dispo_types;
+}
+foreach my $dispo_type (keys %dispo_mapping) {
+  foreach my $dispo (@{$dispo_mapping{$dispo_type}}) {
+    $BASEURL .= "&exittype_$dispo_type=$dispo";
+  }
+}
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+
+if ($DOGRID) {
+  $REPORT->extract($params);
+}
+else {
+  ## make sure we aren't doubly-selecting columns
+  my @default_sql_cols = grep { ! exists $drill_downs{$_} } ('exitdate', 'exittype', 'exitcode', 'ageunits', 'mname', 'suffix');
+  my $sql_cols = join ',', map { "hst.$_" } ((keys %drill_downs), @default_sql_cols);
+
+  my $limit = $drilling ? $page->org->get_field('sqllimit') : '';
+
+  my ($dispo_clause, $dispo_type_clause, @dispo_where_vals);
+  if (@dispos) {
+    $dispo_clause = 'hst.exitcode in (' . (join ',', ('?') x @dispos) . ')';
+    push @dispo_where_vals, @dispos;
+  }
+  if (@dispo_types) {
+    my @dispo_type_clauses;
+    foreach my $dispo_type (@dispo_types) {
+      if (exists $dispo_mapping{$dispo_type}) {
+        my @chosen_dispos = @{$dispo_mapping{$dispo_type}};
+        push @dispo_type_clauses, '(hst.exittype = ? and hst.exitcode in (' . (join ',', ('?') x @chosen_dispos) . '))';
+        push @dispo_where_vals, $dispo_type, @chosen_dispos;
+      }
+      else {
+        push @dispo_type_clauses, '(hst.exittype = ?)';
+        push @dispo_where_vals, $dispo_type;
+      }
+    }
+    $dispo_type_clause = join ' OR ', @dispo_type_clauses;
+  }
+
+  my $sql = "SELECT $limit trx.ibex,trx.sysdate,$sql_cols
+             FROM trx
+             INNER JOIN hst ON trx.ibex=hst.ibex AND trx.site=hst.site
+             WHERE hst.ibex BETWEEN ? AND ? AND
+                   hst.site = ? AND
+                   trx.type = 'S' AND
+                   trx.service = 30";
+
+  if ($dispo_clause || $dispo_type_clause) {
+    $sql .= ' AND (' . (join ' OR ', grep { defined $_ } $dispo_clause, $dispo_type_clause) . ')';
+  }
+
+  $sql .= ' ORDER BY hst.lname, hst.fname, hst.mname';
+
+  if (!$drilling) {
+    my @minutes;
+    while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site, @dispo_where_vals)) {
+      my $mins = get_min_diff($res);
+      push @minutes, $mins;
+    }
+
+    ## Make the header, with blank titles for the minutes, then the calculated values
+    $REPORT->set_header([(('') x @minutes), qw(Count High Low Mean Median)]);
+    if (@minutes) {
+      my $row = $REPORT->add_hidden_row(@minutes);
+      $row->set_class('data_row0');
+
+      $REPORT->add_calculation_column( IBEX::Report::COUNT(), IBEX::Report::NUMERIC() );
+      $REPORT->add_calculation_column( IBEX::Report::MAX(), IBEX::Report::NUMERIC() );
+      $REPORT->add_calculation_column( IBEX::Report::MIN(), IBEX::Report::NUMERIC() );
+      $REPORT->add_calculation_column( IBEX::Report::AVERAGE(), IBEX::Report::NUMERIC() );
+      $REPORT->add_calculation_column( IBEX::Report::MEDIAN(), IBEX::Report::NUMERIC() );
+    }
+    $REPORT->hide_sort();
+    $REPORT->add_submit('Drill Down');
+  }
+  else {
+    my @req_header = ('Time difference', 'Admission Decision Time');
+    my @req_vals   = ('diff_mins', 'sysdate');
+
+
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', \@req_header, 'rep60', {'exittype' => 1, 'exitcode' => 1, 'exitdate' => 1});
+    while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site, @dispo_where_vals)) {
+      $res->{'diff_mins'} = get_min_diff($res);
+      $REPORT->drill_output($res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, \@req_vals, 'rep60');
+    }
+    my $footer = $REPORT->add_footer('', '');
+    my $median_cell = $footer->get_cell(1);
+    $median_cell->set_calculation(IBEX::Report::MEDIAN());
+    $median_cell->set_html_prefix('Median: ');
+  }
+}
+$BASEURL .= '&dogrid=rep60' if $drilling;
+$BASEURL .= "&legend=$legend" if $legend;
+
+print '<form name="forma" action="' , ($drilling ? 'ibex37.mpex' : 'rep60.ibx'), '" method="POST">',
+      qq[<input type="hidden" name="adfrom_val" value="$FROMDATE">
+         <input type="hidden" name="adthru_val" value="$THRUDATE">];
+
+print '<table class="grid highlightable">', "\n";
+
+my $row_count = $REPORT->row_count();
+$REPORT->html_render($BASEURL) if $row_count || $drilling;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+my $limit = $page->org->get_field('sqllimit');
+$limit =~ tr/0-9//dc;
+
+if ($drilling && $row_count >= $limit) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only top ' . $limit
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+print "<br>$legend\n" if $legend =~ /\S/;
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep60', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep60.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;
+
+sub get_min_diff {
+  my $info = shift;
+
+  my $mins = IBEX::Time::diff_minutes($info->{'sysdate'}, $info->{'exitdate'});
+  return $mins;
+}

@@ -1,0 +1,2477 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use JSON;
+
+use IBEX::AUTH;
+use IBEX::Autocomplete;
+use IBEX::AlgMed;
+use IBEX::Barcode;
+use IBEX::DataItems;
+use IBEX::DisplayOptions;
+use IBEX::Drug::Display;
+use IBEX::DrugDB;
+use IBEX::Escape;
+use IBEX::Formulary;
+use IBEX::HTML::TEMPLATE;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Medication;
+use IBEX::Medication::Actions;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::WS::DDS;
+use IBEX::Indication::Actions;
+
+use constant {
+  # Permission values
+  READ_PERM         => IBEX::Permission::READ_PERM(),
+  WRITE_PERM        => IBEX::Permission::WRITE_PERM(),
+  EXCLUDE_PERM      => IBEX::Permission::EXCLUDE_PERM(),
+
+  ## left side page return value
+  SEARCH            => 'S',
+  GROUPS            => 'G',
+  QUICK_LIST        => 'Q',
+  FREE_TEXT         => 'F',
+  IV                => 'I',
+  ORDER             => 'O',
+  DRUGS             => 'D',
+
+  Search            => 'Search',
+  Group             => 'Group',
+  Quick_List_Id     => 'Quick List',
+  Free_Text         => 'Free Text',
+  IV_text           => 'IV Infusion',
+  Medication        => 'Medication',
+  Route             => 'Route',
+  Unit              => 'Unit',
+  Dosage            => 'Dose',
+  Time              => 'Schedule',
+  Notes             => 'Notes',
+  Other             => 'Other',
+  no_groups         => 'No groups are set up',
+  ft_inter_warn     => 'Free text entries do not trigger allergy and drug interaction warnings',
+  enter_med         => 'Write Medication Service',
+  add_ql            => 'Add to Quick List',
+  not_in_formulary  => 'These medications are not in the formulary',
+  enter             => 'Enter',
+  back              => 'Back',
+  repeat            => 'Repeat',
+  Indication        => 'Antimicrobial Indication',
+  SHOW_DOSAGE_LABEL => 'Show dosage information',
+
+  # Specific permissions we are concerned about
+  MEDICATION_SVC    => IBEX::Permission::MEDICATION_SVC(),
+};
+
+require 'lib05.ibx';
+require 'lib26.ibx';
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex4w');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my (
+     $IBEX,     $GRP,          $THISCAT,  $FTIT,
+     $LOSECS,   $RXSEARCH,     $CAT,
+     $BRAND,    $RETURNSCREEN, $MODE,     $NDCN,
+     $OBS,      $SO,           $DOSAGE,   $MED_IND,
+     $UNIT,     $NOTES,        $TIME,     $MEDSCHED,
+     $REPEAT,   $CTTEXTN,      $MED_NAME, $multum,
+     %MED_DESCRIPTION, @CAT_ORDER, $DRUG, $ROUTE, $TYPE,
+     $selected_tab, $ACK, $GROUP_ID, $MED_SUB_CAT, %params,
+  );
+
+my $DRS = $MP->drs();
+my $SITE     = $DRS->get_field('site');
+my $USERNAME = $DRS->get_name();
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') if $GRID->is_exclude(MEDICATION_SVC);
+
+$MODE = ORDER;
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  $params{$NAM} = $VAL;
+  if ($NAM eq 'p') {
+    $IBEX = substr($VAL, 0, 14);
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ($NAM eq 'm') { # From the mode selection links
+    $MODE = $VAL;
+  }
+  elsif ($NAM eq 'f') {
+    $RETURNSCREEN = $VAL;
+  }
+  elsif ($NAM eq 'g') {
+    $GRP = $VAL;
+  }
+  elsif ($NAM eq 'c') {
+    $THISCAT = substr($VAL, 0, 4);
+  }
+  elsif ($NAM eq 'ftit') {
+    $FTIT = $VAL;
+    $MODE   = FREE_TEXT;
+  }
+  elsif ($NAM eq 'l') { # 'repeat' from the right pane
+    $LOSECS = $VAL;
+    $MODE   = FREE_TEXT;
+  }
+  elsif ($NAM eq 'rxsearch') {
+    $RXSEARCH = $VAL;
+  }
+  elsif ($NAM eq 'brand') {
+    ($BRAND, $CAT) = split /\|/, $VAL;
+  }
+  elsif ($NAM eq 'cat') {
+    $CAT = $VAL;
+    $MODE = SEARCH;
+  }
+  elsif ($NAM eq 'ndc') {
+    $NDCN = $VAL;
+  }
+  elsif ($NAM eq 'lo') { # 'repeat' from the right pane
+    $LOSECS = $VAL;
+    $MODE = ORDER;
+  }
+  elsif ($NAM eq 'obs') { # allow order entry when a quick list drug is obsolete
+    $OBS = $VAL;
+    $MODE = ORDER;
+  }
+  elsif ($NAM eq 'tab') {
+    $selected_tab = $VAL;
+  }
+  elsif ($NAM eq 'ack') {
+    $ACK = 1;
+  }
+  elsif ($NAM eq 'group_id') {
+    $GROUP_ID = $VAL;
+  }
+  elsif ($NAM eq 'asearch') {
+    $DRS->set_display_option(IBEX::DisplayOptions::MED_SVC_SEARCH(), $VAL);
+    $DRS->save_display_options($IDB);
+  }
+}
+
+
+if ($IBEX !~ /\S/) {
+  $IBEX = $DRS->get_field('ibex');
+}
+elsif ($DRS->get_field('ibex') != $IBEX) {
+  $IDB->execute("UPDATE drs SET ibex=? WHERE num=?", $IBEX, $USER);
+}
+
+IBEX::Utils::wlr('K') unless ($IBEX =~ /\S/);
+
+## Used to control access for Read Only Users ##
+my $roflag = 1 if $GRID->get_perm(MEDICATION_SVC) eq READ_PERM;
+
+my $ORG = $MP->org();
+my $org_hash = $ORG->get_all_fields();
+my %param_hash;
+
+my $ROOT = $ORG->get_field('root');
+my $opts = $ORG->org_options;
+
+# Get Medication Indication data
+my $med_ind_obj = IBEX::Indication::Actions->new($ORG);
+my $med_ind = $med_ind_obj->get_medication_indications();
+my %indication_info;
+foreach (@{$med_ind}) {
+  $indication_info{$_->{'code'}} = $_;
+}
+my $med_ind_list = $med_ind_obj->get_medication_indication_list();
+
+my $AUTOPRINT = $opts->get_option(IBEX::OrgOptions::AUTOPRINT_MED_SVC());
+my $display_dosing_prog = $opts->is_YES(IBEX::OrgOptions::DOSING_DECISION_SUPPORT()) ? 'ibex7d.ibx' : 'ibex5u.ibx';
+my $restricted_orders = $opts->is_ON(IBEX::OrgOptions::DRUG_RESTRICTED_ORDER()) && $opts->is_FDB(IBEX::OrgOptions::DRUG_DB_VENDOR());
+
+my $drugdb  = IBEX::DrugDB->new($ORG, $IDB);
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::MEDICATION_SERVICES()});
+my $data_items = $di_obj->get_hash();
+
+my $rationale_req = $data_items->{IBEX::DataItems::RATIONALE()} eq 'R' ? 1 : 0;
+my $route_req     = $data_items->{IBEX::DataItems::ROUTE()}    eq 'R' ? 1 : 0;
+my $time_req      = $data_items->{IBEX::DataItems::SCHEDULE()} eq 'R' ? 1 : 0;
+my $time_absent   = $data_items->{IBEX::DataItems::SCHEDULE()} eq 'A' ? 1 : 0;
+my $dosage_req    = $data_items->{IBEX::DataItems::DOSAGE()}   eq 'R' ? 1 : 0;
+my $note_req      = $data_items->{IBEX::DataItems::NOTES()}    eq 'R' ? 1 : 0;
+my $repeat_req    = $data_items->{IBEX::DataItems::REPEAT()}   eq 'R' ? 1 : 0;
+my $repeat_absent = $data_items->{IBEX::DataItems::REPEAT()}   eq 'A' ? 1 : 0;
+my $rate_req      = $data_items->{IBEX::DataItems::RATE()}     eq 'R' ? 1 : 0;
+my $rate_absent   = $data_items->{IBEX::DataItems::RATE()}     eq 'A' ? 1 : 0;
+my $indication_req = $data_items->{IBEX::DataItems::INDICATION()} eq 'R' ? 1 : 0;
+my $indication_absent = $data_items->{IBEX::DataItems::INDICATION()} eq 'A' ? 1 : 0;
+
+IBEX::Utils::wlr('G') if $org_hash->{'gotmeds'} ne 'Y';
+my $patient = $MP->pat($IBEX);
+
+my $disp_opts = $DRS->display_options();
+if ($ACK > 0) {
+  $disp_opts->set_option(IBEX::DisplayOptions::RX_WRITER_USE_AGREEMENT(), IBEX::DisplayOptions::YES());
+  $disp_opts->save_options($USER,$IDB);
+}
+elsif ($disp_opts->get_option(IBEX::DisplayOptions::RX_WRITER_USE_AGREEMENT()) ne IBEX::DisplayOptions::YES()) {
+  my $tmpl = IBEX::HTML::TEMPLATE::create('ibex71.tmpl');
+  $MP->set_all_params({'no_fixed_header' => 1, 'screen_name' => 'Use Acknowledgement'});
+  print $MP->get_display();
+  my $rx_file = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'rxaccept.txt';
+  open my $FN, '<', $rx_file;
+  my $rx_accept_msg = join('', <$FN>);
+  close $FN;
+  $tmpl->param(
+    'action'               => 'ibex4w.ibx',
+    'not_yet_acknowledged' => 1 ,
+    'username'             => $USERNAME,
+    'ibex'                 => $IBEX,
+    'mode'                 => SEARCH(),
+    'agree_msg_start'      => "I,",
+    'agree_msg_end'        => "agree to use the Prescription Writer and/or Medication Services functionality based on these terms and conditions.",
+    'accept_label'         => 'Accept',
+    'yes_label'            => 'Yes',
+    'no_label'             => 'No',
+    'rx_accept_msg'        => $rx_accept_msg,
+ );
+  print $tmpl->output;
+  exit 0;
+}
+
+# Prepare data used for search
+# This is done first so that the AJAX processing can exitwithout doing unnecesary work
+# The output of the template for the search is saved to be displayed later
+my $search_table;
+if ($MODE eq SEARCH || (!$BRAND && $MODE eq ORDER && $RETURNSCREEN eq SEARCH)) {
+  my $is_medispan = $opts->is_MEDISPAN(IBEX::OrgOptions::DRUG_DB_VENDOR());
+  my $tmpl = IBEX::HTML::TEMPLATE::create('ibex71.tmpl');
+
+  my %drug_ac_settings = (
+    'name'          => 'drug_search',
+    'api_path'      => 'getSearchPath',
+    'width'         => '300',
+    'select_action' => 'selectSearchDrug',
+    'delay'         => '300',
+    'min_length'    => '1',
+    'remote_params' => {
+      'name' => 'getSearchRequest',
+      'exact' => $org_hash->{'medexactmatch'} eq 'Y' ? 'true' : 'false',
+      'resultLimit' => 100
+    },
+    'presentation_type' => 'autocomplete.default-template',
+    'presentation_keys' => [{'template' => 'text', 'item' => 'value'}],
+    'search_term_only' => $is_medispan,
+ );
+
+  $tmpl->param('med_svc_readonly' => 'You do not have permission for Medication Services entry')
+    if $GRID->get_perm(MEDICATION_SVC) eq READ_PERM;
+
+  url(SEARCH, $IDB, $USER) if $MODE eq SEARCH;
+
+  my $search_field = $disp_opts->get_option(IBEX::DisplayOptions::MED_SVC_SEARCH());
+
+  my $group_checked = $search_field eq IBEX::DisplayOptions::GROUP() ? 'checked' : '';
+
+  my $search_opts = '<input type="radio" name="search_opt" value="group" ' . $group_checked . '>Group';
+
+  if ($is_medispan) {
+    $search_opts .= '<input type="radio" name="search_opt" value="qcpr_procedure" ' . ($search_field eq IBEX::DisplayOptions::QCPR_PROCEDURE() ? 'checked' : '') . '>Procedure'
+                  . '<input type="radio" name="search_opt" value="qcpr_product" ' . ($search_field eq IBEX::DisplayOptions::QCPR_PRODUCT() ? 'checked' : '') . '>Product';
+    $drug_ac_settings{'remote_params'}->{'site'} = $SITE;
+  }
+  else {
+    my ($formulary_checked, $all_checked, $all_visible);
+
+    unless ($search_field eq IBEX::DisplayOptions::GROUP() || $search_field eq IBEX::DisplayOptions::FORMULARY() || $search_field eq IBEX::DisplayOptions::SEARCH()) {
+      $search_field = IBEX::DisplayOptions::FORMULARY();
+    }
+
+    if ($org_hash->{'medexactmatch'} eq 'Y' || $org_hash->{'medinpat'} eq 'Y' || $org_hash->{'medoutpat'} eq 'Y' || $org_hash->{'medpyxis'} eq 'Y') {
+      $drug_ac_settings{'remote_params'}->{'filter'} = [grep { $org_hash->{'med' . $_} eq 'Y' } ('inpat', 'outpat', 'pyxis')];
+      $formulary_checked = $search_field eq IBEX::DisplayOptions::FORMULARY() || $search_field eq IBEX::DisplayOptions::SEARCH() ? 'checked' : '';
+    }
+    else {
+      $formulary_checked = $search_field eq IBEX::DisplayOptions::FORMULARY() ? 'checked' : '';
+      $all_checked = $search_field eq IBEX::DisplayOptions::SEARCH() ? 'checked' : '';
+      $all_visible = 1;
+    }
+    $search_opts .= '<input type="radio" name="search_opt" value="form" ' . $formulary_checked . '>Formulary'
+                  . ($all_visible ? '<input type="radio" name="search_opt" value="all" ' . $all_checked . '>All' : '');
+  }
+
+  my $drug_ac = IBEX::Autocomplete->new(%drug_ac_settings);
+  if (!$RXSEARCH && !$CAT) {
+    my $categories = $drugdb->get_categories({ 'formulary' => 'med' });
+
+    my @options;
+    foreach my $category (@{$categories}) {
+      if ($category->{'is_cat'}) {
+        push @options, {}, { 'label' => uc $category->{'name'} };
+      }
+      else {
+        push @options, {
+          'value' => $category->{'combined_cat'} || $category->{'sub_cat'},
+          'label' => $category->{'name'}
+        };
+      }
+    }
+    $tmpl->param(
+      'mode'           => $MODE,
+      'not_rx_search_or_cat' => 1,
+      'searcher'       => '<div>' . $search_opts .'</div>' . $drug_ac->render(),
+      'search_label'   => 'Search',
+      'search_goto'    => '4w',
+      'show_search'    => 1,
+      'show_cat'       => 1,
+      'category_label' => 'Category',
+      'category_options' => \@options,
+      'load_form'      => 1,
+   );
+  }
+  elsif ($CAT) {
+    my @brands;
+    for ($drugdb->get_brand_by_drug_cat ('med', $CAT)) {
+       push @brands, { 'value' => $_, 'label' => $_ };
+    }
+    $tmpl->param(
+      'mode'             => $MODE,
+      'ibex'             => $IBEX,
+      'goto'             => '4w',
+      'brand_name_label' => 'Brand Name',
+      'brand_options'    => \@brands,
+      'load_form'        => 1,
+   );
+  }
+
+  $search_table = $tmpl->output();
+}
+
+$MP->set_all_params({
+  'screen_name' => 'Medication Services',
+  'javascript'  => {
+    '/client06.js'               => 'queue',
+    'javascript/interactions.js' => 'queue',
+    'javascript/dropdown.js'     => 'queue',
+    'javascript/popup_iframe.js' => 'queue',
+    'javascript/forms.js'        => 'queue',
+    'javascript/med_svc.js'      => 'load',
+    'javascript/barcode.js'      => 'load',
+  },
+  'stylesheets'          => [ 'stylesheet/MedSvc.css' ],
+  'no_pulsecheck_header' => 1,
+  'header_content'       => ['<table width="100%" cellspacing="0"><tr><th style="border-width:0px;font-size:13px">Medication Order Entry</th></tr></table>'],
+});
+unless ($roflag) {
+  $MP->onload('sizeDropDowns()');
+}
+if ($GROUP_ID) {
+  $MP->onload("selectMedByGroup($GROUP_ID);");
+}
+
+print $MP->get_display();
+
+my $MEDREC = $patient->get_field('medrec');
+$MEDREC =~ s/\s+$//;
+
+# Gather the information needed for the operations
+my ($FT, $NAME);
+if ($FTIT) {
+  my $res = $IDB->select_row(
+    "SELECT route,notes,brand FROM rxl WHERE num=$FTIT"
+  );
+  $FT    = $res->{'notes'};
+  $ROUTE = $res->{'route'};
+  $NAME  = $res->{'brand'};
+}
+
+# Build the checklists here to check for interactions between user allergies/current drugs, and any drugs in the quick lists
+my ($GRPNAME, @GRPLIST, %checklist);
+if ($MODE eq DRUGS) {
+  my @GRPDRUG;
+  my $res = $IDB->select_row("SELECT name FROM cde WHERE num=$GRP AND type='G' AND site=$org_hash->{'svccs'}");
+  $GRPNAME = $res->{'name'};
+
+  # build the medications/components list
+  my $group_data = IBEX::Medication::load_group($IDB, $USER, $IBEX, $ORG, $GRP);
+  foreach my $group_id (sort { $group_data->{$a}->get_name() cmp $group_data->{$b}->get_name() } keys %{$group_data}) {
+    my $med = $group_data->{$group_id};
+    push @GRPLIST, {
+      'id' => $group_id,
+      'info' => $med,
+      'main_drug_id' => $med->{'code'},
+    };
+
+    # gather the drug numbers to be used for checking allergy/drug interactions
+    $checklist{$_->get_active_id()} = $_->get_name() foreach $med->get_components();
+  }
+}
+elsif ($MODE eq ORDER || $MODE eq QUICK_LIST) {
+  # set sticky link
+  url(QUICK_LIST, $IDB, $USER) if $MODE eq QUICK_LIST;
+
+  IBEX::Utils::wlr('G') if $GRID->get_perm(MEDICATION_SVC) ne WRITE_PERM;
+
+  #Process the ordering of medications.
+  my $med;
+
+  if ($LOSECS) {
+    # 'repeat' order from right window
+    $param_hash{'med'} = $med = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $LOSECS);
+
+    $MODE = IV if $med->{'type'} eq IV;
+  }
+  elsif ($FTIT) {
+    # 'Quick List' selection from left window
+    $med = IBEX::Medication->load_from_quick_list($IDB, $USER, $IBEX, $SITE, $FTIT);
+  }
+  elsif ($params{'q_prod'}) {
+    my $res = $IDB->select_row_sp('pc_qcpr_get_drug', {'procedure_code' => $params{'q_proc'}, 'product_code' => $params{'q_prod'}});
+    my $drug_info = $drugdb->get_drug_info_by_ndc([$res->{'primary_drug_id'}]);
+    $DRUG = $drug_info->[0]->{'drug'};
+    $CAT = $drug_info->[0]->{'drugcat'};
+    $NDCN = $res->{'primary_drug_id'};
+    $param_hash{'display_indication'} = exists $med_ind_list->{$CAT};
+  }
+  elsif ($params{'q_proc'}) {
+    require IBEX::QCPR;
+    my $res = IBEX::QCPR::get_products_by_procedure_id($params{'q_proc_id'});
+    my $ddid = (grep { $_->{'primary_drug_id'} } @{$res})[0]->{'primary_drug_id'};
+    my $drug_info = $drugdb->get_drug_info_by_ndc([$ddid]);
+    $DRUG = $drug_info->[0]->{'drug'};
+    $CAT = $drug_info->[0]->{'drugcat'};
+  }
+  elsif ($OBS || $BRAND || $org_hash->{'medexactmatch'} eq 'Y') {
+    my @drugs;
+
+    if ($OBS) {
+      my $rxl = $IDB->select_row('SELECT multum FROM rxl WHERE num = ?', $OBS);
+      if ($org_hash->{'medexactmatch'} eq 'Y') {
+        my @ndc_list;
+        while (my $res = $IDB->select_rows('SELECT ndc FROM frm WHERE multum=? AND site=?', $rxl->{'multum'}, $org_hash->{'frmcs'})) {
+          push @ndc_list, $res->{'ndc'};
+        }
+
+        @drugs = @{$drugdb->get_drug_info_by_ndc(\@ndc_list)};
+      }
+      else {
+        @drugs = @{$drugdb->get_drug_info_by_formulation_id($rxl->{'multum'})};
+      }
+    }
+    else {
+      push @drugs, @{$drugdb->get_drug_info_by_brand($BRAND, 'med')};
+    }
+    $CAT = $drugs[0]->{'drugcat'};
+
+    @drugs = sort { $a->{'brand'} cmp $b->{'brand'} || $a->{'dose_form'} cmp $b->{'dose_form'} || $a->{'strength'} cmp $b->{'strength'} } @drugs;
+
+    foreach my $mul_denorm_ref (@drugs) {
+      $DRUG = $mul_denorm_ref->{'drug'};
+      $NDCN = $mul_denorm_ref->{'ndc'} if !$NDCN;
+
+      my @name = ($mul_denorm_ref->{'brand'}, $mul_denorm_ref->{'dose_form'}, $mul_denorm_ref->{'strength'}, $mul_denorm_ref->{'route'});
+      push @CAT_ORDER, $mul_denorm_ref->{'ndc'} unless $MED_DESCRIPTION{ $mul_denorm_ref->{'ndc'} };
+
+      my $joined_name = join ' : ', @name;
+      $joined_name =~ s/[\s:]+$//;
+      $MED_DESCRIPTION{ $mul_denorm_ref->{'ndc'} } = $joined_name;
+    }
+  }
+
+  if ($med) {
+    $DOSAGE   = $med->get_dose();
+    $UNIT     = $med->get_unit();
+    $ROUTE    = $med->get_route();
+    $NOTES    = $med->get_med_notes();
+    $TIME     = $med->get_med_time();
+    $MEDSCHED = $med->{'schedule'} || $med->{'med_time'};
+    $REPEAT   = $med->get_med_repeat();
+    $CTTEXTN  = $med->get_full_name();
+    $MED_NAME = $med->get_name();
+    $TYPE     = $med->get_type();
+    $MED_IND  = $med->get_med_indication();
+
+    my @component = $med->get_components();
+    if (@component) {
+      $NDCN = $component[0]->get_packaging_id(); # necessary for quick-list and repeat modes
+      $DRUG   = $component[0]->get_active_id();
+      $multum = $component[0]->get_drug_id();
+      $MED_SUB_CAT = $component[0]->get_drug_category_id(); # Necessary for indication display on repeat mode
+      $checklist{$_->get_active_id()} = $_->get_name() foreach @component;
+    }
+  }
+
+  $ROUTE =~ s/\s+$//;
+  my $PLUSTAG = '<PLUS>';
+  my $PLUS    = '+';
+  $DOSAGE =~ s/$PLUSTAG/$PLUS/g;
+  $REPEAT =~ s/$PLUSTAG/$PLUS/g;
+  $NOTES  =~ s/$PLUSTAG/$PLUS/g;
+  my $BRTAG = '<br>';
+  my $RT    = "\n";
+  $NOTES =~ s/$BRTAG/$RT/g;
+
+  if ($DRUG) {
+    $checklist{ $DRUG } = $med ? $med->get_name() : $BRAND;
+  }
+}
+
+my $tabs;
+my (@RXL_HTML, @tab_selects);
+my $do_grouping;
+
+if ($MODE eq QUICK_LIST) {
+  require IBEX::Drug::QuickListTab;
+  my $tabs_obj = new IBEX::Drug::QuickListTab();
+
+  $tabs_obj->init(
+                   {
+                     'user'    => $USER,
+                     'site'    => $SITE,
+                     'ibex'    => $IBEX,
+                     'ql_type' => 'M',
+                     'db'      => $IDB
+                   }
+                );
+  ($tabs, $do_grouping, @tab_selects) = $tabs_obj->get_tabs(\$selected_tab, \%checklist);
+}
+
+# Generate the template and gather the Allergy/Medications information for processing @ display operations
+
+my $drug_display = IBEX::Drug::Display->new(
+  'style'         => 'row',
+  'ibex'          => $IBEX,
+  'org'           => $org_hash,
+  'drs'           => $DRS->get_all_fields(),
+  'pat'           => $patient->get_all_fields(),
+  'site'          => $SITE,
+  'rx_hold_check' => 2,
+  'target'        => 'E',
+  'medrec'        => $MEDREC,
+  'checklist'     => \%checklist
+);
+
+my $FORMULARY_CHECKER = IBEX::Formulary->new($org_hash->{'frmcs'}, $IDB, $USER, @CAT_ORDER);
+
+my %rationales;
+my $sql = "SELECT name, type, num FROM cde WHERE status = 'A' AND site = $org_hash->{'interactcs'} AND type IN ('A', 'M')";
+while (my $res = $IDB->select_rows($sql)) {
+  $rationales{ $res->{'type'} }{ $res->{'num'} } = $res->{'name'};
+}
+
+my @drug_info;
+my $NOTE_REQUIRED;
+my (@printer_list, @group_info);
+if ($MODE eq DRUGS) {
+  my $cnt = 0;
+  my @rtrigger;
+  my @warnings;
+  foreach (@GRPLIST) {
+    my $group_id = $_->{'id'};
+    my $med      = $_->{'info'};
+
+    my @component = $med->get_components();
+    next if $med->is_drug() && ! $FORMULARY_CHECKER->in_formulary($component[0]->get_packaging_id(), 'med', $org_hash);
+    my %tmpl_med;
+    my $packaging_id;
+    my $allergy_inter;
+    my $drug_inters;
+    my $formulary;
+    my $accordian = 0;
+    my @confirm1_list;
+    my @comp_list;
+
+    # If this is a combo medication, check for interactions between the component drugs
+    my %combo_comp_id;
+    if ($med->is_combo) {
+      $combo_comp_id{$_->get_active_id()} = 1 foreach $med->get_components();
+    }
+
+    my $dsel = 0;
+    my $obsolete;
+    my $obsolete_drug;
+    my @inter_list;
+    my @react_list;
+    my @override_list;
+    my %drug_trigger;
+
+    foreach my $comp (@component) {
+      my %tmpl_comp = (
+        'combo_med' => $med->is_combo(),
+        'gid' => $comp->{'gid'},
+        'group_id' => $group_id,
+        'brand' => $comp->{'brand_name'},
+        'drugcat' => $comp->get_drug_category_id(),
+        'qcpr_procedure_code' => $comp->get_procedure_code(),
+        'qcpr_product_code' => $comp->get_product_code(),
+        'name' => $comp->get_name(),
+        'dose' => $comp->get_entered_dose(),
+        'unit' => $comp->get_entered_unit(),
+        'unit_name' => $comp->get_entered_unit_description(),
+        'route' => $comp->get_drug_route(),
+        'route_name' => $comp->get_route_description(),
+        'type' => $comp->{'group_type'},
+      );
+
+      $packaging_id = $comp->get_packaging_id();
+      push @warnings, $packaging_id;
+
+      # do enough to properly display obsolete drugs
+      my $DNUM = $comp->get_active_id();
+
+      if ($DNUM && substr($comp->{'main_drug_id'}, 0, 1) ne '-') {
+        # Skip if the medication is not in the formulary based on site settings.
+        $tmpl_comp{'code'} = $packaging_id;
+
+        #generate the template info for the medication
+        $tmpl_comp{'cnt'}       = $cnt;
+        $tmpl_comp{'dose_text'} = SHOW_DOSAGE_LABEL;
+        $tmpl_comp{'name'}      = $comp->get_full_name('no_dose');
+
+        # generate the information for displaying drug interactions to ordered medications
+        my %inter_done;
+        if ($drug_display->{'rtrigger'}->{ $DNUM }) {
+          $tmpl_comp{'drug_inters'} = 1;
+          $drug_inters = 1;
+          foreach my $react (@{$drug_display->{'rtrigger'}->{$DNUM}}) {
+            my $drug = $react->{'dname2'};
+            my $sev  = $react->{'sevtxt'};
+            next if $inter_done{$drug}{$sev} == 1; # don't duplicate the interaction overrides.
+            $inter_done{$drug}{$sev} = 1;
+            $NOTE_REQUIRED = 1;
+            push @rtrigger, $react->{'int_id'} . '|' . $comp->get_name() . '|' . $react->{'dname2'};
+          }
+        }
+
+        # generate the information for displaying interactions between components of a combo medication
+        if ($med->is_combo() && $drug_display->{'otrigger'}->{ $DNUM }) {
+          foreach my $react (@{$drug_display->{'otrigger'}->{$DNUM}}) {
+            # only requre confirmations if the reaction is for a component of the combo med;
+            next if (!$combo_comp_id{ $react->{'dnum2'} }); # interaction is with some other combo med component
+            my $drug = $react->{'dname2'};
+            my $sev  = $react->{'sevtxt'};
+            next if $inter_done{ $drug }{ $sev } == 1;    # don't duplicate the interaction overrides.
+            $inter_done{ $drug }{ $sev } = 1;
+            $NOTE_REQUIRED = 1;
+            $tmpl_comp{'drug_inters'} = 1;    # red
+            $drug_inters = 1;
+            push @{ $drug_trigger{ $DNUM } }, $react;
+          }
+        }
+
+        $formulary = $FORMULARY_CHECKER->get_icon_formulary($tmpl_comp{'code'});
+        $tmpl_comp{'formulary'} = $formulary unless $med->is_combo();
+
+        if ($drug_display->{'algreact'}->{ $DNUM }) {
+          my $alg_list = join ', ', map { "'$_'" } keys %{ $drug_display->{'algreact'}->{$DNUM} };
+          $tmpl_comp{'allergy_inter'} = 1;    # orange
+          $allergy_inter = 1;
+          $NOTE_REQUIRED = 1;
+          push @{ $drug_trigger{ $DNUM } },
+            {
+              'dname2'      => $alg_list,
+              'severity_id' => '0',
+              'sevtxt'      => 'ALLERGY'
+            };
+        }
+
+        # generate the information for displaying the Allerrgy reactions
+        %inter_done = ();
+        my @acc_inters;
+        my @acc_reacts;
+        if ($drug_display->{'rtrigger'}->{ $DNUM }) {
+          push @{ $drug_trigger{ $DNUM } }, @{$drug_display->{'rtrigger'}->{ $DNUM }};
+        }
+        if ($drug_trigger{ $DNUM }) {
+          foreach my $sel (sort { $a->{'dname2'}.$a->{'severity_id'} cmp $b->{'dname2'}.$b->{'severity_id'} } @{$drug_trigger{$DNUM}}) {
+            my %rsel = %$sel;
+            my $drug = $rsel{'dname2'};
+            my $sev  = $rsel{'sevtxt'};
+            next if $inter_done{$drug}{$sev} == 1; # don't duplicate the interaction overrides.
+
+            $inter_done{ $drug }{ $sev } = 1;
+            $rsel{'cnt'}               = $cnt;
+            $rsel{'dsel'}              = $dsel;
+            my ($key, $dnum) =
+              $rsel{'sevtxt'} eq 'ALLERGY'
+              ? ('A', $DNUM)
+              : ('M', $rsel{'drug_id_2'});
+            $rsel{'dnum'} = $dnum;
+            $rsel{'drug'} = $drug;
+
+            if ($key eq 'A') {
+              $rsel{'allergy_inter'} = 1;
+              $rsel{'type'}        = 'alg';
+              $rsel{'INTERACTION'} = "$sev REACTION";
+              push @acc_reacts, \%rsel;
+            }
+            else {
+              $rsel{'drug_inters'} = 1;
+              $rsel{'type'}        = 'drug';
+              $rsel{'INTERACTION'} = "$sev INTERACTION";
+              push @acc_inters, \%rsel;
+            }
+          }
+        }
+
+        # assign propper accordian selects for the component
+        # and generatr the coresponding interactions list,
+        for (@acc_inters, @acc_reacts) {
+          $_->{'accordian'} = $accordian;
+          $accordian++;
+          push @override_list, $_->{'INTERACTION'} . ':' . $_->{'drug'};
+        }
+
+        $tmpl_comp{'accordian'}  = $accordian;
+        $tmpl_comp{'acc_inters'} = \@acc_inters;
+        $tmpl_comp{'acc_reacts'} = \@acc_reacts;
+      }
+      else {
+        $obsolete_drug         = $comp->{'brand_name'};
+        $obsolete              = 'OBSOLETE DRUG';
+        $tmpl_comp{'obsolete'} = $obsolete;
+      }
+
+      push @comp_list, \%tmpl_comp;
+      $dsel++;
+    }
+    $tmpl_med{'override_str'} = join ",", map { "'" . IBEX::Escape::js_html_escape($_) . "'" } @override_list;
+
+    $med->{'default_route'} =
+      (grep { $med->{'default_route'} eq $_->{'id'} } ($drug_display->get_medication_route_options($SITE, $IDB)))
+        ? $med->{'default_route'}
+        : '';
+    $tmpl_med{'combo_obsolete'} = $obsolete if $med->is_combo();
+    $tmpl_med{'obsolete'}       = $obsolete if $med->is_drug();
+    $tmpl_med{'brand'}          = $obsolete_drug;
+    $tmpl_med{'cnt'}            = $cnt;
+    $tmpl_med{'dose_text'}      = SHOW_DOSAGE_LABEL;
+    $tmpl_med{'group_id'}       = $group_id;
+    $tmpl_med{'code'}           = $packaging_id;
+    $tmpl_med{'name'}           = $med->get_full_name('no_dose');
+    $tmpl_med{'short_name'}     = (split(/\s?:\s?/, $tmpl_med{'name'}))[0];
+    $tmpl_med{'combo_med'}      = $med->is_combo();
+    $tmpl_med{'rate'}           = $med->{'rate'};
+    $tmpl_med{'rate_unit'}      = $med->{'rate_unit'};
+    $tmpl_med{'route'}          = $med->{'route'};
+
+    set_values(\%tmpl_med, {'route' => $med->{'default_route'}, 'sched' => $med->{'schedule'}, 'dose' => substr($med->{'default_dose'}, 0, 40), 'unit' => $med->{'default_unit'}, 'indication' => $med->{'indication'} || $med->{'default_indication'}});
+
+    $tmpl_med{'formulary'}      = $formulary if $med->is_drug();
+    $tmpl_med{'allergy_inter'}  = $allergy_inter;
+    $tmpl_med{'drug_inters'}    = $drug_inters;
+    $tmpl_med{'accordian'}      = $accordian;
+    $tmpl_med{'component'}      = \@comp_list;
+    $tmpl_med{'notes'}          = $med->get_med_notes();
+    $tmpl_med{'type'}           = $med->get_type();
+
+    push @drug_info, \%tmpl_med;
+    $cnt++;
+  }
+
+  $param_hash{'grpname'}    = $GRPNAME;
+  $param_hash{'drug_count'} = scalar @drug_info;
+  $param_hash{'drug_info'}  = \@drug_info;
+  $param_hash{'cnt'}        = scalar @drug_info;
+  $note_req = $data_items->{IBEX::DataItems::NOTES()} eq 'R' || ($data_items->{IBEX::DataItems::NOTES()} eq 'I' && $NOTE_REQUIRED) ? 1 : 0;
+
+  my $rtrigger;
+  if (@rtrigger) {
+    $rtrigger = join('!', @rtrigger);
+  }
+  $param_hash{'ndc'} = join('|', @warnings);
+  $param_hash{'disp_warnings'} = @warnings;
+  $param_hash{'disp_inters'}   = $rtrigger;
+  $param_hash{'disp_warn_label'} = 'Display Warnings/Side Effects';
+  $param_hash{'disp_inters_label'} = 'Display Interactions';
+}
+elsif ($MODE eq GROUPS) {
+  my @group_hash;
+  # get medication and clinical pathway group info
+  while (my $res = $IDB->select_rows_sp('pc_get_meds_groups', {'site' => $org_hash->{'svccs'}})) {
+    push @group_hash, $res;
+  }
+
+  if (@group_hash) {
+    my $cnt = int((@group_hash - 1) / 3);
+    for (my $sel = 0; $sel <= $cnt; $sel++) {
+      my %info;
+      $info{'grp1'}  = $group_hash[$sel]->{'num'};
+      $info{'name1'} = $group_hash[$sel]->{'name'};
+      $info{'color1'} = $group_hash[$sel]->{'color'};
+      $info{'grp2'}  = $group_hash[ $sel + $cnt + 1 ]->{'num'};
+      $info{'name2'} = $group_hash[ $sel + $cnt + 1 ]->{'name'};
+      $info{'color2'} = $group_hash[ $sel + $cnt + 1 ]->{'color'};
+      $info{'grp3'}  = $group_hash[ $sel + $cnt + $cnt + 2 ]->{'num'};
+      $info{'name3'} = $group_hash[ $sel + $cnt + $cnt + 2 ]->{'name'};
+      $info{'color3'} = $group_hash[ $sel + $cnt + $cnt + 2 ]->{'color'};
+      push @group_info, \%info;
+    }
+  }
+  url(GROUPS, $IDB, $USER);
+
+  $param_hash{'group_info'} = \@group_info;
+}
+elsif ($MODE eq ORDER || $MODE eq QUICK_LIST || $MODE eq IV) {
+  process_interactions($DRUG, \%param_hash, $BRAND);
+
+  if ($RETURNSCREEN eq QUICK_LIST || $MODE eq QUICK_LIST || $LOSECS) {
+    $param_hash{'ndc'}      = $NDCN;
+    $param_hash{'ndc_name'} = $CTTEXTN;
+    $param_hash{'ndc_formulary'} = $FORMULARY_CHECKER->get_icon_formulary($NDCN);
+    $param_hash{'selected_med_name'} = $MED_NAME;
+    if ($MED_SUB_CAT ) {
+      $param_hash{'display_indication'} = exists $med_ind_list->{$MED_SUB_CAT} ? 1 : 0;
+    }
+  }
+  elsif ($params{'q_proc'}) {
+    if (!$params{'q_prod'}) {
+      require IBEX::QCPR;
+      my $products = IBEX::QCPR::get_products_by_procedure_id($params{'q_proc_id'});
+      $param_hash{'product_list'} = $products;
+
+      ## Assume the procedure will have just different concentrations of the same drug for products,
+      ## so use the first entry to see if the indication should appear
+      my $product_drug_info = $drugdb->get_drug_info_by_ndc([$products->[0]->{'packaging_id'}]);
+      $param_hash{'display_indication'} = exists $med_ind_list->{$product_drug_info->[0]->{'drugcat'}};
+    }
+  }
+  elsif ($MODE ne IV) {
+    my @med_list;
+    foreach my $ndc (@CAT_ORDER) {
+      next unless $FORMULARY_CHECKER->in_formulary($ndc, 'med', $org_hash);
+
+      my $selected = ($ndc eq $NDCN);
+      $param_hash{'selected_med_name'} = $MED_DESCRIPTION{$ndc} if $selected;
+
+      push @med_list, {
+        'ndc'       => $ndc,
+        'name'      => $MED_DESCRIPTION{ $ndc },
+        'formulary' => $FORMULARY_CHECKER->get_text_formulary($ndc),
+        'formulary_icons' => $FORMULARY_CHECKER->get_icon_formulary($ndc),
+        'selected'  => $selected,
+      };
+    }
+
+    if (!@med_list) {
+      $param_hash{'no_formulary_meds'} = 'These medications are not in the ' . ($org_hash->{'medexactmatch'} eq 'Y' ? 'formulary' : 'drug database');
+    }
+    $med_list[0]->{'selected'} = 1 unless $NDCN;
+    $param_hash{'med_list'}   = \@med_list;
+  }
+
+  set_values(\%param_hash, {'route' => $ROUTE, 'dose' => $DOSAGE, 'unit' => $UNIT, 'sched' => $MEDSCHED, 'time' => $TIME, 'repeat' => $REPEAT, 'notes' => $NOTES, 'type' => $TYPE, 'indication' => $MED_IND});
+  $param_hash{'algreact'} = join (', ', map { "'$_'" } keys %{ $drug_display->{'algreact'}->{$DRUG} });
+  $param_hash{'enter_label'}     = 'Enter';
+  $param_hash{'ndc'} =  $NDCN;  # interactions for Quick List & repeat medication selections
+  $param_hash{'add_to_quick_list'} = 'Add to Quick List';
+  $param_hash{'obsolete'}       = $OBS;
+  $param_hash{'obsolete_label'} = 'Remove Obsolete Drug Code';
+  $param_hash{'new_ft'}       = !$FTIT;
+  $param_hash{'ftit'}         = $FTIT;
+}
+
+if ($AUTOPRINT =~ /\d/ && $AUTOPRINT > 0 && $MODE ne FREE_TEXT) {
+  my $sql = "SELECT num,descrip FROM dvc WHERE pfunction='M' AND status='Y' AND site=$SITE";
+  while (my $info = $IDB->select_rows($sql)) {
+    $info->{'checked'} = 1 if ($DRS->get_field('medprn') == $info->{'num'});
+    push @printer_list, $info;
+  }
+}
+
+$param_hash{'printer_list'} = \@printer_list;
+$param_hash{'no_medrec'} = $drug_display->no_medrec() unless $MEDREC;
+$param_hash{'free_text_alerts'} = $drug_display->free_text_alerts();
+$param_hash{'ccd_confirmation'} = $drug_display->hie_confirmation();
+$param_hash{'alg_hist'}         = $drug_display->alg_hist();
+$param_hash{'curr_drug'}        = $drug_display->curr_drug();
+$param_hash{'curr_rx'}          = $drug_display->curr_rx();
+
+# Gather the rules/links for the Prescription page
+use IBEX::Rules;
+my $rules = IBEX::Rules->new($IDB, $org_hash);
+my $rules_table = $rules->get_rule_table($SITE, $IBEX, 'medflag', $USER, $DRS->get_all_fields(), 1);
+
+if ($rules_table) {
+  $param_hash{'rules_title'} = 'Insight Rules';
+  $param_hash{'rules_table'} = $rules_table;
+}
+
+if ($MODE eq FREE_TEXT) {
+  my ($route_sel, $ind_dflt);
+  if ($LOSECS) {
+    my $med = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $LOSECS);
+    $route_sel = $med->{'route'};
+    $NAME      = $med->get_name();
+    $FT        = $med->{'med_notes'};
+    $ind_dflt  = $med->{'indication'};
+  }
+  else {
+    $route_sel = $ROUTE;
+  }
+  $FT =~ s/%([a-fA-F0-9][a-fA-F0-9])/pack("C",hex($1))/eg;
+  $FT =~ tr/\cM/\n/;
+  my $BRTAG = '<br>';
+  my $RT    = "\n";
+  $FT =~ s/$BRTAG/$RT/g;
+  my $PLUSTAG = '<PLUS>';
+  my $PLUS    = '+';
+  $FT =~ s/$PLUSTAG/$PLUS/g;
+  url(FREE_TEXT, $IDB) if (!$FTIT);
+
+  $route_sel = (grep { $route_sel eq $_->{'id'} } ($drug_display->get_medication_route_options($SITE, $IDB))) ? $route_sel : '';
+
+  $param_hash{'new_ft'}    = (!$FTIT);
+  $param_hash{'text_info'} = $FT;
+  $param_hash{'text_name'} = $NAME;
+  $param_hash{'indicator_default'} = $ind_dflt;
+  $param_hash{'route_id'}  = $route_sel;
+  $param_hash{'route_name'} = $drug_display->get_medication_route_name($route_sel, $SITE, $IDB);
+  $note_req = ($data_items->{IBEX::DataItems::NOTES()} eq 'R' || $data_items->{IBEX::DataItems::NOTES()} eq 'I' && $NOTE_REQUIRED) ? 1 : 0;
+}
+
+## get the category list of drugs
+my (@cat_list, $cat_id, $cat_name, $selected, $blank);
+if ($MODE eq ORDER && $CAT) {
+  my ($mult_cat, $cat) = split '-', $CAT;
+  unless ($cat) {
+    my @cats = $drugdb->get_categories_by_subcat($CAT);
+    if (@cats) {
+      $mult_cat = $cats[0]->{'cat'};
+    }
+  }
+  $sql = "SELECT id,name,misc FROM idx WHERE type = 'BC' AND site = $org_hash->{'rxcatcs'} and status = 'A' ORDER BY misc,name";
+  while (my $cat = $IDB->select_rows($sql)) {
+    if ($cat->{'id'} eq $mult_cat) {
+      $cat_id                  = $cat->{'id'};
+      $cat_name                = $cat->{'name'};
+      $selected                = 1;
+    }
+    if ($cat->{'misc'} eq 'M' && !$blank) {
+      push @cat_list, { id => '', name => '', misc => '' };
+      $blank = 1;
+    }
+    push @cat_list, $cat;
+  }
+  ## default to other if category id does not exist in idx table
+  if (!$selected) {
+    $cat_name = Other;
+    $cat_id = '000';
+  }
+}
+
+# Process the HTML output
+unless ($roflag) {
+  my @freqs = IBEX::AlgMed::get_medication_schedule_options($SITE, $IDB);
+  my @routes = IBEX::AlgMed::get_medication_route_options($SITE, $IDB);
+  my @units = IBEX::AlgMed::get_medication_unit_options($SITE, $IDB);
+
+  print '<script type="text/javascript">',
+    ' var mode = "', $MODE, '";',
+    ' var losecs = "', $LOSECS, '";',
+    ' var unitList  = ',IBEX::AJAX::build_json_list(\@units), ';',
+    ' var routeList = ',IBEX::AJAX::build_json_list(\@routes), ';',
+    ' var freqList  = ',IBEX::AJAX::build_json_list(\@freqs), ';',
+    ' var catList   = ',IBEX::AJAX::build_json_list(\@cat_list), ';',
+    ' var med_ovr_items = [', join(',', map { "'" . IBEX::Escape::js_escape($_) . "'" } sort values %{ $rationales{'M'} }), '];',
+    ' var alg_ovr_items = [', join(',', map { "'" . IBEX::Escape::js_escape($_) . "'" } sort values %{ $rationales{'A'} }), '];';
+
+  print<<JS;
+    var acc_len = [];
+    var drug_inters = [];
+    var pat = $IBEX;
+    var cnt = 0;
+    var route = $route_req;
+    var notes = $note_req;
+    var time = $time_req;
+    var dosage = $dosage_req;
+    var repeat = $repeat_req;
+    var rte   = $rate_req;
+    var indication = $indication_req;
+    </script>
+JS
+}
+
+#
+#  The common output down to the links for selecting Search / Groups / Quick List / Free Text
+#
+print $param_hash{'no_medrec'}, "\n" if ($param_hash{'no_medrec'});
+print IBEX::Barcode::verification($patient->get_all_fields(), $opts->get_option(IBEX::OrgOptions::MED_SVC_BARCODE_SCAN()), '4x', 'right') unless $roflag;
+
+print
+  '<table class="grid" width="98%"">',
+  $param_hash{'free_text_alerts'},
+  $param_hash{'ccd_confirmation'},
+  $param_hash{'alg_hist'},
+  $param_hash{'curr_drug'},
+  $param_hash{'curr_rx'},
+  '</table>',
+  '<br><center>';
+
+if ($param_hash{'rules_table'}) {
+  print
+    '<table class="grid">',
+    '<th class="grid_header" colspan="2">', $param_hash{'rules_title'}, '</th>';
+
+  my $row = 1;
+  foreach (@{ $param_hash{'rules_table'} }) {
+    $row = ($row == 0 ? 1 : 0);
+    print '<tr class="data_row', $row, '"><td>',
+      ($_->{'risk_rule'} ? '<IMG CLASS="icon" SRC="/rmi/images/risk_high.gif"> ' : ''),
+      $_->{'rule_name'}, '&nbsp;<span class="strong_info">',
+      $_->{'descrip'}, '</span>&nbsp;&nbsp;', '</td><td>';
+    print '<a class="standard_link" href="', $_->{'href'}, '" TARGET="_top">', $_->{'link_name'}, '</a>' if ($_->{'href'});
+    print '<br>' if ($_->{'href'} && $_->{'group_href'});
+    print '<a class="standard_link" href="', $_->{'group_href'}, '" TARGET="_top">', $_->{'group_link_name'}, '</a>' if ($_->{'group_href'});
+    print '</td></tr>';
+  }
+
+  print '</table><br>';
+}
+
+if ($roflag) {
+  print "You do not have permission for Medication Services entry";
+  print '</body></html>';
+  exit;
+}
+
+my %LN = (
+  SEARCH()     => Search,
+  GROUPS()     => Group,
+  QUICK_LIST() => Quick_List_Id,
+  FREE_TEXT()  => Free_Text,
+  IV()         => IV_text(),
+);
+
+my @ways_to_order = (SEARCH, GROUPS, QUICK_LIST);
+if ($IDB->select_row("select 1 as have_iv from grp where type='B' and site=$SITE")->{'have_iv'}) {
+  push @ways_to_order, IV;
+}
+push @ways_to_order, FREE_TEXT;
+
+foreach (@ways_to_order) {
+  print "&nbsp;";
+  if ($MODE ne $_) {
+    print '<a href="ibex4w.ibx?m=', $_, '&p=', $IBEX,'" class="standard_link">', $LN{$_}, '</a>';
+  } else {
+    print '<span class="moderate_info2">', $LN{$_}, '</span>';
+  }
+  print '&nbsp;';
+}
+print '<br>';
+
+if ($MODE eq SEARCH  || (!$BRAND && $MODE eq ORDER && $RETURNSCREEN eq SEARCH)) {
+  print $search_table;
+  exit;
+}
+elsif ($MODE eq QUICK_LIST && !$LOSECS) {
+  print
+    '<LINK rel="stylesheet" type="text/css" href="/stylesheet/Charting.css" media="all" />',
+    '<a class="standard_link" href="ibex2w.ibx?t=M" target="_top">QUICK LIST MGR</a><br>';
+}
+
+my $med_actions = IBEX::Medication::Actions->new($ORG);
+my $authenticate_meds = $med_actions->get_auth_setting({'code'=>$med_actions->ORDER()});
+
+print  q[<form id="medOrderForm" name="forma" action="ibex4q.ibx" target="_top" method="POST" autocomplete="off">],
+      qq[<input type="hidden" id="medQLTab" name="tab" value="$selected_tab">],
+       q[<input type="hidden" name="med_auth_type" id="med_auth_type">];
+
+my $termID; # multum number used for monograph
+if ($MODE eq ORDER || $MODE eq QUICK_LIST || $MODE eq IV) {
+  my (@interactions, @warnings);
+
+  if ( $MODE eq QUICK_LIST && !$LOSECS ) {
+    print '<div style="text-align:left;background-color:#E5E5E5">',
+          '<table class="grid" width=100% id="quickListTabs"><tr><td>';
+
+    foreach my $tab (@tab_selects) {
+      my $tab_id = $tab->{'id'};
+      my $tab_label = $tab->{'label'};
+      if ($tab_id == $selected_tab) {
+        print
+          '<span class="tab_select macro_Tabselect" style="padding:0px 13px 0px 13px;margin-right:-2px">',
+          IBEX::Escape::html_escape($tab_label), '</span>';
+      }
+      else {
+        print '<span class="tab" style="margin-bottom:0px;padding:0px 13px 0px 13px">',
+              qq[&nbsp;<a href="#" tab="$tab_id" class="tab tabbed_link2">],
+              IBEX::Escape::html_escape($tab_label), '</a>&nbsp;</span>';
+      }
+    }
+
+    print '</td></tr></table><table class="grid" width=100%>';
+  }
+
+  if ($selected_tab && !$OBS) {
+    my $row = 0;
+    my $group_num = 0;
+
+    foreach my $sel (@{$tabs}) {
+      foreach my $brand (sort { lc $a cmp lc $b } keys %{ $sel }) {
+        my $ordcolor = 'data_row' . ($row % 2);
+        if ($drug_display->{'rtrigger'}->{ $sel->{ $brand }[0]->{'dnum'} } && @{ $drug_display->{'rtrigger'}->{ $sel->{ $brand }[0]->{'dnum'} } }) {
+          $ordcolor = 'drug_interaction';
+        }
+
+        if ($drug_display->{'algreact'}->{ $sel->{ $brand }[0]->{'dnum'} } && keys %{ $drug_display->{'algreact'}->{ $sel->{ $brand }[0]->{'dnum'} } }) {
+          $ordcolor = 'allergy_interaction';
+        }
+
+        my $apply_grouping = 0;
+        if (@{ $sel->{ $brand } } > 1 && $do_grouping) {
+          $apply_grouping = 1;
+          my $onclick = 'accordianTR(document.img_group_'. $row. ",'acc_${group_num}');";
+          print '<tr class="', $ordcolor, '" onclick="', $onclick, '" style="cursor:pointer">',
+                '<td class="grid" style="border-right:0px" width="0%" id="', $row, '">',
+                qq[<img src="/rmi/images/up.gif" name="img_group_$row"></td>],
+                q[<td style="border-left:0px;padding-left:2px">],
+                IBEX::Escape::html_escape($brand),
+                '</td></tr>';
+        }
+
+        my $dnum_brand;
+        my $ndc_brand;
+        foreach (@{ $sel->{ $brand } }) {
+          $dnum_brand = $_->{'dnum'};
+          $ndc_brand  = $_->{'ndc'};
+          push @warnings, $ndc_brand;
+
+          process_interactions($dnum_brand, $_, $brand);
+          push @interactions, $_->{'disp_inters'} if $_->{'disp_inters'};
+
+          print '<tr class="', $ordcolor, ($apply_grouping ? ' HIDE" group="acc_' . $group_num . '"' : '"'), qq[ id="ql_med_$_->{'num'}" name="acc_$row">],
+                '<td class="grid" valign="top" width="0%" style="padding-left:0px">';
+
+          my ($med_name, $more_info) = get_med_name_and_info($_->{'full_name'});
+          my $checkbox;
+          if (!$_->{'cant_order'} && !$_->{'obsolete'}) {
+            my $onclick = qq[makeVisible('mednotes$row'); makeVisible('medinfo$row');]
+                        . qq[setInitialInteractions(this,$row,']. IBEX::Escape::js_html_escape($med_name). qq[',[$_->{'override_str'}]);];
+
+            if ($_->{'accordian'}) {
+              $onclick .= "accordian_all(event, this, $row);";
+            }
+            else {
+              $onclick .= 'setOrderCount(this);';
+            }
+            $checkbox = qq[<input data-row="$row" type="checkbox" name="gpn$row" value="$_->{'num'}" onclick="$onclick">];
+          }
+
+          print $checkbox unless $apply_grouping;
+
+          set_values(\%param_hash, {'route' => $_->{'route'}, 'dose' => $_->{'strength'}, 'unit' => $_->{'unit'}, 'sched' => $_->{'schedule'}, 'repeat' => $_->{'repeat'}, 'notes' => $_->{'notes'}, 'indication' => $_->{'indication'}});
+
+          my $notes_img;
+          $notes_img = $param_hash{'notes'} =~ /\S/ ? '&nbsp;<img style="display:inline;vertical-align:top" id="mednotes' . $row .
+                       '" src="rmi/images/note.gif" title="' . IBEX::Escape::html_escape($param_hash{'notes'}) . '">' : '';
+
+          if ($_->{'obsolete'} || $_->{'cant_order'}) {
+            print '</td><td class="left_indent head" valign="top" width="100%" style="padding-top:4px">';
+          } else {
+            print '</td><td valign="top" style="padding-top:4px" width="100%">',$_->{'drug'},'<table border="0" cellpadding="0" cellspacing="0" width="100%">',
+                  '<tr class="', $ordcolor, '">',
+                  '<td',
+                  ( $apply_grouping
+                    ? ' style="border-left-width:0px;border-right-width:0px;text-indent:-32px;padding-left:30px"'
+                    : ' class="left_indent head" style="border-left-width:0px;border-right-width:0px"'
+                  ),
+                  ' valign="top">',
+                  ( $apply_grouping ? $checkbox . '&nbsp;' : '' ),
+                  ( $drugdb->drc_available() && $_->{'ndc'} ne IBEX::AlgMed::FREE_TEXT()
+                    ? '<a class="standard_link" href="#" onclick="displayDosageInfo(' .
+                      "'$IBEX', '".$_->{'multum'}. "', '$display_dosing_prog');event.cancelBubble=true;return false" .
+                      '" title="'. SHOW_DOSAGE_LABEL. '">' . IBEX::Escape::html_escape($med_name) . "</a>$notes_img" .
+                      '<br>' . replace_bold(IBEX::Escape::html_escape($more_info))
+                    : IBEX::Escape::html_escape($med_name)
+                  );
+          }
+
+          if ($_->{'ndc'} eq IBEX::AlgMed::FREE_TEXT()) {
+            print '* ', IBEX::Escape::html_escape($_->{'brand'}), "$notes_img</td>";
+
+          }
+          elsif ($_->{'cant_order'}) {
+            print $med_name, '<br>', $more_info, " - $_->{'cant_order'}", "</td>";
+
+          }
+          elsif ($_->{'obsolete'}) {
+            if ($org_hash->{'medexactmatch'} eq 'Y') {
+              print $med_name, '<br>', $more_info, ' - Drug no longer available', "</td>";
+            }
+            else {
+              print $med_name, '<br>', $more_info,
+                    ' - <a class="standard_link" href="ibex4w.ibx?m=ord&brand=', IBEX::Escape::url_escape("$_->{'brand'}|$_->{'drugcat'}"),
+                    "&p=$IBEX&f=", SEARCH(), '&tab=', $selected_tab, "&obs=$_->{'num'}", '">',
+                    IBEX::Escape::html_escape($_->{'obsolete'}), "</a></td>";
+            }
+          }
+          else {
+            my $formulary = $FORMULARY_CHECKER->get_icon_formulary($_->{'ndc'});
+            print '<td style="border-left-width:0px" align="right" valign="top">', $formulary, '</td>';
+          }
+          print "</tr></table>" unless ($_->{'obsolete'} || $_->{'cant_order'});
+
+          if (!$_->{'cant_order'} && !$_->{'obsolete'}) {
+            print '<div>',
+                  '<span id="medinfo', $row, '" style="display:none">',
+                  '<script type="text/javascript">acc_len[', $row, ']=', $_->{'accordian'}, ';drug_inters[', $row, ']=', (@{ $_->{'acc_inters'} } - 1) ,';</script>';
+
+            med_name_info($MODE, $row, \%param_hash, $_);
+            $param_hash{'ndc'} = $_->{'ndc'};
+            $param_hash{'drugcat'} = $_->{'drugcat'};
+            $param_hash{'display_indication'} = exists $med_ind_list->{$param_hash{'drugcat'}} ? 1 : 0;
+
+            med_info($MODE, $row, $termID, \%param_hash);
+            print '</span>';
+
+            my $acc = 0;
+            foreach (@{$_->{'acc_inters'}},  @{$_->{'acc_reacts'}}) {
+              $_->{'accordian'} = $acc++;
+              interaction_info($MODE, $_, $row);
+            }
+
+            print '</td></tr>';
+          }
+
+          print '<tr><td></td></tr>' unless ($apply_grouping); # force a separator line
+
+          $row++ if (($apply_grouping && !$_->{'cant_order'} && !$_->{'obsolete'}) || !$do_grouping);
+        }
+
+        $row++ if ($do_grouping && !$_->{'cant_order'} && !$_->{'obsolete'});
+        if ($apply_grouping) {
+          $group_num++;
+          print "<tr><td></td></tr>";
+        }
+      }
+    }
+    print '</table>';
+    print '<script type="text/javascript">cnt=', $row, ';</script>';
+  }
+  else {
+    med_name_info($MODE, '', \%param_hash);
+    med_info($MODE, '', $termID, \%param_hash, $LOSECS);
+
+    if (@{$param_hash{'acc_inters'}} || @{$param_hash{'acc_reacts'}}) {
+      foreach my $acc (@{$param_hash{'acc_inters'}},  @{$param_hash{'acc_reacts'}}) {
+        interaction_info($MODE, $acc, '');
+      }
+    }
+  }
+
+  print '<tr class="credit"><td class="grid"><center><br>';
+
+  if (@interactions || @warnings) {
+    $param_hash{'disp_inters'} = join('!', @interactions) if (@interactions);
+    $param_hash{'disp_warnings'} = 1 if @warnings;
+    $param_hash{'ndc'} = join('|', @warnings) ;
+  }
+
+  med_common_info($MODE, \%param_hash);
+
+  print '</td></tr>';
+}
+elsif ($MODE eq DRUGS) {
+  print
+    '<table class="grid" width="100%">',
+    '<input type="hidden" name="p" value="', $IBEX, '">',
+    '<input type="hidden" name="a" value="mgp">',
+    '<tr class="data_row1"><td class="rowlabel" colspan="2">', IBEX::Escape::html_partial_escape($param_hash{'grpname'}), '</td></tr>';
+
+  my %multum_numbers;
+  my %drug_subcat;
+  my @ndc_list = map { $_->{'code'} } grep { !$_->{'obsolete'} && !$_->{'combo_med'} } @{$param_hash{'drug_info'}};
+  foreach my $drug_data (@{$drugdb->get_drug_info_by_ndc(\@ndc_list)}) {
+    $multum_numbers{$drug_data->{'ndc'}} = $drug_data->{'multum'};
+    $drug_subcat{$drug_data->{'ndc'}} = $drug_data->{'drugcat'};
+  }
+
+  my (@interactions, @warnings);
+  my $background = 1;
+
+  foreach my $drug (@{$param_hash{'drug_info'}}) {
+    $background = $background ? 0 : 1;
+
+    if ($drug->{'obsolete'}) {
+      print '<tr class="data_row', $background,'"><td class="grid" colspan=5>',
+        '<span class="title_info">',
+        IBEX::Escape::html_escape($drug->{'obsolete'}), '</span>: ', IBEX::Escape::html_escape($drug->{'brand'}),
+        '</td></tr>';
+      next;
+    }
+
+    my $tr_class = $drug->{'allergy_inter'} ? 'allergy_interaction' :
+                   $drug->{'drug_inters'}   ? 'drug_interaction' :
+                                              "data_row$background";
+    print qq[<tr class="$tr_class" id="group_med_$drug->{'group_id'}">];
+
+    print '<td class="grid" valign="top">';
+
+    unless ($drug->{'combo_obsolete'}) {
+      if ($drug->{'accordian'}) {
+         print qq[<input type="checkbox" data-row="$drug->{'cnt'}" name="gpn$drug->{'cnt'}" value="], IBEX::Escape::html_escape($drug->{'group_id'}), q["],
+               qq[ onclick="setInitialInteractions(this,'$drug->{'cnt'}','], IBEX::Escape::js_html_escape($drug->{'short_name'}), qq[',[$drug->{'override_str'}]);],
+                       qq[makeVisible('mednotes$drug->{'cnt'}'); makeVisible('medinfo$drug->{'cnt'}');],
+                       qq[ accordian_all(event, this,'$drug->{'cnt'}');">];
+      }
+      else {
+        print qq[<input type="checkbox" data-row="$drug->{'cnt'}" name="gpn$drug->{'cnt'}" value="], IBEX::Escape::html_escape($drug->{'group_id'}),q["],
+              qq[ onclick="setOrderCount(this); makeVisible('mednotes$drug->{'cnt'}'); makeVisible('medinfo$drug->{'cnt'}');],
+              qq[ setInitialInteractions(this,'$drug->{'cnt'}','], IBEX::Escape::js_html_escape($drug->{'short_name'}), qq[',[]);">];
+      }
+    }
+
+    print '</td>';
+
+    my $multum_val = $multum_numbers{$drug->{'code'}};
+    unless($drug->{'combo_med'}) {
+      print '<input type="hidden" id="multum', $drug->{'cnt'} , '" name="multum', $drug->{'cnt'} , '" value="', $multum_val, '">';
+    }
+
+    my $med_name = $drug->{'name'};
+    if ($drug->{'type'} ne IBEX::Medication::TYPE_IV_BASE() && $drug->{'type'} ne IBEX::Medication::TYPE_IV()) {
+      $med_name .= " - Dose: " .  ($drug->{'dose'} ? "$drug->{'dose'} $drug->{'unit_name'}" : '*') .  " : $drug->{'route_name'}";
+    }
+
+    print '<input type="hidden" id="med_name', $drug->{'cnt'} , '" name="med_name', $drug->{'cnt'} , '" value="', IBEX::Escape::html_escape($med_name), '">';
+    print '<td class="grid" valign="top" ';
+    my ($name, $more_info) = get_med_name_and_info($drug->{'name'});
+    print '><table width="100%"><tr><td valign="top" class="left_indent head">';
+
+    if ($drugdb->drc_available() && !$drug->{'combo_med'}) {
+      print qq[<a class="standard_link" href="#" onclick="displayDosageInfo('$IBEX', '$multum_val', '$display_dosing_prog');
+              event.cancelBubble=true;return false;" title="], SHOW_DOSAGE_LABEL, q[">],  IBEX::Escape::html_escape($name), '</a>';
+    }
+    else {
+      print IBEX::Escape::html_escape($name);
+    }
+
+    if ($drug->{'notes'}) {
+      print qq[&nbsp;<img style="display:inline" id="mednotes$drug->{'cnt'}" src="rmi/images/note.gif" title="], IBEX::Escape::html_escape($drug->{'notes'}), '">';
+    }
+
+    print '<br>';
+
+    if ($drug->{'type'} ne IBEX::Medication::TYPE_IV_BASE() && $drug->{'type'} ne IBEX::Medication::TYPE_IV()) {
+      if (!$drug->{'combo_med'}) {
+        print $more_info, ' - ';
+      }
+
+      print '<B>Dose:</B> ';
+
+      if ($drug->{'dose'}) {
+        print IBEX::Escape::html_escape($drug->{'dose'}), IBEX::Escape::html_escape($drug->{'unit_name'});
+      }
+      else {
+        print '*';
+      }
+
+      print ' : ', IBEX::Escape::html_escape($drug->{'route_name'});
+    }
+
+    if ( $drug->{'formulary'} =~ /\S/) {
+      print '</td><td valign="top" align="right">', $drug->{'formulary'};
+    }
+
+    print '</td></tr></table>';
+
+    unless ($drug->{'combo_obsolete'}) {
+      print '<div>',
+            qq[<span id="medinfo$drug->{'cnt'}" style="display:none">],
+            qq[<script type="text/javascript">acc_len[$drug->{'cnt'}]=$drug->{'accordian'};</script>];
+
+      # Determine if indication dropdown should be displayed for a med under a group
+      $drug->{'display_indication'} = grep { exists $med_ind_list->{$_->{'drugcat'}} } @{$drug->{'component'}};
+
+      med_info($MODE, $drug->{'cnt'}, $multum_val, $drug);
+
+      print '</span>';
+    }
+
+    if ($drug->{'type'} ne IBEX::Medication::TYPE_IV()) {
+      foreach my $comp (@{$drug->{'component'}}) {
+        print '<div class="head"';
+        if ($comp->{'obsolete'}) {
+          print '><span class="title_info">', $comp->{'obsolete'}, '</span>: ', $comp->{'brand'};
+        }
+        else {
+          if ($comp->{'combo_med'}) {
+            print  ' id="'. IBEX::Escape::html_escape($comp->{'gid'}). '" >', IBEX::Escape::html_escape($comp->{'name'}), $comp->{'formulary'};
+          }
+          else {
+            print '>';
+          }
+
+          foreach my $acc (@{$comp->{'acc_inters'}}, @{$comp->{'acc_reacts'}}) {
+            interaction_info($MODE, $acc, $drug->{'cnt'});
+          }
+        }
+        print '</div>';
+      }
+      print '</div>';
+    }
+    else {
+      foreach my $comp (@{$drug->{'component'}}) {
+        print "<B>For:</B> $comp->{'brand'}<BR>";
+        foreach my $acc (@{$comp->{'acc_inters'}}, @{$comp->{'acc_reacts'}}) {
+          interaction_info($MODE, $acc, $drug->{'cnt'});
+        }
+      }
+    }
+    print '</div></td></tr>';
+  }
+
+  print '</table>';
+  print '<script type="text/javascript">cnt=', $param_hash{'cnt'}, ';</script>',
+  '<tr><td colspan=5><center><br>';
+
+  if (@interactions || @warnings) {
+    $param_hash{'disp_inters'} = join '!', @interactions;
+    $param_hash{'disp_warnings'} = 1 if @warnings;
+    $param_hash{'ndc'} = join '|', @warnings;
+  }
+
+  if ($param_hash{'drug_info'}) {
+    med_common_info($MODE, \%param_hash);
+  } else {
+    print '<B>', not_in_formulary, '</B>';
+  }
+
+  print '</td></tr>';
+}
+elsif ($MODE eq GROUPS) {
+  if (@{$param_hash{'group_info'}}) {
+    print '<table class="grid">';
+    foreach (@{ $param_hash{'group_info'} }) {
+      print '<tr class="data_row0">',
+        '<td class="grid">',
+          qq[<span class="color_pathway" style="background-color:$_->{'color1'}">&nbsp;&nbsp;&nbsp;</span><a class="standard_link" onclick="active_group('$_->{'grp1'}')" href="ibex4w.ibx?m=] . DRUGS . qq[&g=$_->{'grp1'}&p=$IBEX">],
+            IBEX::Escape::html_partial_escape($_->{'name1'}),
+          '</a>',
+        '</td>',
+        '<td class="grid">',
+          qq[<span class="color_pathway" style="background-color:$_->{'color2'}">&nbsp;&nbsp;&nbsp;</span><a class="standard_link" onclick="active_group('$_->{'grp2'}')" href="ibex4w.ibx?m=] . DRUGS . qq[&g=$_->{'grp2'}&p=$IBEX">],
+            IBEX::Escape::html_partial_escape($_->{'name2'}),
+          '</a>',
+        '</td>',
+        '<td class="grid">',
+          qq[<span class="color_pathway" style="background-color:$_->{'color3'}">&nbsp;&nbsp;&nbsp;</span><a class="standard_link" onclick="active_group('$_->{'grp3'}')" href="ibex4w.ibx?m=] . DRUGS . qq[&g=$_->{'grp3'}&p=$IBEX">],
+            IBEX::Escape::html_partial_escape($_->{'name3'}),
+          '</a>',
+        '</td>',
+      '</tr>';
+    }
+    print '</table>';
+  }
+  else {
+    print '<tr><td><span class="strong_info">', no_groups, '</span> </td></tr>';
+  }
+}
+elsif ($MODE eq FREE_TEXT) {
+  my $route_html = '<span class="super_search" onclick="showOptions('."'disp_rte'".')">'.
+    '<input class="toggle_restricted" type="text" id="disp_rte" name="disp_rte" value="'.IBEX::Escape::html_escape($param_hash{'route_name'}).'" size="20" '.
+    qq[onfocus="InitQueryCode(this.name, routeList, null, 'rte', null, true)">].
+    '</span>';
+
+  print '<tr><td>',
+    '<script type="text/javascript">fname=1;_orderCount = 1;</script>',
+    '<center>',
+    ft_inter_warn, '<br>',
+    '<input type="hidden" name="p" value="', $IBEX, '">',
+    '<input type="hidden" name="ndc" value="ft">',
+    '<input type="hidden" name="f" value="' . FREE_TEXT() . '">',
+    '<span class="required_field">',               Medication,
+    '</span>: <input type="text" name="freename" size="40" maxlength="80" value="',
+    IBEX::Escape::html_escape($param_hash{'text_name'}), '"><br>',
+    '<textarea rows="8" cols="40" wrap="on" name="box" ',
+    'onkeypress=', "'return maxLength(this, 255);' onpaste='return maxLengthPaste(this,255);'>",
+    IBEX::Escape::html_escape($param_hash{'text_info'}), '</textarea>',
+    '<br>',
+    ($route_req ? '<span class="required_field">' : ''), Route, ': ',
+    ($route_req ? '</span>' : ''),
+    $route_html;
+  unless ($indication_absent) {
+    print
+      '<span class="', ( $indication_req ? '' : 'not' ), 'required_field nowrap"> ', Indication, ': ',
+      make_indication_display('ind', $param_hash{'indicator_default'}, 'text-align: left;'),
+      '</span>';
+  }
+  print '<input type="hidden" name="rte" id="rte" value="',
+    IBEX::Escape::html_escape($param_hash{'route_id'}), '"><br><br>';
+
+  med_common_info($MODE, \%param_hash);
+
+  print '</CENTER></td></tr>';
+}
+
+print '</table></FORM>';
+my $dds_params = {
+  'pat' => $patient->get_all_fields(),
+  'drs' => $DRS->get_all_fields(),
+  'org' => $org_hash,
+  'formId' => 'medOrderForm',
+};
+
+if ($MODE eq ORDER || $LOSECS) {
+  $dds_params->{'DoseAmount'} = 'gpd';
+  $dds_params->{'DoseUnit'} = 'disp_gpu';
+  $dds_params->{'RouteID'} = 'disp_rte';
+  $dds_params->{'TermID'} = 'multum';
+  $dds_params->{'StatusCell'} = 'StatusCell';
+  $dds_params->{'medName'} = $LOSECS ? 'med_name' : 'ndc';
+  print IBEX::WS::DDS::dds_parameters($dds_params);
+}
+elsif ($MODE eq DRUGS  || ($MODE eq QUICK_LIST && !$LOSECS)) {
+  $dds_params->{'DoseAmount'} = 'gpd$$uniq$$';
+  $dds_params->{'DoseUnit'} = 'disp_gpu$$uniq$$';
+  $dds_params->{'RouteID'} = 'disp_rte$$uniq$$';
+  $dds_params->{'TermID'} = 'multum$$uniq$$';
+  $dds_params->{'StatusCell'} = 'StatusCell$$uniq$$';
+  $dds_params->{'triggerElem'} = 'gpn';
+  $dds_params->{'medName'} = 'med_name$$uniq$$';
+  print IBEX::WS::DDS::dds_parameters($dds_params);
+}
+print '</body></html>';
+
+# Routine to process interactions for Search, repeat and Quick List
+sub process_interactions {
+  my($dnum_brand, $param_hash, $brand) = @_;
+
+  my $cnt  = 0;
+  my $dsel = 0 || $MODE eq IV;
+  my $asel = 0 || $MODE eq IV;
+  my ($allergy_inter, $drug_inters);
+  my (@inter_rationale, @react_rationale);
+  my (@interaction_list, @reaction_list, @interactions_str);
+
+  foreach (sort values %{ $rationales{'M'} }) {
+    push @inter_rationale, $_;
+  }
+
+  foreach (sort values %{ $rationales{'A'} }) {
+    push @react_rationale, $_;
+  }
+
+  if (ref $drug_display->{'rtrigger'}->{ $dnum_brand }) {
+    $drug_inters = 1;
+
+    foreach my $sel (
+      sort {
+            $a->{'dname2'}
+          . $a->{'severity_id'} cmp $b->{'dname2'}
+          . $b->{'severity_id'}
+      } @{ $drug_display->{'rtrigger'}->{ $dnum_brand } }
+   ) {
+      if ($sel->{'dname1'} =~ /\S/) {
+          $brand = $sel->{'dname1'};
+      }
+      # Localization issues
+      my $label = $sel->{'sevtxt'} . " INTERACTION";
+      push @interactions_str, "$sel->{'int_id'}|$brand|$sel->{'dname2'}";
+
+      # Localization issue
+      push @interaction_list, {
+        'type'            => 'drug',
+        'other_label'     => Other,
+        'INTERACTION'     => $label,
+        'cnt'             => $cnt,
+        'dsel'            => $dsel,
+        'drug'            => $sel->{'dname2'},
+        'dnum'            => $sel->{'drug_id_2'},
+        'rationale_list'  => \@inter_rationale,
+        'drug_inters'     => $drug_inters,
+        'apply_all_label' => ($cnt == 0 && @{ $drug_display->{'rtrigger'}->{ $dnum_brand } } > 1) ? 'Apply to medication interactions below' : '',
+        'apply_all_count' => (@{ $drug_display->{'rtrigger'}->{ $dnum_brand } } - 1),
+        'override_str' => "$sel->{'sevtxt'} INTERACTION:$sel->{'dname2'}",
+        'inter2_str' => "$sel->{'drug_id_2'}^$sel->{'sevtxt'} INTERACTION^$sel->{'dname2'}"
+      };
+      $cnt++;
+      $dsel++;
+    }
+  }
+
+  my $interactions_str = join '!', @interactions_str;
+
+  if (keys %{$drug_display->{'algreact'}->{$dnum_brand}}) {
+    my $label = 'ALLERGY REACTION';
+    $allergy_inter = 1;
+
+    # Localization issue
+    my $alg_list = join (', ', map { "'$_'" } keys %{ $drug_display->{'algreact'}->{ $dnum_brand } });
+    push @reaction_list,
+      {
+        'type'           => 'alg',
+        'other_label'    => Other,
+        'INTERACTION'    => $label,
+        'cnt'            => $cnt,
+        'asel'           => $asel,
+        'drug'           => $alg_list,
+        'dnum'           => $dnum_brand,
+        'rationale_list' => \@react_rationale,
+        'allergy_inter'  => $allergy_inter,
+        'override_str'   => "ALLERGY REACTION: $alg_list",
+        'inter2_str'     => "$DRUG^ALLERGY REACTION^$alg_list"
+      };
+
+    # Localization issue
+    $cnt++;
+    $asel++;
+  }
+
+  my @override_list;
+  my @confirm_list;
+  my $acc = 0;
+  foreach (@interaction_list, @reaction_list) {
+    $_->{'accordian'} = $acc++;
+    push @confirm_list, $_->{'inter2_str'};
+    push @override_list, $_;
+  }
+
+  $param_hash->{'accordian'}  = $acc;
+  $param_hash->{'override_str'} = join ',',  map { "'" . IBEX::Escape::js_html_escape($_->{'override_str'}) . "'" } @override_list;
+
+  if (!exists $param_hash->{'acc_inters'}) {
+    $param_hash->{'override_list'} = [];
+    $param_hash->{'acc_inters'} = [];
+    $param_hash->{'acc_reacts'} = [];
+  }
+
+  push @{$param_hash->{'override_list'}}, @override_list;
+  push @{$param_hash->{'acc_inters'}}, @interaction_list;
+  push @{$param_hash->{'acc_reacts'}}, @reaction_list;
+  $param_hash->{'drug_inters'}    = $drug_inters;
+  $param_hash->{'allergy_inter'}  = $allergy_inter;
+  $param_hash->{'inter2'} = join('|', map { $_->{'inter2_str'} } @interaction_list, @reaction_list);
+
+  $param_hash->{'disp_warn_label'} = 'Display Warnings/Side Effects';
+  $param_hash->{'disp_warnings'}   = $drug_display->{'warning'}->{$dnum_brand};
+  $param_hash->{'disp_inters_label'} = 'Display Interactions';
+  $param_hash->{'disp_inters'}       = $interactions_str;
+}
+
+# Routine to display medication name for Search, repeat and Quick List
+sub med_name_info {
+  my ($mode, $row, $med_hash, $brand) = @_;
+
+  if ($med_hash->{'override_str'}) {
+    push(@{$med_hash->{'initial_interactions'}},
+      "setInitialInteractions(null, 0, '" . IBEX::Escape::js_escape($med_hash->{'selected_med_name'}) . "', [" . $med_hash->{'override_str'} . ']);'
+   );
+  }
+
+  $brand->{'multum'} = $brand->{'multum'} || $multum;
+  $brand->{'num'} = $brand->{'num'} || $med_hash->{'ftit'};
+  $brand->{'ndc' } = $brand->{'ndc' } || $med_hash->{'ndc'};
+  $brand->{'brand'} = $brand->{'brand'} || $med_hash->{'selected_med_name'};
+
+  print '<input type="hidden" id="multum', $row, '" name="multum', $row, '" value="', $brand->{'multum'}, '">', "\n" if $brand->{'multum'} =~ /\S/;
+  $termID = $brand->{'multum'} if ($brand->{'multum'} =~ /\S/); # multum number used for monograph
+
+  print '<input type="hidden" name="losecs" value="', $LOSECS, '">' if($LOSECS);
+
+  print '<input type="hidden" name="p" value="', $IBEX, '">',
+        '<input type="hidden" name="m" value="',    $mode, '">',
+        '<input type="hidden" name="ftit', $row, '" value="', $brand->{num}, '">';
+
+  if ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS) || $mode eq IV) {
+    print '<input type="hidden" name="inters_0" value="', IBEX::Escape::html_escape($med_hash->{'inter2'}), '">';
+
+    print '',
+      ($med_hash->{'no_formulary_meds'} ? '<center>' . $med_hash->{'no_formulary_meds'} . '</center>' : ''),
+      '<table class="grid">',
+      '<tr class="grid_header">',
+      '<th>', Medication, '</th>',
+      '</tr>',
+      '<tr class="data_row0">',
+      '<td class="grid">';
+  }
+
+  if ($RETURNSCREEN eq QUICK_LIST || $mode eq QUICK_LIST || $LOSECS) {
+    my $name = replace_bold(IBEX::Escape::html_escape($med_hash->{'ndc_name'}));
+    my ($med_name, $more_info) = get_med_name_and_info($name);
+
+    print '',
+      ($med_hash->{'no_formulary_meds'} ? '<center>' . $med_hash->{'no_formulary_meds'} . '</center>' : ''),
+      '<table border="0" cellpadding="0" cellspacing="0" width="100%"><tr><td valign="top" class="left_indent head"><input type="hidden" id="ndc" name="ndc', $row, '" value="', IBEX::Escape::html_escape($brand->{'ndc' }), '">',
+      '<input type="hidden" id="med_name', $row, '" name="med_name', $row, '" value="', IBEX::Escape::html_escape($med_name), '">',
+      ($med_hash->{'ndc'} eq IBEX::AlgMed::FREE_TEXT()
+        ? ''
+        : ( $drugdb->drc_available() && $TYPE ne IV
+            ? '<a class="standard_link" href="#" onclick="displayDosageInfo(' . "'$IBEX', '" .
+              $multum. "', '$display_dosing_prog');event.cancelBubble=true;return false" . '" title="'. SHOW_DOSAGE_LABEL. '">' .
+              $med_name . '</a><br>' . $more_info
+            : $med_name
+          )
+      ),
+      '</td><td valign="top" align="right">', $med_hash->{'ndc_formulary'}, '</td></tr></table>';
+  }
+  else {
+    my $selected_ndc;
+
+    my %json;
+    my @drugcat;
+    if ($med_hash->{'med_list'}) {
+      foreach my $drug_data (@{$drugdb->get_drug_info_by_ndc([map { $_->{'ndc'} } @{ $med_hash->{'med_list'} }])}) {
+        $json{$drug_data->{'ndc'}} = $drug_data->{'multum'};
+        push @drugcat, $drug_data->{'drugcat'};
+      }
+    }
+    my $json_ndc_multum = JSON::objToJson(\%json);
+
+    foreach my $drugcat (@drugcat) {
+      $med_hash->{'display_indication'} = exists $med_ind_list->{$drugcat} ? 1 : 0;
+    }
+
+    if (exists $med_hash->{'med_list'} && @{$med_hash->{'med_list'}} > 1) {
+      print qq[<select name="ndc" id="ndc" onchange='setMedNames(this.options[this.selectedIndex].text); setHiddenfield(this.options[this.selectedIndex].value, $json_ndc_multum, $IBEX, "$display_dosing_prog");''>];
+      foreach my $med (@{$med_hash->{'med_list'}}) {
+        $selected_ndc = $med->{'ndc'} if $med->{'selected'};
+        print '<option value="', IBEX::Escape::html_escape($med->{'ndc'}), '"', ($med->{'selected'} ? ' selected' : ''),
+          '>', $med->{'name'}, $med->{'formulary'}, '</option>';
+      }
+      print '</select>';
+    }
+    elsif (exists $med_hash->{'product_list'} && @{$med_hash->{'product_list'}}) {
+      print $params{'q_proc_name'} . qq[<input type="hidden" name="q_proc" value="$params{'q_proc'}"><br>];
+      print qq[<select name="q_prod" id="q_prod">];
+      print '<option></option>';
+      foreach my $product (@{$med_hash->{'product_list'}}) {
+        print qq[<option value="$product->{'Code'}" data-packaging_id="$product->{'DDID'}">$product->{'Name'}</option>];
+      }
+      print '</select>';
+      print qq[<input type="hidden" id="ndc" name="ndc"><input name="med_name" type="hidden">];
+    }
+    elsif (exists $params{'q_prod'}) {
+      print IBEX::Escape::html_escape($params{'q_proc_name'}) . qq[<input type="hidden" name="q_proc" value="$params{'q_proc'}"><br>];
+      print IBEX::Escape::html_escape($params{'q_prod_name'}) . qq[<input type="hidden" name="q_prod" value="$params{'q_prod'}"><br>];
+      print qq[<input type="hidden" id="ndc" name="ndc" value="$med_hash->{'ndc'}">],
+        qq[<input type="hidden" name="med_name" value="] . IBEX::Escape::html_escape($params{'q_prod_name'}) . q["];
+    }
+    else {
+      my $med = $med_hash->{'med_list'}->[0];
+      $selected_ndc = $med->{'ndc'};
+      print qq[<input type="hidden" id="ndc" name="ndc" value="$selected_ndc">];
+      $med->{'name'} =~ s/[\s:]+$//;
+      print $med->{'name'} . $med->{'formulary_icons'};
+    }
+
+    $termID = $json{ $selected_ndc }; # multum number used for monograph
+
+    print '<input type="hidden" id="multum" name="multum" value="', ($json{ $selected_ndc } || $med_hash->{'drug_id'}), '">';
+    if ( $drugdb->drc_available() ) {
+      print '<a style="font-weight:normal" href="" title="', SHOW_DOSAGE_LABEL, '" class="standard_link" id="dosingLink" style="cursor:pointer" onclick="displayDosageInfo(\'',
+            $IBEX, "', '", $termID, "', '", $display_dosing_prog, '\'); return false;">Dosing Info</a>';
+    }
+  }
+
+  if ($mode eq IV || $FTIT && $RETURNSCREEN eq QUICK_LIST && $mode eq ORDER || ($NDCN && $LOSECS)) {
+    print '<input type="hidden" name="enter_med" value="1">';
+  }
+
+  if ($mode eq IV || $mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    print '</td></tr><tr class="credit"><td>';
+  }
+}
+
+# Routine to display dose, units, route, schedule and notes under all the modes
+sub med_info {
+  my ($mode, $row, $multum, $med_hash, $LOSECS) = @_;
+
+  if ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    print '<table class="grid" STYLE="border:none;" BORDER=0 width="100%">',
+          '<tr>',
+          '<td align="left">';
+  }
+
+  print '<table border="0" cellpadding="1" cellspacing="1"><tr style="vertical-align:top">';
+
+  require 'lib20.ibx';
+  my $age_in_days = IBEX::Age::daysold($patient->get_field('age'), $patient->get_field('age_units'));
+
+  # FT meds do not show dose and dose units input fields
+  my $is_ft = $med_hash->{'ndc'} eq IBEX::AlgMed::FREE_TEXT();
+  my $restricted = !$is_ft && !$med_hash->{'combo_med'} && $restricted_orders;
+  my $current_ndc = $med_hash->{'ndc'} || $med_hash->{'code'};
+
+  if ($mode eq IV || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV_BASE() || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV()) {
+
+    # gather Group info
+    if (exists $med_hash->{'component'} && @{$med_hash->{'component'}}) {
+      for ( @{$med_hash->{'component'}} ) {
+        if ( $_->{'type'} eq IBEX::Medication::TYPE_IV_BASE() ) {
+          $med_hash->{'dose'}       = $_->{'dose'};
+          $med_hash->{'unit_id'}    = $_->{'unit'};
+          $med_hash->{'unit_name'}  = $_->{'unit_name'};
+          $med_hash->{'route_id'}   = $_->{'route'} unless $med_hash->{'route_id'};
+          $med_hash->{'route_name'} = $_->{'route_name'} unless $med_hash->{'route_name'};
+          last;
+        }
+      }
+    }
+
+    # Gather patient info (Repeat)
+    elsif ($LOSECS) {
+      my $med = $med_hash->{'med'};
+      for ( @{$med->{'components'}} ) {
+
+        if ( $_->{'type'} eq IBEX::Medication::TYPE_IV_BASE() ) {
+          $med_hash->{'unit_name'} = $_->get_entered_unit_description();
+          $med_hash->{'name'}      = $_->{'brand_name'};
+          $med_hash->{'code'}      = $_->{'packaging_id'};
+          $med_hash->{'dose'}      = $_->{'entered_dose'};
+          $med_hash->{'unit_id'}   = $_->{'entered_unit'};
+          $med_hash->{'unit_name'} = $_->get_entered_unit_description();
+        }
+      }
+
+      $med_hash->{'route_name'} = $drug_display->get_medication_route_name($med_hash->{'med'}->get_route(), $SITE, $IDB);
+      $med_hash->{'rate'}       = $med_hash->{'med'}->get_rate();
+      $med_hash->{'rate_unit'}  = $drug_display->get_medication_unit_name($med_hash->{'med'}->get_rate_unit(), $SITE, $IDB);
+      $med_hash->{'route'}      = $med->get_route();
+      $med_hash->{'rate'}       = $med->get_rate();
+      $med_hash->{'rate_unit'}  = $med->get_rate_unit();
+    }
+
+
+    print iv_base_disp($row, $med_hash);
+  }
+  elsif (!$is_ft && $LOSECS) {
+    my $main_drug = $med_hash->{'med'}->{'components'}->[0];
+    print qq[<input type="hidden" name="q_prod" value="$main_drug->{'product_code'}"><input type="hidden" name="q_proc" value="$main_drug->{'procedure_code'}">];
+  }
+  if (!$is_ft) {
+    my $dose_class = ($dosage_req ? '' : 'not').'required_field nowrap';
+    if ($restricted) {
+      my $dose_units = $med_hash->{'dose'} . ' ' . $med_hash->{'unit_name'};
+      $dose_units =~ s/\s+$//;
+
+      my $dose_unit_html = qq[<span class="super_search" onclick="showOptions('disp_gpd$row')">].
+        '<input type="text" value="'.IBEX::Escape::html_escape($dose_units).'" id="disp_gpd'.$row.'" name="disp_gpd'.$row.'" size="42" '.
+        qq[onfocus="loadList({key:'gpd', row:'$row', type:'doseunits', query:'age=$age_in_days&ndc=$current_ndc', params:{'frequency':'gpt'}, map:{name:'doseUnits',id:'dose',key:'unit',value:'unitName'}, callback: selectDoseUnit})" data-row="$row" data-restricted="$restricted">].
+        '</span>';
+
+      print qq[<td><div class="restricted" data-row="$row"/><input type="hidden" name="med_name$row" value="], IBEX::Escape::html_escape($med_hash->{'selected_med_name'}), q["></div></td>];
+      print qq[<td name="dose_and_unit" class="show_with_restricted $dose_class" style="font-weight:bold" data-for="gpd$row">], Dosage, '/', Unit, '<br>', $dose_unit_html,'</td>';
+    }
+
+    my $unit_html = '<span class="super_search" onclick="showOptions('."'disp_gpu$row'".')">'.
+      '<input type="text" value="'.IBEX::Escape::html_escape($med_hash->{'unit_name'}).'" id="disp_gpu'.$row.'" name="disp_gpu'.$row.'" size="10" onfocus="InitQueryCode(this.name,unitList,null,'."'gpu$row'".',null,true)">'.
+      '</span>';
+
+    my $unrestricted_class = 'hide_with_restricted '.($restricted ? ' cloaked ' : ' ');
+    print qq[<td class="$unrestricted_class $dose_class" style="font-weight:bold" data-for="gpd$row">], Dosage, qq[<br><input data-row="$row" name="gpd$row" id="gpd$row" size="10" value="], IBEX::Escape::html_escape($med_hash->{'dose'}) ,'"></td>',
+      qq[<td class="$unrestricted_class $dose_class" style="font-weight:bold" data-for="gpu$row">], Unit, '<br>', $unit_html,
+      qq[<input type="hidden" name="gpu$row" id="gpu$row" value="], IBEX::Escape::html_escape($med_hash->{'unit_id'}), q[">],
+      '</td>';
+  }
+
+  my $route_html = qq[<span class="super_search" onclick="showOptions('disp_rte$row')">].
+    '<input class="toggle_restricted" type="text" value="'.IBEX::Escape::html_escape($med_hash->{'route_name'}).'" id="disp_rte'.$row.'" name="disp_rte'.$row.'" size="20" '.
+    qq[onfocus="loadList({key:'rte', row:'$row', type:'route', list:routeList, query:'age=$age_in_days&ndc=$current_ndc'})" data-restricted="$restricted">].
+    '</span>';
+  print '<td class="nowrap '.($route_req ? '' : 'not') . qq[required_field" style="font-weight:bold" data-for="rte$row">], Route, '<br>', $route_html, '</td>';
+
+  if ($med_hash->{'prod_code'}) {
+    print qq[<input type="hidden" name="q_prod" value="$med_hash->{'prod_code'}"><input type="hidden" name="q_proc" value="$med_hash->{'proc_code'}">];
+  }
+
+  print qq[<input type="hidden" name="rte$row" id="rte$row" value="], IBEX::Escape::html_escape($med_hash->{'route'} || $med_hash->{'route_id'}), q[">],
+    qq[<input type="hidden" id="ndc$row" value="$current_ndc">];
+
+  if ($mode eq IV || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV_BASE()) {
+    print qq[<td style="font-weight:bold" class="notrequired_field nowrap">Bolus  (1000 mL/hr)<br><input type="checkbox" id="bolus" name="bolus" />];
+  }
+  elsif ($med_hash->{'q_proc'}) {
+    print qq[<input type="hidden" name="q_proc" value="$med_hash->{'q_proc'}"><input type="hidden" name="q_prod" value="$med_hash->{'q_prod'}">];
+  }
+  print q[</tr>];
+
+  my $additive = 0;
+  if ($mode eq IV || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV_BASE() || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV()) {
+    print qq[<tr><td colspan="5" id="iv_base_reactions$row" style="display:none"></td></tr>];
+    if (exists $med_hash->{'med'} && @{$med_hash->{'med'}->{'components'}}) {
+      foreach my $comp (@{$med_hash->{'med'}->{'components'}}) {
+        next if $comp->{'type'} eq IBEX::Medication::TYPE_IV_BASE();
+        print iv_additives_disp($row, $additive, $comp, $med_hash);
+        $additive++;
+      }
+    }
+    elsif (exists $med_hash->{'component'} && @{$med_hash->{'component'}}) {
+      foreach my $comp (@{$med_hash->{'component'}}) {
+        next if $comp->{'type'} eq IBEX::Medication::TYPE_IV_BASE();
+        print iv_additives_disp($row, $additive, $comp, $med_hash);
+        $additive++;
+      }
+    }
+    else {
+      print iv_additives_disp(0, $additive, undef, $med_hash);
+    }
+  }
+
+  print qq[</table><span id="StatusCell$row"></span>];
+
+  my $this_time_absent = $time_absent;
+  my $this_repeat_absent = $repeat_absent;
+
+  # FT meds do not show schedule and repeat input fields
+  if ($is_ft) {
+    $this_time_absent = 1;
+    $this_repeat_absent = 1;
+  }
+
+  print '<table border="0" cellpadding="1" cellspacing="1"><tr>' unless $this_time_absent && $this_repeat_absent;
+
+  if ($mode eq IV || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV_BASE() || $med_hash->{'type'} eq IBEX::Medication::TYPE_IV()) {
+    my $unit_ac = IBEX::Autocomplete->new(
+      'name'          => 'disp_rate_unit' . $row,
+      'width'         => '100',
+      'select_action' => 'selectUnit',
+      'search_key'    => 'name',
+      'local_data'    => 'unitList',
+      'data_location' => 'local',
+      'presentation_type' => 'autocomplete.default-template',
+      'presentation_keys' => [{'template' => 'text', 'item' => 'name', 'text' => 'name'}],
+      'extra_data' => {'row' => $row, 'field' => 'disp_rate_unit' . $row, 'hidden' => "rate_unit$row"},
+      'dropdown' => 1,
+      'input_restriction' => 1,
+      'value' => $drug_display->get_medication_unit_name($med_hash->{'rate_unit'}, $SITE, $IDB),
+    );
+
+    if (!$rate_absent) {
+      print '<td class="nowrap '.($rate_req ? '' : 'not'). qq[required_field bold" data-for="rate$row">];
+      print qq[Rate<br><input type="text" name="rate$row" maxlength="10" size="10" value="$med_hash->{'rate'}" id="rate$row"></td>];
+      print '<td class="nowrap '.($rate_req ? '' : 'not') . qq[required_field bold" data-for="rate_unit$row">];
+      print qq[Rate Unit<br>] . $unit_ac->render() . qq[<input type="hidden" name="rate_unit$row" id="rate_unit$row" value="$med_hash->{'rate_unit'}"></td>];
+    }
+    if ($mode eq IV) {
+      $med_hash->{'display_indication'} = 1;
+    }
+  }
+
+  unless ($this_time_absent) {
+    my $freq_html;
+    if ($med_hash->{'medschd_cond'}) {
+      $freq_html = qq[<span class="super_search" onclick="showOptions('disp_gpt$row')">].
+        '<input class="toggle_restricted" type="text" value="'.IBEX::Escape::html_escape($med_hash->{'medschd_name'}).'" id="disp_gpt'.$row.'" name="disp_gpt'.$row.'" size="30" '.
+        qq[onfocus="loadList({key:'gpt', row:'$row', type:'frequency', list:freqList, query:'age=$age_in_days&ndc=$current_ndc', params:{'dose':'gpd','unit':'gpu'}})" data-restricted="$restricted">].
+        '</span>'.
+        qq[<input type="hidden" name="gpt$row" id="gpt$row" value="].IBEX::Escape::html_escape($med_hash->{'medschd_id'}).'">';
+    }
+    else {
+      $freq_html = qq[<input type="text" name="gpt$row" size="10" maxlength="10" value="].IBEX::Escape::html_escape($med_hash->{'time_amount'}).'">';
+    }
+    print '<td class="', ( $time_req ? '' : 'not' ), qq[required_field nowrap" style="font-weight:bold" data-for="gpt$row">], Time, '<br>';
+    print $freq_html;
+    print '</td>';
+  }
+  if ($mode ne DRUGS && !$this_repeat_absent) {
+    print
+      '<td class="', ($repeat_req ? '' : 'not'), qq[required_field nowrap" style="font-weight:bold" data-for="repeat$row">], repeat, '<br>',
+      '<input name="repeat', $row, '" size="20" maxlength="20" value="',
+      IBEX::Escape::html_escape($med_hash->{'repeat_amount'}), '">', "</td>";
+  }
+  unless ($indication_absent) {
+    if ($med_hash->{'display_indication'}) {
+      print
+        '<td class="', ($indication_req ? '' : 'not'), qq[required_field nowrap" data-for="ind$row" style="font-weight:bold;visibility:] . ($mode eq IV && !$med_hash->{'indication'} ? 'hidden' : 'visible') . ';">', Indication, '<br>',
+        make_indication_display('ind' . $row, $med_hash->{'indication'}, 'text-align: left;'),
+        '</td>';
+    }
+  }
+  print '</tr></table>' unless $this_time_absent && $this_repeat_absent;
+
+  unless ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS) || $mode eq IV) {
+    print '<span class="', ($note_req ? '' : 'not'), 'required_field" style="padding-left:2px;font-weight:bold">Notes<br>',
+          '<textarea style="margin-left:2px" name="nte', $row, '" rows="2" cols="30" ',
+          'onkeypress=', "'return maxLength(this, \"255\");' onpaste='return maxLengthPaste(this,\"255\");'>",
+          IBEX::Escape::html_escape($med_hash->{'notes'}), "</textarea></span><br>";
+  }
+
+  print '<div id="override_area"></div>';
+
+  if ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    print '</td></tr></table>';
+  }
+}
+
+sub iv_additives_disp {
+  my $current_row = shift;
+  my $additive = shift;
+  my $additive_info = shift;
+  my $param_hash = shift;
+
+  ## do this to make sure both are increased
+  my $add_row = ( $current_row || 0 ) . '_' . $additive;
+
+  my $add_name;
+
+  my %existing_additive;
+  if ($additive_info) {
+    if (ref $additive_info eq ref {}) {
+      $existing_additive{'procedure_code'} = $additive_info->{'qcpr_procedure_code'};
+      $existing_additive{'product_code'} = $additive_info->{'qcpr_product_code'};
+      $existing_additive{'drug'} = $additive_info->{'code'};
+      $existing_additive{'dose'} = $additive_info->{'dose'} eq '*' ? '' : $additive_info->{'dose'};
+      $existing_additive{'unit_name'} = $additive_info->{'unit_name'};
+      $existing_additive{'unit'} = $additive_info->{'unit'};
+      $existing_additive{'name'} = $add_name = $additive_info->{'brand'};
+      $existing_additive{'show_indication'} = $additive_info->{'drugcat'} && exists $med_ind_list->{$additive_info->{'drugcat'}};
+      $existing_additive{'active_id'} = $additive_info->{'active_id'};
+    }
+    else {
+      $existing_additive{'procedure_code'} = $additive_info->get_procedure_code();
+      $existing_additive{'product_code'} = $additive_info->get_product_code();
+      $existing_additive{'drug'} = $additive_info->get_packaging_id();
+      $existing_additive{'dose'} = $additive_info->get_entered_dose();
+      $existing_additive{'unit_name'} = $additive_info->get_entered_unit_description();
+      $existing_additive{'unit'} = $additive_info->get_entered_unit();
+      $existing_additive{'name'} = $add_name = $additive_info->get_name();
+      $existing_additive{'active_id'} = $additive_info->get_active_id();
+    }
+    process_interactions($existing_additive{'active_id'}, $param_hash, $existing_additive{'name'});
+  }
+  else {
+    my $add_ac = IBEX::Autocomplete->new(
+      'name'          => "iv_add_name$add_row",
+      'api_path'      => 'getIVSearchPath',
+      'width'         => '300',
+      'select_action' => 'selectAdditive',
+      'delay'         => '300',
+      'min_length'    => 0,
+      'remote_params' => {'type' => 'A', 'site' => $SITE},
+      'presentation_type' => 'autocomplete.default-template',
+      'presentation_keys' => [{'template' => 'text', 'item' => 'Name', 'text' => 'Name'}],
+      'extra_data' => {'row' => $add_row, 'type' => 'add'},
+    );
+
+    $add_name = $add_ac->render();
+  }
+
+  my $disp = qq[<tr data-row="$add_row" id="add_row$add_row"><td class="nowrap"><span  style="font-weight:bold">Custom Additive</span><br>$add_name];
+
+  if ($existing_additive{'name'}) {
+    $disp .= qq[<input type="hidden" id="iv_add_name$add_row" name="iv_add_name$add_row" value="$existing_additive{'name'}">];
+  }
+
+  $disp .=  qq[<input type="hidden" id="iv_add_proc_code$add_row" name="iv_add_proc_code$add_row" value="$existing_additive{'procedure_code'}">] .
+    qq[<input type="hidden" id="iv_add_prod_code$add_row" name="iv_add_prod_code$add_row" value="$existing_additive{'product_code'}">] .
+    qq[<input type="hidden" id="iv_add_drug$add_row" name="iv_add_drug$add_row" value="$existing_additive{'drug'}"></td>];
+
+  my $unit_ac = IBEX::Autocomplete->new(
+    'name'          => 'disp_gpu' . $add_row,
+    'width'         => '100',
+    'select_action' => 'selectUnit',
+    'search_key'    => 'name',
+    'local_data'    => 'unitList',
+    'data_location' => 'local',
+    'presentation_type' => 'autocomplete.default-template',
+    'presentation_keys' => [{'template' => 'text', 'item' => 'name', 'text' => 'unit'}],
+    'extra_data' => {'row' => $add_row},
+    'dropdown' => 1,
+    'input_restriction' => 1,
+    'value' => $existing_additive{'unit_name'},
+  );
+
+  my $class = 'nowrap ' . ($dosage_req ? '' : 'not') . 'required_field';
+  my $unit_disp = $unit_ac->render();
+  $disp .= qq[<td class="$class" style="font-weight:bold" data-for="gpd$add_row">] . Dosage . qq[<br><input data-row="$add_row" size="10" name="gpd$add_row" id="gpd$add_row" value="$existing_additive{'dose'}"></td>] .
+        qq[<td class="$class" style="font-weight:bold" data-for="gpu$add_row">Unit<br>$unit_disp<input type="hidden" name="gpu$add_row" id="gpu$add_row" value="$existing_additive{'unit'}"></td>];
+  if ($MODE eq IV && ! $LOSECS) {
+    $disp .= qq[<td><span name="add_additive" class="image_button" title="Add custom additive" style="background-image:url(/rmi/images/activate.gif)"></span></td>];
+  }
+  $disp .= '</tr>' .
+        qq[<tr><td colspan="5"><div id="iv_add_reactions$add_row"></div></td></tr>];
+  return $disp;
+}
+
+sub iv_base_disp {
+  my $row = shift;
+  my $med_info = shift;
+
+  my ($base_name, $drug_name, $iv_base_prod_code, $iv_base_proc_code, $iv_base_drug);
+
+  if (exists $med_info->{'component'} && @{$med_info->{'component'}}) {
+
+  # Group selection
+    for ( @{$med_info->{'component'}} ) {
+      if ( $_->{'type'} eq IBEX::Medication::TYPE_IV_BASE() ) {
+        $drug_name = $base_name = $_->{'brand'};
+        $iv_base_prod_code = $_->{'qcpr_product_code'};
+        $iv_base_proc_code = $_->{'qcpr_procedure_code'};
+        $iv_base_drug = $_->{'code'};
+        last;
+      }
+    }
+  }
+
+  # Repeat of IV Fluid
+  elsif ($LOSECS && $med_info->{'type'} eq IV ) {
+    for ( @{$med_info->{'med'}->{'components'}} ) {
+      if ( $_->{'type'} eq IBEX::Medication::TYPE_IV_BASE() ) {
+        $drug_name = $base_name = $_->{'brand_name'};
+        $iv_base_prod_code = $_->{'product_code'};
+        $iv_base_proc_code = $_->{'procedure_code'};
+        $iv_base_drug      = $_->{'packaging_id'};
+        last;
+      }
+    }
+  }
+
+  # Free text entry
+  elsif ($med_info->{'name'} || $med_info->{'selected_med_name'}) {
+    $base_name = $med_info->{'name'} || $med_info->{'selected_med_name'};
+  }
+  else {
+    my $searcher = IBEX::Autocomplete->new(
+      'name'          => 'iv_base_name'.$row,
+      'api_path'      => 'getIVSearchPath',
+      'width'         => '300',
+      'select_action' => 'selectBase',
+      'delay'         => '300',
+      'min_length'    => 0,
+      'remote_params' => {'type' => 'B', 'site' => $SITE},
+      'extra_data' => {
+        'type' => 'base',
+        'row' => $row,
+      },
+      'presentation_type' => 'autocomplete.list-with-description-bold-template',
+      'presentation_keys' => [{'template' => 'text', 'item' => 'Name'}, {'template' => 'description', 'item' => 'ProcedureName'}],
+    );
+
+    $base_name = $searcher->render();
+  }
+
+  return qq[<td class="nowrap" style="verical-align:top"><span class="bold">IV Infusion</span><br>],
+        ( $drug_name ? qq[<input type="hidden" data-row="$row" id="iv_base_name$row" name="iv_base_name$row" value="$drug_name">] : '' ),
+        qq[<input type="hidden" data-row="$row" id="iv_base_prod_code$row" name="iv_base_prod_code$row" value="$iv_base_prod_code">],
+        qq[<input type="hidden" data-row="$row" id="iv_base_proc_code$row" name="iv_base_proc_code$row" value="$iv_base_proc_code">],
+        qq[<input type="hidden" data-row="$row" id="iv_base_drug$row" name="iv_base_drug$row" value="$iv_base_drug">],
+        qq[<input name="inters_] . $row . q[" type="hidden" id="iv_base_inters">],
+        qq[$base_name</td>];
+}
+
+# Routine to display interactions under all the modes
+sub interaction_info {
+  my ($mode, $acc, $row) = @_;
+
+  return unless $acc->{'INTERACTION'};
+
+  $row ||= 0;
+
+  if ($mode eq IV || $mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    print
+          '<tr class="',
+          (
+            $acc->{'allergy_inter'}
+            ? 'allergy_interaction'
+            : ($acc->{'drug_inters'} ? 'drug_interaction' : 'data_row0')
+         ),
+          '"><td class="grid" style="text-align:left">';
+  }
+
+  print '<table width="100%" border="0">',
+        '<tr class="',
+        (
+          $acc->{'allergy_inter'}
+          ? "allergy_interaction"
+          : ($acc->{'drug_inters'} || $LOSECS || $mode eq ORDER ? "drug_interaction" : "drug_inters")
+       ),
+        '"><td>',
+        '<input type="hidden" id="int_', $row, '_', $acc->{'accordian'},
+        '" value="', $acc->{'type'}, ($LOSECS || $mode eq ORDER || $mode eq QUICK_LIST ? ",$row" : ",gpn_$row,$acc->{'dsel'}"), ',',
+        $acc->{'accordian'}, '">';
+
+  my $ovr_onclick;
+  if ($mode eq DRUGS) {
+    my $img_id = 'img_' . $row . '_' . $acc->{'accordian'};
+    $ovr_onclick = qq[ onclick="accordian_ovr(event, document.getElementById('$img_id'),'$row', '$acc->{'accordian'}');"];
+    print qq[<img src="/rmi/images/up.gif" name="$img_id" id="$img_id" $ovr_onclick>];
+  }
+  else {
+    # these hide on apply_to_all
+    if ($acc->{'dsel'} || $acc->{'asel'} || ($mode eq QUICK_LIST && !$LOSECS)) {
+      my $img_id = 'img_' . $row . '_' . $acc->{'cnt'};
+      $ovr_onclick = qq[ onclick="accordian_ovr(event, document.getElementById('$img_id'), $row, '$acc->{'cnt'}');"];
+      print '<span id="acc_icon_', $row, '_', $acc->{'cnt'}, '">',
+        qq[<img src="/rmi/images/up.gif" name="$img_id" id="$img_id" $ovr_onclick>],
+        '</span>';
+    }
+  }
+
+  print '<span', ($ovr_onclick ? ' style="cursor:pointer"' : ''), $ovr_onclick, '><span class="title_info">', $acc->{'INTERACTION'},
+        ':</span> ', IBEX::Escape::html_escape($acc->{'drug'}), '</span><br>';
+
+  print '<input type="hidden" name="inters_', $row, '_',  $acc->{'accordian'}, '" value="', $acc->{'INTERACTION'}, ': ', IBEX::Escape::html_escape($acc->{'drug'}), '">';
+
+  if ($mode eq DRUGS) {
+    print '<div id="acc_', $row, '_', $acc->{'accordian'}, '"></div>';
+  } else {
+    print '<div class="HIDE" id="acc_', $row, '_', $acc->{'cnt'}, '">' if ($acc->{'dsel'} || $acc->{'asel'} || ($mode eq QUICK_LIST && !$LOSECS));
+  }
+
+  if ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    foreach my $rat (@{ $acc->{'rationale_list'} }) {
+      print '<input onclick="setRationale(this,0,',
+        ($acc->{'cnt'} ? $acc->{'cnt'} : 0),
+        ')" type="checkbox" name="', ($acc->{'type'} eq 'alg' ? 'a' : ''),
+        'override_', $row, '_', $acc->{'accordian'},
+        '" value="', IBEX::Escape::html_escape($rat), '">', IBEX::Escape::html_escape($rat), '<br>';
+    }
+
+    print $acc->{'other_label'}, ' ',
+      '<input onchange="setRationale(this,', $row, ',', $acc->{'accordian'},
+      ')" type="text" name="',
+      ($acc->{'type'} eq 'alg' ? 'a' : ''), 'othertext_', $row, '_',
+      $acc->{'accordian'}, '" size="40" maxlength="80"><br>';
+
+    if ($acc->{'apply_all_label'}) {
+      print '<input type="checkbox" name="applytoall_', $row, '_',
+        $acc->{'accordian'}, '" value="', $acc->{'apply_all_count'},
+        '" onclick="ApplyAll(this,', $row, ',', $acc->{'accordian'}, ',',
+        $acc->{'apply_all_count'}, ');">',
+        '<span class="title_info">', $acc->{'apply_all_label'},
+        '</span>';
+    }
+  }
+
+  print '</div>' if ($acc->{'dsel'} || $acc->{'asel'} || ($mode eq QUICK_LIST && !$LOSECS));
+  print '</td></tr>',
+        '</table>';
+
+  if ($mode eq ORDER || ($mode eq QUICK_LIST && $LOSECS)) {
+    print '</td></tr>';
+  }
+}
+
+# Routine to display the common info at the bottom like the attending dropdown, common notes, medsvc options,
+# buttons to display interactions and warnings and enter button to place a med order.
+sub med_common_info {
+  my ($mode, $med_hash) = @_;
+
+  display_doc_dropdown($patient, $DRS);
+
+  print
+    '<span class="', ($note_req ? 'required_field' : 'title_info'),
+    '">', Notes, '</span><br>',
+    q[<textarea rows="4" cols="40" wrap="on" name="box" onkeypress="return maxLength(this, 250);" onpaste="return maxLengthPaste(this, 250);">],
+    ($LOSECS ? IBEX::Escape::html_escape($param_hash{'notes'}) : ''), '</textarea><br>' unless $mode eq FREE_TEXT;
+
+  display_medsvc_options($SITE);
+
+  if ($med_hash->{'disp_warnings'} || $med_hash->{'disp_inters'}) {
+    print '<br>';
+    if ($med_hash->{'disp_warnings'}) {
+      print qq[<input type="button" class="btn size_lrg Blank_lrg_normal" onmousedown="btnMouseDown(this)" name="warn" value="$med_hash->{'disp_warn_label'}" onclick=drugwarn('$med_hash->{'ndc'}')>];
+      if ($med_hash->{'disp_inters'}) {
+        print '&nbsp;' x 5;
+      }
+    }
+    if ($med_hash->{'disp_inters'}) {
+      print qq[<input type="button" name="pi" class="btn size_mlrg Blank_mlrg_normal" onmousedown="btnMouseDown(this)" value="$med_hash->{'disp_inters_label'}" onclick="PopUpInt('$IBEX','],
+        IBEX::Escape::js_html_escape($med_hash->{'disp_inters'}), q[')">];
+    }
+    print '<br>';
+  }
+
+  if ( ( $mode eq ORDER || $mode eq FREE_TEXT ) && !$LOSECS ) {
+    # allow user selection to place the order and/or enter on the quick list.
+    print '<br>';
+    if ($med_hash->{'add_to_quick_list'} || ($mode eq FREE_TEXT && $med_hash->{'new_ft'})) {
+      $med_hash->{'add_to_quick_list'} = add_ql if $mode eq FREE_TEXT && $med_hash->{'new_ft'};
+      print '<input type="checkbox" name="enter_med" id="enter_med" value=1 checked>',
+        enter_med, '&nbsp;&nbsp;',
+        '<input type="checkbox" name="subsl" id="subsl" value="subsl" onclick="checkedAddQL()">',
+        'Add to Quick List&nbsp;',
+        q[<span id="listcat_disp" style="visibility:hidden" class="super_search" onclick="showOptions('listcat|disp')">],
+        '<input type="text" value="', IBEX::Escape::html_escape($cat_name),
+        '" id="listcat|disp" name="listcat|disp" size="20" onfocus="InitQueryCode(this.name,catList,null,',
+        "'listcat'",',null,true)"></span>',
+        '<input type="hidden" name="listcat" id="listcat" value="',IBEX::Escape::html_escape($cat_id), '">';
+    }
+    if ($med_hash->{'obsolete'}) {
+      print qq[<input type="checkbox" name="obs" value="$med_hash->{'obsolete'}">$med_hash->{'obsolete_label'}];
+    }
+  }
+  elsif ($mode eq ORDER || $mode eq QUICK_LIST || $mode eq FREE_TEXT || $params{'q_prod'} || $params{'q_proc'}) {
+    print '<input type="hidden" name="enter_med" value="1">';
+  }
+
+  print '<input type="hidden" name="enter_med" value="1">' if $mode eq QUICK_LIST && $med_hash->{'q_prod'};
+
+  if (@{ $med_hash->{'printer_list'} }) {
+    print '<br>';
+
+    foreach my $prt (@{ $med_hash->{'printer_list'} }) {
+      print qq[<input type="radio" name="mprn" value="$prt->{'num'}" ];
+      print 'checked' if $prt->{'checked'};
+      print '>', IBEX::Escape::html_escape($prt->{'descrip'});
+    }
+  }
+
+  print q[<br><input type="submit" id="medSubmit" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)" value="], enter, q[">];
+
+  my $onclick = qq[function(evt) {
+    if (!checkMedOrder(255, $rationale_req, '$param_hash{'new_ft'}')) {
+      evt.stopPropagation();
+      return false;
+    }
+  }];
+
+  print qq[<script type="text/javascript">jQuery('#medSubmit').on('click.checkMeds', $onclick);];
+
+  if ($authenticate_meds) {
+    print qq[jQuery('#medOrderForm').on({'submit.authenticate' : function(){return authenticateForm('medOrderForm')}, 'authenticated' : function(event, authType){ jQuery('#med_auth_type').val(authType); jQuery(this).submit()}});], "\n";
+  }
+  if (exists $med_hash->{'initial_interactions'}) {
+    print join("\n", @{$med_hash->{'initial_interactions'}}), "\n";
+  }
+  print '</script>';
+
+  if ($MODE eq DRUGS) {
+    print '<br><br><a class="standard_link" href="ibex4w.ibx?m=', GROUPS, '&p=', $IBEX, '">', back, '</a>', "\n";
+  }
+}
+
+sub set_values {
+  my ($params, $inputs) = @_;
+
+  my $ROUTE = $inputs->{'route'};
+  $ROUTE = (grep { $ROUTE eq $_->{'id'} } ($drug_display->get_medication_route_options($SITE, $IDB))) ? $ROUTE : '';
+  $params->{'route_id'}      = $ROUTE;
+  $params->{'route_name'}    = $drug_display->get_medication_route_name($ROUTE, $SITE, $IDB);
+  $params->{'dose'}          = $inputs->{'dose'};
+  $params->{'unit_id'}       = $inputs->{'unit'};
+  $params->{'unit_name'}     = $drug_display->get_medication_unit_name($inputs->{'unit'}, $SITE, $IDB);
+  $params->{'medschd_id'}    = $inputs->{'sched'};
+  $params->{'medschd_name'}  = $drug_display->get_medication_schedule_name($inputs->{'sched'}, $SITE, $IDB);
+  $params->{'medschd_cond'}  = (($drug_display->get_medication_schedule_options($SITE, $IDB)) > 0);
+  $params->{'time_amount'}   = $inputs->{'time'} || $inputs->{'sched'};
+  $params->{'repeat_amount'} = $inputs->{'repeat'};
+  $params->{'notes'}         = $inputs->{'notes'};
+  $params->{'type'}          = $inputs->{'type'};
+  $params->{'indication'}    = $inputs->{'indication'};
+
+  return;
+}
+
+sub url {
+  my ($switch, $db, $user) = @_;
+
+  $db->execute(
+    "UPDATE drs SET shw = SUBSTRING(shw, 1, 30) + '$switch' + SUBSTRING(shw, 32, LEN(shw)) WHERE num = $user"
+ );
+}
+
+sub display_doc_dropdown {
+  my ($patient, $drs) = @_;
+
+  ## We need to find out a couple things:
+  ## 1) name and num for the patient's attending doc
+  ## 2) if we have any ordering-only physicians
+  ## This sql will find the attending's info, then continue on to
+  ##   the OO docs.  If we have one OO doc, we need the OO dropdown.
+  my ($has_ordonly, $drs_num, $drs_name);
+  my $sql = "SELECT top 2 num,first,last,ordonly
+             FROM drs
+             WHERE status='A' AND
+               type='D' AND
+               site=? and
+               (num=? or ordonly = 'Y')
+             order by ordonly";
+
+  my $pat_site = $patient->get_field('site');
+  my $pat_doc = $patient->get_field('doctor');
+  while (my $info = $IDB->select_rows($sql, $pat_site, $pat_doc)) {
+    if ($pat_doc && $info->{'num'} == $pat_doc) {
+      $drs_num = $info->{'num'};
+      $drs_name = $info->{'last'} . ', ' . $info->{'first'};
+    }
+    elsif ($info->{'ordonly'} eq 'Y') {
+      $has_ordonly = 1;
+    }
+  }
+
+  ##If the user is a doctor, they should be the option in the dropdown
+  if ($drs->is_physician()) {
+    $drs_num = $drs->get_field('num');
+    $drs_name = $drs->get_field('last'). ', ' . $drs->get_field('first');
+  }
+  elsif ($drs_name !~ /\S/) {
+    $drs_name = 'Attending'; ##default when there is no doctor (either the user or attending)
+  }
+
+  print qq[<script type="text/javascript">queueOnload("getDocDropDowns($pat_site, false);");</script>
+           <span class="required_field">Ordering Physician:</span>
+           <span class="super_search" onclick="showOptions('drs|disp');">
+            <input type="text" value="] . IBEX::Escape::html_escape($drs_name) . qq[" id="drs|disp" name="drs|disp" size="20">
+           </span>
+           <input type="hidden" name="drs" id="drs" value="$drs_num">];
+
+  if ($has_ordonly) {
+    print qq[ OR
+             <span class="super_search" onclick="showOptions('drsoo|disp');">
+              <input type="text" value="Ordering Only" id="drsoo|disp" name="drsoo|disp" size="20">
+             </span>
+            <input type="hidden" name="drsoo" id="drsoo" value="">];
+  }
+  print '<br>';
+
+  return;
+}
+
+# Display all Medication Service Option checkboxes
+sub display_medsvc_options {
+  my $site = shift;
+
+  my $cnt = 0;
+  my $columns = 4;
+  my $sql = "SELECT id,name,status FROM idx WHERE site=$site AND type='SO' AND status='Y' ORDER BY id";
+
+  print '<table class="grid" style="border:none">';
+  while (my $res = $IDB->select_rows($sql)) {
+    print '<tr>' if $cnt == 0;
+    print '<td align="left" valign="top" style="text-indent:-20px;padding-left:20px"><input type="checkbox" name="medopts" value="', IBEX::Escape::html_escape($res->{'name'}), '">', IBEX::Escape::html_escape($res->{'name'}), '</td>';
+    if (++$cnt % $columns == 0) {
+      $cnt = 0;
+      print '</tr>';
+    }
+  }
+  if ($cnt % $columns != 0) {
+    print '</tr>';
+  }
+  print '</table>';
+  return;
+}
+
+sub get_med_name_and_info {
+  my $name = shift;
+
+  return split(/ [:-] /, $name, 2);
+}
+
+sub replace_bold {
+  my $text = shift;
+
+  $text =~ s/&lt;B&gt;/<B>/gim;
+  $text =~ s/&lt;\/B&gt;/<\/B>/gim;
+
+  return $text;
+}
+
+sub make_indication_display {
+  my $ind_id = shift;
+  my $selected_ind = shift;
+  my $style_ind = shift;
+
+  require IBEX::SuperSelect;
+  my $super_select = IBEX::SuperSelect->new({
+    'id' => $ind_id,
+    'selected' => $selected_ind,
+    'style' => $style_ind,
+    'options' => [map { {'value' => $_->{'code'}, 'text' => $_->{'description'}} } @{$med_ind}],
+    'free_text' => 'Other, please describe',
+  });
+  return $super_select->get_display()->get_html();
+}

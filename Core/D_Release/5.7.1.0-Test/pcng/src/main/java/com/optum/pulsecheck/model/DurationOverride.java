@@ -1,0 +1,121 @@
+package com.optum.pulsecheck.model;
+
+import java.util.List;
+
+import javax.xml.bind.annotation.XmlRootElement;
+
+@XmlRootElement
+public class DurationOverride {
+
+	public static final String STATUS_ACTIVE = "A";
+	public static final String STATUS_INACTIVE = "I";
+	
+	public static enum History {
+		NONE, FULL, SUMMARY, MODIFIED
+	}
+	
+	private int id;
+	private int site;
+	private String code;
+	private String description;
+	private String status;
+	private int position;
+	private User modifiedUser;
+	private String modifiedDate;
+	private User createdUser;
+	private String createdDate;
+	private List<DurationOverride> history;
+	
+	public DurationOverride() {
+	}
+
+	public int getId() {
+		return id;
+	}
+
+	public void setId(int id) {
+		this.id = id;
+	}
+
+	public int getSite() {
+		return site;
+	}
+
+	public void setSite(int site) {
+		this.site = site;
+	}
+
+	public String getCode() {
+		return code.toUpperCase();
+	}
+
+	public void setCode(String code) {
+		this.code = code;
+	}
+
+	public String getDescription() {
+		return description;
+	}
+
+	public void setDescription(String name) {
+		this.description = name;
+	}
+
+	public String getStatus() {
+		return status.toUpperCase();
+	}
+
+	public void setStatus(String status) {
+		this.status = status;
+	}
+
+	public int getPosition() {
+		return position;
+	}
+
+	public void setPosition(int position) {
+		this.position = position;
+	}
+
+	public User getModifiedUser() {
+		return modifiedUser;
+	}
+
+	public void setModifiedUser(User modifiedUser) {
+		this.modifiedUser = modifiedUser;
+	}
+	
+	public String getModifiedDate() {
+		return modifiedDate;
+	}
+
+	public void setModifiedDate(String modifiedDate) {
+		this.modifiedDate = modifiedDate;
+	}
+
+	public User getCreatedUser() {
+		return createdUser;
+	}
+
+	public void setCreatedUser(User createdUser) {
+		this.createdUser = createdUser;
+	}
+
+	public String getCreatedDate() {
+		return createdDate;
+	}
+
+	public void setCreatedDate(String createdDate) {
+		this.createdDate = createdDate;
+	}
+
+	public List<DurationOverride> getHistory() {
+		return history;
+	}
+
+	public void setHistory(List<DurationOverride> history) {
+		this.history = history;
+	}
+	
+	
+}

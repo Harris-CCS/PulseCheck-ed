@@ -1,0 +1,273 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Audit;
+use IBEX::DrugDB;
+use IBEX::OrgOptions;
+use IBEX::Utils;
+use IBEX::Time;
+use IBEX::Toolbar::Constants qw(:all);
+use IBEX::Settings::Site;
+use IBEX::Picklist;
+
+( my $USER, undef, my $IDB ) = IBEX::AUTH::ibexinit('ibex2e');
+my ( $SITE, $ORG, $ROOT, $OPTS, $SEC, $SECFILE, $SESS, $AUDIT, $AUDITINPUT, $AUDITDATE, $ACTIVE );
+my ( $ORDENT, %ORDENT ); 
+my ( %OPTSU, %PAIRS );
+my ( @FLDS, @ADTPURGE, @ALL_SITES );
+my ( $ADFROMMM, $ADFROMDD, $ADFROMYY, $ADFROMHH, $ADFROMMN, $ADFROMSS );
+my ( $ADTHRUMM, $ADTHRUDD, $ADTHRUYY, $ADTHRUHH, $ADTHRUMN, $ADTHRUSS );
+my ( $SHORT_DATE_FMT, $LONG_DATE_FMT );
+my ( $DORISK, $RISKFILE );
+my ( %vendor_inputs, %preference_inputs );
+
+my @errors;
+my %inputs;
+my %settings;
+my %preferences;
+my @medsvc_pl;
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+     if ($NAM eq 'sec')    { $SEC   = $VAL; next; }
+  elsif ($NAM eq 'commit') { $AUDIT = 'Y';  next; }
+
+  my $params = $NAM . '=' . $VAL;
+  $params =~ tr/|//d;
+  $AUDITINPUT .= $params . '|';
+  
+     if ($NAM eq 'gotmeditech')   { $ORDENT{0} = $VAL; next; }
+  elsif ($NAM eq 'gotorddetails') { $ORDENT{1} = $VAL; next; }
+  elsif ($NAM eq 'gotordcodes')   { $ORDENT{2} = $VAL; next; }
+  elsif ($NAM eq 'gotordsite')    { $ORDENT{3} = $VAL; next; }
+  elsif ($NAM eq 'gottasksite')   { $ORDENT{4} = $VAL; next; }
+  elsif ($NAM eq 'adfrommm') { $ADFROMMM = $VAL; }
+  elsif ($NAM eq 'adfromdd') { $ADFROMDD = $VAL; }
+  elsif ($NAM eq 'adfromyy') { $ADFROMYY = $VAL; }
+  elsif ($NAM eq 'adfromhh') { $ADFROMHH = substr($VAL, 0, 2); }
+  elsif ($NAM eq 'adfrommn') { $ADFROMMN = substr($VAL, 0, 2); }
+  elsif ($NAM eq 'adfromss') { $ADFROMSS = $VAL; }
+  elsif ($NAM eq 'adthrumm') { $ADTHRUMM = $VAL; }
+  elsif ($NAM eq 'adthrudd') { $ADTHRUDD = $VAL; }
+  elsif ($NAM eq 'adthruyy') { $ADTHRUYY = $VAL; }
+  elsif ($NAM eq 'adthruhh') { $ADTHRUHH = substr($VAL, 0, 2); }
+  elsif ($NAM eq 'adthrumn') { $ADTHRUMN = substr($VAL, 0, 2); }
+  elsif ($NAM eq 'adthruss') { $ADTHRUSS = $VAL; }
+  elsif ($NAM eq 'active')   { $ACTIVE   = 'N'; }
+  elsif ($NAM eq 'inactive') { $ACTIVE   = 'Y'; }
+  elsif ($NAM eq 'short_date_fmt') { $SHORT_DATE_FMT = process_date_format($VAL); next; }
+  elsif ($NAM eq 'long_date_fmt' ) { $LONG_DATE_FMT = process_date_format($VAL); next; }
+  elsif (substr($NAM, 0, 4) eq 'opt_') { $OPTSU{substr($NAM, 4)} = $VAL; }
+  elsif ($NAM eq 'loadrisk') { $DORISK = 1; }
+  elsif ($NAM eq 's') { $SITE = $VAL; $SITE =~ tr/0-9//dc; }
+  elsif ($NAM eq 'adtpurge') { push @ADTPURGE, $VAL; }
+  elsif ($NAM eq 'all_sites') { push @ALL_SITES, $VAL; }
+  elsif (substr($NAM, 0, 7) eq 'vendor_') { $inputs{$NAM} = $VAL; }
+  elsif (substr($NAM, 0, 1) eq '*') { $settings{substr($NAM, 1)} = $VAL; }
+  elsif (substr($NAM, 0, 2) eq 'P-') { $preferences{substr($NAM, 2)} = $VAL; }
+  elsif ($NAM eq 'medsvc_pl_extID') { push @medsvc_pl, $VAL; }
+  elsif ($NAM ne 'm') { $PAIRS{$NAM} = $VAL; }
+  else {
+    $inputs{$NAM} = $VAL;
+  }
+}
+chop $AUDITINPUT;
+$AUDITDATE = IBEX::Time::timestamp();
+
+$ORG = $IDB->select_row("SELECT site,generic,root,opts,riskcs,nct,orderentry FROM org WHERE site=?", $SITE);
+IBEX::Utils::wlr('k') if ($ORG->{'site'} eq '');
+$ROOT   = $ORG->{'root'};
+$OPTS   = IBEX::OrgOptions->new($ORG->{'opts'});
+$ORDENT = $ORG->{'orderentry'};
+
+$SECFILE = $ROOT . 'temp' . $IBEX::DIR . 'secfile.dat';
+open SF, '<', $SECFILE;
+$SESS = <SF>;
+close(SF);
+IBEX::Utils::wlr('G') if ($SEC ne $SESS || !$SEC);
+
+if (@ADTPURGE) {
+  $IDB->execute('DELETE FROM adt WHERE acctnum IN(' . join(',', map { "'$_'" } @ADTPURGE) . ') AND site=?', $SITE);
+}
+
+if ($DORISK) {
+  $RISKFILE = $ROOT . 'inc' . $IBEX::DIR . $ORG->{'riskcs'} . $IBEX::DIR . 'riskf.txt';
+  open DATA, '<', $RISKFILE;
+  my ( %R, %K, %K2 );
+  while (<DATA>) {
+    chomp;
+    @FLDS = split /\,/;
+    if (lc $FLDS[0] eq 'r') {
+      $R{ $FLDS[1] } = $FLDS[2] . '|' . $FLDS[3];
+    } elsif (lc $FLDS[0] eq 'k') {
+      $K{ $FLDS[1] } = $FLDS[2] . '|' . $FLDS[3];
+    } elsif (lc $FLDS[0] eq 'c') {
+      push @{ $K2{ $FLDS[1] } }, $FLDS[2];
+    }
+  }
+  close(DATA);
+  if (-e $RISKFILE and (keys %R > 0 or keys %K > 0 or keys %K2 > 0)) {
+    $IDB->execute("DELETE FROM cde WHERE type IN('H','U') AND site=?", $SITE);
+    $IDB->execute("DELETE FROM grp WHERE type IN('R','K') AND site=?", $SITE);
+    $IDB->execute("DELETE FROM idx WHERE type IN('K','AH') AND site=?", $SITE);
+
+    foreach my $ar (keys %R) {
+      my ($rel, $dr) = split /\|/, $R{$ar};
+      $rel = ($rel eq '') ? undef : $rel;
+      $IDB->execute("INSERT INTO idx (type,site,id,status,name,misc,misc2) VALUES ('AH',$SITE,'$ar','A','$dr','','')");
+    }
+  }
+
+  end('ibex31.ibx?t=m');
+}
+
+# determine whether the Drug Category information needs to be updated
+my $update_drug_category = 
+  ($OPTSU{IBEX::OrgOptions::DRUG_DB_VENDOR()} &&
+   $OPTSU{IBEX::OrgOptions::DRUG_DB_VENDOR()} ne $OPTS->get_option(IBEX::OrgOptions::DRUG_DB_VENDOR()));
+
+if ($ACTIVE eq 'Y' || $ACTIVE eq 'N') {
+  my $FROMDATE = $ADFROMYY . $ADFROMMM . $ADFROMDD . $ADFROMHH . $ADFROMMN . $ADFROMSS;
+  my $THRUDATE = $ADTHRUYY . $ADTHRUMM . $ADTHRUDD . $ADTHRUHH . $ADTHRUMN . $ADTHRUSS;
+
+  my @pat;
+  my $sql = "SELECT ibex from hst where site IN ($SITE, -$SITE) and ibex BETWEEN '$FROMDATE' and '$THRUDATE'";
+  while (my $res = $IDB->select_rows($sql)) {
+    push(@pat, $res->{'ibex'});
+  }
+  require 'lib44.ibx';
+  IBEX::PATIENT::activate($IDB, $SITE, $USER, $ACTIVE, \@pat, 'Advanced administration range of patients');
+
+  end('ibex2d.ibx');
+}
+
+# Do UAT setup checks and actual setup if UAT is set to be on and is not
+# already on.
+if ($OPTSU{IBEX::OrgOptions::UAT_MODULE()} eq 'Y' &&
+    $OPTS->get_option(IBEX::OrgOptions::UAT_MODULE()) ne IBEX::OrgOptions::YES()) {
+
+  # Make sure necessary bbidx.type records exist.  bbidx.seq numbers 0-47
+  foreach my $type ('D','A','C') {
+    my $start = $IDB->select_row("SELECT seq FROM bbidx WHERE site=? AND type=? ORDER BY seq DESC", $SITE, $type)->{'seq'} || -1;
+    my $misc = ($type eq 'D') ? 'N' : '';
+    foreach($start + 1 .. 47) {
+      $IDB->execute("INSERT INTO bbidx(site,type,seq,name,misc) VALUES($SITE,'$type',$_,'','$misc')");
+    }
+  }
+
+  my $UAT_dir = $ROOT . '\\link\\uat';
+  mkdir $UAT_dir unless -d $UAT_dir;
+}
+
+$OPTS->set_index($_, $OPTSU{$_}) foreach (keys %OPTSU);
+substr($ORDENT, $_, 1, $ORDENT{$_}) foreach (keys %ORDENT);
+$IDB->execute("UPDATE org set opts=?,orderentry=? WHERE site=?", $OPTS->get_string(), $ORDENT, $SITE);
+$IDB->execute('UPDATE org SET ' . join(',', map { "$_='$PAIRS{$_}'" } keys %PAIRS) . ' WHERE site=?', $SITE);
+if ( @ALL_SITES ) {
+  $IDB->execute('UPDATE org SET ' . join(',', map { "$_='$PAIRS{$_}'" } @ALL_SITES) );
+}
+
+if ($IBEX::AUTH::LONG_DATE_FMT ne $LONG_DATE_FMT ||
+    $IBEX::AUTH::SHORT_DATE_FMT ne $SHORT_DATE_FMT) {
+  $IDB->execute("UPDATE drs SET long_date_fmt=?,short_date_fmt=? WHERE site=?", $LONG_DATE_FMT, $SHORT_DATE_FMT, $SITE);
+}
+
+# Set External ID for MedSVC picklist
+my $pl_obj = IBEX::Picklist->new($IDB, $SITE);
+my $ret = $pl_obj->set_external_id($SITE, 'S', $IDB, @medsvc_pl ? \@medsvc_pl : []);
+
+if ($PAIRS{'gothie'} eq 'Y') {
+  my $hie_dir = $ROOT . $IBEX::DIR . 'link' . $IBEX::DIR . 'hie';
+  mkdir $hie_dir unless -d $hie_dir;
+
+  my $hie_site_dir = $hie_dir . $IBEX::DIR . $SITE;
+  mkdir $hie_site_dir unless -d $hie_site_dir;
+}
+
+for ( 'prt', 'digsig', 'rul' ) {
+  open my $fp, '>', $ROOT . $IBEX::DIR . 'link' . $IBEX::DIR . $_ . $IBEX::DIR . 'settings.dat';
+  close $fp;
+}
+
+require 'lib23.ibx';
+
+foreach (@{IBEX::PREBUILD::get_logged_in_users($IDB, $SITE)}) {
+  IBEX::PREBUILD::delete_user_tb_files($ROOT, $SITE, $_->{'num'});
+}
+
+IBEX::PREBUILD::links_all($IDB, $SITE);
+
+my $site_settings = IBEX::Settings::Site->new({
+    'db' => $IDB,
+    'site' => $SITE
+  });
+while (my ($key, $value) = each %settings) {
+  $site_settings->set($key, $value);
+}
+$site_settings->save();
+
+if ($inputs{'vendor_name'} =~ /\S/ || $inputs{'vendor_code'} =~ /\S/) {
+  my $rcopia_info = $IDB->select_row('select site from rcopia where site = ?', $SITE);
+  if ($rcopia_info->{'site'}) {
+    $IDB->execute('update rcopia set vendor_name = ?, vendor_code = ? where site = ?', $inputs{'vendor_name'}, $inputs{'vendor_code'}, $SITE) || die $IDB->error();
+  }
+  else {
+    $IDB->execute('insert into rcopia (site, vendor_name, vendor_code, vendor_app) Values(?, ?, ?, ?)', $SITE, $inputs{'vendor_name'}, $inputs{'vendor_code'}, 'ED PulseCheck');
+  }
+}
+
+# re-load the Drug Category info if a cchange can be done
+# the check for doing the update must occur before the org.opts are updated
+# but must be done after the org.opts values are updated for DrugDB to work properly
+if ($update_drug_category) {
+  my @used_areas = IBEX::DrugDB::drug_areas_used($SITE);
+  if (@used_areas) {
+    push @errors, "Unable to change Drug Database selection<BR>PulseCheck areas with coded drug entries:<BR>&nbsp;&nbsp;&nbsp;&nbsp;" .
+                  join ( "<BR>&nbsp;&nbsp;&nbsp;&nbsp;", @used_areas );
+  }
+  else {
+    # load the Drug Category info for the selected database
+    my $drugdb = IBEX::DrugDB->new($SITE);
+    $drugdb->upload_ibex_drug_category();
+  }
+}
+
+my $org_preferences = IBEX::SitePreferences->new($IDB, $SITE);
+my $previous = IBEX::SitePreferences->new($IDB, $SITE)->{'prefs'}->{IBEX::SitePreferences::ORG_PREFERENCES()};
+for ( keys %preferences ) {
+  $previous->{$_} = $preferences{$_};
+}
+$org_preferences->set(IBEX::SitePreferences::ORG_PREFERENCES(), $previous);
+$org_preferences->save();
+
+my $error_msg;
+$error_msg = '?e=' . join ( '&e=', @errors ) if @errors;
+
+end('ibex2d.ibx' . $error_msg);
+
+sub end {
+  my $redirect_to = shift;
+
+  unlink($SECFILE);
+  if ($AUDIT eq 'Y') {
+    IBEX::Audit::audit($IDB, $SITE, $AUDITDATE, $USER, $ENV{REMOTE_ADDR}, 'ibex2e', $SITE, $AUDITINPUT);
+  }
+
+  IBEX::Utils::loc($redirect_to);
+}
+
+sub process_date_format {
+  my $fmt = shift;
+
+  $fmt =~ s/^\s+//;
+  $fmt =~ s/\s+$//;
+  $fmt =~ tr/\n\t\r//d;
+  $fmt =~ tr/ / /s;
+
+  return $fmt;
+}

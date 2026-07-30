@@ -1,0 +1,1681 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+### display orders                                             ###
+##################################################################
+use strict;
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Drug::Display;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::HTML::TEMPLATE::Utils;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use JSON;
+
+use lib54;
+
+require 'lib26.ibx';
+require 'lib12.ibx';
+
+use constant SUPPLY => 'S';
+
+our ($user_number, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex6a');
+
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+my (undef, $min, $hour, $dayu, $mon, $year) = IBEX::Time::formatted_times();
+my $params = IBEX::Utils::get_params();
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+our %param_hash;
+
+my ( $IBEX, $NUM, $SVC, $MODE, $rule_id_param );
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+
+  if ( $name eq 'p' ) {
+    $IBEX = $value;
+  }
+  elsif ( $name eq 'n' ) {
+    $NUM = $value;
+  }
+  elsif ( $name eq 's' ) {
+    $SVC = $value;
+  }
+  elsif ( $name eq 'm' ) {
+    $MODE = $value;
+  }
+  elsif ( $name eq 'r' ) {
+    $rule_id_param = $value;
+  }
+}
+
+IBEX::Utils::wlr('K') unless $IBEX;
+our %user_settings = %{$MP->drs()->get_all_fields()};
+IBEX::Utils::wlr('U') unless $user_settings{'grid'};
+
+my $perms = IBEX::Permission->new($user_settings{'grid'});
+IBEX::Utils::wlr('G') unless $perms->is_write(IBEX::Permission::ORDERS);
+
+## Retrieve the order_search field in the drs table to make sure the right radion search button
+my $order_search = $user_settings{'order_search'} || 'P';
+
+## Update the order_search field in the drs table
+if ( $MODE ) {
+  if ( $MODE eq 'pathway' ) {
+    $order_search = 'P';
+  }
+  elsif ( $MODE eq 'service_code' ) {
+    $order_search = 'C';
+  }
+  elsif ( $MODE eq 'service_name' ) {
+    $order_search = 'N';
+  }
+
+  if ( $order_search ne $user_settings{'order_search'} ) {
+    $IDB->execute( 'UPDATE drs SET order_search = ? WHERE site = ? AND num = ?',
+                   $order_search, $user_settings{'site'}, $user_number );
+  }
+}
+
+my $selectall = substr( $user_settings{'shw'}, 13, 1 ) eq 'S';
+
+my %site_settings = %{$MP->org()->get_all_fields()};
+
+if ( $NUM ) {## a pathway was chosen
+  my $sql = 'SELECT name FROM cde WHERE type = ? AND num = ? AND site = ? AND status = ?';
+  my $res = $IDB->select_row( $sql, 'G', $NUM, $site_settings{'svccs'}, 'A' );
+
+  IBEX::Utils::wlr('K') unless $res->{'name'};
+  $param_hash{'pathname'} = $res->{'name'};
+}
+
+if ( $SVC || $rule_id_param =~ /\S/ ) {    ## a service was chosen
+  $param_hash{'pathname'} = 'Service';
+}
+
+my @svc_codes;
+my $ibexrules_xml = $site_settings{'root'} . 'inc' . $IBEX::DIR . $site_settings{'site'} . $IBEX::DIR . 'ibexrules.xml';
+if ( $rule_id_param =~ /\S/ ) {
+  @svc_codes = get_service_codes( $rule_id_param, $ibexrules_xml );
+}
+
+my $patient = $MP->pat($IBEX)->get_all_fields();
+
+if ( $site_settings{'gotmeds'} eq 'Y' ) {
+  $param_hash{'medstext'} = 'Medication Services';
+
+  ##used for displaying the Medication Services link. The Orders tab takes up 20%,
+  ## so if only Med Svc is left, it will use 80%. If Results display, the Med Svc tab changes to be 20%
+  $param_hash{'barwidth'} = 80;
+
+  $param_hash{'cpwnum'} = $NUM;
+  $param_hash{'medperm'} = $perms->is_at_least_read(IBEX::Permission::MEDICATION_SVC);
+  $param_hash{'gotmeds'} = 1;
+}
+
+if ( substr( $site_settings{'opts'}, 203, 1 ) eq 'Y' ) { ##results
+  $param_hash{'restext'}  = 'Results';
+  $param_hash{'gotres'}   = 1;
+  $param_hash{'barwidth'} = 20;
+  $param_hash{'resperm'}  = 1;
+  $param_hash{'cpwnum'}   = $NUM;
+  $param_hash{'dbresults'} = 1 if substr( $site_settings{'opts'}, 21, 1 ) eq 'Y';
+}
+
+our %RULES = ();
+if ( substr( $site_settings{'opts'}, 214, 1 ) eq 'P' || substr( $site_settings{'opts'}, 214, 1 ) eq 'B' ) {    #rules engine
+  my %rules;
+  my $sql = 'SELECT ruleid,risk_rule FROM rul WHERE ibex = ? AND status = ? AND type = ? AND site = ?';
+  while ( my $res = $IDB->select_rows( $sql, $IBEX, 'A', 'P', $user_settings{'site'} ) ) {
+    $rules{ $res->{'ruleid'} } = $res->{'risk_rule'} eq 'Y' ? 1 : 0;
+  }
+
+  if ( %rules ) {
+    my $rules_path = $IDB->select_row( "SELECT rules_path FROM org WHERE site=1" )->{'rules_path'};
+
+    require $rules_path . '\\libruleset.ibx';
+
+    my $rules = IBEX::RULESET->new( $ibexrules_xml );
+
+    foreach my $ruleid ( keys %rules ) {
+      my $rule = $rules->get_rule_by_id( $ruleid );
+
+      if ( $rule ) {
+        foreach my $service_code ( $rule->get_meta_data('service_codes') ) {
+          $RULES{$service_code}->[0] |= $rule->get_flag('auto_check');
+          $RULES{$service_code}->[1] .=
+            ( $rules{$ruleid} ? '<IMG CLASS="icon" SRC="/rmi/images/risk_high.gif"> ' : '' ) .
+            $rule->get_long_description() . '<BR>';
+        }
+      }
+    }
+  }
+}
+
+my @pathways;    ##list of pathways
+my %parms = (
+  'site'    => $site_settings{'svccs'},
+  'status'  => 'A',
+  'type'    => 'G',
+  'grptype' => 'T',
+  'altcode' => 'C',
+);
+
+while ( my $res = $IDB->select_rows_sp('pc_get_pathway_list', \%parms) ) {
+  push @pathways,
+    {
+      'prog' => 'ibex6a.ibx',
+      'ibex' => $IBEX,
+      'num'  => $res->{'num'},
+      'desc' => $res->{'name'},
+	  'color' => $res->{'color'},
+    };
+}
+
+$param_hash{'selectsearchtext'} = 'Select Search Type';
+$param_hash{'ibex'}             = $IBEX;
+my $search_tmpl = IBEX::HTML::TEMPLATE::create('lib26_load_search.tmpl');
+my $search_tmpl_params = IBEX::AJAX::load_auto_search_template(
+  'search_box'               => 'pathway',
+  'search_box_width'         => '200px',
+  'hidden_field'             => 'disp',
+  'search_indicator_span'    => 'hourglass',
+  'search_indicator_content' => "rmi/images/hourglass_ani.gif",
+  'query_url'                => "/pcng/api/' + processRadioButtons(100) + '",
+  'search_box_value'         => '',
+  'function'                 => 'changeUrl',
+);
+$search_tmpl_params->{'lib26_skip_src'} = 1;
+$search_tmpl->param($search_tmpl_params);
+
+$param_hash{'search_type'} = {
+                                 pathway      => 'Pathway',
+                                 service_name => 'SVC Name',
+                                 service_code => 'SVC Code'
+                               };
+$param_hash{'search'}    = $search_tmpl->output;
+$param_hash{'pathways'}  = \@pathways;
+$param_hash{'seldesall'} = 'Select/Deselect All';
+$param_hash{'validhospid'} = 'Only doctors with a valid Hospital ID are shown.';
+$param_hash{'orderstext'}  = 'Orders';
+$param_hash{'selectboxes'} = $selectall; ##select all checkboxes
+
+##Generic order entry box
+if (    $site_settings{'gotord'} ne 'S'
+     && $site_settings{'gotrad'} ne 'S' )
+{
+  ##Labs are different than the others, which is why it is specially done
+  my $labstat = $patient->{'ord1'};
+  my ( $labname, $labdesc );
+
+  if ( $labstat eq 'O' ) {
+    $labname = 'olab';
+    $labdesc = 'Labs Sent';                    ##localization problem
+  }
+  elsif ( $labstat eq 'S' ) {
+    $labname = 'slab';
+    $labdesc = 'Labs Done';
+  }
+  else {    ##$labstat eq 'D' is the only option left
+    $labname = 'dlab';
+    $labdesc = 'Order Labs';
+  }
+
+  ##localization problem...not all countries will have these for orders
+  $param_hash{'gen_orders_box_loop'} = [
+     gen_orders_box( 0, 'xray', 'X-Ray' ),
+     { 'gen_orders_name' => $labname, 'gen_orders_desc' => $labdesc },
+     gen_orders_box( 2,  'resp', 'Respirator' ),
+     gen_orders_box( 3,  'ekg',  'EKG' ),
+     gen_orders_box( 20, 'cvt',  'CVT' ),
+     gen_orders_box( 22, 'eeg',  'EEG' ),
+     gen_orders_box( 25, 'dty',  'Dietary' ),
+     gen_orders_box( 26, 'pht',  'Physical Therapy' )
+                                         ];
+
+  $param_hash{'genoe'} = 1;
+  $param_hash{'mypatients'} = $perms->get_perm(IBEX::Permission::MY_PATIENTS) eq IBEX::Permission::WRITE_PERM;
+  $param_hash{'entertext'}  = 'Enter';
+  $param_hash{'repeattext'} = 'Repeat';
+}
+
+## display patient's allergies and medication
+my $drug_display =
+  IBEX::Drug::Display->new(
+    'template' => IBEX::HTML::TEMPLATE::create( 'lib51_alg_hist.tmpl' ),
+    'style'    => 'row',
+    'ibex'     => $IBEX,
+    'org'      => \%site_settings,
+    'drs'      => \%user_settings,
+    'pat'      => $patient,
+    'site'     => $user_settings{'site'},
+    'target'   => 'E',
+    'medrec'   => $patient->{'medrec'}
+  );
+
+$param_hash{'ccd_confirmation'} = $drug_display->hie_confirmation();
+
+$drug_display->alg_hist();
+$param_hash{'alg_hist'} = $drug_display->{'template'}->output;
+
+$drug_display->{'template'} = IBEX::HTML::TEMPLATE::create( 'lib51_curr_drug.tmpl' );
+$drug_display->curr_drug();
+$param_hash{'curr_drug'} = $drug_display->{'template'}->output;
+
+$drug_display->{'template'} = IBEX::HTML::TEMPLATE::create( 'lib51_curr_med_serv.tmpl' );
+$drug_display->curr_med_serv();
+$param_hash{'curr_med_serv'} = $drug_display->{'template'}->output;
+
+$drug_display->{'template'} = IBEX::HTML::TEMPLATE::create( 'lib51_curr_rx.tmpl' );
+$drug_display->curr_rx();
+$param_hash{'curr_rx'} = $drug_display->{'template'}->output;
+
+#load codes
+my $order_codes = IBEX::OE::Codeset->new( $site_settings{'svccs'} );
+
+##Get the previous orders for the patient and the list of users/doctors to display (docs w/hospid and users who made previous orders)
+##
+## Since we're selecting from the trx table now, the display table of previous orders, which appears at the bottom
+## of the screen will be built now, so an extraneous select from trx is not done
+##
+## In theory, you can't credit an order, but we'll make sure and not get credited ones from sql
+my $sql = "SELECT alienkey,service,cr,name,qty,usr,trxdate,face,status
+        FROM trx
+        WHERE ibex=? AND site=? AND status<>'I' AND type='Q' AND cr <> 'Y' and cr <> 'R'
+        order by trxdate desc";
+our %previous_orders;
+my %prev_ord_users; ##keep track of users who have made orders on the patient so we can have a better select from drs statement
+my @prevorders;
+my %icdlist;    ## for lmrp
+
+while ( my $res = $IDB->select_rows( $sql, $IBEX, $user_settings{'site'} ) ) {
+  if ( $res->{'status'} eq 'A' ) {
+    $previous_orders{ $res->{'alienkey'} }++;
+    if (
+         (
+              $res->{'service'} == 200
+           || $res->{'service'} == 201
+           || $res->{'service'} == 203
+         )
+         && $res->{'alienkey'}
+         && (   !$res->{'cr'}
+              || $res->{'cr'} ne 'Y'
+              || $res->{'cr'} ne 'R' )
+       )
+    {
+      $icdlist{ $res->{'alienkey'} } = 1;
+    }
+  }
+
+  if ( $res->{'face'} && $res->{'face'} ne SUPPLY ) {
+    $prev_ord_users{ $res->{'usr'} } = 1;
+    push @prevorders,
+      {
+        'ordername'  => $res->{'name'},
+        'orderqty'   => $res->{'qty'},
+        'orderentry' => $res->{'usr'},
+        'orderdate'  => IBEX::Time::date2str( $res->{'trxdate'} )
+      };
+  }
+}
+$param_hash{'prevorders'} = \@prevorders;
+
+my $usrnums = join ',', ((keys %prev_ord_users), $patient->{'doctor'});
+
+my %users;
+if ($usrnums) {
+  $sql =  "SELECT num, last, first, init, hospid FROM drs
+          WHERE site=$user_settings{'site'} AND num in($usrnums)";
+
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $users{$res->{'num'}} = $res;
+  }
+}
+
+my %paticd;
+if ( $site_settings{'hospstate'} && %icdlist ) {
+  my $icdvals = join ',', map { "'$_'" } keys %icdlist;
+
+  my $sql = "SELECT cpt,type,icd FROM lmr WHERE type='$site_settings{'hospstate'}' AND icd IN ($icdvals)";
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    $paticd{$res->{'cpt'}}{'type'} = $res->{'type'};
+    $paticd{$res->{'cpt'}}{'icd'}  = $res->{'icd'};
+  }
+}
+
+my %CONTROLS;
+if ($site_settings{'gotord'} ne 'S' && $site_settings{'gotrad'} ne 'S') {
+  ##Generic Order Entry always needs a reason
+  $param_hash{'reasontext'} = 'Reason';
+  $CONTROLS{'global:REASON' }{'global:REASON'} = 'Reason';
+}
+
+if ( substr( $site_settings{'opts'}, 229, 1 ) ne 'Y' ) {
+  $param_hash{'custord'} = 'Custom Order';
+}
+
+our ( %displayeachorder, %displayonce, %reqonce, %checkeddef );
+
+my ( %CPT, $instructions, $restrictedlists, %numeric );
+if ( $NUM || $SVC || @svc_codes ) {
+  if ( $site_settings{'hospstate'} ) {    ##make sure all CPTs are valid in this state
+    my $cptvals = join ',', map { "'$_'" } keys %CPT;
+    %CPT = ();
+    my $sql = "SELECT DISTINCT cpt FROM lmr WHERE type='$site_settings{'hospstate'}' AND cpt IN ($cptvals)";
+    while ( my $res = $IDB->select_rows( $sql ) ) {
+      $CPT{ $res->{'cpt'} } = 1;
+    }
+  }
+
+  ## If we have a num, a pathway was chosen and we need to get the basic info for the queries.
+  ## The tough part to deal with is the checkde column.  When svc.checkde == 'Y' it should come first,
+  ##  then svc.checkde == NULL, svc.checkde == 'N', and svc.checkde == '' need to be treated equally.
+  my $sql;
+  if ( ( $SVC && ($MODE eq 'service_name' || $MODE eq 'service_code') ) || @svc_codes ) {
+    if ( @svc_codes ) {
+      $sql = "SELECT
+                    code as num, svctype, name, face, lrreq as lrq,
+                    maxqty, cpt, cmt, task, checkde as checked
+              FROM
+                    svc
+              WHERE
+                    code IN ('" . (join "', '", @svc_codes) . "') AND
+                    site = $site_settings{'svccs'} AND
+                    status = 'A'";
+    }
+    else {
+      $sql = "SELECT
+                    code as num, svctype, name, face, lrreq as lrq,
+                    maxqty, cpt, cmt, task, checkde as checked
+              FROM
+                    svc
+              WHERE
+                    svc = '$SVC' AND
+                    site = $site_settings{'svccs'} AND
+                    status = 'A'";
+    }
+  }
+  elsif ( $NUM || $MODE eq 'pathway' ) {
+    $sql = "SELECT
+                  svc.code as num, svc.svctype, svc.name, svc.face, svc.lrreq as lrq,
+                  svc.maxqty, svc.cpt, svc.cmt, svc.task, grp.type, svc.checkde as checked, grp.defaulted, cde.altcode
+            FROM
+                  grp INNER JOIN svc
+            ON
+                  grp.code = svc.code
+		          INNER JOIN cde
+			ON
+				  svc.svctype = cde.num
+
+            WHERE
+                  grp.num = $NUM AND
+                  grp.type = 'S' AND
+                  grp.site = $site_settings{'svccs'} AND
+                  svc.site = $site_settings{'svccs'} AND
+                  svc.status = 'A'";
+
+  }
+
+  my %existscode;
+  my ( @grpdata, @restricted );
+
+  while ( my $res = $IDB->select_rows( $sql ) ) {
+    next if $existscode{ $res->{'num'} }++;
+
+    $res->{'max'} = $res->{'maxqty'};
+    if ( $SVC || @svc_codes ) {
+      $res->{'defaulted'} = 'Y';
+      $res->{'type'} = 'S',
+    }
+    elsif (!$res->{'defaulted'}) {
+      $res->{'defaulted'} = 'N';
+    }
+    push @grpdata, $res;
+  }
+
+  my ( @grploop, @temploop );
+  my $currentgrptitle;    ##keep track so we don't display the title multiple times
+
+  my ( $order_defaults, $ord_defaults ); ## variables named to match the lib12 routines and the files lib12 used to read from
+  if ( $site_settings{'gotord'} eq 'S' && $site_settings{'gotrad'} eq 'S' ) {
+    my %svclist;
+    foreach my $grp ( @grpdata ) {
+      $svclist{$grp->{'num'}} = 1 if $grp->{'face'} ne SUPPLY;    ##supplies should not have queries
+    }
+
+    $ord_defaults = IBEX::OE::load_query_defaults( $site_settings{'svccs'}, $IDB, \%svclist );
+
+    my @mnemoniclist;
+    foreach my $svc ( keys %{ $ord_defaults } ) {
+      push @mnemoniclist, keys %{ $ord_defaults->{ $svc } };
+    }
+
+    $order_defaults = IBEX::OE::load_query_info( $site_settings{'svccs'}, $IDB, \@mnemoniclist, 1 );
+
+    $instructions = IBEX::OE::load_query_instructions( $site_settings{'svccs'}, $IDB, \@mnemoniclist );
+
+    foreach my $svc ( keys %{$ord_defaults} ) {
+      push @restricted, map {
+        {
+          'mnemonic' => $_,
+          'svccode'  => $svc,
+          'gender'   => (
+             ( !$patient->{'gender'} || $order_defaults->{$_}{'gender_defaults'} ne 'Y' || $patient->{'gender'} eq 'U' )
+             ? 'O' :
+               $patient->{'gender'}
+          )
+        }
+        } grep { $order_defaults->{$_}{'type'} eq 'code' || $order_defaults->{$_}{'type'} eq 'other' }
+        keys %{ $ord_defaults->{$svc} };
+    }
+  }
+
+  $sql = 'SELECT num,name FROM cde WHERE type = ? AND site = ? AND status = ?';
+  my %grpnamelist;
+  while ( my $res = $IDB->select_rows( $sql, 'S', $site_settings{'svccs'}, 'A' ) ) {
+    $grpnamelist{ $res->{'num'} } = $res->{'name'};
+  }
+
+  $restrictedlists = IBEX::OE::get_restricted_codeset_list( $IDB, $site_settings{'svccs'}, \@restricted );
+
+  foreach my $svc ( sort sortsvc @grpdata ) {
+    $CPT{ $svc->{'cpt'} } = 1 if $svc->{'cpt'};
+
+    $svc->{'svc'} = $svc->{'svctype'};
+    my $dd = $svc->{'max'} > 1 ? 'dropdown' : 'checkbox';
+
+    if ( $svc->{'defaulted'} eq 'Y' || $selectall ) {
+      if ( $svc->{'defaulted'} eq 'Y' ) {
+        $svc->{'svc'} = 'Common';
+      }
+      $checkeddef{ $svc->{'num'} } = $dd;
+    }
+
+    if ( $svc->{'cmt'} eq 'Y' && $site_settings{'gotord'} ne 'S' && $site_settings{'gotrad'} ne 'S' ) {
+      $displayeachorder{ $svc->{'num'} }{'COMMENT'} = {
+                                                        'field'      => 'COMMENT',
+                                                        'name'       => 'Comment',
+                                                        'type'       => 'text',
+                                                        'max_length' => 30,
+                                                        'required'   => 'N',
+                                                        'priority'   => 1,
+      };
+    }
+
+    if ( $svc->{'face'} ne SUPPLY && $svc->{'face'} ) {
+      foreach my $field ( sort keys %{ $ord_defaults->{ $svc->{'num'} } } ) {
+        if ( $order_defaults->{$field}{'type'} eq 'hidden' || $order_defaults->{$field}{'type'} eq 'email' ) {
+          next;
+        }
+
+        my $disponce = $order_defaults->{$field}{'display_once'};
+        my $rq       = $ord_defaults->{ $svc->{'num'} }{$field}{'required'};
+
+        ##assign default value
+        my $df = $ord_defaults->{ $svc->{'num'} }{$field}{'default_value'};
+        if ( $order_defaults->{$field}{'gender_defaults'} eq 'Y' ) {
+          if ( $patient->{'gender'} eq 'M' ) {
+            $df = $ord_defaults->{ $svc->{'num'} }{$field}{'default_value_male'};
+          }
+          elsif ( $patient->{'gender'} eq 'F' ) {
+            $df = $ord_defaults->{ $svc->{'num'} }{$field}{'default_value_female'};
+          }
+        }
+
+        $df = $patient->{'complaint'} if $df eq '<complaint>';
+
+        if ( $disponce eq 'Y' ) {    ##display queries once at the bottom of the screen
+          ##assign each part individually so the global required array isn't replaced
+          $displayonce{$field}{'field'}        = 'global:' . $field;
+          $displayonce{$field}{'name'}         = $order_defaults->{$field}{'name'};
+          $displayonce{$field}{'type'}         = $order_defaults->{$field}{'type'};
+          $displayonce{$field}{'type_options'} = $order_defaults->{$field}{'type_options'};
+          $displayonce{$field}{'max_length'}   = $order_defaults->{$field}{'max_length'};
+          $displayonce{$field}{'priority'}     = $order_defaults->{$field}{'priority'};
+
+          if ( $rq eq 'Y' ) {
+            $displayonce{$field}{'required'} = 1;
+            $reqonce{$field} .= '|' . $svc->{'num'} . '~' . $dd;
+
+            if ( $order_defaults->{$field}{'type'} ne 'time' &&
+                 $order_defaults->{$field}{'type'} ne 'dateonly' &&
+                 $order_defaults->{$field}{'type'} ne 'timeeonly' ) {
+              push @{ $displayonce{$field}{'reqlist'} }, { 'order' => 'S|' . $svc->{'num'} . '|quantity|' . $dd };
+            }
+          }
+        }
+        elsif ( $disponce eq 'N' ) {    ##display query on each order
+          $displayeachorder{ $svc->{'num'} }{$field} = {
+            'field'        => $field,
+            'name'         => $order_defaults->{$field}->{'name'},
+            'type'         => $order_defaults->{$field}->{'type'},
+            'type_options' => $order_defaults->{$field}->{'type_options'},
+            'max_length'   => $order_defaults->{$field}->{'max_length'},
+            'default'      => $df,
+            'required'     => $rq eq 'Y',
+            'priority'     => $order_defaults->{$field}->{'priority'},
+            'gender_defaults' => $order_defaults->{$field}->{'gender_defaults'},
+          };
+        }
+      }
+    }
+
+    ##okay, some screwy stuff needs to be done because orders sorts top-to-bottom before it sorts left-to-right
+    unless ( $svc->{'svc'} eq $currentgrptitle ) {
+      ##switch the order of the columns with the order of the rows
+      col_row_switch( IBEX::HTML::TEMPLATE::Utils::array_to_columns( \@temploop, 2 ), \@grploop );
+
+      @temploop = ();    ##reset temploop so it could sort the next group of services
+      push @grploop, { 'grptitle' => $grpnamelist{ $svc->{'svc'} } || 'Common' }
+        unless $svc->{'svc'} eq $currentgrptitle;
+    }
+
+    $currentgrptitle = $svc->{'svc'};
+    push @temploop, grp( \%site_settings, $instructions, $svc );
+  }
+
+  ##get the last group of orders
+  col_row_switch(
+                  IBEX::HTML::TEMPLATE::Utils::array_to_columns(\@temploop, 2),
+                  \@grploop
+                );
+
+  $param_hash{'grploop'} = \@grploop;
+}
+
+$param_hash{'requiredfields'} = {};
+######## display fields once ######
+my ( @requiredfields, $has_widget );
+if ( $site_settings{'gotord'} eq 'S' && $site_settings{'gotrad'} eq 'S' ) {
+  my( @globalreqs, @displayonce );
+  foreach my $field ( sort sort_once_queries keys %displayonce ) {
+    my $fld  = $displayonce{$field}{'field'};
+    my $type = $displayonce{$field}{'type'};
+
+    my %fieldinfo = ( 'required' => $displayonce{$field}{'required'} );
+
+    # The first group of types are info table headers
+    if ( $type eq 'instruction' ) {
+      $instructions->{ $field } =~ s/[\^\n]/<br>/g;##Newer instructions are stored with new lines, older ones with carets
+      $fieldinfo{'colspan'} = 2;
+      $fieldinfo{'data'}    = $instructions->{ $field };
+      $fieldinfo{'instruction'} = 1;
+      $fieldinfo{'name'}        = $fld;
+      push @displayonce, \%fieldinfo;
+      next;
+    }
+    else {
+      $fieldinfo{'colspan'} = 1;
+      $fieldinfo{'data'}    = $displayonce{$field}{'name'};
+    }
+
+    $fieldinfo{'pagername'} = $fld if $type eq 'apager';
+
+    my $queryhashref = display_queries( $displayonce{$field} );
+
+    $fieldinfo{$_} = $queryhashref->{$_} for keys %{$queryhashref};
+    push @displayonce, \%fieldinfo;
+
+    if ( $fieldinfo{'required'} ) {
+      if ( $type ne 'time' && $type ne 'dateonly' && $type ne 'timeonly' ) {
+        push @globalreqs,
+          {
+            'reqlist' => join( ',', map { qq["$_->{'order'}"] } @{ $displayonce{$field}{'reqlist'} } ),
+            'name'    => $displayonce{$field}{'name'},
+            'field'   => $displayonce{$field}{'field'}
+          };
+      }
+      delete $CONTROLS{$field};
+    }
+  }
+
+  $param_hash{'globalreqs'}  = \@globalreqs;
+  $param_hash{'displayonce'} = \@displayonce;
+  ######## end display fields once ######
+
+  ##create list of required fields for Core OE
+  if (%CONTROLS) {
+    foreach my $control ( keys %CONTROLS ) {
+      foreach (keys %{$CONTROLS{$control}}) {
+        next if /global:/;    ##global required fields are handled elsewhere
+
+        # These fields appear to have been eliminated by the introduction of the
+        # date/time widget from lib54
+        next if /\|(?:year|month|day|hour|minute)$/;
+        $param_hash{'requiredfields'}->{$control}->{$_} = $CONTROLS{$control}{$_};
+      }
+    }
+  }
+}
+
+$param_hash{'entertext'}      = 'Enter';
+$param_hash{'entertasktext'}  = 'Enter/Task';
+$param_hash{'entermedtext'}   = 'Enter/Med';
+$param_hash{'repeattext'}     = 'Repeat';
+$param_hash{'ordhisttext'}    = 'Order History';
+$param_hash{'servicetext'}    = 'Service';
+$param_hash{'qtytext'}        = 'Qty';
+$param_hash{'entrytext'}      = 'Entry';
+$param_hash{'datetext'}       = 'Date';
+
+## generate list of printers to display at the bottom of the page
+$param_hash{'printerloop'} = [];
+if ( $site_settings{'orderprtcopy'} > 0 ) {
+  my %ORDPRN;
+  my $sql = 'SELECT num,descrip FROM dvc WHERE type IN (?, ?, ?, ?) AND status = ? AND site = ? AND pfunction = ?';
+  while ( my $res = $IDB->select_rows( $sql, 'I', 'D', 'W', 'P', 'Y', $user_settings{'site'}, 'O' ) ) {
+    ###   Build hash with with printer description as the key so it can be sorted alphabetically   ###
+    $ORDPRN{ $res->{'descrip'} } = $res->{'num'};
+  }
+
+  if ( scalar keys %ORDPRN > 1 ) {
+    my @printerloop;
+    foreach my $printer ( sort keys %ORDPRN ) {
+      push @printerloop,
+        {
+          'prnval'     => $ORDPRN{ $printer },
+          'prnchecked' => $ORDPRN{ $printer } eq $user_settings{'ordprn'},
+          'prndesc' => $printer
+        };
+    }
+    $param_hash{'printerloop'} = \@printerloop;
+
+  }
+  elsif ( scalar keys %ORDPRN == 1 ) {
+    my $printer_key = ( keys %ORDPRN )[0];
+    $param_hash{'prnval'} = $ORDPRN{ $printer_key };
+  }
+  else {
+    $param_hash{'prnval'} = $user_settings{'prn'};
+  }
+}
+
+##the ones that are default checked need their required fields set
+# don't send a tableID (fifth parameter) to setQueries, as no such table exists
+my $setchecked;
+foreach my $service_code (keys %checkeddef) {
+  my $escaped_code = IBEX::Escape::js_html_escape($service_code);
+  $setchecked .= "setQueries(this, '$escaped_code', '$checkeddef{$service_code}', true);";
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Clinical Pathways',
+  'onload'      => $setchecked . "getDocDropDowns($user_settings{'site'}, true);",
+  'calendar'    => $has_widget,
+  'javascript'  => ['javascript/dropdown.js', 'javascript/orders.js', 'client06.js'],
+);
+
+print $MP->get_display();
+
+# Start template
+print '<script type="text/javascript">' .
+      'var numericfieldhash = {};' .
+      'var reqFields = ' . objToJson($param_hash{'requiredfields'}) . ';';
+
+foreach my $numeric_field ( keys %numeric ) {
+  print "numericfieldhash['$numeric{$numeric_field}->{'service'}'] = {";
+  print  qq['field' : '$numeric_field', 'description' : '$numeric{$numeric_field}->{'desc'}', 'max' : $numeric{$numeric_field}->{'max'}];
+  print "};\n";
+}
+
+print "var globalhash = {};\n";
+
+foreach my $globalreq (@{$param_hash{'globalreqs'}}) {
+  print "globalhash['$globalreq->{'field'}'] = {'name':" . '"'
+    . $globalreq->{'name'}
+    . '","fields":['
+    . $globalreq->{'reqlist'} . "]};\n";
+}
+
+print <<EOTMPL;
+</script>
+<table width="100%">
+  <tr class="grid_header">
+    <td class="norm title_info" width="20%">
+      $param_hash{'orderstext'}
+    </td>
+EOTMPL
+
+if ( $param_hash{'gotmeds'} ) {
+  print
+    qq(<td class="rowlabel" style="padding-left:5px" width="$param_hash{'barwidth'}%">);
+  if ( $param_hash{'medperm'} ) {
+    print qq(<a href="ibex4p.ibx?p=$param_hash{'ibex'});
+    if ( $param_hash{'cpwnum'} ) {
+      print "&cpw=$param_hash{'cpwnum'}";
+    }
+    print q[" target="_top">], $param_hash{'medstext'}, '</a>';
+  }
+  else {
+    print $param_hash{'medstext'};
+  }
+  print '</td>';
+}
+
+if ( $param_hash{'gotres'} ) {
+  my $results_viewer = $param_hash{'dbresults'} ? 'ibex7g.ibx' : 'ibex5r.ibx';
+  print '<td class="rowlabel" style="padding-left:5px">';
+  if ( $param_hash{'resperm'} ) {
+    print qq(<a href="$results_viewer?p=$param_hash{'ibex'});
+    if ( $param_hash{'cpwnum'} ) {
+      print "&cpw=$param_hash{'cpwnum'}";
+    }
+    print q[" target="_top"> ], $param_hash{'restext'}, '</a>';
+  }
+  else {
+    print $param_hash{'restext'};
+  }
+  print '</td>';
+}
+
+my $search_radio_btns;
+foreach my $key ( sort keys %{ $param_hash{'search_type'} } ) {
+  if (    ( $order_search eq 'P' && $key eq 'pathway' )
+       || ( $order_search eq 'C' && $key eq 'service_code' )
+       || ( $order_search eq 'N' && $key eq 'service_name' ) )
+  {
+    $search_radio_btns .=
+        '<INPUT TYPE="radio" NAME="m" value="'
+      . $key
+      . '" CHECKED>'
+      . $param_hash{'search_type'}->{ $key } . "\n";
+  }
+  else {
+    $search_radio_btns .=
+        '<INPUT TYPE="radio" NAME="m" value="'
+      . $key . '">'
+      . $param_hash{'search_type'}->{ $key } . "\n";
+  }
+}
+
+print <<EOTMPL;
+  </tr>
+</table>
+<table border="0" cellpadding="0" cellspacing="0">
+<tr>
+  <td valign="top">
+  <span class="title_info">$param_hash{'selectsearchtext'}</span>
+  <br>
+  $search_radio_btns
+  <br>
+  $param_hash{'search'}
+  <br>
+EOTMPL
+
+foreach my $pathway ( @{ $param_hash{'pathways'} } ) {
+	if ($pathway->{'desc'} =~ /Blank*/){
+		print
+         qq(&nbsp;&nbsp;<span style="background-color:lightgrey;width:240px;display: inline-block">&nbsp;&nbsp;</span>) . '</a><br>';
+		}
+		else {
+  print
+   qq(&nbsp;&nbsp;<span class="color-pathway" style="background-color:$pathway->{'color'};">&nbsp;&nbsp;&nbsp;</span><a href="$pathway->{'prog'}?p=$pathway->{'ibex'}&n=$pathway->{'num'}">) . IBEX::Escape::html_partial_escape($pathway->{'desc'}) . '</a><br>';
+   }
+}
+
+if ( $param_hash{'genoe'} ) {
+  print <<EOTMPL;
+  <form id="gen_oe_list" action="ibex39.ibx" method="POST">
+    <input type="hidden" name="p" value="$param_hash{'ibex'}">
+    <table class="grid">
+      <tr class="grid_header">
+        <TH colspan="2">$param_hash{'orderstext'}</TH>
+      </tr>
+EOTMPL
+
+  foreach my $box ( @{ $param_hash{'gen_orders_box_loop'} } ) {
+    print '<tr class="data_row0"><td class="grid">',
+      qq(<input type="CHECKBOX" name="$box->{'gen_orders_name'}" value="X">$box->{'gen_orders_desc'}),
+      '</td></tr>';
+  }
+
+  if ( $param_hash{'mypatients'} ) {
+    my $onclick = q[disableSubmits('gen_oe_list');];
+    print '<tr class="grid_header"><TH colspan="2">',
+      qq(<input type="submit" value="$param_hash{'entertext'}" onclick="$onclick">),
+      qq(<input type="submit" name="bis" value="$param_hash{'repeattext'}" onclick="$onclick">),
+      '</TH></tr>';
+  }
+  print '</table></form>';
+}
+
+print <<EOTMPL;
+  </td>
+  <td valign="top">
+  <table class="grid">
+  	$param_hash{'ccd_confirmation'}
+    $param_hash{'alg_hist'}
+    $param_hash{'curr_drug'}
+    $param_hash{'curr_med_serv'}
+    $param_hash{'curr_rx'}
+  </table>
+  <form method="POST" action="ibex6b.ibx" name="forma" id="orders_form" onsubmit="if(checkRequired('orders_form', reqFields)){ var dosubmit=notsubmitted; notsubmitted=false; return(dosubmit);} else { return(false); }">
+    <input type="hidden" name="p" value="$param_hash{'ibex'}">
+    <a name="grp1"></a>
+    <table class="grid" width="100%" style="margin-bottom:-2px">
+      <tr class="entry_row">
+        <td colspan="2" valign="TOP">
+EOTMPL
+
+print IBEX::Escape::html_partial_escape($param_hash{'pathname'});
+
+print <<EOTMPL;
+        </td>
+      </tr>
+      <tr class="entry_row">
+        <td colspan="2" align="left">
+          &nbsp;
+EOTMPL
+
+if ( $NUM ) {
+  print q[<input type="checkbox" onclick="checkAll(this, 'selall')" name="seldes"]
+    . ( $param_hash{'selectboxes'} ? ' checked' : '' )
+    . ">$param_hash{'seldesall'}";
+  print '<input type="hidden" id="selall" name="selall" value="'
+    . ( $param_hash{'selectboxes'} ? 'S' : 'D' ) . '">';
+}
+print '</td></tr>';
+
+if ( $param_hash{'genoe'} ) {
+  print '<tr class="data_row0">',
+    '<td class="grid" colspan="2">',
+    $param_hash{'reasontext'}, ':',
+    '<input type="text" name="global:REASON" size="40" maxlength="60">',
+    '</td>',
+    '</tr>';
+}
+
+if ( $param_hash{'custord'} ) {
+  print '<tr class="entry_row">',
+    '<td class="grid" colspan="2" align="left">',
+    $param_hash{'custord'},
+    '</td>',
+    '</tr>',
+    '<tr class="data_row0">',
+    '<td class="grid" colspan="2">',
+    '<input type="checkbox" id="custom_check" name="S|CUSTOM|quantity|checkbox" value="1">',
+    '<input type="text" id="custom_text" name="S|CUSTOM|name|textbox" size="40" maxlength="80" onclick="checkCustom()">',
+    '</td>',
+    '</tr>';
+}
+print '</table>';
+
+# use a counter to make unique table ID.
+my $table_id_counter = 1;
+
+foreach my $grp ( @{ $param_hash{'grploop'} } ) {
+  if ( $grp->{'grptitle'} ) {
+    print '<table class="grid" width="100%" style="margin:-2 0 -2 0">',
+      "\n",
+      '<tr class="entry_row">', "\n",
+      '<td class="grid" colspan="2" align="left">',
+      IBEX::Escape::html_partial_escape($grp->{'grptitle'}),
+      '</td>', "\n",
+      "</tr>\n";
+  }
+  else {
+    # Use a unique string as table id instead of user grp->{numcode}
+    # to avoid troubles caused by special characters
+    my $table_id = 'table_id_'. $table_id_counter;
+    $table_id_counter++;
+    if ( $grp->{'evenorder'} ) {
+      print '<tr class="data_row0">', "\n";
+    }
+
+    print '<td class="grid" width="50%" valign="top">', "\n";
+
+    if ( $grp->{'selectquant'} ) {
+      print '<select name="', $grp->{'selectquant'}, '"';
+
+      if ( $grp->{'dropdownjs'} ) {
+        print qq[ onChange="setQueries(this, '$grp->{'numcode'}', 'dropdown', this.selectedIndex > 0, '$table_id');"];
+      }
+
+      print '>', $grp->{'selectquantopts'}, '</select>', "\n";
+    }
+    elsif ( $grp->{'numcode'} ) {
+      print '<input type="CHECKBOX"'
+        . ( ( $grp->{'checked'} || $grp->{'defaulted'} ) ? ' checked' : '' )
+        . qq[ name="$grp->{'checkname'}" value="1"]
+        . (
+            $grp->{'checkboxjs'}
+            ? qq[ onclick="setQueries(this, '$grp->{'numcode'}', 'checkbox', this.checked, '$table_id');"]
+            : ''
+          ) . ">\n";
+    }
+
+    if ( $grp->{'sendnow'} ) {
+      print '<span class="order_send_now">&nbsp;&nbsp;&nbsp;</span>',
+        "\n";
+    }
+
+    if ( $grp->{'prevorder'} ) {
+      print '<span class="order_exists">&nbsp;&nbsp;&nbsp;</span>',
+        "\n";
+    }
+
+    if ( $grp->{'textname'} ) {
+      print '<input type="text" name="', $grp->{'textname'},
+        '" size="25" maxlength="80" value="', $grp->{'ordername'}, '">',
+        "\n";
+    }
+    elsif ( $grp->{'lmrp'} ) {
+      print
+        qq[<a class="lmrp" title="$grp->{'lmrptitle'}" href="javascript:cptow('$grp->{'lmrp'}')">$grp->{'ordername'} ($grp->{'lmrp'})</a>\n];
+    }
+    else {
+      print $grp->{'ordername'};
+    }
+
+    if ( $grp->{'rulesdisp'} ) {
+      print '<div class="strong_info">', $grp->{'rulesdisp'},
+        "</div>\n";
+    }
+
+    print '<table class="HIDE" id="', $table_id,
+      '" style="empty-cells:show;display:',
+      ( $grp->{'dispblocktype'} ? 'block' : 'none' ), '">', "\n";
+
+    if ( $grp->{'emptydata'} ) {
+      print '<td class="grid"></td>', "\n";
+    }
+    else {
+      foreach (@{$grp->{'displayorders'}}) {
+        print '<tr><td ',
+          ($_->{'colspan'} ? qq[colspan="$_->{'colspan'}"] : ''),
+          ($_->{'required'} ? ' class="required_field"' : '' ), '>',
+          "\n", $_->{'data'}, '</td>', "\n", '<td>';
+        if ( $_->{'pagername'} ) {
+          print '<input type="hidden" name="', $_->{'pagername'}, '">';
+        }
+
+        if ($_->{'super_search'}) {
+          print $_->{'super_search'};
+        }
+
+        if ($_->{'selectloop'} && @{$_->{'selectloop'}}) {
+          print '<span style="white-space: nowrap;">';
+          foreach ( @{ $_->{'selectloop'} } ) {
+            if ( $_->{'widget'} ) {
+              print $_->{'widget'}, "\n";
+            }
+            else {
+              print '<select name="', $_->{'selectname'}, '" ','>', "\n",
+                $_->{'options'}, "\n",
+                '</select>', "\n",
+                $_->{'delimiter'};
+            }
+          }
+          print '</span>';
+        }
+        elsif ( $_->{'instruction'} ) {
+          print '<input type="hidden" name="', $_->{'name'},
+           '" value="', $_->{'data'}, '">', "\n";
+        }
+        elsif ( $_->{'textqueryname'} ) {
+          my $id = $_->{'textqueryname'};
+          $id =~ s/[\|\^\s]/_/g;
+          print qq[<input type="text" name="$_->{'textqueryname'}" size="$_->{'textquerysize'}" ]
+                . qq[maxlength="$_->{'textquerylength'}" value="$_->{'textqueryval'}" id="$id">];
+
+          if ( $_->{'diag'} ) {
+            my $dx_code_system = find_dx_search_type();
+            print qq[<a href="#" onclick="diagnosisSearch('$id', '$dx_code_system')">$_->{'searchtext'}</a>];
+          }
+          elsif ( $_->{'bp'} ) {
+            print '<input type="hidden" name="', $_->{'textqueryname'},
+              '" value="/">/', "\n";
+            print '<input type="text" name="', $_->{'bptextqueryname'},
+              '" size="', $_->{'bptextquerysize'}, '" maxlength="',
+              $_->{'bptextquerylength'}, '" value="',
+              $_->{'bptextqueryval'}, '">', "\n";
+          }
+        }
+        print "</td></tr>\n";
+      }
+    }
+    print "</table>\n";
+    print "</td>\n";
+    unless ( $grp->{'evenorder'} ) {
+      print "</tr>\n";
+    }
+  }
+}
+
+print '<table class="grid" width="100%">', "\n";
+if ( $param_hash{'sendnowtext'} ) {
+  print '<tr class="entry_row">', "\n",
+    '<td class="grid" align="left" colspan="2">', "\n",
+    '&nbsp;<SPAN CLASS="order_send_now">&nbsp;&nbsp;&nbsp;</SPAN>',
+    $param_hash{'sendnowtext'}, "\n",
+    '</td>', "\n",
+    "</tr>\n";
+}
+
+if ( $param_hash{'prevordtext'} ) {
+  print '<tr class="entry_row">',
+    '<td class="grid" align="left" colspan="2">',
+    '&nbsp;<SPAN CLASS="order_exists">&nbsp;&nbsp;&nbsp;</SPAN>',
+    $param_hash{'prevordtext'},
+    '</td>',
+    '</tr>';
+}
+
+print <<EOTMPL;
+  <tr class="data_row0">
+    <td class="grid" colspan="2" align="center">
+      <span class="required_field">
+        Ordering Physician:
+      </span>
+EOTMPL
+
+my $drs_name = "Attending";
+my $drs_num;
+if ($user_settings{'type'} eq 'D' && $user_settings{'hospid'} =~ /\S/) {
+  $drs_name = "$user_settings{'last'}, $user_settings{'first'}";
+  $drs_num = $user_number;
+}
+elsif ($patient->{'doctor'} && $users{$patient->{'doctor'}}->{'hospid'} =~ /\S/) {
+  $drs_num = $patient->{'doctor'};
+  $drs_name = "$users{$drs_num}->{'last'}, $users{$drs_num}->{'first'}";
+}
+
+print qq[<span class="super_search" onclick="showOptions('drs|disp');">
+          <input type="text" value="$drs_name" id="drs|disp" name="drs|disp" size="20">
+         </span>
+         <input type="hidden" name="drs" id="drs" value="$drs_num">
+         <span class="super_search" onclick="showOptions('drsoo|disp');">
+           <input type="text" value="Ordering Only" id="drsoo|disp" name="drsoo|disp" size="20">
+         </span>
+         <input type="hidden" name="drsoo" id="drsoo" value=""><br>];
+
+unless ( $param_hash{'genoe'} ) {
+  print "<table>";
+  foreach ( @{ $param_hash{'displayonce'} } ) {
+    print "<tr>\n",
+      '<td colspan="', $_->{'colspan'}, '"',
+      ( $_->{'required'} ? ' class="required_field"' : '' ), '>', "\n",
+      $_->{'data'}, "\n",
+      '</td><td>', "\n";
+
+    if ( $_->{'pagername'} ) {
+      print '<input type="hidden" name="global:', $_->{'pagername'},'">', "\n";
+    }
+
+    if ($_->{'super_search'}) {
+      print $_->{'super_search'};
+    }
+
+    foreach ( @{ $_->{'selectloop'} } ) {
+      if ( $_->{'widget'} ) {
+        print $_->{'widget'}, "\n";
+      }
+      else {
+        print '<select name="', $_->{'selectname'}, '" ','>', "\n",
+          $_->{'options'}, "\n",
+          '</select>', "\n",
+          $_->{'delimiter'};
+      }
+    }
+
+    if ($_->{'textqueryname'}) {
+      my $id = $_->{'textqueryname'};
+      $id =~ s/[\|\^\s]/_/g;
+      print qq[<input type="text" name="$_->{'textqueryname'}" size="$_->{'textquerysize'}" ]
+            . qq[maxlength="$_->{'textquerylength'}" value="$_->{'textqueryval'}" id="$id">];
+
+      if ($_->{'diag'}) {
+        my $dx_code_system = find_dx_search_type();
+        print qq[<a href="#" onclick="diagnosisSearch('$id', '$dx_code_system')">$_->{'searchtext'}</a>];
+      }
+    }
+    print "</td></tr>\n";
+  }
+  print "</table>\n";
+}
+
+print '</td></tr>', "\n", '<tr class="entry_row">', "\n",
+  '<td class="grid" colspan="2">', "\n",
+  '<input type="SUBMIT" name="enterbutton" value="',
+  $param_hash{'entertext'}, '">', "\n";
+
+if ($perms->is_at_least_read(IBEX::Permission::MY_TASKS())) {
+  print '<input type="SUBMIT" name="entertask" value="',
+  $param_hash{'entertasktext'}, '">', "\n";
+}
+
+if ( $param_hash{'medperm'} ) {
+  print '<input type="SUBMIT" name="entermed" value="',
+    $param_hash{'entermedtext'}, '">', "\n",;
+  print '<input type="HIDDEN" name="cpw" value="',
+    $param_hash{'cpwnum'}, '">', "\n",;
+}
+
+print '<input type="SUBMIT" name="bis" value="',
+  $param_hash{'repeattext'}, '"></td>', "\n", '</tr>', "\n",
+  '<tr class="entry_row">', "\n", '<td class="grid" colspan="2">',
+  "\n",;
+
+if ( @{ $param_hash{'printerloop'} } > 0 ) {
+  foreach ( @{ $param_hash{'printerloop'} } ) {
+    print '<input type="RADIO" name="prn" value="', $_->{'prnval'}, '"',
+      ( $_->{'prnchecked'} ? 'checked' : '' ), '>', $_->{'prndesc'},
+      "\n";
+  }
+}
+else {
+  print '<input type="HIDDEN" name="prn" value="', $param_hash{'prnval'}, '">',
+    "\n";
+}
+
+print "</td></tr></table></form>\n";
+
+if ( @{ $param_hash{'prevorders'} } > 0 ) {
+  print '<table class="grid" align="center">',
+    '<tr class="grid_header">',
+    '<th align="left" COLSPAN=4>',
+    $param_hash{'ordhisttext'},
+    '</th>',
+    "</tr>\n",
+    '<tr class="grid_header">',
+    '<th>', $param_hash{'servicetext'}, '</th>',
+    '<th>', $param_hash{'qtytext'},     '</th>',
+    '<th>', $param_hash{'entrytext'},   '</th>',
+    '<th>', $param_hash{'datetext'},    '</th>',
+    "</tr>\n";
+  my $ctr;
+  foreach ( @{ $param_hash{'prevorders'} } ) {
+    print '<tr class="data_row', ( ++$ctr % 2 ? '0' : '1' ), '">',
+      '<td class="grid">', $_->{'ordername'},  '</td>',
+      '<td class="grid">', $_->{'orderqty'},   '</td>',
+      '<td class="grid">', $users{$_->{'orderentry'}}->{'init'}, '</td>',
+      '<td class="grid">', $_->{'orderdate'},  '</td>',
+      "</tr>\n";
+  }
+
+  print '</table>';
+}
+
+print '</td></tr></table>', $MP->bottom();
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX, {'idb' => $IDB});
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => IBEX::Time::timestamp(),
+  'user'     => $user_number,
+  'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'ORDERS ACCESSED',
+  'data'     => [],
+}));
+# Return a rendered options list string to avoid <tmpl_loop>s in the template file
+sub create_opts {
+  my $opts_ref = shift;
+  return join(
+    '',
+    map {
+          '<option value="'
+        . $_->{'optval'} . '"'
+        . $_->{'selected'}
+        . ">$_->{'optdesc'}</option>"
+      } @{ $opts_ref }
+  );
+}
+
+##switch the order of the columns and the rows : A B becomes A D
+##                                               C D         B E
+##                                               E F         C F
+sub col_row_switch {
+  my ( $properorder, $looparray ) = @_;
+  my $counter;
+  foreach my $row ( @{ $properorder } ) {
+    foreach my $column ( @{ $row } ) {
+      $column->{'evenorder'} = $counter % 2 == 0;
+      push @{ $looparray }, $column;
+      $counter++;
+    }
+  }
+}
+
+sub display_queries {
+  my $query_info = shift;
+
+  next unless $query_info->{'name'} =~ /\S/;
+
+  my $field_name =
+    $query_info->{'service_type'} ?
+    "$query_info->{'service_type'}|$query_info->{'service_code'}|$query_info->{'field'}|$query_info->{'type'}" :
+    $query_info->{'field'};
+
+  my $svcname = $query_info->{'name'};
+  $svcname =~ s/\\/\\\\/g;    ##escape for js
+
+  my %queryhash;
+  if ( $query_info->{'required'} && $query_info->{'type'} ne 'time' && $query_info->{'type'} ne 'dateonly' && $query_info->{'type'} ne 'timeonly') {
+    if ( $query_info->{'service_type'} ) {
+      my $primfield = "$query_info->{'service_type'}|$query_info->{'service_code'}|quantity|$query_info->{'quantity_type'}";
+      if ( $svcname ) {
+        $svcname .= ' for ' . $query_info->{'service_name'};    ##localization problem
+      }
+
+      $CONTROLS{$primfield}{$field_name} = $svcname;
+    }
+    elsif ( $query_info->{'field'} =~ /^global\:/ ) {
+      $CONTROLS{$field_name}{$field_name} = $svcname;
+    }
+    else {
+      my @cds = split( /\|/, $reqonce{ substr( $query_info->{'field'}, 7 ) } );
+      foreach my $cd ( @cds ) {
+        my ( $cd, $dd ) = split( /\~/, $cd );
+        my $primfield = "S|$cd|quantity|$dd";
+        $CONTROLS{$primfield}{$field_name} = $svcname;
+      }
+    }
+  }
+
+  my @selectloop;
+  my @timefields; ## different kind of time/date fields require different time measurements);
+  if ( $query_info->{'type'} eq 'code' || $query_info->{'type'} eq 'other' ) {
+    my $codes = $order_codes->get_values( $query_info->{'type_options'} );
+    my $max_length = $query_info->{'max_length'};
+
+    ## If we have a dropdown or other, we need to allow any values typed in to be allowed
+    ## The value for a dropdown or other should be what's displayed, when the dropdown needs the code
+    my ($ddoo, $default_to_use);
+    my $search_box_id = $field_name;
+    if ($query_info->{'type'} eq 'other') {
+      $ddoo = 'true';
+    }
+    else {
+      $ddoo = 'false';
+      $default_to_use = $query_info->{'default'};
+      $search_box_id .= '|disp';
+      for my $code_key (keys %$codes) {
+        my $code_length = length($codes->{$code_key}{'name'});
+        $max_length = $code_length if $code_length > $max_length;
+      }
+    }
+
+    my $gender = (!$patient->{'gender'}
+                  || $query_info->{'gender_defaults'} ne 'Y'
+                  || $patient->{'gender'} eq 'U'
+                 ) ? 'O' : $patient->{'gender'};
+
+    $queryhash{'super_search'} = qq[<span class="super_search" onClick="showOptions('$search_box_id');">
+                                      <input type="text" size="20" id="$search_box_id" name="$search_box_id"
+                                             value="$codes->{$query_info->{'default'}}{'name'}" maxlength="$max_length"
+                                             onfocus="createQueryCodesetSearch('$field_name', '$query_info->{'type_options'}', $site_settings{'svccs'}, $ddoo, '$query_info->{'field'}', '$query_info->{'service_code'}', '$gender');">
+                                    </span>];
+
+    ##We need the hidden field for the code if we aren't doing a dropdown or other
+    unless ($query_info->{'type'} eq 'other') {
+      $queryhash{'super_search'} .= qq[<input name="$field_name" value="$default_to_use"
+                                              type="hidden" id="$field_name|hidden">];
+    }
+  }
+  elsif ( $query_info->{'type'} eq 'diagnosis' ) {
+    $queryhash{'diag'} = 1;
+
+    my $texthashref = do_textbox( $field_name, 10, $query_info->{'default'} );
+    $queryhash{$_} = $texthashref->{ $_ } for keys %{$texthashref}; ## add the returned values to the hash
+    $queryhash{'searchtext'} = 'Search';
+  }
+  elsif ( $query_info->{'type'} eq 'time' ) {
+    $has_widget = 1;
+    @timefields = qw(year month day hour minute);
+    my $datetime = $year . $mon . $dayu . $hour . $min . "00";
+    $datetime = $query_info->{'default'} . "00"
+      if ( length( $query_info->{'default'} ) == 12 );
+    $field_name .= $query_info->{'service_type'} ? '|' : ':';
+
+    push(
+          @selectloop,
+          {
+            'widget' =>
+              IBEX::LocalizedDateTimeEntry::long_widget(
+                                              {
+                                                'prefix' => $field_name,
+                                                'datetime' => $datetime,
+                                                'type'     => 'S',
+                                                'beg_year' => $year - 1,
+                                                'end_year' => $year + 1,
+                                                'split_time'   => 1,
+                                                'no_blanks'    => $query_info->{'required'},
+                                                'custom_setup' => 1
+                                              }
+              )
+          }
+        );
+  }
+  elsif ( $query_info->{'type'} eq 'dateonly' ) {
+    $has_widget = 1;
+    @timefields = qw(year month day);
+    my $datetime = $year . $mon . $dayu;
+    $datetime = $query_info->{'default'} if length( $query_info->{'default'} ) == 8;
+    $field_name .= $query_info->{'service_type'} ? '|' : ':';
+    push(
+          @selectloop,
+          {
+            'widget' =>
+              IBEX::LocalizedDateTimeEntry::short_widget(
+                                              {
+                                                'prefix' => $field_name,
+                                                'datetime' => $datetime,
+                                                'type'     => 'S',
+                                                'beg_year' => $year - 1,
+                                                'end_year' => $year + 1,
+                                                'no_blanks'    => $query_info->{'required'},
+                                                'custom_setup' => 1
+                                              }
+              )
+          }
+        );
+  }
+  elsif ( $query_info->{'type'} eq 'timeonly' ) {
+    @timefields = qw(hour minute);
+    if ( length( $query_info->{'default'} ) == 4 ) {
+      $hour = substr( $query_info->{'default'}, 0, 2 );
+      $min  = substr( $query_info->{'default'}, 2, 2 );
+    }
+
+    $field_name .= $query_info->{'service_type'} ? '|' : ':';
+
+    my @hours =
+      map { sprintf '%02d', $_ } ( 0 .. 23 );    ##changed from 1 .. 24
+    my @minutes =
+      map { sprintf '%02d', $_ } ( 0 .. 59 );    ##changed from 1 .. 60
+
+    unless ( $query_info->{'required'} ) {
+      unshift @hours,   '';
+      unshift @minutes, '';
+    }
+
+    push @selectloop,
+      do_opt_list( $field_name . 'hour', $hour, \@hours, ':' ),
+      do_opt_list( $field_name . 'minute', $min, \@minutes );
+  }
+  else {
+    my $texthashref = do_textbox( $field_name, $query_info->{'max_length'}, $query_info->{'default'} );
+    $queryhash{ $_ } = $texthashref->{ $_ } for keys %{ $texthashref };
+
+    numeric_type(
+                  "$query_info->{'name'} for $query_info->{'service_name'}",
+                  $field_name,
+                  $query_info->{'max_length'},
+                  $query_info->{'field'} =~ /^global\:/
+                  ? $field_name
+                  : "$query_info->{'service_type'}|$query_info->{'service_code'}|quantity|$query_info->{'quantity_type'}"
+                ) if $query_info->{'type'} eq 'number';
+  }
+
+  $queryhash{'selectloop'} = \@selectloop;
+
+  return \%queryhash;
+}
+
+##use an array for creating a hash reference with the value and display same for a drop-down
+sub do_opt_list {
+  my ( $id, $sel, $list, $delimiter ) = @_;
+  my @options;
+
+  ##for each item in the list array, the value of the option will be the same as what is displayed in the drop-down
+  foreach my $option ( @{ $list } ) {
+    push @options,
+      {
+        'optval'   => $option,
+        'optdesc'  => $option,
+        'selected' => $sel eq $option ? 'selected' : ''
+      };
+  }
+
+  return {
+    'selectname' => $id,
+    'delimiter'  => $delimiter,    ##what to print after the select box
+    'options' => create_opts( \@options )
+         };
+}
+
+## create a hash refernce with info for displaying text boxes
+sub do_textbox {
+  my $size = $_[1] > 30 ? 30 : $_[1];
+  $size = 5 if $size < 5;
+
+  return {
+          'textqueryname'   => $_[0],
+          'textquerysize'   => $size,
+          'textquerylength' => $_[1],
+          'textqueryval' => IBEX::Escape::html_escape( $_[2] )
+         };
+}
+
+## return a hash reference for displaying the small Orders box when generic OE is used
+sub gen_orders_box {
+  my $ordered = 'ord' . $_[0];
+  my %ordstatus;
+
+  ##the only status options for non-labs are O and D
+  if ( $patient->{ $ordered } eq 'O' ) {
+    $ordstatus{'gen_orders_name'} = "o$_[1]";
+    $ordstatus{'gen_orders_desc'} =
+      "$_[2] Done";    ##localization problem
+  }
+  else {
+    $ordstatus{'gen_orders_name'} = "d$_[1]";
+    $ordstatus{'gen_orders_desc'} =
+      "Order $_[2]";    ##localization problem
+  }
+  return \%ordstatus;
+}
+
+## Method: get_service_codes
+##
+## Purpose: Parse the ibexrules.xml file for the service codes for a particular
+##          rule id.
+##
+## Parameters: 0 - Rule id
+##             1 - Path to the ibexrules.xml
+##
+## Returns: array of service codes
+sub get_service_codes {
+  my( $rule_id, $rules_xml ) = @_;
+  require XML::Simple;
+
+  my $xml_content = XML::Simple::XMLin( $rules_xml, KeyAttr => 'id' );
+
+  my @service_codes = split /\|/, $xml_content->{'risk_rule'}->{$rule_id}->{'meta_data'}->{'service_codes'};
+
+  return @service_codes;
+}
+
+sub grp {
+  my $orgref  = shift;
+  my $instr   = shift;
+  my $grphash = shift;
+
+  my %grpoutputhash;
+  my $numcode = $grphash->{'num'};
+
+  if ( $numcode ) {
+    $grpoutputhash{'checked'} = 1
+      if $grphash->{'defaulted'} eq 'Y'
+        || ( $RULES{ $numcode }->[0] && !$previous_orders{ $numcode } )
+        || $selectall;
+    $grpoutputhash{'numcode'} = $numcode;
+
+    my $dd;
+    if ( $grphash->{'max'} > 1 ) {
+      $grpoutputhash{'selectquant'} = "$grphash->{'type'}|$numcode|quantity|dropdown";
+
+      my @selectquantloop;
+      push @selectquantloop, { 'quantity' => "" };
+      for my $quantity ( 1 .. $grphash->{'max'} ) {
+        my $quantityvalue = $quantity;
+        if ( $quantity == 1 && $grpoutputhash{'checked'} == 1 ) {
+          $quantityvalue .= ' selected';
+        }
+
+        push @selectquantloop,
+          {
+            'quantity'        => $quantityvalue,
+            'quantitydisplay' => $quantity
+          };
+      }
+      $grpoutputhash{'selectquantopts'} = join(
+        '',
+        map {
+          "<option value=$_->{'quantity'}>$_->{'quantitydisplay'}</option>"
+          } @selectquantloop
+      );
+
+      if (    $grphash->{'face'} ne SUPPLY && $grphash->{'face'} =~ /\S/ ) {
+        $grpoutputhash{'dropdownjs'} = 1 if $grphash->{'type'} eq 'S';
+        $dd = 'dropdown';
+      }
+    }
+    else {
+      $grpoutputhash{'checkname'} = "$grphash->{'type'}|$numcode|quantity|checkbox";
+      $grpoutputhash{'checkboxjs'} = 1 if $grphash->{'type'} eq 'S';
+      $dd = 'checkbox';
+    }
+    my $lmrpcpt;
+
+    if (    $grphash->{'task'} eq 'N'
+         && $orgref->{'gotord'} eq 'S'
+         && $orgref->{'gotrad'} eq 'S' )
+    {
+      $grpoutputhash{'sendnow'} = 1;
+      $param_hash{'sendnowtext'} =
+        'Order will be sent across interface immediately.';
+    }
+
+    if ( $previous_orders{ $numcode } ) {
+      $grpoutputhash{'prevorder'} = 1;
+      $param_hash{'prevordtext'} =
+        'Previous order exists for this service';
+    }
+
+    $grpoutputhash{'ordername'} = $grphash->{'name'};
+
+    $lmrpcpt = $grphash->{'cpt'} if $orgref->{'hospstate'};
+
+    if ( $grphash->{'face'} eq 'Q' ) {
+      $grpoutputhash{'textname'} = "$grphash->{'type'}|$numcode|name|textbox";
+    }
+    elsif (    $orgref->{'hospstate'} eq $paticd{ $lmrpcpt }{'type'}
+            && $lmrpcpt
+            && $paticd{ $lmrpcpt }
+            && $CPT{ $lmrpcpt } )
+    { ##only show the lmrp is defined if there is a valid state code (found in %CPT)
+      $grpoutputhash{'lmrp'} = $lmrpcpt;
+      $grpoutputhash{'lmrptitle'} = 'Meets medical necessity as defined by LMRP';
+    }
+
+    ######## display fields for each test ######
+    $grpoutputhash{'dispblocktype'} = $grpoutputhash{'checked'} ? 1 : 0;
+    $grpoutputhash{'rulesdisp'} = $RULES{ $numcode }->[1];
+
+    my @displayorders;
+
+    ##pre-populate $order_codes with values that will be used, as it is faster than loading each value individually
+    my @ord_code_set_names;
+    foreach my $key ( keys %{ $displayeachorder{$numcode} } ) {
+      if ( $displayeachorder{$numcode}->{$key}->{'type_options'} =~ /\S/ &&
+           $displayeachorder{$numcode}->{$key}->{'default'} =~ /\S/ ) {
+        push @ord_code_set_names,
+          {
+            'codeset' => $displayeachorder{$numcode}->{$_}->{'type_options'},
+            'value'   => $displayeachorder{$numcode}->{$_}->{'default'}
+          };
+      }
+    }
+
+    $order_codes->add_new_values( @ord_code_set_names );
+
+    foreach my $field (
+      sort {
+        ( $displayeachorder{$numcode}{$a}->{'priority'} <=> $displayeachorder{$numcode}{$b}->{'priority'} ) ||
+          ( $displayeachorder{$numcode}{$a}->{'name'} cmp $displayeachorder{$numcode}{$b}->{'name'} )
+      }
+      keys %{ $displayeachorder{$numcode} }
+      ) {
+      my( $fld, $type, $req );
+
+      $fld  = $displayeachorder{$numcode}{$field}{'field'};
+      $type = $displayeachorder{$numcode}{$field}{'type'};
+      $req  = $displayeachorder{$numcode}{$field}{'required'};
+
+      # The first group of types are info table headers
+      my $name = "$grphash->{'type'}|$numcode|$fld|$type";
+      if ( $type eq 'instruction' ) {
+        $instr->{$fld} =~ s/[\^\n]/<br>/g;    ##replace new lines or carets, which used to be used instead of new lines
+        push @displayorders,
+          {
+            'data'        => $instr->{$fld},
+            'colspan'     => 2,
+            'required'    => $req,
+            'numcode'     => $numcode,
+            'instruction' => 1,
+            'name'        => $name,
+          };
+        next;                                 # Instruction processing is done at this point
+      }
+
+      $displayeachorder{$numcode}{$field}{'quantity_type'} = $dd;
+      $displayeachorder{$numcode}{$field}{'service_type'}  = $grphash->{'type'};
+      $displayeachorder{$numcode}{$field}{'service_name'}  = $grphash->{'name'};
+      $displayeachorder{$numcode}{$field}{'service_code'}  = $numcode;
+
+      my $displayordershash = display_queries( $displayeachorder{$numcode}{$field} );
+
+      $displayordershash->{'data'}      = $displayeachorder{$numcode}{$field}{'name'};
+      $displayordershash->{'pagername'} = $name if $type eq 'apager';
+      $displayordershash->{'required'}  = $req;
+      $displayordershash->{'numcode'}   = $numcode;
+
+      push @displayorders, $displayordershash;
+    }
+
+    $grpoutputhash{'displayorders'} = \@displayorders;
+    ######## end display fields for each test ######
+  }
+  return \%grpoutputhash;
+}
+
+sub numeric_type {
+  my ( $query_desc, $query_name, $max_val, $svc ) = @_;
+  $numeric{ $query_name } =
+    { 'desc' => $query_desc, 'max' => $max_val, 'service' => $svc };
+}
+
+sub sort_once_queries {
+  return $displayonce{$a}->{'priority'}   != $displayonce{$b}->{'priority'} ?
+           $displayonce{$a}->{'priority'} <=> $displayonce{$b}->{'priority'} :
+           $displayonce{$a}->{'name'}     cmp $displayonce{$b}->{'name'};
+}
+
+##use to sort the svc info from the sql statement to go by defaulted desc, svctype, name
+sub sortsvc {
+  $b->{'defaulted'} cmp $a->{'defaulted'}
+    || $a->{'altcode'} <=> $b->{'altcode'}
+    || $a->{'svctype'} <=> $b->{'svctype'}
+    || lc( $a->{'name'} ) cmp lc( $b->{'name'} );
+}
+
+# Method:  find_dx_search_type
+# Purpose: Determine what code system should be searched
+#          for diagnoses
+# Params:  None
+# Returns: Code system to send to the search program
+sub find_dx_search_type {
+  my $icd_setting = $MP->org->org_options->get_option(IBEX::OrgOptions::ICD_REVISION());
+
+  return $icd_setting eq IBEX::OrgOptions::ICD10_TRANSITION() ? IBEX::OrgOptions::ICD10() : $icd_setting;
+}

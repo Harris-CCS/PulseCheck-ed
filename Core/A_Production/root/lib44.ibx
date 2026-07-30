@@ -1,0 +1,90 @@
+# activate and inactivate patients
+#$ACPAT eq 'N' == Activate an inactive patients
+#else $ACPAT == Inactivate patients
+
+package IBEX::PATIENT;
+use strict;
+
+use IBEX::DB;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Time;
+use IBEX::Utils;
+
+sub activate {
+  my ($DB, $SITE, $USER, $ACPAT, $PAT, $reason) = @_;
+  
+  $DB = IBEX::DB->allocate($DB);
+  my ($ORDTABLE, $HSTSITE, $NEWSITE, $DOORD, $ERN, $ERT, $ERC);
+  my $org = $DB->select_row('SELECT orderentry,root FROM org WHERE site=?', $SITE);
+  if (substr($org->{'orderentry'}, 1, 1) eq 'Y') {
+    $ORDTABLE = 'ord_info';
+  } else {
+    $ORDTABLE = 'ord';
+  }
+  my $root = $org->{'root'};
+  $HSTSITE = ($ACPAT eq 'N') ? $SITE * -1 : $SITE;
+  $NEWSITE = $HSTSITE * -1;
+
+  my @ibexlist;
+  if (ref($PAT) eq ref []) {
+    @ibexlist = @{$PAT};
+  } else {
+    $ibexlist[0] = $PAT;
+  }
+  foreach my $IBEX (@ibexlist) {
+    my $pat = $DB->select_row('SELECT ibex,site FROM hst WHERE ibex=? AND site in (?,?)', $IBEX, $HSTSITE, $NEWSITE);
+    IBEX::Utils::wlr('K') unless $pat->{'ibex'};
+    next if ($pat->{'site'} == $NEWSITE);
+
+    $DB->execute($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION'); 
+
+    my $ctr = 1;
+    foreach my $tbl ('alg', 'ced', 'hst', 'trx', 'charting..archive_charts', $ORDTABLE) {
+      my $sql = "UPDATE $tbl SET site=? WHERE ibex=? AND site=?";
+      $DB->execute($sql, $NEWSITE, $IBEX, $HSTSITE);
+      if ($DB->error() && ($tbl ne $ORDTABLE)) {
+        _err($DB, "Invalid update$ctr.");
+      }
+      $ctr++;
+    }
+
+    my $EMR = IBEX::EMR->new($NEWSITE, $IBEX, {'for_writing' => 1});
+    my $wrote_lines;
+    if ($EMR) {
+      my $wording = ($ACPAT eq 'N') ? 'ACTIVATE' : 'INACTIVATE';
+      my @data = (
+        IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+          'value' => (($ACPAT eq 'N') ? 're-' : '' ) . lc($wording),
+        }),
+        IBEX::EMR::Line::DataSegment->new({
+          'type'  => IBEX::EMR::Line::DataSegment::TYPE_TEXT(),
+          'value' => $reason,
+        }), 
+      );
+      my $line = IBEX::EMR::Line->new({
+        'sys_time' => IBEX::Time::timestamp(),
+        'user'     => $USER,
+        'nct'      => '12',
+        'section'  => 'ADMIN',
+        'part'     => $wording,
+        'data'     => \@data,
+      });
+      $wrote_lines = $EMR->write_lines($line);
+    }
+    _err($DB, 'Can not open chart file') unless $wrote_lines;
+    $DB->execute('COMMIT');
+  }
+}
+
+sub _err {
+  my $DB = shift;
+  $DB->execute('ROLLBACK');
+  require 'lib14.ibx';
+  IBEX::HEADER::editcheck(undef, undef, 1, [$_[0]]);
+  exit 0;
+}
+
+1;

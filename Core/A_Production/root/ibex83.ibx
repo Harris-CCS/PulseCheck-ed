@@ -1,0 +1,874 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use Time::Local;
+
+use IBEX::AUTH;
+use IBEX::DataItems;
+use IBEX::die_handler;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Vital_signs;
+use lib54;
+use JSON;
+
+use constant EXPECTED_CORE_VITALS_COUNT => 10;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'ibex83' );
+my ( $IBEX, $ASSESSMENT, $MONITOR_ENTRY, $EDIT, $DEL, $MODE, $GRAPH, $CRAND, $action);
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+     if ( $NAM eq 'p' ) { $IBEX = $VAL; }
+  elsif ( $NAM eq 'n' ) { $EDIT = $VAL; }
+  elsif ( $NAM eq 'a' ) { $ASSESSMENT    = $VAL }
+  elsif ( $NAM eq 'e' ) { $MONITOR_ENTRY = $VAL }
+  elsif ( $NAM eq 'd' ) { $DEL           = $VAL }
+  elsif ( $NAM eq 'm' ) { $MODE          = $VAL }
+  elsif ( $NAM eq 'g' ) { $GRAPH         = $VAL }
+  elsif ( $NAM eq 'action') { $action = $VAL; }
+}
+
+my $showing_inactive = ($MODE eq 'i');
+
+my $DRS  = $MP->drs();
+IBEX::Utils::wlr( 'G' ) if $DRS->permissions()->is_exclude(IBEX::Permission::FLOWSHEET());
+my $fs_write = $DRS->permissions()->is_write(IBEX::Permission::FLOWSHEET());
+my $SITE = $DRS->get_field('site');
+$IBEX = $DRS->get_field('ibex') unless $IBEX;
+
+my $org_opts = $MP->org()->org_options();
+my $org = $MP->org()->get_all_fields();
+my $ROOT = $org->{'root'};
+
+our (%drs_lookups) = ();
+
+# Create a data items object and get the vitals value
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::FLOWSHEET()});
+my $data_item = $di_obj->get(IBEX::DataItems::VITALS());
+
+my $pat = $MP->pat($IBEX);
+my $patient = $pat->get_all_fields();
+
+our $MONFILE = $ROOT . 'link' . $IBEX::DIR . 'mon' . $IBEX::DIR . $IBEX;
+if (    $org->{ 'gotdemo' } eq 'Y'
+     && $org->{ 'gotmon' } eq 'Y'
+     && !( -e $MONFILE ) )
+{
+  require $ROOT . 'link' . $IBEX::DIR . 'mondemo.ibx';
+  mon_demo( $MONFILE );
+}
+
+my ( @VV, @MONITOR_VITALS, $MONITOR_KEY, $MONITOR_DATE );
+if ( $org->{ 'gotmon' } eq 'Y' && -e $MONFILE ) {
+  open my $MON, '<', $MONFILE;
+  while ( <$MON> ) {
+    chomp;
+    if ( ( split /\|/, $_ )[0] eq $MONITOR_ENTRY ) {
+      @VV = split /\|/, $_;
+      $MONITOR_KEY  = shift @VV;
+      $MONITOR_DATE = IBEX::Time::timestamp( shift @VV );
+    } else {
+      push @MONITOR_VITALS, $_;
+    }
+  }
+  close $MON;
+}
+
+my $FMTFILE = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'flow.txt';
+my $emr = IBEX::EMR->new( $SITE, $IBEX, {'idb' => $IDB} );
+my $SYSDATE = IBEX::Time::timestamp();
+
+# Dispatch ajax calls
+if ( $action eq 'getAssessment' ) {
+  vitalAssessment();
+  exit(0);
+}
+
+# Meaningful Use (MU) - Access logging
+# performed after the save/delete->redirect to avoid multiple loggings on a single view.
+unless ( $MODE ) {
+  $MODE = 'a';
+  $emr->write_lines(IBEX::EMR::Line->new({
+    'sys_time' => IBEX::Time::timestamp(),
+    'user'     => $USER,
+    'nct'      => IBEX::EMR::NCT_MEANINGFUL_USE(),
+    'section'  => IBEX::EMR::SECT_ADMIN(),
+    'part'     => 'FLOWSHEET ACCESSED',
+    'data'     => [],
+  }));
+}
+
+if ( $DEL ) {
+  IBEX::Vital_signs::delete_vs_entry ( $MP, $IBEX, $emr, $DEL, $USER );
+  # Restart to allow the proper refresh of the header bar and info since it changed.
+  IBEX::Utils::loc( "ibex83.ibx?p=$IBEX&m=$MODE" );
+}
+
+my ( $HAVEINACTIVE, %SIGNS, @VALS, @FMTS, %chart_doc_ids, %entered_assessments, %lookups, %ATTRIBS );
+
+# Need to reread so we don't show inactived ones
+$emr->reload_emr();
+my $previous_line = {};
+my $custom_assessments;
+foreach my $line ( @{$emr->get_emr_lines()} ) {
+  my $check_line = $previous_line || {};
+  $previous_line = {};
+
+  if ( $line->{ 'nct' } == IBEX::EMR::NCT_DIG_SIG() ) {
+    $SIGNS{ $line->{ 'user' } } = $line->{ 'sys_time' };
+  }
+  elsif ($line->{'nct'} == IBEX::EMR::NCT_FLOWSHEET_VS()) {
+    my @vs_labels = @{IBEX::EMR::Line->new($line)->data()};
+    $entered_assessments{lc $line->{'part'}} = 1;
+    my $chart_vs_sections = [$line->{ 'part' }, @vs_labels];
+    if ($chart_vs_sections->[0] ne IBEX::EMR::SECT_VITAL_SIGNS() && @FMTS == 0 ) {
+      push @FMTS, get_vital_sign_sections();
+    }
+    if ($line->{'part'} ne IBEX::EMR::SECT_VITAL_SIGNS()) {
+      $custom_assessments++;
+    }
+    push @FMTS, $chart_vs_sections;
+  }
+  elsif ( $line->{ 'nct' } == IBEX::EMR::NCT_FLOWSHEET() ) {
+    if ( $check_line->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS() ) {
+      # Catch obsolete entry methods with a mismatch of the doc_id
+      $chart_doc_ids{$line->{'doc_id'}} = $check_line;
+    }
+    my @vs_data = @{IBEX::EMR::Line->new($line)->data()};
+    if ( $line->{ 'status' } eq IBEX::EMR::INACTIVE() ) {
+      $HAVEINACTIVE++;
+      next unless $showing_inactive;
+    }
+    $lookups{ $line->{ 'user' } } = '';
+    if ( $line->{ 'section' } eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB() ) {
+      $ATTRIBS{ $line->{ 'chart_xref' } } = [ @vs_data ];
+    }
+    else {
+      $line->{'vs_data'} = \@vs_data;
+      push @VALS, $line;
+    }
+  }
+  elsif ( $line->{'doc_id'} && $line->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS() ) {
+    $chart_doc_ids{$line->{'doc_id'}} = $line;
+  }
+  else {
+    $previous_line = $line;
+  }
+}
+@VALS = sort { ( $a->{'user_time'} || $a->{'sys_time'} ) <=> ( $b->{'user_time'} || $b->{'sys_time'} ) } @VALS;
+
+# Make sure that the vital sign sections were read in from the chart
+#   If the NCT_FLOWSHEET() line was missing, let's put the sections in now
+if (@FMTS < 1) {
+  push @FMTS, get_vital_sign_sections();
+}
+
+my %inits = map { $_->{'num'} => $_ } pro(keys %lookups, @{$patient}{'primarynurse', 'extender', 'doctor', 'resident', 'drextender'});
+
+require IBEX::HTML::TEMPLATE;
+my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex83.tmpl' );
+
+my $COLSPAN = 2;
+$COLSPAN-- if !$fs_write;
+
+if ( $fs_write ) {
+  my @assessloop;
+  my $sql = 'SELECT name AS filetext FROM dbo.flowsheet_assessments WHERE site=? AND status=? ORDER BY position';
+  while( my $res = $IDB->select_rows( $sql, $SITE, 'A' ) ) {
+    next if $entered_assessments{lc $res->{'filetext'}};
+    $res->{'ibex'} = $IBEX;
+    $res->{'mode'} = $MODE;
+    $res->{'fileval'} = $res->{'filetext'};
+    push @assessloop, $res;
+  }
+  if ( @assessloop ) {
+    $tmpl->param(
+      'assesstext' => 'Assessments',
+      'assessloop' => \@assessloop,
+    );
+  }
+
+  if (@MONITOR_VITALS) {
+    my @monitorloop;
+    for ( 0 .. 23 ) {
+      last unless $MONITOR_VITALS[$_];
+      my @FLDS = split /\|/, $MONITOR_VITALS[$_];
+      my $num_data = grep { $_ =~ /\S/ } @FLDS[ 2 .. 10 ];
+      my $title = ( $num_data > 0 ) ? vital_title( @FLDS ) : '';
+      push @monitorloop, {
+        'ibex'          => $IBEX,
+        'mode'          => $MODE,
+        'vitaltitle'    => $title,
+        'monitor_entry' => $FLDS[0],
+        'monitor_time'  => IBEX::Time::short_time( IBEX::Time::timestamp( $FLDS[1] ) ),
+        'numdata'       => $num_data,
+      };
+    }
+    if ( @monitorloop ) {
+      $tmpl->param(
+        'monitortext' => 'Monitor',
+        'monitorloop' => \@monitorloop,
+      );
+    }
+
+  }
+}
+
+my @FLDS = @{$FMTS[0]};
+my %monitor_data;
+my %fmtshash = (
+  'colspan'       => $COLSPAN,
+  'fldsprint'     => $FLDS[0],
+  'fldsprintlink' => ($EDIT =~ /\S/ && $fs_write),
+  'monitor_text'  => 'Monitor',
+  'ibex'          => $IBEX,
+  'mode'          => $MODE,
+);
+if ($MONITOR_DATE) {
+  $monitor_data{ 'time' } = $MONITOR_DATE;
+  for ( 'bps', 'bpd', 'pulse', 'resp', 'temp', 'pain', 'o21', 'map', 'endtidal' ) {
+    $monitor_data{ $_ } = shift @VV;
+  }
+  $fmtshash{ 'monitor_date_disp' } = IBEX::Time::short_date_time( $MONITOR_DATE )
+}
+
+if ( $EDIT ) {
+  $tmpl->param( 'edit' => $EDIT );
+  foreach my $line ( @VALS ) {
+    if ( $line->{'doc_id'} eq $EDIT && $line->{'status'} ne IBEX::EMR::INACTIVE() ) {
+      $fmtshash{ 'monitor_text' } = 'Edit entry';
+      $fmtshash{ 'monitor_date_disp' } = IBEX::Time::short_date_time( $line->{'user_time'} );
+
+      # set the Vital Sign
+      my @vitals = @{$line->{'vs_data'}};
+
+      if (@vitals < EXPECTED_CORE_VITALS_COUNT) {
+        my $count_at_triage = scalar @{$FMTS[0]};
+        splice @vitals, $count_at_triage - 1, 0, ('') x (EXPECTED_CORE_VITALS_COUNT - $count_at_triage);
+      }
+
+      unshift @{$FMTS[0]}, IBEX::EMR::SECT_VITAL_SIGNS();
+
+      my @attrs = @{ $ATTRIBS{$line->{'chart_xref'}} };
+      for ( 'bp', 'pulse', 'resp', 'temp', 'pain', 'o21', 'time', 'map', 'endtidal' ) {
+        # set the values
+        if ( $_ eq 'bp' ) {
+          ( $monitor_data{ 'bps' }, $monitor_data{ 'bpd' } ) = split( /\//, shift @vitals );
+        }
+        elsif ( $_ eq 'time' ) {
+          shift @vitals; # don't use the time/date in the vitals data.
+          $monitor_data{ $_ } = $line->{'user_time'} || $line->{'sys_time'};
+        }
+        else {
+          $monitor_data{ $_ } = shift @vitals;
+        }
+        #set the attributes
+        my ( $attr1, $attr2 ) = split( /, /, shift @attrs );
+        $monitor_data{ 'a' . $_ } = $attr1 if $attr1;
+        $monitor_data{ 'a' . $_ . '_1' } = $attr2 if $attr2;
+      }
+
+      # Set the Assessment values
+      my %assessments;
+      for my $assessment ( @FMTS ) {
+        my $part = shift @{$assessment};
+        next if $part eq IBEX::EMR::SECT_VITAL_SIGNS();
+        for ( @{$assessment} ) {
+          $assessments{ $_ } = shift @vitals;
+        }
+      }
+      $monitor_data{'assessments'} = \%assessments;
+      last;
+    }
+  }
+}
+
+my $vital_signs = IBEX::Vital_signs->new( $org->{ 'vscs' }, 0, \%monitor_data, getVitalAssessments() );
+$vital_signs->render_vs_fields();
+
+my ($vitals_javascript, @patient_vitals);
+
+my (@fmtsloop, @bps, @bpd, @pulse, @resp, @temp, @time, @datetime, $active_count);
+
+my %inputs = (
+  'BP' =>     { 'field_name' => 'VVEBPS' },
+  'Pulse' =>  { 'field_name' => 'VVEPulse' },
+  'Resp' =>   { 'field_name' => 'VVEResp' },
+  'Temp' =>   { 'field_name' => 'VVETemp' },
+  'Pain' =>   { 'field_name' => 'VVEPain' },
+  'O2 Sat' => { 'field_name' => 'VVEO21' },
+  'Time' =>   { 'field_name' => 'VVETime'},
+  'MAP' =>    { 'field_name' => 'VVEMAP' },
+  'End-Tidal CO2' => { 'field_name' => 'VVEEndTidal'},
+);
+
+my $existing_vital_signs = {
+  'timestamp' => []
+};
+
+my $flowsheet_entries = {};
+
+my @valueloop;
+foreach my $count ( 0 .. $#VALS ) {
+  my $OX = $#VALS - $count;
+  my $line = $VALS[$OX];
+
+  my %valuehash = (
+    'ibex'             => $IBEX,
+    'inactivedata'     => ($line->{'status'} eq IBEX::EMR::INACTIVE()),
+    'usrinit'          => $inits{$line->{'user'}}->{'init'},
+    'entry_time'       => date_fmt($line->{'sys_time'}),
+    'showing_inactive' => $showing_inactive,
+  );
+
+  if ($line->{'status'} ne IBEX::EMR::INACTIVE()) {
+    $active_count++;
+    if ($USER == $line->{'user'} && $fs_write && $SIGNS{ $line->{'user'} } lt $line->{'sys_time'}) {
+      $valuehash{'mode'}       = $MODE;
+      $valuehash{'crand'}      = $line->{'doc_id'}; ##created using lib40::crand()
+      if ( $chart_doc_ids{$line->{'doc_id'}} ) {
+        $valuehash{'chart_vs'}   = $chart_doc_ids{$line->{'doc_id'}}->{'section'};
+      }
+      if ($USER == $line->{'user'}) {
+        $valuehash{'deletetext'} = 'Delete' if $valuehash{ 'crand' } =~ /\S/;
+      }
+    }
+  }
+
+  push @valueloop, \%valuehash;
+}
+
+
+$fmtshash{ 'valueloop' } = \@valueloop;
+push @fmtsloop, \%fmtshash;
+
+for my $count (0 .. $#VALS) {
+  my $reverse_index = $#VALS - $count;
+  parse_vital_signs($VALS[$reverse_index], $count, $custom_assessments);
+}
+
+# Add the values in the sorted order according to the vital signs table
+# and append the Time field at the end since its not a field in the table
+# but always needs to be at the end because the front end assumes its the last item
+for my $type (IBEX::Vital_signs::get_type_order($org->{'vscs'}, $IDB), 'Time') {
+  push @patient_vitals, {
+    'type' => $inputs{$type}->{'field_name'},
+    'values' => $flowsheet_entries->{ $inputs{$type}->{'field_name'} }
+  };
+}
+
+$vitals_javascript = '<script type="text/javascript">
+                        var patientVitals = ' . to_json(\@patient_vitals) . ';'
+                   . '</script>';
+
+# If more than 12 sets of vitals are present, get the last 12 timestamp entries
+# time in mins elapsed since triage are saved in the array
+my $max = scalar @{$existing_vital_signs->{'timestamp'}} > 11 ? 11 : scalar @{$existing_vital_signs->{'timestamp'}};
+foreach my $cnt (0 .. $max) {
+  my $mins = ($existing_vital_signs->{'timestamp'}[$cnt] < $IBEX) ? 0 : IBEX::Time::diff_minutes($IBEX, $existing_vital_signs->{'timestamp'}[$cnt]);
+  push @datetime, {'mins' => $mins, 'time' => IBEX::Time::short_date_time($existing_vital_signs->{'timestamp'}[$cnt])};
+}
+
+# The graphed vitals should show up only if risk is turned ON in the Advanced
+# admin page and the patient has atleast two sets of active vitals entered
+my $graphable_vitals = (substr($org->{'opts'}, 45, 1) eq 'Y' && $active_count > 1);
+my ($range, @graphs);
+
+my $graph_count = 0;
+
+if ($GRAPH) {
+  require 'lib20.ibx';
+  $tmpl->param( 'graph' => 1 );
+
+  # Need to know the patient's age to get the ranges for all the vitals.
+  # If no age, then defaults to 999 years.
+  my $pat_age = IBEX::Age::daysold( $patient->{ 'age' }, $patient->{ 'ageunits' } ) || 364635;
+
+  $range = IBEX::Vital_signs::get_vs_range_for_age($org->{'vscs'}, $pat_age, $IDB);
+
+  # Calls the routine that generates data for FusionCharts graphs of vitals
+  if($graphable_vitals) {
+    my %vitals = (
+      'bp'    => $existing_vital_signs->{'BPS'},
+      'bpd'   => $existing_vital_signs->{'BPD'},
+      'pulse' => $existing_vital_signs->{'Pulse'},
+      'resp'  => $existing_vital_signs->{'Resp'},
+      'temp'  => $existing_vital_signs->{'Temp'},
+      'map'   => $existing_vital_signs->{'MAP'},
+      'endtidal' => $existing_vital_signs->{'End-Tidal CO2'}
+    );
+
+    push(@graphs,
+      plot_vitals('bp',    \%vitals, 'Normal low', 'Normal high', 'BP'),
+      plot_vitals('map',   \%vitals, 'Normal low', 'Normal high', 'MAP'),
+      plot_vitals('pulse', \%vitals, 'Normal low', 'Normal high', 'Pulse'),
+      plot_vitals('resp',  \%vitals, 'Normal low', 'Normal high', 'Respiration'),
+      plot_vitals('temp',  \%vitals, 'Normal low', 'Normal high', 'Temperature'),
+      plot_vitals('endtidal', \%vitals, 'Normal low', 'Normal high', 'End-Tidal CO2')
+    );
+  }
+}
+
+if ( $fs_write ) {
+  $tmpl->param(
+    'colspan'    => (@VALS + 2),
+    'entertext'  => 'Enter',
+    'repeattext' => 'Repeat',
+  );
+  if ( $org->{ 'gotmail' } ne 'N' ) {
+    my (%seen, @doclist);
+    my @docs = pro(@{$patient}{'primarynurse', 'extender', 'doctor', 'resident','drextender'});
+    foreach my $doc (@docs) {
+      if ($doc->{'name'} && $doc->{'num'} != $USER && !$seen{$doc->{'num'}}++) {
+        push @doclist, {'docval' => $doc->{'num'}, 'docname' => $doc->{'name'}};
+      }
+    }
+    $tmpl->param(
+      'gotmail'    => 1,
+      'notifytext' => 'NOTIFY',
+      'doclist'    => \@doclist,
+    );
+  }
+}
+
+unless ($DRS->permissions()->is_exclude(IBEX::Permission::NURSE_CHART())) {
+  $tmpl->param( 'printcharttext' => 'Print&nbsp;Chart' );
+}
+
+
+$tmpl->param(
+  'validation_js' => $vital_signs->add_validation_javascript(),
+);
+
+
+$tmpl->param(
+  'ibex'             => $IBEX,
+  'mode'             => $MODE,
+  'flowsheetperm'    => $fs_write,
+  'nodate'           => 'No Date of Birth entered for this patient',
+  'bpreq'            => 'BP is required when patient is more than two years old',
+  'pulsereq'         => 'Pulse is required',
+  'respreq'          => 'Resp is required',
+  'tempreq'          => 'Temp is required',
+  'painreq'          => 'Pain is required',
+  'o2req'            => 'O2 Sat is required',
+  'badpain'          => 'Pain scale is zero to ten',
+  'baddia'           => 'Diastolic is required when Systolic is entered',
+  'badsys'           => 'Systolic is required when Diastolic is entered',
+  'type_text'        => ($HAVEINACTIVE ? $showing_inactive ? 'Hide Inactive' : 'Show Inactive' : ''),
+  'showing_inactive' => $showing_inactive,
+  'patage'           => $patient->{ 'age' },
+  'patageunits'      => $patient->{ 'ageunits' },
+  'gotvs'            => $data_item,
+  'monitor_key'      => $MONITOR_KEY,
+  'i'                => $CRAND,
+  'fmtsloop'         => \@fmtsloop,
+  'graphable_vitals' => $graphable_vitals,
+  'cleartext'        => 'Clear',
+  'graphs'           => \@graphs,
+);
+
+my $javascript = {'/javascript/forms.js' => 'load',
+                  '/javascript/flowsheet.js' => 'load'};
+my $unload = [];
+
+if ($GRAPH && $graphable_vitals) {
+  $javascript = {
+    '/fusion/FusionCharts/Charts/FusionCharts.js' => 'load',
+    '/javascript/dashboards.js'                   => 'load',
+  };
+  $unload = ['disposeAllFusionCharts()'];
+}
+
+
+$MP->set_all_params(
+  'screen_name' => 'Flowsheet',
+  'focus'       => 'VVEBPS',
+  'calendar'    => 1,
+  'javascript'  => $javascript,
+  'unload'      => $unload,
+);
+print $MP->get_display(), $tmpl->output, $MP->bottom();
+
+print $vitals_javascript;
+
+# Only display the time portion of passed in date/time, unless the year, month,
+# or day of the passed in time is different from the current time, in which
+# case the year, month, and day are displayed as well.
+sub date_fmt {
+  my $ts = shift;
+
+  my $ret = IBEX::Time::short_time( $ts );
+  if ( substr( $ts, 0, 8 ) ne substr( $SYSDATE, 0, 8 ) ) {
+    $ret = IBEX::Time::short_date_time( $ts );
+  }
+
+  return $ret;
+}
+
+# Subroutine to generate datasets for plotting vitals with FusionCharts
+sub plot_vitals {
+  my ($vital, $vitals, $min, $max, $vital_name) = @_;
+
+  $graph_count++;
+
+  # If more than 12 sets of vitals are present, display the last 12 entries
+  $tmpl->param(vital_msg => 'Last 12 sets of vitals are shown in the graphs below') if (@datetime >= 12);
+
+  # The min and max for the Y-axis are determined based on values currently
+  # entered for the patient. The range is later adjusted to include the ranges
+  # defined in Admin->Vital Signs if necessary.
+  my @y = sort {$a <=> $b} (grep { /\S/ } ($vital eq 'bp' ? (@{$existing_vital_signs->{'BPS'}}, @{$existing_vital_signs->{'BPD'}}) : @{$vitals->{$vital}}));
+  my $ymin = $y[0];
+  my $ymax = $y[-1];
+  my $y_axis_padding = 5;
+
+  my %graph_info = (
+    'pulse' => {'title' => 'Pulse',          'values' => $existing_vital_signs->{'Pulse'}, 'color' => '#64aaf5'},
+    'resp'  => {'title' => 'Respiratory',    'values' => $existing_vital_signs->{'Resp'},  'color' => '#00bf00'},
+    'temp'  => {'title' => 'Temperature',    'values' => $existing_vital_signs->{'Temp'},  'color' => '#000000'},
+    'map'   => {'title' => 'MAP',            'values' => $existing_vital_signs->{'MAP'},   'color' => '#ff5a00'},
+    'bp'    => {'title' => 'Blood Pressure', },
+    'endtidal' => {'title' => 'End-Tidal CO2', 'values' => $existing_vital_signs->{'End-Tidal CO2'}, 'color' => '#cdd728'}
+  );
+
+  my %graph = (
+    'type'    => $vital,
+    'caption' => $graph_info{$vital}->{'title'},
+  );
+  if ($vital eq 'bp') {
+    my @datasets = (
+      {'name' => 'Systolic',  'color' => '#ff00ff', 'sets' => []},
+      {'name' => 'Diastolic', 'color' => '#7f007f', 'sets' => []},
+      {'name' => 'MAP - calculated',  'color' => '#000000', 'sets' => [], 'dashed' => 1, 'line' => 1},
+    );
+    for(my $i=$#datetime; $i>=0; $i--) {
+      next unless ($existing_vital_signs->{'BPS'}[$i] =~ /\S/ || $existing_vital_signs->{'BPD'}[$i] =~ /\S/);
+      my ($x, $t) = @{$datetime[$i]}{'mins','time'};
+      my $MAP = int((($existing_vital_signs->{'BPS'}[$i] + ($existing_vital_signs->{'BPD'}[$i] * 2)) / 3) + .5);
+      push @{$datasets[0]->{'sets'}}, {'x' => $x, 'y' => $existing_vital_signs->{'BPS'}[$i], 'label' => $datasets[0]->{'name'}, 'time' => $t};
+      push @{$datasets[1]->{'sets'}}, {'x' => $x, 'y' => $existing_vital_signs->{'BPD'}[$i], 'label' => $datasets[1]->{'name'}, 'time' => $t};
+      push @{$datasets[2]->{'sets'}}, {'x' => $x, 'y' => $MAP,     'label' => $datasets[2]->{'name'}, 'time' => $t};
+      push @{$graph{'categories'}},   {'x' => $x, 'label' => $t};
+    }
+    $graph{'datasets'} = \@datasets;
+    $graph{'trendlines'} = [
+      {'color' => '#ff00ff', 'startvalue' => $range->{'BP Systolic'}->{$min}, 'endvalue' => $range->{'BP Systolic'}->{$max}, 'label' => $datasets[0]->{'name'} . ' (' . $range->{'BP Systolic'}->{$min} . '-' . $range->{'BP Systolic'}->{$max}. ')'},
+      {'color' => '#7f007f', 'startvalue' => $range->{'BP Diastolic'}->{$min}, 'endvalue' => $range->{'BP Diastolic'}->{$max},    'label' => $datasets[1]->{'name'} . ' (' . $range->{'BP Diastolic'}->{$min} . '-' . $range->{'BP Diastolic'}->{$max} . ')'},
+     ];
+
+  } else {
+    my $label = $graph_info{$vital}->{'title'};
+    $label .= ' - entered' if $vital eq 'map';
+    my @datasets = (
+      {'name' => $label, 'color' => $graph_info{$vital}->{'color'}, 'sets' => []},
+    );
+
+    for (my $i=$#datetime; $i>=0; $i--) {
+      next unless $graph_info{$vital}->{'values'}->[$i] =~ /\S/;
+      my ($x, $t) = @{$datetime[$i]}{'mins','time'};
+      push @{$datasets[0]->{'sets'}}, {'x' => $x, 'y' => $graph_info{$vital}->{'values'}->[$i], 'label' => $datasets[0]->{'name'}, 'time' => $t};
+      push @{$graph{'categories'}},   {'x' => $x, 'label' => $t};
+    }
+    $graph{'datasets'} = \@datasets;
+    $graph{'trendlines'} = [
+      {'color' => $graph_info{$vital}->{'color'}, 'startvalue' => $range->{$vital_name}->{$min}, 'endvalue' => $range->{$vital_name}->{$max}, 'label' => 'Normal (' . $range->{$vital_name}->{$min} . '-' . $range->{$vital_name}->{$max} . ')'},    ];
+    $graph{'divider'} = $graph_count % 2 ? 0 : 1;
+  }
+  $graph{'ymax'} = (sort { $b <=> $a } ($ymax, $range->{$vital_name}->{$max}, ($vital eq 'bp' ? $range->{'BP Systolic'}->{$max}: $ymax)))[0] + $y_axis_padding;
+  $graph{'ymin'} = (sort { $a <=> $b } ($ymin, $range->{$vital_name}->{$min}, ($vital eq 'bp' ? $range->{'BP Diastolic'}->{$min}: $ymin)))[0] - $y_axis_padding;
+  $graph{'ymin'} = 0 if ($graph{'ymin'} < 0);
+
+
+  return \%graph;
+}
+
+sub pro {
+  my %nums;
+  foreach(@_) {
+    next if exists $drs_lookups{$_};
+    $nums{$_} = 1;
+  }
+  my @nums = keys %nums;
+  if (@nums) {
+    my $sql = "SELECT num, last+' '+first AS name, init FROM drs WHERE num IN(" . join(',', (('?') x @nums)) . ')';
+    while(my $res = $IDB->select_rows($sql, @nums)) {
+      $drs_lookups{$res->{'num'}} = $res;
+    }
+  }
+
+  return @drs_lookups{@_};
+}
+
+# Remove dashes from vital values, but only if the value has
+# leading and trailing dashes (we'll allow true negative values just
+# in case.)
+sub remove_dashes {
+  my $val = shift;
+
+  # While loop in case values enclosed in dashes are entered initially,
+  # then new vitals are added (which might add more dashes around the
+  # value)
+  while ($val =~ /^-.+\-$/) {
+    $val =~ s/^-//;
+    $val =~ s/-$//;
+  }
+
+  return $val =~ /\S/ ? $val : undef;
+}
+
+# Validate the vital sign sections for the flowsheet table
+#   If there are missing sections, append them to ensure all flowsheet sections
+#   are present for the patient
+# ARGUMENTS  - 0  - array ref of vital sign sections
+#
+# RETURNS    - array ref of valid vital sign sections
+sub get_vital_sign_sections {
+
+  my @vital_sign_sections = (IBEX::EMR::SECT_VITAL_SIGNS());
+  push @vital_sign_sections, IBEX::Vital_signs::get_type_order($org->{ 'vscs' }, $IDB);
+  push @vital_sign_sections, "TIME";
+  return \@vital_sign_sections;
+}
+
+
+sub vital_title {
+  my @flds = @_[ 2 .. 10 ];
+
+  my @monitor_titles = ('BPS', 'BPD', 'Pulse', 'Resp', 'Temp', 'Pain', 'O2 Sat', 'MAP', 'End-Tidal CO2');
+
+  for my $i ( 0 .. @flds ) {
+    $flds[$i] = $flds[$i] =~ /\S/ ? $monitor_titles[$i] . ':' . $flds[$i] : undef;
+  }
+
+  return ( join ', ', grep { defined } @flds );
+}
+
+
+sub vitalAssessment {
+  my $done;
+  foreach my $line ( @{$emr->get_emr_lines( IBEX::EMR::NCT_FLOWSHEET_VS() )} ) {
+    if ( $ASSESSMENT eq $line->{ 'part' } ) {
+      $done = 1;  # Already loaded - should never happen
+      last;
+    }
+  }
+
+  my @fmt;
+  unless ( $done ) {
+    my $sql = 'SELECT measurements FROM dbo.flowsheet_assessments WHERE site=? AND name=? AND status=? ORDER BY position';
+    my $res = $IDB->select_row( $sql, $SITE, $ASSESSMENT, 'A' );
+    my $flds = [];
+    eval ( '$flds = ' . $res->{'measurements'} . ';' ) if $res->{'measurements'};
+    if ( @{$flds} ) {
+      for ( @{$flds} ) {
+        push @fmt, { 'header' => $_ };
+      }
+      my $line = IBEX::EMR::Line->new({
+        'sys_time' => $SYSDATE,
+        'user'     => $USER,
+        'nct'      => IBEX::EMR::NCT_FLOWSHEET_VS(),
+        'section'  => IBEX::EMR::SECT_FLOWSHEET(),
+        'part'     => $ASSESSMENT,
+        'data'     => $flds,
+      });
+      $emr->write_lines( $line );
+    }
+  }
+
+  print
+    IBEX::MasterPage::Constants::HTTP_CONTENT_JSON(), "\n",
+    IBEX::MasterPage::Constants::HTTP_NO_CACHE(), "\n\n",
+    to_json(\@fmt);
+}
+
+
+sub getVitalAssessments {
+  my @assessments;
+  my $entry_count = 0;
+  $emr->reload_emr();
+
+  my @headers;
+  my @vitals;
+  my %active_doc_id;
+  for my $line ( @{$emr->get_emr_lines( IBEX::EMR::NCT_FLOWSHEET(), IBEX::EMR::NCT_FLOWSHEET_VS() )} ) {
+    next if $MODE ne 'i' && $line->{'status'} eq 'I';
+    if ( $line->{'part'} ) {
+      push @headers, $line;
+    }
+    elsif ( $line->{'section'} eq'FLOWSHEET' ) {
+      push @vitals, $line;
+      $active_doc_id{$line->{'doc_id'}} = 1;
+    }
+    elsif ( $active_doc_id{$line->{'doc_id'}} ) {
+      push @vitals, $line;
+    }
+  }
+
+  for my $line ( @headers, sort { $a->{'user_time'} <=> $b->{'user_time'} } @vitals ) {
+    my @data = @{IBEX::EMR::Line->new($line)->data()};
+    my $core_vitals_count = scalar @{$FMTS[0]};
+    if ($line->{'part'} =~ /\S/) {
+      my @id = @data;
+      if ($line->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS() && $line->{'section'} eq 'FLOWSHEET') {
+        @data = get_vital_sign_type();
+      }
+      my @row_info;
+      my @filler = ('') x $entry_count;
+      for ( @data ) {
+        push @row_info, {
+          'header'   => $_,
+          'id'       => shift @id,
+          'data'     => [ @filler ],
+        };
+      }
+      push @assessments, {
+        'title'    => $line->{'part'},
+        'row'      => \@row_info,
+        'length'   => scalar @data - 1,
+      };
+    }
+    else  {
+      ## add padding for missing core vital signs (like MAP or END-TIDAL C02)
+      if (EXPECTED_CORE_VITALS_COUNT > @data) {
+        my $missing_core_vitals_count = EXPECTED_CORE_VITALS_COUNT - $core_vitals_count;
+        splice @data, $core_vitals_count - 1, 0, ('') x  $missing_core_vitals_count;
+      }
+
+      $entry_count++ if $line->{'section'} eq 'FLOWSHEET';
+      my $inactive = $line->{'status'} eq 'I' ? 1 : 0;
+      for my $row ( @assessments ) {
+        for my $col ( 0 .. $row->{'length'} ) {
+          my $val = shift @data;
+          if ( $line->{'section'} eq 'FLOWSHEET' ) {
+            unshift @{$row->{'row'}->[$col]->{'data'}}, {
+              'val' => $val,
+              'inactive' => $inactive,
+              'edit' => $line->{'doc_id'} eq $EDIT ? 1 : 0
+            };
+          }
+          elsif ( $row->{'row'}->[$col]->{'data'}->[0]->{'val'} =~ /\S/ && $val =~ /\S/ ) {
+            $row->{'row'}->[$col]->{'data'}->[0]->{'val'} .= ' (' . $val . ')';
+          }
+        }
+      }
+    }
+  }
+  # re-arrange the VITAL SIGNS elements to be the displayed order
+  # with the Time values last since they use the Calendar widget
+  my @vital_signs;
+  for ( 0, 7, 1 .. 5, 8, 6 ) {
+    push @vital_signs, $assessments[0]->{'row'}->[$_];
+  }
+  $assessments[0]->{'row'} = \@vital_signs;
+
+  my $info = {
+    'colspan'     => $entry_count + 2,
+    'assessments' => \@assessments
+  };
+
+  return $info;
+}
+
+
+sub get_vital_sign_type {
+  my @types = (
+    'BP', 'Pulse', 'Resp', 'Temp', 'Pain', 'O2 Sat', 'Time', 'MAP', 'End-Tidal CO2'
+  );
+
+  return @types
+}
+
+
+sub parse_vital_signs {
+  my ($line, $vitals_counter, $custom_assessments_counter) = @_;
+
+  my @vital_signs = @{$line->{'vs_data'}};
+
+  my $vital_sign_entry_count = $#vital_signs;
+
+  my @vital_types = get_vital_sign_type();
+  if (@vital_signs < EXPECTED_CORE_VITALS_COUNT) {
+    my $core_vitals_count = scalar @{$FMTS[0]};
+    my $missing_core_vitals_count = EXPECTED_CORE_VITALS_COUNT - $core_vitals_count;
+    # These entries are before we added MAP and any new vital sign types
+    # Need to do some padding
+    my @newTypes = @vital_types;
+    @newTypes = splice @newTypes, $core_vitals_count - 1;
+    splice @vital_signs, $core_vitals_count - 1, 0, ('') x  $missing_core_vitals_count;
+  }
+
+  for my $index (0 .. $vital_sign_entry_count) {
+    my $type = $vital_types[$index];
+    my $value = remove_dashes($vital_signs[$index]);
+
+    # Graphs max out at 12 entries
+    if ($vitals_counter < 12) {
+      if ($type eq 'BP') {
+        my ($bps, $bpd) = split( /\//, $value);
+        push @{$existing_vital_signs->{'BPS'}}, $bps;
+        push @{$existing_vital_signs->{'BPD'}}, $bpd;
+      }
+      else {
+        push @{$existing_vital_signs->{ $type }}, $value;
+      }
+    }
+
+    # Timestamp in ibex format
+    my $usertime = $line->{'user_time'};
+    if ($index == 6 && $usertime) {
+      $value = date_fmt($usertime);
+      push @{$existing_vital_signs->{'timestamp'}}, $usertime;
+    }
+
+    # Check for attributes for this value
+    my $chart_xref = $line->{'chart_xref'};
+    if ($chart_xref =~ /\S/
+        && ref $ATTRIBS{ $chart_xref } eq ref []
+        && $ATTRIBS{ $chart_xref }->[ $index ] =~ /\S/
+    ) {
+
+      my $delimiter = ' ';
+      my $attribute = $ATTRIBS{ $chart_xref }->[ $index ];
+
+      # O2 Sat
+      if ($index == 5) {
+        $attribute =~ s/^\s*on:? //i;
+        $delimiter = ' on ';
+      }
+
+      if ( $attribute && substr( $attribute, 0, 1 ) ne '(' ) {
+        # multi attribute entry
+        if ( substr( $attribute, 0, 2 ) eq ', ' ) {
+          # no entry for first attribute
+          $attribute = substr( $attribute, 2 );
+        }
+        $attribute = '(' . $attribute . ')';
+      }
+
+      $value .= $delimiter . $attribute;
+    }
+
+    my $status = $line->{'status'};
+    my $data = {
+      'inactive' => $status,
+      'value' => $value
+    };
+
+    push @{$flowsheet_entries->{$inputs{$type}->{'field_name'} }}, {
+      'inactive' => $status,
+      'value' => $value
+    }
+  }
+}
+

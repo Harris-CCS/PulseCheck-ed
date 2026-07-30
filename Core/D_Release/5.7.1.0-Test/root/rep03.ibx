@@ -1,0 +1,3734 @@
+##################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                        ###
+##################################################################
+
+use IBEX::AUTH;
+use IBEX::Constants;
+use IBEX::Department;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::RenderObject::Element;
+use IBEX::Time;
+use IBEX::Utils;
+use IBEX::Ward;
+use IBEX::CustomIndicators;
+
+use lib54;
+
+use constant {
+  GROUP_PIRS           => 'xpg',
+  LIST_OTHER_SITE_PIRS => 'xpc',
+  LIST_PIR_SITES       => 'xps',
+  MANAGE_PIRS          => 'xpm',
+  PLUGIN_REPORTS       => 'xp',
+  CHANGE_REQUEST_RPT   => '2',
+  LAC_AUDIT_RPT        => '3',
+  AMS_RPT              => '4',
+  QUALITY_MEASURES     => 'qm'
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep03');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my (undef, undef, undef, $DD, $MM, $YY) = IBEX::Time::formatted_times();
+
+my ($REP, $SUBREP, $REPSEL, $REPUSER, %SETS, $alert_type, $alert_msg,
+    $AJAX, $GRPNAME, $NEW_GRP, %GROUPS, @GNS, $DEL_GRP, @collapsed_groups,
+    $rename_group, $OTHER_SITE);
+
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if ($NAM eq 'r') {
+    $REP    = substr($VAL, 0, 1);
+    $SUBREP = substr($VAL, 1);
+    $REPSEL = $VAL;
+  }
+  elsif ($NAM eq 'n') {
+    $REPUSER = $VAL;
+    $REPUSER =~ tr/0-9//dc;
+  }
+  elsif ($NAM eq 's') {
+    $OTHER_SITE = $VAL;
+  }
+  elsif ($NAM eq 'alert') {
+    ( $alert_type, $alert_msg ) = split /:/, $VAL, 2;
+  }
+  elsif ($NAM eq 'ajax') {
+    $AJAX = 1;
+  }
+  elsif ($NAM eq 'gn') {
+    # PIR group names cannot contain '^'. That's just the way it is.
+    $VAL =~ tr/^//d;
+    $GRPNAME = strip_whitespace($VAL);
+  }
+  elsif ($NAM eq 'group_names') {
+    @GNS = map { strip_whitespace($_) } split( /\^/, $VAL );
+  }
+  elsif ($NAM eq 'new_group') {
+    $NEW_GRP = $VAL;
+  }
+  elsif ($NAM eq 'del_group') {
+    $DEL_GRP = $VAL;
+  }
+  elsif ($NAM =~ /^list(\d+)_value$/) {
+    my $group_number = ($1 - 1);
+    my @ITEMS = split( /\^/, $VAL );
+    if ( !$NEW_GRP ) {
+      if (@ITEMS || $GRPNAME =~ /\S/) {
+        $GROUPS{'group'}{$GNS[$group_number]}{'item'} = [@ITEMS];
+      }
+    }
+    else {
+      $GROUPS{'group'}{$GNS[$group_number]}{'item'} = [@ITEMS];
+    }
+  }
+  elsif ($NAM eq 'rg') {
+    $rename_group = strip_whitespace($VAL);
+  }
+  elsif ($NAM eq 'c') {
+    push(@collapsed_groups, strip_whitespace($VAL));
+  }
+}
+
+my $DRS = $MP->drs();
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->get_field('grid');
+
+my $ORG = $MP->org();
+my $RESIDENTS   = $ORG->get_field('residents')  eq 'Y';
+my $DREXTENDERS = $ORG->get_field('drextender') eq 'Y';
+my $RNEXTENDERS = $ORG->get_field('extender')   eq 'Y';
+my $NCT         = $ORG->get_field('nct')        eq 'Y';
+my $ROOT        = $ORG->get_field('root');
+my $ORGYEAR     = substr($ORG->get_field('dateadd'), 0, 4);
+$ORGYEAR        = '1998' if ($ORGYEAR lt '1998');
+my $GOTMD       = $ORG->org_options->is_YES(IBEX::OrgOptions::ADV_ADM_MD_CHART());
+my $GOTRN       = $ORG->org_options->is_YES(IBEX::OrgOptions::ADV_ADM_RN_CHART());
+my $GOTRISK     = $ORG->org_options->is_YES(IBEX::OrgOptions::ADV_ADM_RISK_CHART());
+my $GOTTRACKING = $ORG->org_options->is_YES(IBEX::OrgOptions::ADV_ADM_TRACKING());
+my $GOTLYNX     = $ORG->org_options->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $GOT_I_AND_I = $ORG->org_options->is_I_AND_I(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $PBILLING    = $ORG->org_options->get_option(IBEX::OrgOptions::BILLING_INTERFACE()) eq IBEX::OrgOptions::EXTERNAL();
+
+my $change_site_exclude = $DRS->permissions->is_exclude(IBEX::Permission::CHANGE_SITE());
+my $usage_rpt_exclude = $DRS->permissions->is_exclude(IBEX::Permission::USAGE_RPTS());
+my $med_svc_exclude = $DRS->permissions->is_exclude(IBEX::Permission::MEDICATION_SVC());
+my $rx_exclude = $DRS->permissions->is_exclude(IBEX::Permission::PRESCRIPTIONS());
+
+my $username;
+if ($REPSEL eq 'rv') {
+  my $res   = $IDB->select_row("SELECT first,last FROM drs WHERE num=$REPUSER");
+  $username = $res->{'first'} . ' ' . $res->{'last'};
+}
+
+my %report = (
+  ''   => {},
+
+  PLUGIN_REPORTS => {
+    'perm'  => IBEX::Permission::PLUGIN_RPTS(),
+  },
+  MANAGE_PIRS() => {
+    'perm'  => [IBEX::Permission::PLUGIN_RPTS(), IBEX::Permission::UPLOADS()],
+  },
+  LIST_PIR_SITES() => {
+    'perm'  => [IBEX::Permission::PLUGIN_RPTS(), IBEX::Permission::UPLOADS()],
+  },
+  GROUP_PIRS() => {
+    'perm' => IBEX::Permission::UPLOADS(),
+  },
+  LIST_OTHER_SITE_PIRS() => {
+    'perm'  => [IBEX::Permission::PLUGIN_RPTS(), IBEX::Permission::UPLOADS()],
+  },
+
+  'm'  => { 'perm'  => IBEX::Permission::MANAGEMENT_RPTS,
+            'post'  => 'rep04',
+            'col'   => 4,
+            'title' => 'Management Reports'
+  },
+
+  'u'  => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+            'post'  => 'rep05',
+            'col'   => 4,
+            'title' => 'Usage Reports'
+  },
+  'um' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+            'post'     => 'rep05',
+            'col'      => 4,
+            'title'    => 'Medications Report',
+            'show_req' => ($ORG->get_field('gotmeds') eq 'Y')
+  },    # Add when needed " ||$ORG->{'gotrx'} eq 'Y' "
+  'ud' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+            'post'     => 'rep75',
+            'col'      => 4,
+            'title'    => 'Dose Range Checking',
+            'show_req' => ($IDB->select_row("SELECT TOP 1 ibex FROM drc_results")->{'ibex'})
+  },
+  'umi' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+             'post'     => 'rep57',
+             'col'      => 4,
+             'title'    => 'Injections & Infusions',
+             'show_req' => ($ORG->get_field('gotmeds') eq 'Y')
+  },
+
+  's' =>  { 'perm'  => IBEX::Permission::USAGE_RPTS,
+            'post'  => 'rep05',
+            'col'   => 4,
+            'title' => 'SVC Report'
+  },
+
+  'e'  => { 'perm'  => IBEX::Permission::SVC_SEARCH_RPT,
+            'post'  => 'rep53',
+            'col'   => 4,
+            'title' => 'SVC - Searchable Report'
+  },
+
+  'rp' => { 'perm'     => IBEX::Permission::MULTI_CHART_PRT_RPT,
+            'post'     => 'rep11',
+            'col'      => 4,
+            'title'    => 'Multiple Chart Print',
+            'link_req' => ($GOTMD || $GOTRN)
+  },
+  'rc' => { 'perm'  => IBEX::Permission::RECORD_CHANGES_RPT,
+            'post'  => 'rep44',
+            'col'   => 4,
+            'title' => 'Record Changes'
+  },
+  'rl' => { 'perm'  => IBEX::Permission::EVENT_TRACKING_RPT,
+            'post'  => 'rep10',
+            'col'   => 4,
+            'title' => 'Event Tracking'
+  },
+  'rr' => { 'perm'     => IBEX::Permission::FORTY_EIGHT_HRS_RPT,
+            'post'     => 'rep07',
+            'col'      => 4,
+            'title'    => 'Hour Returns',
+            'link_req' => $GOTTRACKING
+  },
+  'ri' => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+            'post'  => 'rep47',
+            'col'   => 4,
+            'title' => 'Intervals'
+  },
+  'rv' => { 'perm'  => IBEX::Permission::AUDIT_CHART_VIEWS,
+            'post'  => 'rep45',
+            'col'   => 4,
+            'title' => "Chart Views by $username"
+  },
+
+  'f' => { 'perm'     => IBEX::Permission::FAX_RPTS,
+           'post'     => 'rep18',
+           'col'      => 4,
+           'title'    => 'Fax Reports',
+           'link_req' => ($ORG->get_field('gotfax') eq 'Y')
+  },
+
+  'd' => { 'perm'     => IBEX::Permission::DOC_STATUS_RPTS,
+           'post'     => 'rep08',
+           'col'      => 2,
+           'title'    => 'Documentation Status MD',
+           'link_req' => $GOTMD
+  },
+
+  'n' => { 'perm'     => IBEX::Permission::DOC_STATUS_RPTS,
+           'post'     => 'rep08',
+           'col'      => 2,
+           'title'    => 'Documentation Status RN',
+           'link_req' => $GOTRN
+  },
+
+  'i' => { 'perm'  => IBEX::Permission::DOC_STATUS_RPTS,
+           'post'  => 'rep08',
+           'col'   => 2,
+           'title' => 'Documentation Status Other'
+  },
+
+  'o' => { 'perm'     => IBEX::Permission::OCCUPANCY_RPT,
+           'post'     => 'rep16',
+           'col'      => 2,
+           'title'    => 'Occupancy Report',
+           'link_req' => $GOTTRACKING
+  },
+
+  'po' => { 'perm'     => IBEX::Permission::MANAGEMENT_RPTS,
+            'post'     => 'rep30',
+            'col'      => 4,
+            'title'    => 'Order Turnaround Time',
+            'link_req' => ($ORG->get_field('gotord') eq 'S')
+  },
+  'p' => { 'perm'     => IBEX::Permission::CHARGE_RPTS,
+           'post'     => 'rep31',
+           'col'      => 4,
+           'title'    => 'Physician Billing',
+           'link_req' => ($ORG->get_field('gotins') eq 'Y')
+  },
+
+  'a' => { 'perm'  => IBEX::Permission::SVC_LOS_RPTS,
+           'post'  => 'rep04',
+           'col'   => 4,
+           'title' => 'Service LOS Comparison'
+  },
+
+  'g' => { 'perm'  => IBEX::Permission::RULES_RPTS,
+           'post'  => 'rep43',
+           'col'   => 4,
+           'title' => 'Rules Reports - Insight'
+  },
+
+  'jc' => { 'perm'  => IBEX::Permission::CHARGE_RPTS,
+            'post'  => 'rep17',
+            'col'   => 4,
+            'title' => 'Charge Report'
+  },
+  'jg' => { 'perm'  => IBEX::Permission::CHARGE_RPTS,
+            'post'  => 'rep51',
+            'col'   => 4,
+            'title' => 'Charge Log Report'
+  },
+  'ji' => { 'perm'  => IBEX::Permission::INTERPRETATION_RPTS,
+            'post'  => 'rep39',
+            'col'   => 4,
+            'title' => 'Interpretations'
+  },
+  'j' => { 'perm'     => IBEX::Permission::JOINT_COMM_LOG_RPT,
+           'post'     => 'rep09',
+           'col'      => 4,
+           'title'    => 'Joint Commission Log',
+           'link_req' => $GOTTRACKING
+  },
+
+  'c' => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+           'post'  => 'rep28',
+           'col'   => 4,
+           'title' => 'TimeLine'
+  },
+
+  'l' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+           'post'     => 'rep40',
+           'col'      => 4,
+           'title'    => 'Level Report',
+           'link_req' => ($ORG->get_field('mdvisitsvc') > 0 || $ORG->get_field('visitsvc') > 0)
+  },
+
+  'v' => { 'perm'     => IBEX::Permission::CALL_BACK,
+           'post'     => 'rep36',
+           'col'      => 82,
+           'title'    => 'Call Back',
+           'link_req' => $NCT
+  },
+
+  'z' => { 'perm'     => IBEX::Permission::SYSTEM_STATUS_RPT,
+           'post'     => 'rep33',
+           'col'      => 2,
+           'title'    => 'Media Space Usage',
+           'link_req' => $ORG->get_field('scanroot')
+  },
+
+  'y' => { 'perm'  => IBEX::Permission::ORYX_RPT,
+           'post'  => 'rep23',
+           'col'   => 4,
+           'title' => 'ORYX Report'
+  },
+
+  'b' => { 'perm'  => IBEX::Permission::SUMMARY_RPT,
+           'post'  => 'rep21',
+           'col'   => 4,
+           'title' => 'Summary Report'
+  },
+
+  'h' => { 'perm'     => IBEX::Permission::DOC_STATUS_RPTS,
+           'post'     => 'rep41',
+           'col'      => 4,
+           'title'    => 'Unsigned Charts',
+           'show_req' => $NCT
+  },
+
+  'ta' => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+            'post'  => 'rep46',
+            'col'   => 4,
+            'title' => 'Actual Timings Report'
+  },
+  'tw' => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+            'post'  => 'rep46',
+            'col'   => 4,
+            'title' => 'Distinct Ward Report'
+  },
+
+  'xf' => { 'perm'     => IBEX::Permission::STAFF_RPTS,
+            'post'     => 'rep29',
+            'col'      => 4,
+            'title'    => 'Staff Report',
+            'link_req' => (substr($GRID, 12, 4) ne (IBEX::Permission::EXCLUDE_PERM() x 4)),
+  },
+
+  'va' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+            'post'     => 'rep50',
+            'col'      => 4,
+            'title'    => 'Charge Audit Report',
+            'show_req' => ($GOTLYNX || $GOT_I_AND_I),
+  },
+
+  'k' => { 'perm'     => IBEX::Permission::USAGE_RPTS,
+           'post'     => 'rep56',
+           'col'      => 4,
+           'title'    => 'Missing Stop Times',
+           'show_req' => ($GOTLYNX || $GOT_I_AND_I),
+  },
+
+  '1' => { 'post'     => 'rep81',
+           'col'      => 4,
+           'title'    => 'Authentication Failures',
+           'show_req' => !$DRS->permissions->is_exclude(IBEX::Permission::USAGE_RPTS())
+                      || !$DRS->permissions->is_exclude(IBEX::Permission::MEDICATION_SVC())
+                      || !$DRS->permissions->is_exclude(IBEX::Permission::PRESCRIPTIONS()),
+  },
+
+  'q' => { 'perm'  => IBEX::Permission::USAGE_RPTS,
+           'post'  => 'rep52',
+           'col'   => 4,
+           'title' => 'Level Modification'
+  },
+  CHANGE_REQUEST_RPT() => {
+    'perm'  => IBEX::Permission::CHANGE_REQUEST_RPT,
+    'post'  => 'rep84',
+    'col'   => 4,
+    'title' => 'Change Request Report'
+  },
+
+  LAC_AUDIT_RPT() => {
+    'perm'     => IBEX::Permission::LAC_AUDIT_RPT,
+    'post'     => 'repLAC',
+    'col'      => 4,
+    'title'    => 'LAC Audit Report',
+    # 'show_req' => !$DRS->permissions->is_exclude(IBEX::Permission::LAC_AUDIT_RPT())
+  },
+
+  '0' => {
+    'col' => 4,
+    'perm' => IBEX::Permission::USAGE_RPTS(),
+    'post' => 'repci',
+    'title' => 'Clinical Identifiers',
+  },
+
+  AMS_RPT() => {
+    'post'  => 'repAMS',
+    'col'   => 4,
+    'title' => 'Antimicrobial Stewardship',
+    'show_req' => !$DRS->permissions->is_exclude(IBEX::Permission::USAGE_RPTS())
+               || !$DRS->permissions->is_exclude(IBEX::Permission::MEDICATION_SVC())
+               || !$DRS->permissions->is_exclude(IBEX::Permission::PRESCRIPTIONS()),
+  },
+
+  QUALITY_MEASURES() => {
+    'col'   => 3,
+	'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+	'post'  => 'rep91',
+	'title' => 'Quality Measures',
+    'text_above_table' => 'Year indicates publication year',
+  },
+);
+
+if ($ORG->org_options->is_YES(IBEX::OrgOptions::CAREBRIDGE())) {
+  $report{'cb'} = { 'perm'  => IBEX::Permission::USAGE_RPTS,
+                    'post'  => 'rep55',
+                    'title' => 'CareBridge',
+                    'col'   => 4,
+  };
+}
+
+if ($ORG->get_field('gotmeds') eq 'Y') {
+  $report{'mr'} = { 'perm'  => IBEX::Permission::USAGE_RPTS,
+                    'post'  => 'rep58',
+                    'title' => 'Medication Reconciliation',
+                    'col'   => 4,
+  };
+}
+
+$report{'p'}->{'post'} = ($PBILLING) ? 'site08' : 'rep31';
+
+IBEX::Utils::wlr('G') unless(has_permission($REPSEL, \%report));
+
+if ($DEL_GRP || $NEW_GRP) {
+  if ($GRPNAME =~ /\S/) {
+    # Make sure the user did not just re-specify a group name that already
+    # exists. If they did, don't change anything.
+    my $group_exists = 0;
+    my $current_grouping = get_group_xml($SITE);
+    foreach my $group (@{$current_grouping->{'group'}}) {
+      if (lc $group->{'name'} eq lc $GRPNAME) {
+        $group_exists = 1;
+        last;
+      }
+    }
+
+    if (!%GROUPS) {
+      foreach my $group (@{$current_grouping->{'group'}}) {
+        $GROUPS{'group'}{$group->{'name'}} = $group;
+      }
+    }
+
+    if ($DEL_GRP && $group_exists) {
+      delete $GROUPS{'group'}{$GRPNAME};
+    } elsif (!$group_exists) {
+      # If the user is renaming a group, take the old group's content and
+      # assign it to the new group
+      if ($rename_group =~ /\S/) {
+        $GROUPS{'group'}{$GRPNAME} = delete $GROUPS{'group'}{$rename_group};
+
+      # Otherwise just make a new, empty group
+      } elsif ($NEW_GRP) {
+        $GROUPS{'group'}{$GRPNAME}{'item'} = [()];
+      }
+    }
+  }
+
+  save_group_xml($SITE, \%GROUPS);
+}
+
+if (@collapsed_groups) {
+  my %states = ('group' => []);
+  foreach my $collapsed_group_name (@collapsed_groups) {
+    next unless $collapsed_group_name =~ /\S/;
+    push(@{$states{'group'}}, {'name' => $collapsed_group_name, 'collapsed' => 1});
+  }
+  save_pir_group_state_xml($SITE, $USER, \%states);
+}
+if ($AJAX) {
+  require IBEX::MasterPage::Constants;
+  print IBEX::MasterPage::Constants::HTTP_CONTENT_TEXT(), "\n",
+        IBEX::MasterPage::Constants::HTTP_NO_CACHE(), "\n\n";
+  exit;
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Reports',
+  'calendar'    => 1,
+  'javascript'  => {'/javascript/reports.js' => 'load'},
+);
+if ($REPSEL eq LIST_OTHER_SITE_PIRS || $REP eq 'w' ) {
+  $MP->javascript({
+    '/javascript/cookie.js'       => 'load',
+  });
+} elsif ($REPSEL eq PLUGIN_REPORTS || $REPSEL eq MANAGE_PIRS ) {
+  $MP->javascript({
+    '/javascript/popup_iframe.js' => 'queue',
+    '/javascript/dashboards.js'   => 'queue',
+    '/javascript/macro.js'        => 'queue',
+    '/javascript/cookie.js'       => 'load',
+  });
+} elsif ($REPSEL eq GROUP_PIRS) {
+  $MP->javascript({
+    'client03.js'                => 'load',
+    '/javascript/chart_menu.js'  => 'load',
+    '/javascript/char_filter.js' => 'load',
+  });
+}
+
+print $MP->get_display();
+
+my (@rep_data, %param_hash);
+my @hiddens = ({'name' => 'repsel', 'value' => $REPSEL});
+
+if ($REP eq '') {
+  my $pir_link =
+    get_plugin_reports($SITE) ? ('rep03.ibx?r=' . PLUGIN_REPORTS) :
+    $DRS->permissions->is_at_least_read( IBEX::Permission::PLUGIN_RPTS() ) && $DRS->permissions->is_at_least_read( IBEX::Permission::UPLOADS() ) ? ('rep03.ibx?r=' . MANAGE_PIRS()) : '';
+  @LBL = (
+    {'title' => 'Plugin Reports',         'perm' => IBEX::Permission::PLUGIN_RPTS(),        'url' => $pir_link},
+    {'title' => 'Chart Archive',          'perm' => IBEX::Permission::CHART_ARCHIVE,        'url' => 'rep01.ibx'},
+    {'title' => 'Physician Desktop',      'perm' => IBEX::Permission::PHYSICIAN_DESK_RPT,   'url' => 'rep37.ibx'},
+    {'title' => 'Physician Productivity', 'perm' => IBEX::Permission::PHYSICIAN_PROD_RPT,   'url' => 'rep27.ibx'},
+    {'title' => 'Core Measures (pre 2015)','perm' => IBEX::Permission::CORE_MEASURES_RPT,    'url' => 'rep49.ibx'},
+    {'title' => 'System Status',          'perm' => IBEX::Permission::SYSTEM_STATUS_RPT,    'url' => 'rep12.ibx'},
+    {'title' => 'Risk Reports',           'perm' => IBEX::Permission::RISK_RPTS,            'url' => ($GOTRISK ? 'rep15.ibx' : '')},
+    {'title' => 'Promoting Interoperability Reports', 'perm' => IBEX::Permission::MEANINGFUL_USE_RPT(), 'url' => 'rep03.ibx?r=w'},
+  );
+
+  foreach my $report_param (keys(%report)) {
+    my $data = $report{$report_param};
+    next if ($data->{'title'} !~ /\S/ || $report_param eq 'rv');
+
+    if (exists $data->{'show_req'}) {
+      next unless $data->{'show_req'};
+    }
+
+    my $url = 'rep03.ibx?r=' . $report_param;
+    if (exists $data->{'link_req'}) {
+      $url = '' unless $data->{'link_req'};
+    }
+
+    $data->{'url'} = $url;
+    push(@LBL, $data);
+  }
+
+  @LBL = sort { lc $a->{'title'} cmp lc $b->{'title'} } @LBL;
+
+  $CX = int(@LBL / 2);
+  $CX++ if (@LBL % 2 != 0);
+  for ($IX = 0; $IX < $CX; $IX++) {
+    my @row_data;
+    $MX = $IX;
+    for ($AX = $IX; $AX < ($IX + 2); $AX++) {
+      ($TTL, $PERM, $URL) = @{$LBL[$MX]}{'title','perm','url'};
+      $grid = $GRID;
+      if (length($PERM == 0)) {
+        $grid = IBEX::Permission::WRITE_PERM();
+        $PERM = 0;
+      }
+      $MX += $CX;
+      push @row_data, {
+        'title' => $TTL,
+        'url'   => ((substr($grid, $PERM, 1) ne IBEX::Permission::EXCLUDE_PERM()) ? $URL : '')
+      };
+    }
+
+    push @rep_data, { 'rep_list' => [{'list_data' => \@row_data}] };
+  }
+} else {
+  read_params($REPSEL);
+
+  $param_hash{'rep'}      = $REP;
+  $param_hash{'age_lbl'}  = 'Age';
+  $param_hash{'age_yrs'}  = 'Years';
+  $param_hash{'age_mths'} = 'Months';
+  $param_hash{'age_wks'}  = 'Weeks';
+  $param_hash{'age_dys'}  = 'Days';
+  $param_hash{'age_less'} = 'Less';
+  $param_hash{'age_more'} = 'Greater';
+}
+
+if ( $REPSEL eq LIST_PIR_SITES ) {
+  my $sql = "SELECT site,name FROM org WHERE site<>? AND status=? ORDER BY name";
+  while ( my $res = $IDB->select_rows( $sql, $SITE, 'A' ) ) {
+    my @row_data = ( {
+      'title' => $res->{'name'},
+      'url'   => 'rep03.ibx?r=' . LIST_OTHER_SITE_PIRS . '&s=' . $res->{'site'},
+    } );
+    push @rep_data, {'rep_list' => [{'list_data' => \@row_data}]};
+  }
+  $param_hash{'col'} = 1;
+  $param_hash{'title'} = 'Plugin Reports';
+
+} elsif ($REPSEL eq PLUGIN_REPORTS  || $REPSEL eq MANAGE_PIRS ||
+         $REPSEL eq LIST_OTHER_SITE_PIRS || $REPSEL eq GROUP_PIRS) {
+  my @PIR = get_plugin_reports($SITE, 1);
+
+  if ( $REPSEL eq LIST_OTHER_SITE_PIRS ) {
+    # Remove duplicate PIRs from other sites, based on PIR name
+    my @pir_list;
+    foreach my $other_pir (get_plugin_reports($OTHER_SITE, 1)) {
+      my $existing_pir;
+      foreach my $current_pir (@PIR) {
+        if (lc $current_pir->{'name'} eq lc $other_pir->{'name'}) {
+          $existing_pir = 1;
+          last;
+        }
+      }
+      push(@pir_list, $other_pir) unless $existing_pir;
+    }
+    @PIR = @pir_list;
+  } else {
+    $param_hash{'extra'} = '<script type="text/javascript">window.onbeforeunload=function(){saveGroupState(\'reptable\');}</script>';
+  }
+
+  $param_hash{'title'} = 'Plugin Reports';
+
+  if (@PIR) {
+    require XML::Simple;
+
+    my ($groups, $pir_grouping, $states);
+
+    if ($REPSEL ne LIST_OTHER_SITE_PIRS) {
+      ($groups, $pir_grouping) = get_pir_groupings($SITE);
+      $states = get_pir_group_states($SITE, $USER);
+    }
+
+    # Only show expand/collapse if PIRs have been grouped, or we are
+    # on the grouping screen
+    $param_hash{'expand_collapse'} = ($REPSEL eq GROUP_PIRS || keys %{$pir_grouping});
+
+    if ($REPSEL ne GROUP_PIRS) {
+      # Load dashboards if the user has permission and we are on a screen that
+      # should show dashboards.
+      print '<script type="text/javascript">configIframe = null;</script>';
+      my $can_change_dashboards = substr($GRID, IBEX::Permission::DASHBOARDS(), 1) eq IBEX::Permission::WRITE_PERM();
+      my $can_see_dashboards    = substr($GRID, IBEX::Permission::DASHBOARDS(), 1) ne IBEX::Permission::EXCLUDE_PERM();
+      my $can_link_to_pirs      = ((substr($GRID, IBEX::Permission::PLUGIN_RPTS(), 1) ne IBEX::Permission::EXCLUDE_PERM()) && $REPSEL ne LIST_OTHER_SITE_PIRS);
+      my $dashboard_info;
+      if ( $can_see_dashboards && $REPSEL ne LIST_OTHER_SITE_PIRS ) {
+        $dashboard_info = get_dashboard_info($SITE);
+      }
+
+      foreach my $pir (@PIR) {
+        push(@{$groups->{$pir_grouping->{$pir->{'file'}}}}, $pir);
+      }
+
+      foreach my $group (sort { lc $a cmp lc $b } keys %{$groups}) {
+        my @group_pirs = @{$groups->{$group}};
+        $CX = int(@group_pirs / 2);
+        $CX++ if (@group_pirs % 2 != 0);
+        for ($IX = 0; $IX < $CX; $IX++) {
+          my @row_data;
+          $MX = $IX;
+          for ($AX = $IX; $AX < ($IX + 2); $AX++) {
+            my ($title, $file) = @{$group_pirs[$MX]}{'name', 'file'};
+            $file =~ s/([^a-zA-Z0-9_.-])/uc sprintf("%%%02x",ord($1))/eg;
+            $MX += $CX;
+            my $pir_info = {
+              'title' => $title,
+              'url'   => (($can_link_to_pirs && $file) ? 'ibex3p.ibx?f=' . $file : ''),
+            };
+
+            if ( $REPSEL eq LIST_OTHER_SITE_PIRS ) {
+              $pir_info->{'checkbox'} = { 'name' => 'copy', 'value' => $file . '/' . $title };
+            } else {
+              if ( $REPSEL eq MANAGE_PIRS ) {
+                $pir_info->{'trash'} = exists $dashboard_info->{$title} ? '' : $file;
+              }
+              add_dashboard_info($title, $dashboard_info, $pir_info, $can_change_dashboards);
+            }
+            push(@row_data, $pir_info);
+          }
+
+          my $data = {
+            'list_data' => \@row_data,
+            'style'     => 'text-align:left;cursor:pointer',
+            'collapsed' => (exists $states->{$group} ? $states->{$group} : 0),
+            'onclick'   => 'expandCollapse(this)',
+          };
+          if ($IX == 0) {
+            $data->{'id'} = "group_$group";
+            $data->{'list_title'} = $group;
+          }
+          push @rep_data, {'rep_list' => [$data]};
+        }
+      }
+
+    # PIR grouping display build
+    } else {
+      $param_hash{'title'} .= ' Grouping';
+      $param_hash{'post'} = 'rep03.ibx';
+      push(@hiddens, {'name' => 'r', 'value' => $REPSEL});
+
+      my @ungrouped_pirs;
+      foreach my $pir (@PIR) {
+        if (exists $pir_grouping->{$pir->{'file'}}) {
+          push(@{$groups->{$pir_grouping->{$pir->{'file'}}}}, {'title' => $pir->{'name'}, 'file' => $pir->{'file'}});
+        } else {
+          push(@ungrouped_pirs, {'title' => $pir->{'name'}, 'file' => $pir->{'file'}});
+        }
+      }
+
+      my ($i, @grouped_pirs);
+      foreach my $group (sort { lc $a cmp lc $b } keys %{$groups}) {
+        push(@grouped_pirs, {
+          'collapsed' => (exists $states->{$group} ? $states->{$group} : 0),
+          'id'        => "group_$group",
+          'num'       => ++$i,
+          'pirs'      => $groups->{$group},
+          'title'     => $group,
+          },
+        );
+      }
+
+      $rename_group = '' unless(exists $groups->{$rename_group});
+
+      push @rep_data, {
+        'grouping' => {
+          'grouped'         => \@grouped_pirs,
+          'ungrouped'       => \@ungrouped_pirs,
+        },
+        'field_title'       => ($rename_group =~ /\S/ ? 'Rename Group' : 'New Group'),
+        'field_value'       => ($rename_group =~ /\S/ ? $rename_group : ''),
+        'show_cancel'       => ($rename_group =~ /\S/ ? 1 : 0),
+        'ungrouped_num'     => ++$i,
+        'list_value_fields' => join(',', map { 'list' . $_ . '_value' } (1 .. scalar(@grouped_pirs) + 1)),
+        'group_names'       => join('^', map { $_->{'title'} } @grouped_pirs),
+      };
+    }
+  }
+
+  if ( $DRS->permissions->is_at_least_read( IBEX::Permission::UPLOADS() ) ) {
+    my @options;
+    if ($REPSEL eq PLUGIN_REPORTS || $REPSEL eq LIST_OTHER_SITE_PIRS || $REPSEL eq GROUP_PIRS) {
+      push(@options, '<a href="rep03.ibx?r=' . MANAGE_PIRS . '">Manage</a>');
+    }
+    if ($REPSEL eq MANAGE_PIRS || $REPSEL eq GROUP_PIRS) {
+      push(@options, '<a href="rep03.ibx?r=' . PLUGIN_REPORTS . '">Run</a>');
+    }
+    $param_hash{'options'} = \@options;
+  }
+
+  if ( $REPSEL eq LIST_OTHER_SITE_PIRS ) {
+    $param_hash{'post'} = 'ibex2m.ibx';
+    push @hiddens, { 'name' => 'plugin', 'value' => '1' };
+    push @hiddens, { 'name' => 'other_site', 'value' => $OTHER_SITE };
+    $param_hash{'footer'}    = [ {
+      'name'    => 'Import',
+      'value'   => 'Import',
+      'onclick' => 'return CheckboxCheck()',
+      'disable' => @rep_data ? 0 : 1,
+    } ];
+    $param_hash{'status_check'}  = [ { 'name' => 'copy' } ];
+    $param_hash{'checkbox_msg'}  = 'Select Plugin Reports to Import';
+    $param_hash{'delete_cookie'} = 'Import';
+  }
+
+  if ( $REPSEL eq MANAGE_PIRS ) {
+    $param_hash{'post'} = 'rep03.ibx';
+    push @hiddens, { 'name' => 'r', 'value' => LIST_PIR_SITES() };
+    $param_hash{'col'} = 4;
+    $param_hash{'footer'} = [
+      { 'name' => 'Import From', 'value' => 'Import', 'type' => 'button', 'onclick' => 'doAction(\'' . LIST_PIR_SITES() . '\')' },
+    ];
+    if (has_permission(GROUP_PIRS(), \%report)) {
+      unshift @{$param_hash{'footer'}}, { 'name' => 'Group', 'value' => 'Group', 'type' => 'button', 'onclick' => 'doAction(\'' . GROUP_PIRS() . '\')' };
+    }
+
+    $param_hash{'extra'} .=<< 'EXTRA';
+<form method="post" name="forma1" action="ibex2m.ibx" enctype="multipart/form-data" style="margin-top:10px">
+  <span style="position:relative;text-align:center">
+    <input type="file" name="uploadfile" id="uploadfile" size="20" style="z-index:2;position:absolute;opacity:0;filter:alpha(opacity:0);-moz-opacity:0" onchange="changeFile('hfilename', 'uploadfile');" onselect="selFile('hfilename');">
+    <input type="text" name="hfilename" id="hfilename" size="20">
+    <input type="button" class="btn_text btn size_med Blank_mid_normal" style="position:relative;top:-1px" value="Browse" onmousedown="btnMouseDown(this)" onclick="document.getElementById('uploadfile').click()">
+    <input type="submit" class="btn_text btn size_med Blank_mid_normal" style="position:relative;top:-1px" value="Upload" name="plugin" onclick="return checkUploadfile();">
+  </span>
+</form>
+
+EXTRA
+
+  } else {
+    $param_hash{'col'} = 2;
+  }
+} elsif ($REP eq '0') {
+  date_selections('Triage');
+
+  my @pre_selected;
+  if (open my $previous_data, '<', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'repci.txt') {
+    while (my $line = <$previous_data>) {
+      chomp $line;
+      my ($ci_val, $ci_desc) = split /=/, $line;
+      push @pre_selected, {'description' => $ci_desc, 'value' => $ci_val};
+    }
+    close $previous_data;
+  }
+  push @rep_data,
+    search_select({
+      'label' =>'Clinical Identifiers',
+      'name' => 'ci_inp',
+      'search_url' => 'ibex7j.ibx?ajax=search',
+      'search_term' => 'search',
+      'pre_selected' => \@pre_selected,
+    }),
+    make_row('Results', 'res_needed', 1, 'radrep', [
+      { 'val' => 'all_pat', 'label' => 'All patients', 'sel' => 1 },
+      { 'val' => 'some_ci', 'label' => 'Patients with at least one of the selected clinical identifiers' },
+      { 'val' => 'need_ci', 'label' => 'Patients with all of the selected clinical identifiers' },
+    ]);
+} elsif ($REPSEL eq 'va') {
+  make_user_list(\%param_hash);
+  date_selections('Triage', 1);
+
+  # Create the 2 radio buttons for choosing the report type to run
+  push (@REPS,
+    { 'val' => 'ii_rep', 'label' => 'Injection & Infusion Audit' },
+    { 'val' => 'vl_rep', 'label' => 'Visit Level Audit', 'sel' => 1 },
+  );
+
+  # Make the row for the radio buttons
+  push(@rep_data,
+    make_row('Report Type', 'rep_type', 1, 'radrep', \@REPS, ''),
+    {
+      'info'      => 1,
+      'hdr_label' => 'Note',
+      'info_data' => "If a user is selected up to 31 days of data can be run at once.<br>If the report is run for all users, only 1 day of data will be returned.",
+    },
+  );
+  push @hiddens, ({ 'name' => 'rep', 'value' => 'repvisitlevelaudit' });
+
+} elsif ($REPSEL eq 'k') {
+  $param_hash{'title'} = 'Charge Missing Stop Times';
+  date_selections('Triage');
+  $SETS{'m'} ||= '';
+  push @rep_data, make_row('Exclusion Status', 'm', 4, 'radio', [ { 'val' => '', 'label' => 'All' }, { 'val' => 'i', 'label' => 'Included' }, { 'val' => 'e', 'label' => 'Excluded' }, ],);
+  load_sites();
+}
+
+if ($report{$REPSEL}->{'post'}) {
+  setup_cal_and_submit($report{$REPSEL});
+}
+
+if ($REPSEL eq 'v') {
+  date_selections('Triage');
+  load_departments_and_areas();
+
+  my (%cb_info, %active, %inactive);
+  my $sql = "SELECT id AS val, name AS label, type, status FROM idx WHERE site=".$ORG->get_field('callbackcs')." AND type IN('AP','AQ') ORDER BY name";
+  while (my $info = $IDB->select_rows($sql)) {
+    if ($info->{'status'} eq 'I') {
+      $info->{'label'} = inactive_display($info->{'label'});
+      push @{ $inactive{$info->{'type'}} }, $info;
+    } else {
+      push @{ $active{$info->{'type'}} }, $info;
+    }
+  }
+  foreach (keys %active, keys %inactive) {
+    @{ $cb_info{ $_ } } = ( @{$active{$_}} , @{$inactive{$_}} );
+  }
+  push @{ $cb_info{'AQ'} }, { 'val' => '', 'label' => 'None' };
+  push @{ $cb_info{'AP'} }, { 'val' => '', 'label' => 'None' };
+
+  push @rep_data, make_row('Call Back<br>Status', 'fs', 2, 'checkbox', \@{ $cb_info{'AQ'} },);
+
+  $SETS{'fe'} = 'AND';
+  push @rep_data, make_row('&nbsp;', 'fe', 3, 'radrep', [ { 'val' => 'AND', 'label' => 'And' }, { 'val' => 'OR', 'label' => 'Or' }, ]);
+  push @rep_data, make_row('Call Back<br>Reason', 'fr', 2, 'checkbox', \@{ $cb_info{'AP'} },);
+
+  $param_hash{'status_check'} = [ { 'name' => 'fs', }, { 'name' => 'fr' } ];
+  $param_hash{'checkbox_msg'} = 'Select one or more Call Back Status or Reason';
+  $param_hash{'onsubmit'}     = 'return CheckboxCheck()';
+
+} elsif ($REPSEL eq 'cb') {
+  date_selections('Triage Date');
+  $SETS{'group'} = 'M';
+  push @rep_data,
+    make_row('Report', 'all_mr', 0, 'radrep', [ { 'val' => 'all', 'label' => 'All' }, { 'val' => 'recent', 'label' => 'Most Recent', 'sel' => 1 }, ]),
+    make_row('Type', 'type', 0, 'radrep', [ { 'val' => 'calc', 'label' => 'Calculations' }, { 'val' => 'override', 'label' => 'Overrides' }, { 'val' => 'both', 'label' => 'Both', 'sel' => 1 }, ]);
+
+} elsif ($REPSEL eq 'mr') {
+  date_selections('Triage Date');
+  push @rep_data, make_row('Reconciliation Status', 'status', 0, 'radrep', [ { 'val' => 'comp', 'label' => 'Complete' }, { 'val' => 'incomp', 'label' => 'Incomplete' }, { 'val' => 'both', 'label' => 'Both', 'sel' => 1 }, ]);
+
+} elsif ($REPSEL eq 'qm') {
+  my @sections = (
+    {
+     'title' => 'ED-1',
+     'reps' => [ '55v5', '55v6', '55v7' ],
+    },
+    {
+     'title' => 'ED-2',
+     #'reps'  => [ '111v5', '111v6', '111v7', '111v8' ],
+	 'reps'  => [ '111v5', '111v6', '111v7' ],
+    },
+    {
+     'title' => 'ED-3',
+     'reps'  => [ '32v6', '32v7'],
+    },
+	{
+     'title' => 'Influenza',
+     'reps' => [ '147v6', '147v7', '147v8' ],
+    },
+    {
+     'title' => 'Sepsis',
+     'reps'  => [ 'sep1v52', 'sep1v53', 'sep1v54' ],
+    },
+    {
+     'title' => 'Stroke',
+     'reps'  => [ '91v6' ],
+    },
+	{
+     'title' => 'VTE',
+     'reps'  => [ '110v5' ],
+    },
+  );
+
+  my %qm_reports = (
+    '55v5' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS55v5 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=55v5',
+    },
+	'55v6' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS55v6 (2017)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=55v6',
+    },
+	'55v7' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS55v7 (2018)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=55v7',
+    },	
+	'111v5' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS111v5 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=111v5',
+    },
+	'111v6' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS111v6 (2017)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=111v6',
+    },
+	'111v7' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS111v7 (2018)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=111v7',
+    },
+	#'111v8' => {
+      #'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      #'post'  => 'rep91',
+      #'col'   => 4,
+      #'title' => 'CMS111v8 (2019)',
+      #'usrlist' => 0,
+      #'url'   => 'rep91.ibx?r=111v8',
+    #},	
+	'32v6' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS32v6 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=32v6',
+    },
+	'32v7' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS32v7 (2017)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=32v7',
+    },
+	'32v8' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS32v8 (2018)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=32v8',
+    },	
+	'147v6' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'Influenza IMM-2 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=147v6',
+    },
+	'147v7' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'Influenza IMM-2 (2017)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=147v7',
+    },
+	'147v8' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'Influenza IMM-2 (2018)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=147v8',
+    },	
+	'91v6' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS91v6 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=91v6',
+    },
+	'sep1v52' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'SEP-1 v5.2 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=sep1v52',
+    },
+	'sep1v53' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'SEP-1 v5.3 (2017)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=sep1v53',
+    },
+	'sep1v54' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'SEP-1 v5.4 (2018)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=sep1v54',
+    },	
+	'110v5' => {
+      'perm'  => IBEX::Permission::CORE_MEASURES_RPT(),
+      'post'  => 'rep91',
+      'col'   => 4,
+      'title' => 'CMS110v5 (2016)',
+      'usrlist' => 0,
+      'url'   => 'rep91.ibx?r=110v5',
+    },
+  );
+
+  my @rep_list;
+  foreach my $sect (@sections) {
+      ## Get the list of Quality Measure reports
+      my @reports = @{$sect->{'reps'}};
+
+      ## figure out the halfway point, adding .5 in case it was an odd number
+      my $half = @reports / 2;
+      $half = ($half == int $half) ? $half : $half + .5;
+
+      ## go through the elements, getting the first half of the element in
+      ## the first column and the second half in the second column
+      my @list_data;
+      for (my $i = 0; $i < $half; $i++) {
+        push @list_data, $qm_reports{$reports[$i]}, $qm_reports{$reports[$i + $half]};
+      }
+      push(@rep_list, {
+        'list_title' => $sect->{'title'},
+        'list_data'  => \@list_data,
+      });
+  }
+  push @rep_data, {'rep_list' => \@rep_list};
+
+  $param_hash{'title'} = 'Quality Measures';
+
+} elsif ($REP eq 'm') {
+  $SETS{'rep'} = 'month' unless $SETS{'rep'};
+
+  date_selections('Triage');
+  load_sites();
+  load_departments_and_areas();
+
+  my @REPS = (
+    {'sort' => 'B',  'label' => 'Activity Monthly',    'val' => 'month'},
+    {'sort' => 'B',  'label' => 'Activity Weekday',    'val' => 'day'},
+    {'sort' => 'B',  'label' => 'Activity Hourly',     'val' => 'hour'},
+    {'sort' => 'B',  'label' => 'Activity Daily',      'val' => 'daily'},
+    {'sort' => 'B',  'label' => 'Discharge by Hour',   'val' => 'dbhour'},
+    {'sort' => 'A0', 'label' => 'Attending Case Load', 'val' => 'doctorcaseload'},
+    {'sort' => 'A0', 'label' => 'Attending Acuity',    'val' => 'doctoracuity'},
+    {'sort' => 'A2', 'label' => 'Nursing Case Load',   'val' => 'nursecaseload'},
+    {'sort' => 'A2', 'label' => 'Nursing Acuity',      'val' => 'nurseacuity'},
+  );
+
+  if ($DREXTENDERS) {
+    push(@REPS,
+      {'sort' => 'A1', 'label' => 'Attending Extender Case Load', 'val' => 'drextendercaseload'},
+      {'sort' => 'A1', 'label' => 'Attending Extender Acuity',    'val' => 'drextenderacuity'},
+    );
+  }
+
+  if ($RNEXTENDERS) {
+    push(@REPS,
+      {'sort' => 'A3', 'label' => 'Nursing Extender Case Load', 'val' => 'extendercaseload'},
+      {'sort' => 'A3', 'label' => 'Nursing Extender Acuity',    'val' => 'extenderacuity'},
+    );
+  }
+
+  if ($RESIDENTS) {
+    push(@REPS,
+      {'sort' => 'A4', 'label' => 'Resident Case Load', 'val' => 'residentcaseload'},
+      {'sort' => 'A4', 'label' => 'Resident Acuity',    'val' => 'residentacuity'},
+    );
+  }
+
+  if ($GOTTRACKING) {
+    push(@REPS,
+      {'sort' => 'A1', 'label' => 'Attending Extender Los', 'val' => 'drextenderlos'},
+    ) if $DREXTENDERS;
+
+    push(@REPS,
+      {'sort' => 'A3', 'label' => 'Nursing Extender Los', 'val' => 'extenderlos'},
+    ) if $RNEXTENDERS;
+
+    push(@REPS,
+      {'sort' => 'A4', 'label' => 'Resident Los', 'val' => 'residentlos'},
+    ) if $RESIDENTS;
+
+    my $urg_label = $ORG->get_field('urglabel');
+    push(@REPS,
+      {'sort' => 'A0', 'label' => 'Attending Los',         'val' => 'doctorlos'},
+      {'sort' => 'A2', 'label' => 'Nursing Los',           'val' => 'nurselos'},
+      {'sort' => 'B',  'label' => 'Admission Source',      'val' => 'admitcode'},
+      {'sort' => 'B',  'label' => 'Disposition',           'val' => 'exitcode'},
+      {'sort' => 'B',  'label' => 'Disposition Type',      'val' => 'exittype'},
+      {'sort' => 'B',  'label' => 'Acuity Score',          'val' => 'acuity'},
+      {'sort' => 'B',  'label' => 'Preferred Language',    'val' => 'lang'},
+      {'sort' => 'B',  'label' => 'Race',                  'val' => 'race'},
+      {'sort' => 'B',  'label' => 'Ethnicity',             'val' => 'ethnicity'},
+      {'sort' => 'B',  'label' => 'Payment',               'val' => 'pay'},
+      {'sort' => 'B',  'label' => 'Record Counts',         'val' => 'reccount'},
+      {'sort' => 'B',  'label' => 'Transport Triage',      'val' => 'triage'},
+      {'sort' => 'B',  'label' => 'Transport Disposition', 'val' => 'disposition'},
+      {'sort' => 'B',  'label' => 'First ' . $urg_label,   'val' => 'furgency'},
+      {'sort' => 'B',  'label' => 'Last ' .  $urg_label,   'val' => 'urgency'},
+    );
+
+	my $ci_obj = IBEX::CustomIndicators->new($IDB, $SITE);
+    my $ci_vals = $ci_obj->get_all_active_ci();
+    foreach my $type (keys %{$ci_vals}) {
+	  push(@REPS,
+        {'sort' => 'B', 'label' => IBEX::Escape::html_escape($ci_vals->{$type}->{'description'}), 'val' => 'ci_'.$type }
+      );
+    }
+    push(@REPS, {'sort' => 'B', 'label' => 'Other - Indicator(s)', 'val' => 'ci_other'}) if(scalar($ci_vals) > 0);
+  }
+
+  if ($GOTLYNX) {
+    push @REPS, {'sort' => 'B', 'val' => 'repecode', 'label' => 'E/Code Log Report'};
+  }
+
+  # Sort by label then by sort key
+  @REPS = sort { lc $a->{'label'} cmp lc $b->{'label'} || $a->{'sort'} cmp $b->{'sort'} } @REPS;
+
+  push @rep_data, make_row('Report', 'rep', 3, 'radio', \@REPS,);
+
+} elsif ($REP eq 'u') {
+  date_selections('Triage');
+  load_sites();
+
+  my @REPS;
+
+  if ($SUBREP eq 'm') {
+    $SETS{'person'} = 'order_usr' unless $SETS{'person'};
+    $SETS{'rep'}    = 'repmeds'   unless $SETS{'rep'};
+
+    push @REPS, { 'val' => 'repmeds', 'label' => 'Medications' } if $ORG->get_field('gotmeds') eq 'Y';
+
+    my @auth_opts = ({ 'val' => 'pwd', 'label' => 'Password' });
+    if ($ORG->get_field('gotbio') eq IBEX::Constants::BIOMETRICS_ON()) {
+      push(@auth_opts,
+        {'val' => 'bio',     'label' => 'Biometrics'},
+        {'val' => 'bio_pwd', 'label' => 'Biometrics and Password'},
+      );
+    }
+    push @auth_opts, { 'val' => 'none', 'label' => 'None' };
+
+    push(@rep_data,
+      make_row('Report', 'rep', 2, 'radio', \@REPS),
+      make_row('Person', 'person', 2, 'radio', [
+          {'val' => 'order_usr',     'label' => 'Entry by' },
+          {'val' => 'order_for_usr', 'label' => 'Ordering Doctor'},
+        ],
+      ),
+      make_row('Order Authentication Method', 'auth', 2, 'checkbox', \@auth_opts),
+    );
+  }
+  elsif ($SUBREP eq 'd') {
+    $SETS{'person'} = 'order_usr' unless $SETS{'person'};
+    $SETS{'rep'}    = 'repmeds'   unless $SETS{'rep'};
+
+    push @REPS, {'val'=>'repdrc', 'label'=>'Dose Range Checking'} if $ORG->get_field('gotmeds') eq 'Y';
+
+    push(@rep_data, make_row('Type', 'type', 4, 'radio', [
+          { 'val' => 'all', 'label' => 'All', 'sel' => 1},
+          { 'val' => 'M',   'label' => 'Medication Services' },
+          { 'val' => 'P',   'label' => 'Prescriptions' },
+        ],
+      ),
+    );
+    push(@rep_data, make_row('Mode', 'mode', 4, 'radio', [
+          { 'val' => 'medication', 'label' => 'All', 'sel' => 1 },
+          { 'val' => 'enter_by',   'label' => 'Summary by User' },
+          { 'val' => 'order_by',   'label' => 'Summary by Ordering Physician' },
+        ],
+      ),
+    );
+    push(@rep_data, make_row('Age', 'age', 4, 'radio', [
+          { 'val' => 'all_age',        'label' => 'All', 'sel' => 1 },
+          { 'val' => 'adult_only',     'label' => 'Adult Only' },
+          { 'val' => 'pediatric_only', 'label' => 'Pediatric Only' },
+        ],
+      ),
+    );
+    drc();
+  }
+  elsif ($SUBREP eq 'mi') {
+    if ($ORG->get_field('gotmeds') eq 'Y') {
+      require IBEX::Medication::Actions;
+      my $med_actions = IBEX::Medication::Actions->new($ORG);
+      my @statuses;
+      foreach my $status (@{$med_actions->get_statuses()}) {
+        push @statuses, {
+          'val'   => $status->{'name'},
+          'label' => $status->{'verbiage'},
+          'sel'   => 1,
+        };
+      }
+      push @rep_data, make_row('Status', 'status', 1, 'checkbox', \@statuses);
+
+      $param_hash{'status_check'} = [ { 'name' => 'status' } ];
+      $param_hash{'checkbox_msg'} = 'Please select a status.';
+      $param_hash{'onsubmit'}     = 'return CheckboxCheck()';
+    }
+  }
+  else {
+    my ( $usr_only, $type_view, @extra_rows );
+
+    $SETS{'person'} = 'usr'        unless $SETS{'person'};
+    $SETS{'rep'}    = 'repchartmd' unless $SETS{'rep'};
+
+    @REPS = (
+      {'val' => 'repaddendum',     'label' => 'Chart Addendums'},
+      {'val' => 'repdocaddend',    'label' => 'Physician Addendums'},
+      {'val' => 'repchartmd',      'label' => 'Charts MD'},
+      {'val' => 'repchartrn',      'label' => 'Charts RN'},
+      {'val' => 'repchartother',   'label' => 'Charts Other'},
+      {'val' => 'reptmr',          'label' => 'Timers'},
+      {'val' => 'repcpt',          'label' => 'Codes CPT'},
+      {'val' => 'repsvc',          'label' => 'Codes SVC'},
+      {'val' => 'repapc',          'label' => 'Codes APC'},
+      {'val' => 'reppri',          'label' => 'Diagnoses Primary'},
+      {'val' => 'repsec',          'label' => 'Diagnoses Secondary'},
+      {'val' => 'repicd',          'label' => 'Diagnoses All'},
+      {'val' => 'repbed',          'label' => 'Bed Transfer'},
+      {'val' => 'repform',         'label' => 'Forms'},
+      {'val' => 'repbeddoc',       'label' => 'Bed to Doctor Time'},
+      {'val' => 'repbednur',       'label' => 'Bed to Nurse Time'},
+      {'val' => 'repbedres',       'label' => 'Bed to Resident Time'},
+      {'val' => 'repdoctim',       'label' => 'MD Time with Patient'},
+      {'val' => 'reprefer',        'label' => 'Referrals'},
+      {'val' => 'repmedscan',      'label' => 'Medication Barcode Mismatch'},
+      {'val' => 'repdischg',       'label' => 'Discharge Time'},
+      {'val' => 'repalginterover', 'label' => 'Allergy Interaction Overrides'},
+      {'val' => 'repdrginterover', 'label' => 'Drug Interaction Overrides'},
+      {'val' => 'repsigndocedit',  'label' => 'Edited Signed Entries'},
+    );
+
+    if ($GOTRN && $GOTRISK) {
+      push(@REPS,
+        {'val' => 'reprnt', 'label' => 'RN Timer Expired'},
+        {'val' => 'reprnv', 'label' => 'Abnormal Vital Signs'},
+      );
+    }
+
+    if ($ORG->get_field('gotrx') eq 'Y') {
+      my $view = 'none';
+      push(@REPS, {'val' => 'repdrugs', 'label' => 'Prescriptions'});
+      if ( $SETS{'rep'} eq 'repdrugs' ) {
+        $SETS{'sel'} = 'usr';
+        $usr_only = 1;
+        $view = '';
+      }
+      if ($ORG->get_field('erx_practicename')) {
+        push @extra_rows, make_row('Report Type', 'rx_reptype', 3, 'radio', [
+            {'val' => 'pat_hist',   'label' => 'Patient History'},
+            {'val' => 'erx_status', 'label' => 'e-Rx Status'},
+          ],
+          undef, # items - there are none
+          $view,
+        ),
+      } else {
+        push @hiddens, {'name' => 'rx_reptype', 'value' => 'pat_hist'}; # Default to Patient History if eRx is not in use
+      }
+    }
+
+    if ($ORG->org_options->is_YES(IBEX::OrgOptions::AUDIO_TRANSCRIPTION())) {
+      push(@REPS, {'val' => 'repaudiorecording', 'label' => 'Audio Recording'});
+    }
+
+    @REPS = sort { lc $a->{'label'} cmp lc $b->{'label'} } @REPS;
+    push(@rep_data,
+      make_row('Report', 'rep', 3, 'radio', \@REPS),
+      make_row('Person', 'person', 3, 'radio', [
+          {'val' => 'usr',      'label' => 'Entry by'},
+          {'val' => 'doctor',   'label' => 'Attending Doctor', 'hidden' => $usr_only},
+          {'val' => 'nurse',    'label' => 'Primary Nurse', 'hidden' => $usr_only},
+          {'val' => 'resident', 'label' => 'Resident', 'hidden' => $usr_only},
+        ],
+      ),
+      @extra_rows,
+    );
+  }
+
+} elsif ($REP eq 'r') {
+  if ($SUBREP eq 'v') {
+    date_selections('Dates');
+    push(@hiddens,
+      {'name' => 'u',  'value' => $REPUSER},
+      {'name' => 'sm', 'value' => 'Y'},
+    );
+
+  } elsif ($SUBREP eq 'c') {
+    date_selections('Dates');
+    $param_hash{'rechg'} = 1;
+
+  } elsif ($SUBREP eq 'i') {
+    date_selections('Dates');
+
+  } elsif ($SUBREP eq 'l') {
+    date_selections('Dates');
+    $SETS{'s'} = 'a';
+
+    my @events = (
+      {'val' => 'a', 'label' => 'All Events'},
+      {'val' => 'l', 'label' => 'Logins/Authentications'},
+      {'val' => 'u', 'label' => 'Invalid Logins'},
+      {'val' => 'p', 'label' => 'Failed Passwords'},
+    );
+
+    if ($ORG->get_field('gotbio') eq 'A') {
+      push(@events, { 'val' => 'r', 'label' => 'Failed Biometrics' });
+    }
+
+    push(@events,
+      {'val' => 'f', 'label' => 'Exceptions'},
+      {'val' => 't', 'label' => 'Timeouts'},
+      {'val' => 'x', 'label' => 'Unassigned Barcodes'},
+      {'val' => 'z', 'label' => 'Untraceable Events'},
+    );
+
+    push @rep_data, make_row('Report', 's', 3, 'radio', \@events);
+
+    if ($ORG->org_options->is_YES(IBEX::OrgOptions::MOBILE())) {
+      my @mobile_events = (
+        {'val' => 'm', 'label' => 'Logins'},
+
+        ## TODO: Make the report cleaner and allow it
+        # {'val' => 'n', 'label' => 'Failed Passwords'},
+        # {'val' => 'o', 'label' => 'Invalid Logins'},
+      );
+
+      push @rep_data, make_row('Mobile', 's', 3, 'radio', \@mobile_events);
+    }
+  }
+  elsif ($SUBREP eq 'p') {
+    date_selections('Triage');
+    $param_hash{'mchprt'} = 1;
+    my @REPS = ({ 'val' => 'c', 'label' => 'Chart' });
+    push @REPS, { 'val' => 'sign', 'label' => 'Patient Document' }
+      if (substr($GRID, 73, 1) ne IBEX::Permission::EXCLUDE_PERM());
+    $SETS{'reporttype'} = 'c';
+    push @rep_data, make_row('Report', 'reporttype', 0, 'radrep', \@REPS);
+
+  } elsif ($SUBREP eq 'r') {
+    date_selections('Triage');
+    $SETS{'hrs1'} = '48';
+    push(@rep_data,
+      make_row('Report', 'hrs1', 0, 'radrep', [
+          {'val' => '24', 'label' => '24 Hrs'},
+          {'val' => '48', 'label' => '48 Hrs'},
+          {'val' => '72', 'label' => '72 Hrs'},
+        ],
+      ),
+    );
+  }
+
+} elsif ($REP eq 'j') {
+  my $repnum;
+
+  if ($SUBREP eq 'g') {
+    $SETS{'adfromdd'} = $DD;
+    $SETS{'adthrudd'} = $DD;
+    $SETS{'adthrumm'} = $MM;
+    $SETS{'adthruyy'} = $YY;
+  }
+  date_selections(($SUBREP eq 'c' || $SUBREP eq 'g') ? 'Dates' : 'Triage', ($SUBREP eq 'g') ? 1 : 0);
+
+  if ($SUBREP ne 'c' && $SUBREP ne 'g') {
+    $READSITES = ' AND site=' . $SITE;
+    load_departments_and_areas();
+  }
+
+  if ($SUBREP eq 'c' || $SUBREP eq 'g') {
+    $param_hash{'entry'} = 1;
+
+    if ($SUBREP eq 'g') {
+      $SETS{'rp'} = 'chg';
+      push(@rep_data, make_row('Report', 'rp', 0, 'radrep', [
+            { 'val' => 'bil', 'label' => 'Profee' },
+            { 'val' => 'chg', 'label' => 'Facility' },
+          ],
+        ),
+      );
+    }
+    else {
+      $param_hash{'entry_data'} = [
+        {'rad_name' => 'datetype', 'rad_val' => 'e', 'rad_disp' => 'Entry', 'rad_sel' => 1},
+        {'rad_name' => 'datetype', 'rad_val' => 't', 'rad_disp' => 'Triage'},
+      ];
+      $SETS{'rp'} = 'a';
+      push(@rep_data, make_row('Report', 'rp', 0, 'radrep', [
+            { 'val' => 'a', 'label' => 'Charges' },
+            { 'val' => 'i', 'label' => 'Cancels' },
+          ],
+        ),
+      );
+
+      $SETS{'src'} = '210';
+      push @rep_data, make_row('Source', 'src', 0, 'checkbox', [
+        { 'val' => '210', 'label' => 'SVC' },
+        { 'val' => '220', 'label' => 'CPT' },
+        { 'val' => '300', 'label' => 'Profee ICD' },
+        { 'val' => '200', 'label' => 'Facility ICD' },
+        { 'val' => '230', 'label' => 'Custom Order' },
+      ]);
+
+      $SETS{'chg'} = '';
+      push(@rep_data, make_row('Charge', 'chg', 0, 'radrep', [
+            { 'val' => 'A', 'label' => 'Active' },
+            { 'val' => 'S', 'label' => 'Sent' },
+            { 'label' => 'All' },
+          ],
+        ),
+      );
+    }
+  }
+
+  if ($SUBREP eq 'i') {
+    $SETS{'t'} = '203';
+    push(@rep_data, make_row('Report', 't', 2, 'radrep', [
+          { 'val' => '203', 'label' => 'Lab' },
+          { 'val' => '204', 'label' => 'Radiology' },
+          { 'val' => '201', 'label' => 'EKG' },
+          { 'val' => '211', 'label' => 'Call Back' },
+        ],
+      ),
+    );
+
+  } else {    # 'j' || 'jc'
+    my @PINFO;
+    my $sql = "SELECT descrip AS opt_name, num AS opt_val FROM dvc WHERE type IN ('P','I','W','D') AND pfunction <> 'P' AND status = 'Y' AND site=$SITE ORDER BY descrip";
+    while (my $info = $IDB->select_rows($sql)) {
+      push @PINFO, $info;
+    }
+    my @PCNT;
+    foreach (2 .. 6) {
+      push @PCNT, ({ 'opt_val' => $_, 'opt_name' => $_ });
+    }
+    push(@rep_data, {
+        'prt'       => 1,
+        'hdr_label' => 'Printer',
+        'prt_data'  => \@PINFO,
+        'cpy_label' => 'Copies',
+        'cpy_data'  => \@PCNT
+      },
+    );
+  }
+
+} elsif ($REP eq 's') {
+  date_selections('Triage');
+  load_sites();
+
+  my @RPT;
+  my $sql = "SELECT num AS val,name AS label FROM cde where grptype in (select num from cde where type='T' and altcode = 'S' AND site = ".$ORG->get_field('svccs').") and status='A' and site = ".$ORG->get_field('svccs')." ORDER by name";
+  while (my $info = $IDB->select_rows($sql)) {
+    push @RPT, $info;
+  }
+  push @rep_data, make_row('Report', 'svcreport', 3, 'checkbox', \@RPT);
+
+  my @SEL = (
+    { 'val' => 'usr',    'label' => 'Entry by' },
+    { 'val' => 'doctor', 'label' => 'Attending Doctor' },
+    { 'val' => 'nurse',  'label' => 'Primary Nurse' },
+  );
+  push @SEL, { 'val' => 'resident', 'label' => 'Resident' } if $RESIDENTS;
+  push @rep_data, make_row('Person', 'person', 3, 'radio', \@SEL);
+
+  push @hiddens, ({ 'name' => 'rep', 'value' => 'repsvcrep' }, { 'name' => 'drill', 'value' => 'Y' });
+
+  $param_hash{'svcrep'}       = 1;
+  $param_hash{'status_check'} = [ { 'name' => 'svcreport' } ];
+  $param_hash{'checkbox_msg'} = 'Please mark a Group Type to be an SVC Report type in order to see report options to choose from.';
+  $param_hash{'onsubmit'}     = 'return CheckboxCheck()';
+
+} elsif ($REP eq 'e') {
+  date_selections('Date Range');
+
+  push(@rep_data,
+    make_row('', 'ignore_date', 3, 'checkbox', [ { 'val' => 'Y', 'label' => '&nbsp;Ignore Date Range' } ]),
+    make_row('SVC Name', 'svc_name', 3, 'text', [ { 'name' => 'svc_name', 'maxlength' => 80 } ]),
+    make_row('SVC Code', 'svc_code', 3, 'text', [ { 'name' => 'svc_code', 'maxlength' => 20 } ]),
+    make_row('Searchable', 'searchable', 3, 'radio', [
+        {'val' => 'Y', 'label' => 'Searchable&nbsp;&nbsp;&nbsp;&nbsp;'},
+        {'val' => 'N', 'label' => 'Non-Searchable&nbsp;&nbsp;&nbsp;&nbsp;'},
+        {'val' => 'B', 'label' => 'Both&nbsp;&nbsp;&nbsp;&nbsp;'},
+      ],
+    ),
+    make_row('Active', 'active', 3, 'radio', [
+        {'val' => 'A', 'label' => 'Active&nbsp;&nbsp;&nbsp;&nbsp;'},
+        {'val' => 'I', 'label' => 'Inactive&nbsp;&nbsp;&nbsp;&nbsp;'},
+        {'val' => 'B', 'label' => 'Both&nbsp;&nbsp;&nbsp;&nbsp;'},
+      ],
+    ),
+  );
+} elsif ($REP eq 'l') {
+  date_selections('Triage');
+
+  my $checked;
+  my $visitsvc = $ORG->get_field('visitsvc');
+  my $mdvisitsvc = $ORG->get_field('mdvisitsvc');
+  my $svccs = $ORG->get_field('svccs');
+  my $sql = "SELECT type,num,name from cde where num IN (?,?) and site=?";
+  while (my $res = $IDB->select_rows($sql, $visitsvc, $mdvisitsvc, $svccs)) {
+    my $tag  = $res->{'num'} . ':' . $res->{'name'} . ':' . $res->{'type'};
+    my $name = $res->{'name'};
+    my @SEL  = ({ 'val' => $tag . ':S', 'label' => 'Summary' });
+    push @SEL, { 'val' => $tag . ':C', 'label' => 'Comparison' } if $res->{'num'} eq $visitsvc;
+    unless ($checked) {
+      $SETS{'grp'} = $tag . ':S';
+      $checked = 1;
+    }
+    push @rep_data, make_row($name, 'grp', 0, 'radrep', \@SEL);
+  }
+  $param_hash{'info'} = join(',', keys %SETS);
+
+} elsif ($REP eq 'o') {
+  date_selections('Triage');
+  $param_hash{'age'} = 1;
+
+} elsif ($REP eq 'd' or $REP eq 'n' or $REP eq 'i') {
+  my ($val, $select, $usertype, @att_data, @noatt_data);
+
+  if ($REP eq 'd') {
+    $TTL                     = 'MD';
+    $val                     = 'D';
+    $usertype                = 'Attending';
+    $select                  = 'doctor';
+    $param_hash{'docstat_att'} = 1;
+  } elsif ($REP eq 'n') {
+    $TTL      = 'RN';
+    $val      = 'N';
+    $usertype = 'Primary Nurse';
+    $select   = 'nurse';
+  } else {
+    $TTL                       = 'Other';
+    $val                       = 'S';
+    $usertype                  = 'Associate/administrator';
+    $select                    = 'other';
+    $param_hash{'docstat_other'} = 1;
+  }
+
+  my $sql = "SELECT num,status,last,first FROM drs WHERE type='$val' AND site=$SITE AND ordonly!='Y' ORDER BY status,last,first";
+  while (my $res = $IDB->select_rows($sql)) {
+    push(@att_data, {
+      'opt_val'  => $res->{'num'},
+      'opt_name' => $res->{'last'} . ' ' . $res->{'first'},
+      'opt_sel'  => ($USER == $res->{'num'}),
+      'opt_stat' => ($res->{'status'} eq 'I'),
+    });
+  }
+  if ($REP eq 'n' or $REP eq 'i') {
+
+    # Get list of associates or administrators
+    my $type = ($REP eq 'n') ? 'S' : 'A';
+    my $sql = "select num,status,last,first from drs where type = '$type' and site = $SITE order by status,last,first";
+    while (my $res = $IDB->select_rows($sql)) {
+      push(@noatt_data, {
+        'opt_val'  => $res->{'num'},
+        'opt_name' => $res->{'last'} . ' ' . $res->{'first'},
+        'opt_sel'  => ($USER == $res->{'num'}),
+        'opt_stat' => ($res->{'status'} eq 'I'),
+      });
+    }
+  }
+
+  push @rep_data, make_row(undef, 'grp', 0, 'dropdown');
+
+  push @hiddens, ({ 'name' => 'dr', 'value' => $val });
+
+  $param_hash{'docstat'}         = 1;
+  $param_hash{'docstat_name'} = $select;
+  $param_hash{'docstat_usrtyp'}  = $usertype;
+  $param_hash{'att_data'}        = \@att_data;
+  $param_hash{'noatt_data'}      = \@noatt_data;
+
+  unless ($REP eq 'i') {
+    $param_hash{'docstat_opt1'} = 'Not assigned';
+  }
+
+  date_selections('Triage');
+
+  $SETS{'reporttype'} = 'R';
+  push(@rep_data, make_row('Report', 'reporttype', 0, 'radrep', [
+        { 'val' => 'R', 'label' => 'Navigation' },
+        { 'val' => 'C', 'label' => 'Chart Print' },
+      ],
+    ),
+  );
+
+  $SETS{'drill'} = 'Y';
+  push(@rep_data, make_row('Drilldown', 'drill', 0, 'radrep', [
+        { 'val' => 'N', 'label' => 'No' },
+        { 'val' => 'Y', 'label' => 'Yes' },
+      ],
+    ),
+  );
+
+} elsif ($REP eq 'a') {
+  date_selections('Triage');
+
+  my @SEL = (
+    {'val' => 'doctor', 'label' => 'Attending Doctor'},
+    {'val' => 'nurse',  'label' => 'Primary Nurse'},
+  );
+  if ($RESIDENTS) {
+    push @SEL, {'val' => 'resident', 'label' => 'Resident'};
+  }
+  push @rep_data, make_row('Person', 'person', 3, 'radio', \@SEL);
+  push @hiddens, ({ 'name' => 'rep', 'value' => 'allsevlos' });
+
+} elsif ($REP eq 'y') {
+  my (@active, @inactive);
+
+  date_selections('Dates');
+  load_sites();
+
+  my $sql = "SELECT id AS val,name AS label, status FROM idx WHERE site=".$ORG->get_field('exitcs')." AND type='E' ORDER BY name";
+  while (my $info = $IDB->select_rows($sql)) {
+    if ($info->{'status'} eq 'I') {
+      $info->{'label'} = inactive_display($info->{'label'});
+      push @inactive, $info;
+    } else {
+      push @active, $info;
+    }
+  }
+  my @SEL = (@active, @inactive);
+  push @rep_data, make_row('Discharge', 'CKBDS', 3, 'checkbox', \@SEL);
+
+  push @hiddens, ({ 'name' => 'ORYXR', 'value' => 1 });
+
+  $param_hash{'status_check'} = [ { 'name' => 'CKBDS' } ];
+  $param_hash{'checkbox_msg'} = 'Select one or more Discharge items';
+  $param_hash{'onsubmit'}     = 'return CheckboxCheck()';
+
+} elsif ($REP eq 'b') {
+  date_selections('Dates');
+  load_sites();
+
+} elsif ($REP eq 'h') {
+  date_selections('Dates');
+  $READSITES = ' AND site=' . $SITE;
+  load_departments_and_areas();
+  $SETS{'person'} = 'U';
+  push(@rep_data, make_row('Report', 'person', 0, 'radrep', [
+        { 'val' => 'U', 'label' => $DRS->get_name() },
+        { 'val' => 'D', 'label' => 'Doctors' },
+        { 'val' => 'N', 'label' => 'Nurses' },
+        { 'val' => 'S', 'label' => 'Associates' },
+        { 'val' => 'A', 'label' => 'Administrators' },
+      ],
+    ),
+  );
+
+} elsif ($REP eq 'p') {
+  my $repnum;
+  if ($SUBREP eq 'o') {
+    $TTL    = 'Order Turnaround Time';
+    $repnum = 'rep30';
+    push @hiddens, ({ 'name' => 'post', 'value' => 1 });
+  } else {
+    $TTL = 'Physician Billing';
+    $repnum = ($PBILLING) ? 'site08' : 'rep31';
+  }
+  date_selections('Triage');
+  load_sites();
+  load_departments_and_areas() if ($SUBREP ne 'o');
+
+} elsif ($REP eq 'f') {
+  date_selections('Dates');
+  $SETS{'t'} = '-1';
+  push(@rep_data, make_row('Status', 't', 0, 'radrep', [
+        { 'val' => '0', 'label' => 'All' },
+        { 'val' => '-1', 'label' => 'Fail' },
+      ],
+    ),
+  );
+
+} elsif ($REP eq 'c') {
+  date_selections('Dates');
+
+  $SETS{'group'} = 'M';
+  push(@rep_data,
+    make_row('Report', 'group', 0, 'radrep', [
+        { 'val' => 'M',  'label' => 'Month' },
+        { 'val' => 'D',  'label' => 'Day' },
+        { 'val' => 'H',  'label' => 'Hour', 'end_row' => 1 },
+        { 'val' => 'MD', 'label' => 'Attending MD' },
+        { 'val' => 'ME', 'label' => 'MD Extender' },
+        { 'val' => 'MR', 'label' => 'Resident', 'end_row' => 1 },
+        { 'val' => 'RN', 'label' => 'Primary RN' },
+        { 'val' => 'RE', 'label' => 'RN Extender' },
+      ],
+    ),
+  );
+
+  my @dept_area;
+  my $dept = IBEX::Department::get_dept({'site' => $SITE});
+  my $ward = IBEX::Ward::get_ward({'site' => $SITE, 'inactive_dept' => 1});
+  for my $key (sort { lc $a cmp lc $b } keys %{$ward}) {
+    my @key = split(/\|/, $key);
+    push(@dept_area, {
+      'opt_val'  => $key,
+      'opt_name' => $dept->{$key[0]}->{'name'} . ' : ' . $ward->{$key}->{'name'},
+    });
+  }
+  push @hiddens, ({ 'name' => 'drilldown', 'value' => '' });
+
+  $param_hash{'age'}          = 1; # present the 'age' selections in lib03_end.tmpl
+  $param_hash{'deptarea'}     = 1; # present the 'dept/area' selections in lib03_end.tmpl
+  $param_hash{'dept_area'}    = \@dept_area;
+  $param_hash{'deptarea_lbl'} = 'Department/area';
+
+} elsif ($REP eq 'x' && $SUBREP eq 'f') {
+
+  $param_hash{'staff'}      = 1;
+  $param_hash{'staff_stat'} = 'Status';
+  $param_hash{'staff_opt1'} = 'Active';
+  $param_hash{'staff_opt2'} = 'Inactive';
+  $param_hash{'staff_opt3'} = 'Both';
+  $param_hash{'staff_md'}   = 'Physician Credentials';
+  $param_hash{'staff_rn'}   = 'Nurse Credentials';
+
+  my ($items, @SEL);
+  push @SEL, { 'val' => 'D', 'label' => 'Physicians' }
+    if (substr($GRID, 12, 1) ne IBEX::Permission::EXCLUDE_PERM());
+  push @SEL, { 'val' => 'N', 'label' => 'Nurses' }
+    if (substr($GRID, 13, 1) ne IBEX::Permission::EXCLUDE_PERM());
+  push @SEL, { 'val' => 'S', 'label' => 'Associates' }
+    if (substr($GRID, 14, 1) ne IBEX::Permission::EXCLUDE_PERM());
+  push @SEL, { 'val' => 'A', 'label' => 'Administrators' }
+    if (substr($GRID, 15, 1) ne IBEX::Permission::EXCLUDE_PERM());
+  push @SEL, { 'val' => 'O', 'label' => 'All Staff' }
+    if (scalar @SEL == 4);
+  $items = scalar @SEL;
+
+  if (substr($GRID, 14, 1) ne IBEX::Permission::EXCLUDE_PERM()) {
+    my $sql = 'SELECT name AS label,id AS val FROM idx WHERE type=? AND site=? ORDER BY name';
+    while (my $info = $IDB->select_rows($sql, '7', $ORG->get_field('rolecs'))) {
+      $info->{'val'} = inactive_display($info->{'val'});
+      push @SEL, $info;
+    }
+  }
+
+  $SETS{'t'} = ($items == 5) ? 'O' : $SEL[0]->{'val'};
+  push @rep_data, make_row('Report', 't', 4, 'radrep', \@SEL, $items);
+
+} elsif ($REP eq 'g') {
+  date_selections('Dates');
+  $param_hash{'entry_data'} = [
+    rad('datetype', 'e', 'Entry', 'Y'),
+    rad('datetype', 't', 'Triage'),
+  ];
+  $param_hash{'entry'} = 1;
+
+  my @rules_data;
+  my $rules_setting = $ORG->org_options->get_option(IBEX::OrgOptions::RULES_ENGINE());
+  if ($rules_setting =~ /^[PB]$/) {
+    push @rules_data, { 'val' => 'P', 'label' => 'Patient Chart' };
+  }
+  if ($rules_setting =~ /^[DBC]$/) {
+    push @rules_data, { 'val' => 'D', 'label' => 'Department' };
+  }
+  if ($rules_setting =~ /^[AC]$/) {
+    push @rules_data, { 'val' => 'C', 'label' => 'Charge' };
+  }
+  $SETS{'t'} = $rules_data[0]->{'val'};
+  push @rep_data, make_row('Report', 't', 0, 'radrep', \@rules_data);
+
+} elsif ($REP eq 't') {
+  date_selections('Triage');
+  load_departments_and_areas();
+
+  $SETS{'timers'} = 'mins';
+  push(@rep_data,
+    make_row('Timer Display', 'timers', 0, 'radrep', [
+        { 'val' => 'mins',     'label' => 'Minutes' },
+        { 'val' => 'trxdate',  'label' => 'Start Time' },
+        { 'val' => 'thrudate', 'label' => 'End Time' },
+      ],
+    ),
+  );
+
+  push @hiddens, ({
+    'name'  => 'title',
+    'value' => (($SUBREP eq 'a') ? 'timers' : 'ward'),
+  });
+  $param_hash{'timings'} = 1;
+
+} elsif ($REP eq 'q') {
+  date_selections('Triage');
+  push(@rep_data,
+    make_row('Number of days entry <br>was made after removal: ', '', 0, 'text', [
+        {'name' => 'diffdays', 'size' => 3},
+      ],
+    ),
+    make_row('', 'difftype', 0, 'radrep', [
+        # Cheating to use the tmpl_var match to show the text box
+        {'val' => 'btw', 'label' => 'between', 'end_row' => 1, 'match' => '<input type="text" name="btwval" size=3>'},
+        {'val' => 'eq',  'label' => 'equal to'},
+        {'val' => 'neq', 'label' => 'not equal to', 'end_row' => 1},
+        {'val' => 'gt',  'label' => 'greater than', 'sel' => 1},
+        {'val' => 'lt',  'label' => 'less than', 'end_row' => 1},
+      ],
+    ),
+  );
+
+  $param_hash{'onsubmit'} = 'return checkTextDigits()';
+
+} elsif ($REP eq 'z') {
+  my $days = 2;
+  my $LY   = $YY;
+  my $LM   = $MM;
+  my $LD   = $DD;
+  if ($DD <= $days) {
+    $LM--;
+    if ($LM < 1) {
+      $LY--;
+      $LM = 12;
+    }
+    $LM = sprintf("%02d", $LM);
+  }
+
+  my %months = mos($LM, 'adfrommm', 'adfrom');
+  my %years = yrs($LY, 'adfromyy', 'adfrom', $ORGYEAR, $YY);
+  $param_hash{'month_label'} = 'Month';
+  $param_hash{'month'} = [ \%months, \%years, ];
+}
+elsif ($REP eq 'w') {
+  my @auto_measure_calc_reports = ( 'med', 'rd', 'ss', 'dci', 'ehr', 'mr', 'dis', 'vs', 'alg', 'cmed', 'ad', 'soc', 'erx', 'erx-3', 'en', 'famhx', 'medmed', 'rad', 'lab');
+  $param_hash{'col'} = 4;
+
+  ## Add the 'Incorporate Clinical Lab Test Results' report if there is data in the ord_results table
+  if ( $IDB->select_row( 'SELECT COUNT(*) AS count FROM ord_results WHERE site = ?', $SITE )->{'count'} > 0 ) {
+    push @auto_measure_calc_reports, 'results';
+  }
+
+  if ($ORG->org_options->is_YES(IBEX::OrgOptions::PROBLEM_LIST())) {
+    push @auto_measure_calc_reports, 'problems';
+  }
+
+  if ($ORG->get_field('info_button_url')) {
+    push @auto_measure_calc_reports, 'ib';
+  }
+  my @sections = (
+    {
+     'title' => 'Automate Measure Calculation',
+     'reps' => \@auto_measure_calc_reports,
+    },
+    {
+     'title' => 'Calculate and Submit Clinical Quality Measures',
+     'reps'  => [ 'edt', 'los', 'str' ],
+    },
+    {
+     'title' => 'Other',
+     'reps'  => ['aul', 'tr', 'pl'],
+    },
+  );
+
+  my @pat_list = get_patlist_reports($SITE);
+  my (@rpt_list, @rpt_num, %rpt);
+  foreach my $file (@pat_list) {
+    if($file =~ /^(\d+)-(.+)\.(\d+)$/) {
+      my $ext = $3;
+      push @rpt_num, $1 unless grep{$1 eq $_} @rpt_num;
+      my $display_name;
+      if ($ext > 1) {
+        $display_name = $2 . ' ' . $ext;
+      } else {
+        $display_name = $2;
+      }
+      push @rpt_list, $display_name;
+      $rpt{$display_name} = {
+        'name'  => $file,
+        'num'   => $1,
+      };
+    }
+  }
+
+  push (@sections, {'title' => 'Patient List Saved Reports', 'reps' => \@rpt_list}) if(@rpt_list);
+
+  require 'lib24.ibx';
+  my %mu_reports = (
+    'edt' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep60',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep60'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wedt',
+    },
+    'rd' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep61',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep61'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wrd',
+    },
+    'med' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep62',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep62'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wmed',
+    },
+    'ss' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep63',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep63'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wss',
+    },
+    'dci' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep64',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep64'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wdci',
+    },
+    'ehr' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep64',
+      'col'   => 4,
+      'title' => 'Patient-Specific Education Resources Identified and Provided',
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wehr',
+    },
+    'los' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep65',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep65'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wlos',
+    },
+    'dis' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep66',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep66'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wdis',
+    },
+    'vs' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep67',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep67'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wvs',
+    },
+    'mr' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep68',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep68'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wmr',
+    },
+    'str' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep69',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep69'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wstr',
+    },
+    'alg' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep70',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep70'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=walg',
+    },
+    'cmed' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep71',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep71'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wcmed',
+    },
+    'ad' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep72',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep72'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wad',
+    },
+    'soc' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep73',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep73'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wsoc',
+    },
+    'aul' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep74',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep74'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=waul',
+    },
+    'tr' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep79',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep79'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wtr',
+    },
+    'pl' => {
+      'perm'  => IBEX::Permission::PATIENT_LIST_RPT(),
+      'post'  => 'rep82',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep82'),
+      'usrlist' => 0,
+      'url'   => 'rep82.ibx',
+    },
+    'results' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep77',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep77'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wresults',
+    },
+    'problems' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep78',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep78'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wproblems',
+    },
+    'en' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep85',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep85'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wen',
+    },
+    'erx' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep86',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep86'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=werx',
+    },
+    'erx-3' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep86',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep86-3'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=werx-3',
+    },
+    'famhx' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep88',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep88'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wfamhx',
+    },
+    'medmed' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep87',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep87'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wmedmed',
+    },
+    'rad' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep89',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep89'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wrad',
+    },
+    'lab' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep89',
+      'col'   => 4,
+      'title' => 'CPOE for Laboratory Orders',
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wlab',
+    },
+   'ib' => {
+      'perm'  => IBEX::Permission::MEANINGFUL_USE_RPT(),
+      'post'  => 'rep90',
+      'col'   => 4,
+      'title' => IBEX::PROGRAMS::program_name('rep90'),
+      'usrlist' => 0,
+      'url'   => 'rep03.ibx?r=wib',
+    },
+  );
+
+  if (@rpt_list) {
+    my %rpt_num;
+    my $num_str = join(',', map { "$_" } @rpt_num);
+
+    while(my $res = $IDB->select_rows("SELECT first,last,num FROM drs WHERE num IN ($num_str) AND site=$SITE")) {
+      $rpt_num{$res->{'num'}} = $res->{'first'} . ' ' . $res->{'last'};
+    }
+    foreach my $file (keys %rpt) {
+      $mu_reports{$file} = {
+        'perm'  => IBEX::Permission::PATIENT_LIST_RPT(),
+        'post'  => 'rep82',
+        'col'   => 4,
+        'title' => $file,
+        'usrnum' => $rpt{$file}{'num'},
+        'usrname' => $rpt_num{$rpt{$file}{'num'}},
+        'usrlist' => $rpt{$file}{'name'},
+        'url'   => "rep82.ibx?recall=" . IBEX::Escape::url_escape($rpt{$file}{'name'}),
+      };
+    }
+  }
+
+  if ($SUBREP) {
+    unless(has_permission($SUBREP, \%mu_reports)) {
+      IBEX::Utils::wlr('G');
+    }
+    setup_cal_and_submit($mu_reports{$SUBREP});
+
+    if ( $SUBREP eq 'aul' ) {
+      # Audit Log report defaults to current day
+      custom_date_selections('Action', $YY.$MM.$DD.'00', $YY.$MM.$DD.'23');
+    }
+    elsif ( $SUBREP eq 'erx' ) {
+      date_selections('Reporting Period', 1);
+    }
+    elsif ( $SUBREP eq 'erx-3' ) {
+      date_selections('Reporting Period', 1);
+      $param_hash{'erx-3'} = 1;
+    }
+    else {
+      require JSON;
+
+      date_selections('Triage');
+      my( @json_array, @preselect );
+      my( $title, $hst_col, $idx_type );
+      my $cs_site = $ORG->get_field('exitcs');
+      my $sql = 'SELECT id AS val, name AS label, status FROM idx WHERE site=? AND type=? ORDER BY name';
+
+        my $dispo_mapping;
+        my $doing_mu_avg_reports = $SUBREP eq 'los' || $SUBREP eq 'edt';
+        my @dispo_displays;
+        if ($IDB->select_row('SELECT COUNT(*) AS cnt FROM idx WHERE site=? AND type=? AND status=?', $cs_site, 'ET', 'A')->{'cnt'} ) {
+          my $dispo_display = {
+            'title'    => 'Disposition Type',
+            'hst_col'  => 'exittype',
+            'idx_type' => 'ET',
+            'display_type' => 'checkbox',
+          };
+          if ( $SUBREP eq 'edt' || $SUBREP eq 'los' || $SUBREP eq 'ad' || $SUBREP eq 'soc' || $SUBREP eq 'mr' ) {
+            ## Make sure Inpatient and Observation are default selected
+            @preselect = ('OBS', 'INPT');
+            if ($doing_mu_avg_reports) {
+              my $display_type = $doing_mu_avg_reports ? 'blowout' : 'checkbox';
+              my $dispo_mapping_sql = 'select dtm.dispo, dtm.dispo_type, idx.name, idx.status '
+                                    . 'from dispo_type_mapping dtm '
+                                    . 'left join idx on dtm.site = idx.site and idx.id=dtm.dispo and idx.type=? '
+                                    . 'where dtm.site = ? '
+                                    . 'order by idx.status, idx.name';
+              while (my $res = $IDB->select_rows($dispo_mapping_sql, 'E', $cs_site)) {
+                my $display = $res->{'status'} eq 'I' ? inactive_display($res->{'name'}) : $res->{'name'};
+                push @{$dispo_mapping->{$res->{'dispo_type'}}}, {'val' => $res->{'dispo'}, 'display' => $display};
+                $dispo_display->{'do_blowout'} = 1;
+              }
+              $dispo_display->{'display_type'} = 'blowout';
+            }
+          }
+          push @dispo_displays, $dispo_display;
+        }
+
+        if ($doing_mu_avg_reports || !@dispo_displays) {
+          push @dispo_displays, {
+            'title'    => 'Disposition',
+            'hst_col'  => 'exitcode',
+            'idx_type' => 'E',
+            'display_type' => 'checkbox',
+          };
+        }
+
+        my (@elements, @displays);
+        foreach my $dispo_display (@dispo_displays) {
+          my $title = $dispo_display->{'title'};
+          my $hst_col = $dispo_display->{'hst_col'};
+          my $idx_type = $dispo_display->{'idx_type'};
+
+          my (@active, @inactive);
+
+          while ( my $option = $IDB->select_rows( $sql, $cs_site, $idx_type ) ) {
+            $option->{'sel'} = grep { $_ eq $option->{'val'} } @preselect;
+
+            if ($dispo_display->{'do_blowout'}) {
+              $option->{'blowout'} = $dispo_mapping->{$option->{'val'}} || [];
+              $option->{'blowout_name'} = 'exittype_' . $option->{'val'}
+            }
+            if ( $option->{'status'} eq 'I' ) {
+              $option->{'label'} = inactive_display($option->{'label'});
+              push @inactive, $option;
+            } else {
+              push @active, $option;
+            }
+          }
+
+          my @results = (@active, @inactive);
+          unless ($doing_mu_avg_reports) {
+            push @results, {'label' => 'No ' . $title . ' entered', 'val' => ''};
+          }
+          push @elements, $hst_col;
+          push @displays, $title;
+          push @rep_data, make_row($title, $hst_col, 3, $dispo_display->{'display_type'}, \@results);
+        }
+
+        push @json_array, {'elements' => \@elements, 'display' => \@displays};
+
+      if ( $SUBREP eq 'results' || $SUBREP eq 'med' || $SUBREP eq 'en' || $SUBREP eq 'medmed'
+        || $SUBREP eq 'rad' || $SUBREP eq 'lab' ) {
+        my @active = (
+          {'val' => 'D', 'label' => '<b>Physician</b>'},
+          {'val' => 'N', 'label' => '<b>Nurse</b>'},
+          {'val' => 'S', 'label' => '<b>Associate</b>'},
+          {'val' => 'A', 'label' => '<b>Administrator</b>'},
+        );
+
+        if ($SUBREP eq 'med' || $SUBREP eq 'en' || $SUBREP eq 'medmed' || $SUBREP eq 'rad' || $SUBREP eq 'lab') {
+          push @active, {'val' => 'Interface', 'label' => '<b>From Interface</b>'};
+        }
+
+        my @inactive = ();
+        $cs_site = $ORG->get_field('rolecs');
+        while (my $option = $IDB->select_rows( $sql, $cs_site, 7 )) {
+          if ( $option->{'status'} eq 'I' ) {
+            $option->{'label'} = inactive_display($option->{'label'});
+            push @inactive, $option;
+          } else {
+            push @active, $option;
+          }
+        }
+
+        push @json_array, { elements => ['role'], display => ['Entered By'] };
+        push @rep_data, make_row( 'Entered By', 'role', 3, 'checkbox', [ @active, @inactive ] );
+
+        if ($SUBREP eq 'rad' || $SUBREP eq 'lab') {
+          my (@active, @inactive);
+          while (my $option = $IDB->select_rows( $sql, $ORG->get_field('orderdeptcs'), 8 )) {
+            if ( $option->{'status'} eq 'I' ) {
+              $option->{'label'} = inactive_display($option->{'label'});
+              push @inactive, $option;
+            } else {
+              push @active, $option;
+            }
+          }
+          push @json_array, { elements => ['dept'], display => ['Department'] };
+          push @rep_data, make_row( 'Department', 'dept', 3, 'checkbox', [ @active, @inactive ] );
+          push @hiddens, {'name' => 'reptype', 'value' => $SUBREP};
+        }
+
+        if ( $SUBREP eq 'results' ) {
+          push @json_array, { elements => ['post_to_chart'], display => ['Entered on Chart'] };
+          push(@rep_data,
+            make_row('Entered on Chart', 'post_to_chart', 3, 'radrep', [
+                {'val' => 'R', 'label' => 'Received', 'sel' => 1},
+                {'val' => 'E', 'label' => 'Entered on chart'},
+              ],
+            ),
+          );
+        }
+      } elsif ( $SUBREP eq 'tr' ) {
+         push @rep_data,
+           make_row( 'Components', 'component', 3, 'checkbox', [
+             {'val' => '10', 'label' => 'Discharge Instructions',    'sel' => 1},
+             {'val' => '20', 'label' => 'Medication Reconciliation', 'sel' => 1},
+             {'val' => '30', 'label' => 'Procedures and Tests',      'sel' => 1},
+           ]);
+      } elsif ( $SUBREP eq 'vs' ) {
+          push @json_array, { elements => ['post_to_chart'], display => ['Mode'] };
+          push(@rep_data,
+            make_row('Mode', 'post_to_chart', 3, 'radrep', [
+                {'val' => 'E', 'label' => 'Exclude patients under 2', 'sel' => 1},
+                {'val' => 'I', 'label' => 'Ignore Blood pressure for patients under 3'},
+              ],
+            ),
+          );
+      }
+
+
+      my $JSON = new JSON;
+      $param_hash{'onsubmit'} = "return checkMultipleRequiredFields(" . $JSON->objToJson(\@json_array) . ");";
+    }
+  }
+  else {
+    my @rep_list;
+    foreach my $sect (sort { $a->{'title'} cmp $b->{'title'} } @sections) {
+      ## Get the list of Promoting Interoperability Reports
+      my @reports = sort { lc $mu_reports{$a}->{'title'} cmp lc $mu_reports{$b}->{'title'} } @{$sect->{'reps'}};
+
+      ## figure out the halfway point, adding .5 in case it was an odd number
+      my $half = @reports / 2;
+      $half = ($half == int $half) ? $half : $half + .5;
+
+      ## go through the elements, getting the first half of the element in
+      ## the first column and the second half in the second column
+      my @list_data;
+      for (my $i = 0; $i < $half; $i++) {
+        push @list_data, $mu_reports{$reports[$i]}, $mu_reports{$reports[$i + $half]};
+      }
+      push(@rep_list, {
+        'list_title' => $sect->{'title'},
+        'list_data'  => \@list_data,
+      });
+    }
+    push @rep_data, {'rep_list' => \@rep_list};
+
+    $param_hash{'title'} = 'Promoting Interoperability Reports';
+  }
+}
+elsif ($REP eq '1') {
+  date_selections('Triage Date');
+  make_user_list(\%param_hash, $usage_rpt_exclude);
+  $SETS{'authreptype'} = 'all';
+  my @SEL;
+  push @SEL , { 'val' => 'all',    'label' => 'All' }  if (!$usage_rpt_exclude || (!$med_svc_exclude && !$rx_exclude));
+  push @SEL , { 'val' => 'medsvc', 'label' => 'Medication Services' }  if (!$med_svc_exclude || !$usage_rpt_exclude);
+  push @SEL , { 'val' => 'rx',     'label' => 'Prescriptions' } if (!$rx_exclude || !$usage_rpt_exclude);
+  push @rep_data, make_row('Report', 'authreptype', 3, 'radio', \@SEL);
+}
+elsif ($REP eq CHANGE_REQUEST_RPT()) {
+  date_selections('Triage Date');
+  make_user_list(\%param_hash, $DRS->permissions->is_read(IBEX::Permission::CHANGE_REQUEST_RPT()));
+}
+elsif ($REP eq LAC_AUDIT_RPT()) {
+  date_selections('LAC Date');
+}
+elsif ($REP eq AMS_RPT()) {
+  date_selections('Triage Date');
+  make_user_list(\%param_hash, $usage_rpt_exclude);
+  $SETS{'amsreptype'} = 'all';
+  my @SEL;
+  push @SEL , { 'val' => 'all',    'label' => 'All' }  if (!$usage_rpt_exclude || (!$med_svc_exclude && !$rx_exclude));
+  push @SEL , { 'val' => 'medsvc', 'label' => 'Medication Services' }  if (!$med_svc_exclude || !$usage_rpt_exclude);
+  push @SEL , { 'val' => 'rx',     'label' => 'Prescriptions' } if (!$rx_exclude || !$usage_rpt_exclude);
+  push @rep_data, make_row('Report', 'amsreptype', 3, 'radio', \@SEL);
+}
+
+$param_hash{'hiddens'}  = \@hiddens;
+$param_hash{'rep_data'} = \@rep_data;
+
+if ($REP eq 't') {
+  $param_hash{'lib38_drill_selects'} = 1;
+}
+
+html_output();
+
+print $MP->bottom();
+
+# Add dashboard icons, mouseovers, and actions to plugin reports
+sub add_dashboard_info {
+  my ($title, $dashboard_info, $pir_info, $can_change_dashboards) = @_;
+
+  return unless exists $dashboard_info->{$title};
+
+  foreach my $db (@{$dashboard_info->{$title}}) {
+    my ($icon, $icon_title);
+    if ($db->{'inactive'}) {
+      $icon = 'small-chart_i.gif';
+      $icon_title = 'Inactive Dashboard ';
+    } else {
+      $icon = 'small-chart.gif';
+      $icon_title = 'Dashboard ';
+    }
+
+    my $config;
+    eval {
+      $config = XML::Simple::XMLin($db->{'full_path'})
+    };
+    if ($config) {
+      $title = ($config->{'caption'} =~ /\S/ && !ref $config->{'caption'}) ? $config->{'caption'} : $title;
+    }
+    $icon_title .= $title . ' Configured';
+
+    my %icon = (
+      'src'     => '/rmi/images/' . $icon,
+      'title'   => $icon_title . ( $can_change_dashboards ? '. Click to change configuration.' : '.' )
+    );
+    if ( $can_change_dashboards ) {
+      $icon{'class'} = 'hand';
+      $icon{'onclick'} = "configIframe = displayConfig('$db->{'name'}'); configIframe.onclose = function(){location.reload()};";
+    }
+    push @{$pir_info->{'icon'}}, \%icon;
+  }
+
+  return;
+}
+
+# month/day/year/hour <time> selections:
+# generates the information to default the selections to a specific
+# range
+# Note: This function does not do any input param validation!
+sub custom_date_selections {
+  my ($title, $from, $thru, $use_short) = @_;
+
+  my ($from_widget, $thru_widget);
+
+  my ($adfromyy, $adfrommm, $adfromdd, $adfromhh) = unpack( 'A4A2A2A2', $from );
+  my ($adthruyy, $adthrumm, $adthrudd, $adthruhh) = unpack( 'A4A2A2A2', $thru );
+  if ($use_short) {
+    $from_widget = IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'    => 'adfrom',
+      'datetime'  => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+      'type'      => 'S',
+      'beg_year'  => $ORGYEAR,
+      'no_blanks' => 1,
+    });
+  } else {
+    $from_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adfrom',
+      'datetime' => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    });
+  }
+
+  if ($use_short) {
+    $thru_widget = IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'    => 'adthru',
+      'datetime'  => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+      'type'      => 'S',
+      'beg_year'  => $ORGYEAR,
+      'no_blanks' => 1,
+    });
+  } else {
+    $thru_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adthru',
+      'datetime' => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    });
+  }
+
+  $param_hash{'from_object'} = $from_widget;
+  $param_hash{'thru_object'} = $thru_widget;
+  $param_hash{'calwidget'}   = 1;
+  $param_hash{'dates'}       = 1;
+  $param_hash{'bbq_title'}   = $title;
+
+  return;
+}
+
+# month/day/year <time> selections:
+# generates the information to default the selections to all days of the
+# previous month
+sub date_selections {
+  my ($title, $use_short) = @_;
+
+  my ($from_widget, $thru_widget);
+
+  my $LY = $YY;
+  my $LM = $MM;
+  my $LD = $DD;
+  if ($LM == 1) {
+    $LM = 12;
+    $LY--;
+  } else {
+    $LM--;
+  }
+
+  $LM = sprintf("%02d", $LM);
+  my $adfrommm = $LM;
+  my $adfromdd = '01';
+  my $adfromyy = $LY;
+  my $adfromhh = '00';
+  if ($use_short) {
+    $from_widget = IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'    => 'adfrom',
+      'datetime'  => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+      'type'      => 'S',
+      'beg_year'  => $ORGYEAR,
+      'no_blanks' => 1,
+    });
+  } else {
+    $from_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adfrom',
+      'datetime' => "$adfromyy$adfrommm$adfromdd$adfromhh" . '0000',
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    });
+  }
+
+  my $adthrumm = $LM;
+  my $adthrudd = IBEX::Time::days_in_month($LM - 1, $LY);
+  my $adthruyy = $LY;
+  my $adthruhh = '24';
+  if ($use_short) {
+    $adthruhh = '23';
+    $thru_widget = IBEX::LocalizedDateTimeEntry::short_widget({
+      'prefix'    => 'adthru',
+      'datetime'  => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+      'type'      => 'S',
+      'beg_year'  => $ORGYEAR,
+      'no_blanks' => 1,
+    });
+  } else {
+    $thru_widget = IBEX::LocalizedDateTimeEntry::long_widget({
+      'prefix'   => 'adthru',
+      'datetime' => "$adthruyy$adthrumm$adthrudd$adthruhh" . '5959',
+      'type'     => 'S',
+      'beg_year' => $ORGYEAR,
+    });
+  }
+
+  $param_hash{'from_object'} = $from_widget;
+  $param_hash{'thru_object'} = $thru_widget;
+  $param_hash{'calwidget'}   = 1;
+  $param_hash{'dates'}       = 1;
+  $param_hash{'bbq_title'}   = $title;
+
+  return;
+}
+
+sub drc {
+  $param_hash{'drc_data'} = [
+    {'opt_val' => '-1',            'opt_name' => 'Not Checked'          },
+    {'opt_val' => 'passed',        'opt_name' => 'Passed'               },
+    {'opt_val' => 'failed',        'opt_name' => 'Single Dose Exceeded' },
+    {'opt_val' => 'unabletocheck', 'opt_name' => 'Unable to Check'      },
+  ];
+  $param_hash{'drc'} = 1;
+  $param_hash{'drc_lbl'} = 'Filter Status';
+
+  return;
+}
+
+sub get_dashboard_info {
+  my $site = shift;
+
+  require XML::Simple;
+  my $dashboard_dir = join($IBEX::DIR, $ROOT, 'inc', $site, 'dashboards', '');
+
+  opendir(my $dashboards, $dashboard_dir);
+  my @dashboard_files = grep {/\.+xml(?:\.inactive)?$/i } readdir($dashboards);
+  close $dashboards;
+
+  my $dashboard_info;
+  foreach my $dashboard (sort { lc $a cmp lc $b } @dashboard_files) {
+    my $inactive;
+    my $dashboard_title = $dashboard;
+    if ($dashboard =~ /\.inactive$/) {
+      $inactive = 1;
+      $dashboard_title =~ s/\.inactive$//;
+    }
+    $dashboard_title =~ s/\.xml$//;
+    my $db_name = $dashboard_title;
+
+    $dashboard_title =~ s/(?:~\d+)?$//;
+    $dashboard_title = IBEX::Escape::url_unescape($dashboard_title);
+    push(@{$dashboard_info->{$dashboard_title}}, {
+      'full_path' => $dashboard_dir . $dashboard,
+      'name'      => $db_name,
+      'inactive'  => $inactive,
+    });
+  }
+
+  return $dashboard_info;
+}
+
+sub get_group_xml {
+  my $site = shift;
+
+  require XML::Simple;
+  my $grouping_file = _grouping_file($site);
+  my $xml = {};
+  eval {
+    $xml = XML::Simple::XMLin(
+      $grouping_file,
+      'ForceArray' => 1,
+      'KeyAttr' => {'name' => 'name'},
+    );
+  };
+
+  return $xml;
+}
+
+sub get_pir_group_states {
+  my ($site, $user) = @_;
+
+  require XML::Simple;
+  my $state_file = _state_file($site, $user);
+  my $xml;
+  eval {
+    $xml = XML::Simple::XMLin(
+      $state_file,
+      'ForceArray' => 1,
+      'KeyAttr' => {'name' => 'name'},
+    );
+  };
+
+  my %states;
+  foreach my $group (@{$xml->{'group'}}) {
+    $states{$group->{'name'}} = $group->{'collapsed'};
+  }
+
+  return \%states;
+}
+
+sub get_pir_groupings {
+  my $site = shift;
+
+  my $xml = get_group_xml($site);
+
+  my (%groups, %pir_grouping);
+  foreach my $group (@{$xml->{'group'}}) {
+    next unless $group->{'name'} =~ /\S/;
+    $groups{$group->{'name'}} = [];
+    foreach my $pir (@{$group->{'item'}}) {
+      $pir_grouping{$pir} = $group->{'name'};
+    }
+  }
+
+  return (\%groups, \%pir_grouping);
+}
+
+sub get_patlist_reports {
+  my $site = shift;
+
+  my $patlist_dir = join($IBEX::DIR, $ROOT, 'inc', $site, 'patient_list');
+  my @pat_list;
+  opendir($PLIST_DIR, $patlist_dir);
+  foreach my $file (readdir($PLIST_DIR)) {
+    next unless $file =~ /.+\.(\d+)\.rep$/i;
+    $file =~ s/\.rep$//i;
+    push @pat_list, IBEX::Escape::html_escape(IBEX::Escape::url_unescape($file));
+  }
+  close $PLIST_DIR;
+  @pat_list = (sort {lc $a cmp lc $b} @pat_list);
+
+  return @pat_list;
+}
+
+sub get_plugin_reports {
+  my $site = shift;
+  my $include_names = shift;
+
+  my $plugin_report_directory = join($IBEX::DIR, $ROOT, 'inc', $site, 'pir');
+
+  my @PIR;
+  opendir($PIR_DIR, $plugin_report_directory);
+  foreach my $file (readdir($PIR_DIR)) {
+    next unless $file =~ /.+\.pir$/i;
+    my $h = {'file_w_extension' => $file, 'dir' => $plugin_report_directory};
+    if ($include_names) {
+      open my $pir, '<', $plugin_report_directory . $IBEX::DIR . $file;
+      foreach my $line (<$pir>) {
+        next unless ($line =~ /\S/ && $line !~ /^#/);
+        $line =~ s/^\s+//;
+        $line =~ s/\s+$//;
+        $h->{'name'} = $line;
+        last;
+       }
+      close $pir;
+    }
+    $file =~ s/\.pir$//i;
+    $h->{'file'} = $file;
+    push(@PIR, $h);
+  }
+  close $PIR_DIR;
+
+  @PIR = (sort {
+     lc $a->{'name'} cmp lc $b->{'name'} ||
+     lc $a->{'file'} cmp lc $b->{'file'} } @PIR);
+
+  return @PIR;
+}
+
+sub has_permission {
+  my ($repsel, $report_data) = @_;
+
+  if (exists $report_data->{$repsel}->{'perm'}) {
+    my $perm_checks = $report_data->{$repsel}->{'perm'};
+    unless (ref $perm_checks eq ref []) {
+      $perm_checks = [$perm_checks];
+    }
+    foreach my $perm (@{$perm_checks}) {
+      if (substr($GRID, $perm, 1) eq IBEX::Permission::EXCLUDE_PERM()) {
+        return 0;
+      }
+    }
+  }
+
+  return 1;
+}
+
+sub load_departments_and_areas {
+  my (@dept_data, @area_data);
+  return if ($change_site_exclude || $ORG->get_field('maxdepts') < 2);
+
+  _read_sites() unless %SITES;
+
+  my ($dept_info, $ward_info);
+  if (%SITES) {
+    foreach my $site (sort { $a <=> $b } keys %SITES) {
+      _get_dept_area($site, \@dept_data, \@area_data);
+    }
+  } else {
+    _get_dept_area($SITE, \@dept_data, \@area_data);
+  }
+
+  $param_hash{'dept_data'} = \@dept_data;
+  $param_hash{'area_data'} = \@area_data;
+  $param_hash{'dept'}      = 1;
+  $param_hash{'dept_lbl'}  = 'Departments';
+  $param_hash{'area_lbl'}  = 'Areas';
+
+  return;
+}
+
+sub load_sites {
+  my @site_data;
+  if ($change_site_exclude) {
+    $param_hash{'hid_site'} = $SITE;
+    return;
+  }
+
+  _read_sites() unless %SITES;
+
+  $param_hash{'sites'}      = 1;
+  $param_hash{'sites_lbl'}  = 'Sites';
+  $param_hash{'all_sites'}  = 1;
+  $param_hash{'sites_opt1'} = 'All';
+
+  return;
+}
+
+# The basic row is 1 header column and 3 selector columns
+# if the $cols == 3, fill the 3  selectors and set a colspan in the final
+#   cell if the final row is not filled
+# if the $cols == 1, every entry is a new row in the section
+sub make_row {
+  my ($hdr, $name, $cols, $type, $data, $items, $view) = @_;
+
+  my $rows  = 1;
+  my $items ||= $cols;
+  foreach my $info (@{$data}) {
+    $items--;
+    $info->{'name'} ||= $name;
+    $info->{'sel'} ||= ($info->{'val'} eq $SETS{$name}) if (exists $SETS{$name});
+
+    if (!$items && $cols) {
+      $info->{'end_row'} = 1;
+      $items = $cols;
+      $rows++ if $type eq 'radio' || $type eq 'checkbox';
+    }
+  }
+  return ({ 'col_span'  => ($type eq 'radrep' || $type eq 'text') ? 3 : 0,
+            'hdr_label' => $hdr,
+            'row_span'  => ($rows > 1) ? $rows : 0,
+            'sel_list'  => $data,
+            'type'      => $type,
+            'name'      => $name,
+            'view'      => $view,
+          }
+  );
+}
+
+sub options_html {
+  my $options = shift;
+
+  my @html;
+  foreach (@{$options}) {
+    push(@html, '<option value=', IBEX::Escape::html_escape($_->{'opt_val'}), ($_->{'opt_sel'} ? ' selected' : ''), '>', ($_->{'opt_stat'} ? '*' : ''), IBEX::Escape::html_escape($_->{'opt_name'}), '</option>');
+  }
+
+  return join('', @html);
+}
+
+sub rad {
+  my ($name, $value, $display, $selected) = @_;
+
+  return {
+    'rad_name' => $name,
+    'rad_val'  => $value,
+    'rad_disp' => $display,
+    'rad_sel'  => $selected,
+  };
+}
+
+sub read_params {
+  my $report = shift;
+
+  open my $QFL, '<', $ROOT . 'temp' . $IBEX::DIR . 'rep03$' . $USER . '.txt';
+  my @lines = <$QFL>;
+  close $QFL;
+
+  foreach my $parms (@lines) {
+    if (substr($parms, 0, length($report) + 1) eq $report . '|') {
+      $SETS{$parms} = 1;
+      foreach (split(/&/, $parms)) {
+        my ($NAM, $VAL) = split(/=/, $_, 2);
+        $SETS{$NAM} = $VAL;
+      }
+      last;
+    }
+  }
+
+  return;
+}
+
+sub save_group_xml {
+  my ($site, $groups) = @_;
+
+  require XML::Simple;
+
+  my $xml = XML::Simple::XMLout(
+    $groups,
+    'RootName' => 'pir_groups',
+  );
+
+  require 'lib34.ibx';
+  open my $xml_file, '>', _grouping_file($site);
+  IBEX::CHART::file_lock(\*$xml_file, 1);
+  print $xml_file $xml;
+  close $xml_file;
+
+  return;
+}
+
+sub save_pir_group_state_xml {
+  my ($site, $user, $states) = @_;
+
+  require XML::Simple;
+  my $state_file = _state_file($site, $user);
+  XML::Simple::XMLout(
+    $states,
+    'RootName'   => 'group_states',
+    'OutputFile' => $state_file,
+  );
+
+  return;
+}
+
+sub setup_cal_and_submit {
+  my $report_info = shift;
+
+  require 'lib19.ibx';
+  calJS();
+  foreach (keys(%{$report_info})) {
+    $param_hash{$_} = $report_info->{$_};
+  }
+  $param_hash{'footer'} = [ { 'name' => 'Enter', 'value' => 'Enter', 'onclick' => $param_hash{'onsubmit'} } ] unless $REPSEL eq 'qm';
+  $param_hash{'post'}   = $report_info->{'post'} . '.ibx';
+
+  return;
+}
+
+sub strip_whitespace {
+  my $val = shift;
+
+  $val =~ s/^\s+//;
+  $val =~ s/\s+$//;
+
+  return $val;
+}
+
+sub _get_dept_area {
+  my ($site, $dept_data, $area_data) = @_;
+
+  my $dept_info = IBEX::Department::get_dept({'site' => $site});
+  my $ward_info = IBEX::Ward::get_ward({'site' => $site, 'inactive_dept' => 1});
+  my (@inac_dept_data, @inac_area_data);
+  foreach my $dept ( sort { lc $a cmp lc $b } keys %{$dept_info}) {
+    my $dept_name = $dept_info->{$dept}->{'name'};
+    if ($dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE()) {
+      $dept_name = '*' . $dept_name;
+    }
+    $dept_name = "$SITES{$site} $dept_name";
+
+    if ($dept_info->{$dept}->{'name'} ne $previous_dept_name) {
+      if ($dept_info->{$dept}->{'status'} eq IBEX::Department::INACTIVE()) {
+         push(@inac_dept_data, {
+       	     'opt_val'  => "$site|$dept",
+             'opt_name' => $dept_name,
+         });
+
+      }
+      else {
+      	 push(@{$dept_data}, {
+       	  'opt_val'  => "$site|$dept",
+          'opt_name' => $dept_name,
+         });
+      }
+
+      $previous_dept_name = $dept_info->{$dept}->{'name'};
+
+   }
+
+
+   my @wards = (grep { /^\Q$dept|/ } keys %{$ward_info});
+   foreach my $dept_ward (sort { lc $a cmp lc $b } @wards) {
+      my $ward_name = "$SITES{$site} $dept_info->{$dept}->{'name'} $ward_info->{$dept_ward}->{'name'}";
+      if ( $ward_info->{$dept_ward}->{'status'} eq IBEX::Ward::INACTIVE()) {
+          $ward_name = "$SITES{$site}$dept_info->{$dept}->{'name'} *$ward_info->{$dept_ward}->{'name'}";
+          push(@inac_area_data, {
+               'opt_val'  => "$site|$dept_ward",
+               'opt_name' => $ward_name,
+          });
+      }
+      else {
+          push(@{$area_data}, {
+             'opt_val'  => "$site|$dept_ward",
+             'opt_name' => $ward_name,
+          });
+      }
+
+    }
+  }
+  push ( @{$dept_data} , @inac_dept_data);
+  push ( @{$area_data} , @inac_area_data);
+
+}
+
+sub _grouping_file {
+  my $site = shift;
+
+  return join($IBEX::DIR, $ROOT, 'inc', $site, 'pir.grp');
+}
+
+sub _read_sites {
+  my $sql = "SELECT site,name FROM org $READSITES ORDER BY site";
+  while (my $res = $IDB->select_rows($sql)) {
+    push(@site_data, {
+        'opt_val'  => $res->{'site'},
+        'opt_sel'  => (($res->{'site'} == $SITE && $SETS{'site'} eq '') || $SETS{'site'} == $res->{'site'}),
+        'opt_name' => $res->{'name'},
+      }
+    );
+    $SITES{ $res->{'site'} } = $res->{'name'};
+  }
+  $param_hash{'site_data'} = \@site_data;
+
+  return;
+}
+
+sub _state_file {
+  my ($site, $user) = @_;
+
+  my $dir = join($IBEX::DIR, $ROOT, 'inc', $site, 'pir_groups');
+  IBEX::Utils::create_directory($dir);
+
+  return join($IBEX::DIR, $dir, "$user.xml");
+}
+
+sub html_output {
+  print <<EOHTML;
+<script type="text/javascript">
+  allowFutureYears = true;
+
+  function CheckboxCheck() {
+    var Checked = 0;
+    var i = 0;
+EOHTML
+
+  foreach (@{ $param_hash{'status_check'} }) {
+    print
+      'if (document.forms["forma"].', $_->{'name'}, '.checked) {', "\n",
+      '  Checked++;', "\n",
+      '} else {', "\n",
+      '  for (i = 0; i < document.forms["forma"].', $_->{'name'}, '.length; i++) {', "\n",
+      '    if (document.forms["forma"].', $_->{'name'}, '[i].checked) {', "\n",
+      '      Checked++;', "\n",
+      '    }', "\n",
+      '  }', "\n",
+      '}', "\n";
+  }
+
+  my $delete_cookie = $param_hash{'delete_cookie'} ? 'deleteCookie("'.$param_hash{'delete_cookie'}.'Alert");' : '';
+  print <<EOHTML;
+    if ( Checked > 0 ) {
+      $delete_cookie
+      return true;
+    }
+    alert ("$param_hash{'checkbox_msg'}");
+    return false;
+  }
+
+EOHTML
+  if ($REPSEL eq 'u') {
+    print <<EOHTML;
+  var person_checked;
+  var lastrep = '';
+  function report_select (rep) {
+    if ( rep.value == "repdrugs" ) {
+      for ( var sel = 0; sel < document.forms["forma"].person.length ; sel++ ) {
+        if ( document.forms["forma"].person[sel] && document.forms["forma"].person[sel].checked == true ) {
+          person_checked = sel;
+        }
+      }
+      document.forms["forma"].person[0].checked = true;
+      for ( var sel = 1; sel < document.forms["forma"].person.length   ; sel++ ) {
+        document.forms["forma"].person[sel].disabled = true;
+      }
+      document.getElementById("rx_reptype_row").style.display = 'block';
+      document.getElementById("doctor_span").style.display = 'none';
+      document.getElementById("nurse_span").style.display = 'none';
+      document.getElementById("resident_span").style.display = 'none';
+    } else {
+      if ( lastrep == "repdrugs" ) {
+        document.forms["forma"].person[person_checked].checked = true ;
+        for ( var sel = 1; sel < 4 ; sel++ ) {
+          document.forms["forma"].person[sel].disabled = false;
+        }
+      }
+      document.getElementById("rx_reptype_row").style.display = 'none';
+      document.getElementById("doctor_span").style.display = 'block';
+      document.getElementById("nurse_span").style.display = 'block';
+      document.getElementById("resident_span").style.display = 'block';
+    }
+    lastrep = rep.value;
+  }
+EOHTML
+  }
+
+  print <<EOHTML;
+
+</script>
+
+<center>
+EOHTML
+
+  if ($param_hash{'post'}) {
+    print qq[<form method="post" name="forma" action="$param_hash{'post'}"];
+    if ($param_hash{'onsubmit'} =~ /\S/) {
+      print ' onsubmit="', IBEX::Escape::html_escape($param_hash{'onsubmit'}), '"';
+    }
+    print '>';
+  }
+  if ($param_hash{'hid_site'}) {
+    print '<input type="hidden" name="site" value="', $param_hash{'hid_site'}, '">', "\n";
+  }
+  foreach (@{ $param_hash{'hiddens'} }) {
+    print '<input type="hidden" name="', $_->{'name'}, '" value="', $_->{'value'}, '">', "\n";
+  }
+  if ($param_hash{'text_above_table'}) {
+    print $param_hash{'text_above_table'}, "\n";
+  }
+  print '<table class="TEMPLATE" id="reptable">', "\n";
+  print
+    '<tr class="template_header" style="height:0%;">', "\n",
+      '<th style="padding-left:0px;padding-right:0px" colspan="',  ($param_hash{'col'} ? $param_hash{'col'} : 2), '">', "\n",
+        '<table border="0" cellpadding="0" cellspacing="0" width="100%">', "\n",
+          '<tr>', "\n",
+            ($param_hash{'expand_collapse'} ?
+              '<th style="border-width:0;text-align:left">' .
+              '<img src="/rmi/images/button_expand_all.gif" class="icon hand" title="Collapse All" onclick="expandCollapseAll(this, \'reptable\')">' .
+              '</th>' : ''
+            ),
+            '<th style="width:', ($param_hash{'options'} ? '80' : '100'),'%;border-width:0">',
+            ($param_hash{'title'} =~ /\S/ ? IBEX::Escape::html_escape($param_hash{'title'}) : '&nbsp;'),
+            '</th>', "\n";
+  if ( $param_hash{'options'} ) {
+    print ($param_hash{'col'} == 1 ? '' : '<th style="width:10%;border-width:0;text-align:right;">' . (join(' / ', @{$param_hash{'options'}})) . "</th>\n");
+  }
+  print '</tr></table></th></tr>',"\n";
+
+  if ($param_hash{'docstat'}) {
+    print '<tr class="template_row">', "\n",
+      '<td class="rowlabel">', $param_hash{'docstat_usrtyp'}, '</td>',
+      '<td class="TEMPLATE">';
+    if ($param_hash{'docstat_hidden_value'}) {
+      print qq[<input type="hidden" name="$param_hash{'docstat_name'}" value="$param_hash{'docstat_hidden_value'}">],
+            $DRS->get_name();
+    }
+    else {
+      print '<select name="', $param_hash{'docstat_name'}, '">';
+      if ($param_hash{'docstat_opt1'}) {
+        print '<option value="0">', $param_hash{'docstat_opt1'}, '</option>';
+      }
+
+      unless ($param_hash{'docstat_other'}) {
+        print qq[<option value="all">All $param_hash{'docstat_usrtyp'}</option>];
+      }
+
+      print options_html($param_hash{'att_data'});
+
+      unless ($param_hash{'docstat_att'}) {
+        print '     <option value=>--------------------</option>', "\n";
+        print options_html($param_hash{'noatt_data'});
+      }
+      print '</select>';
+    }
+    print '</td></tr>';
+  }
+
+  if ($param_hash{'staff'}) {
+    print
+      '<tr class="template_row">', "\n",
+      '  <td class="rowlabel">', $param_hash{'staff_stat'}, '</td>', "\n",
+      '  <td class="TEMPLATE" colspan=3>', "\n",
+      '    <select name=s>',               "\n",
+      '      <option value=A>',            $param_hash{'staff_opt1'}, '</option>', "\n",
+      '      <option value=I>', $param_hash{'staff_opt2'}, '</option>', "\n",
+      '      <option value=B>', $param_hash{'staff_opt3'}, '</option>', "\n",
+      '    </select>&nbsp;&nbsp;',  "\n",
+      '    <a href=rep14.ibx?t=D>', $param_hash{'staff_md'}, '</a>&nbsp;&nbsp;',           "\n",
+      '    <a href=rep14.ibx?t=N>', $param_hash{'staff_rn'}, '</a>', "\n",
+      '  </td>', "\n",
+      '</tr>', "\n";
+  }
+
+  if ($param_hash{'dates'}) {
+    print '<tr class="template_row">', "\n",
+      '  <td class="rowlabel">', $param_hash{'bbq_title'}, "\n",
+      '    <input type="button" name="b1q" value="<<" onclick="qq(1);">', "\n",
+      '    <input type="button" name="bb1q" value="<" onclick="bbq(1);">', "\n",
+      '    <input type="button" name="ff1q" value=">" onclick="bbq(2);">', "\n",
+      '    <input type="button" name="f1q" value=">>" onclick="qq(2);">', "\n",
+      '  </td><td colspan=3>', "\n", $param_hash{'from_object'}, '&nbsp;<br>', $param_hash{'thru_object'}, "\n";
+    if ($param_hash{'entry'}) {
+      foreach (@{ $param_hash{'entry_data'} }) {
+        print '<input type=radio name="', $_->{'rad_name'}, '" value="', $_->{'rad_val'}, '"', ($_->{'rad_sel'} ? ' checked' : ''), '>', $_->{'rad_disp'}, "\n";
+      }
+    }
+    print '</td></tr>', "\n";
+  }
+
+  if ($param_hash{'month'}) {
+    print '<tr class="template_row">', "\n", '  <td class="rowlabel">', $param_hash{'month_label'}, '</td>', "\n", '  <td class="TEMPLATE">', "\n";
+    foreach (@{ $param_hash{'month'} }) {
+      if ($_->{'months'}) {
+        print '<select name="', $_->{'mname'}, '">', "\n";
+        foreach (@{ $_->{'month_data'} }) {
+          print '<option value=', $_->{'mnum'}, ($_->{'selmonth'} ? ' selected' : ''), '>', $_->{'mval'}, '</option>', "\n";
+        }
+        print '</select>', "\n";
+      }
+      if ($_->{'years'}) {
+        print '<select name="', $_->{'yname'}, '">', "\n";
+        foreach (@{ $_->{'year_data'} }) {
+          print '<option value=', $_->{'ynum'}, ($_->{'selyear'} ? ' selected' : ''), '>', $_->{'ynum'}, '</option>', "\n";
+        }
+        print '</select>', "\n";
+      }
+    }
+    print '</td></tr>', "\n";
+  }
+
+  if ($param_hash{'sites'}) {
+    print '<tr class="template_row">', "\n", '  <td class="rowlabel">', $param_hash{'sites_lbl'}, '</td>', "\n", '  <td class="TEMPLATE" colspan="3">', "\n", '    <select name=site multiple>', "\n";
+    if ($param_hash{'all_sites'}) {
+      print '<option value=0>', $param_hash{'sites_opt1'}, '</option>', "\n";
+    }
+    print options_html($param_hash{'site_data'});
+    print '</select></td></tr>', "\n";
+  }
+
+  if ($param_hash{'dept'}) {
+    print '<tr class="template_row">', "\n", '  <td class="rowlabel">', $param_hash{'dept_lbl'}, '</td>', "\n", '  <td class="TEMPLATE" colspan="3">', "\n", '  <select name=dept multiple>', "\n";
+    print options_html($param_hash{'dept_data'});
+    print '</select></td></tr>', "\n";
+
+    print '<tr class="template_row">', "\n", '  <td class="rowlabel">', $param_hash{'area_lbl'}, '</td>', "\n", '  <td class="TEMPLATE" colspan="3">', "\n", '  <select name=area multiple size=8 style="z-index:1">', "\n";
+    print options_html($param_hash{'area_data'});
+    print '</select></td></tr>', "\n";
+  }
+  
+  if ($param_hash{'erx-3'}) {
+    print qq[
+      <tr class="template_row">
+        <td class="rowlabel">Controlled Substances</td>
+        <td class="template">
+          <input type=radio id="UMcs" name="UMcs" value="I">Include&nbsp;
+          <input type=radio id="UMcs" name="UMcs" value="D" checked>Don't Include&nbsp;
+        </td>
+      </tr>
+    ];
+  }
+
+  my $ctr;
+  foreach my $data (@{$param_hash{'rep_data'}}) {
+    $ctr++;
+
+    if ($data->{'rep_list'}) {
+      foreach my $rep_info (@{$data->{'rep_list'}}) {
+        if ($rep_info->{'list_title'} =~ /\S/) {
+          print
+            '<tr class="template_header"',
+              ($rep_info->{'view'} =~ /\S/ ? ' '.$rep_info->{'view'} : ''),
+              ($rep_info->{'id'} =~ /\S/ ? ' id="' . IBEX::Escape::html_escape($rep_info->{'id'}) . '"' : ''),
+              ($rep_info->{'onclick'} ? ' onclick="' . $rep_info->{'onclick'} . '"' : ''),
+              ' startCollapsed="',
+                (exists $rep_info->{'collapsed'} && $rep_info->{'collapsed'} ? 'true' : 'false'),
+              '"',
+            '>',
+            '<th',
+              ($rep_info->{'style'} ? ' style="' . $rep_info->{'style'} . '"' : ''),
+              ' colspan="', ($param_hash{'col'} ? $param_hash{'col'} : 2), '"',
+            '>',
+            (exists $rep_info->{'collapsed'} ?
+              '<img name="lst" src="/rmi/images/arrow_expanded' . ($rep_info->{'collapsed'} ? '_up' : '') . '.gif" class="icon hand">&nbsp;' :
+              ''
+            ),
+            IBEX::Escape::html_escape($rep_info->{'list_title'}),
+            '</th></tr>';
+        }
+
+        my $style = '';
+        if (exists $rep_info->{'collapsed'} && $rep_info->{'collapsed'}) {
+          $style = ' style="display:none"';
+        }
+        my $class = 'data_row' . (($ctr % 2) ? 0 : 1);
+        while ( my @cells = splice( @{$rep_info->{'list_data'}}, 0, 2 ) ) {
+          print qq[<tr class="$class"$style>];
+          foreach my $cell ( @cells ) {
+            print '<td class="grid" width="50%">', "\n";
+
+            if ($cell->{'checkbox'} && $cell->{'title'}) {
+              print '<input type="checkbox"  name="', $cell->{'checkbox'}->{'name'}, '" value="', $cell->{'checkbox'}->{'value'}, '">', "\n";
+            }
+
+            # If this item has a permission associated with it, remove its URL
+            # when the user does not have the appropriate permission.
+            if (exists $cell->{'perm'}) {
+              my $perm_checks = $cell->{'perm'};
+              if (ref $perm_checks ne ref []) {
+                $perm_checks = [$perm_checks];
+              }
+              foreach my $perm (@{$perm_checks}) {
+                delete $cell->{'url'} if (substr($GRID, $perm, 1) eq IBEX::Permission::EXCLUDE_PERM());
+              }
+            }
+            if ($cell->{'url'}) {
+              print '<a href=', $cell->{'url'}, $cell->{'usrname'} ? ' title="' . $cell->{'usrname'} .'"' : '','>', $cell->{'title'}, '</a>';
+            } else {
+              print $cell->{'title'};
+            }
+            if ($cell->{'icon'}) {
+              my  @icons = (ref $cell->{'icon'} eq ref []) ? @{$cell->{'icon'}} : ($cell->{'icon'});
+              foreach my $icon (@icons) {
+                print '&nbsp;<img';
+                foreach my $attr (keys %{$icon}) {
+                  print ' ', $attr, '="', IBEX::Escape::html_escape($icon->{$attr}), '"';
+                }
+                print '>', "\n";
+              }
+            }
+            print '</td>';
+
+            if ( exists $cell->{'trash'} ) {
+              if ( $cell->{'trash'} ) {
+                print
+                  '<td class="grid">', "\n",
+                  '  <a href="ibex2m.ibx?plugin=trash&delete=', $cell->{'trash'}, '" title="Delete plugin" onclick="return confirm(',
+                  "'Delete the ", IBEX::Escape::js_html_escape( "'".$cell->{'title'}."'" ), " report?'",
+                    ')"><img class="icon" src="rmi/images/trash.gif"></a>', "\n",
+                  '</td>', "\n";
+              } else {
+                print '<td class="grid">&nbsp;</td>', "\n";
+              }
+            } elsif (exists $cell->{'usrlist'}) { # For saved patient list reports
+              if ($cell->{'usrlist'} && $cell->{'usrnum'} eq $USER) {
+                print '<td class="grid">',
+                      '<a href="ibex2m.ibx?usrlist=trash&delete=', IBEX::Escape::url_escape(IBEX::Escape::html_unescape($cell->{'usrlist'})), '" title="Delete Report" onclick="return confirm(',
+                      "'Delete the ", IBEX::Escape::js_html_escape( "'".$cell->{'title'}."'" ), " report?'",
+                      ')"><img class="icon" src="rmi/images/trash.gif"></a>', "\n",
+                      '</td>', "\n";
+              } else {
+                print '<td class="grid">&nbsp;</td>', "\n";
+              }
+            } elsif ($REP eq 'w') {
+              print '<td class="grid">&nbsp;</td>';
+            }
+          }
+          print '</tr>', "\n";
+        }
+      }
+    } elsif ($data->{'grouping'}) {
+      print
+        '<tr class="TEMPLATE" id="toprow"><td colspan="2" style="padding:5px">',
+        IBEX::Escape::html_escape($data->{'field_title'}), ':&nbsp;',
+        '<input type="text" name="gn" size="20" maxlength="50" onkeyup="CharFilter(this,\'|^\')" value="', IBEX::Escape::html_escape($data->{'field_value'}), '">&nbsp;',
+        '<input type="hidden" name="rg" value="', IBEX::Escape::html_escape($rename_group), '">',
+        '<input type="submit" name="new_group" class="btn btn_text size_med Blank_mid_normal" value="Enter" onmousedown="btnMouseDown(this);">&nbsp;',
+        ($data->{'show_cancel'} ?
+          '<input type="button" name="cancel" class="btn btn_text size_med Blank_mid_normal" value="Cancel" onmousedown="btnMouseDown(this);" onclick="location.href=\'rep03.ibx?r=' . GROUP_PIRS . '\'">' :
+          ''
+        ),
+        '<div style="text-align:center;padding-top:5px">',
+        'Drag the report title to the desired group.',
+        '</div></td></tr>',"\n",
+        '<tr class="template_header" style="height:0%"><th>Grouped Plugin Reports</th><th>Ungrouped Plugin Reports</th></tr>',
+        '<tr class="TEMPLATE">',
+        '<td valign="top" width="50%">';
+      print '<div id="div1" style="overflow-y:auto;overflow-x:hidden">',"\n";
+      foreach my $group (@{$data->{'grouping'}->{'grouped'}}) {
+        print
+          '<div',
+            ($group->{'id'} =~ /\S/ ? ' id="' . IBEX::Escape::html_escape($group->{'id'}) . '"' : ''),
+            ' startCollapsed="',
+              (exists $group->{'collapsed'} && $group->{'collapsed'} ? 'true' : 'false'),
+            '"',
+            ' style="padding-left:4px;text-align:right;margin-top:0.4em" class="section hand" onclick="accordian(getElementById(\'lst', $group->{'num'}, '_img\'),\'lst', $group->{'num'}, '\');"',
+          '>',
+          '<span style="float:left">',
+            '<img name="lst" class="icon" id="lst', $group->{'num'}, '_img" src="/rmi/images/', ($group->{'collapsed'} ? 'up' : 'down'), '.gif">',
+            '<span class="title_info">',
+              '<a class="standard_link" href="rep03.ibx?r=', GROUP_PIRS, '&rg=', IBEX::Escape::url_escape($group->{'title'}), '" onclick="event.cancelBubble=true" title="Rename Group">', IBEX::Escape::html_escape($group->{'title'}), '</a>',
+            '</span>',
+          '</span>',
+          '<a href="rep03.ibx?r=', GROUP_PIRS, '&del_group=1&gn=', IBEX::Escape::url_escape($group->{'title'}), '" onclick="event.cancelBubble=true; return confirm(\'Delete the ', IBEX::Escape::js_html_escape("'" . $group->{'title'} . "'"), ' group?\')">',
+            '<img class="icon" src="/rmi/images/trash.gif" title="Delete group/Ungroup plugin reports">',
+          '</a>',"\n",
+          '</div>', "\n",
+          '<div class="', ($group->{'collapsed'} ? 'hide' : 'show'), '" style="margin-left:-3.3em" id="lst', $group->{'num'}, '">', "\n",
+          '<ul id="list', $group->{'num'}, '" class="draggable_ibexlist" style="padding-left:20px;padding-bottom:0.8em;margin-left:50px;margin-top:0px;margin-bottom:0px">', "\n";
+        foreach my $item (@{$group->{'pirs'}}) {
+          print '<li meta="', IBEX::Escape::html_escape($item->{'file'}), '">', IBEX::Escape::html_escape($item->{'title'}), '</li>', "\n";
+        }
+        print
+          '</ul>', "\n",
+          '</div>', "\n";
+      }
+      print
+        '</div>',"\n",
+        '</td><td valign="top" width="50%">',
+        '<div id="div2" style="overflow-y:auto;overflow-x:hidden">',"\n",
+        '<ul id="list', $data->{'ungrouped_num'}, '" class="draggable_ibexlist" style="padding-left:20px;padding-bottom:0.8em;margin-left:5px;margin-top:0.4em;margin-bottom:0px;height:98%">', "\n";
+      foreach my $item (@{$data->{'grouping'}->{'ungrouped'}}) {
+        print '<li meta="', IBEX::Escape::html_escape($item->{'file'}), '">', IBEX::Escape::html_escape($item->{'title'}), '</li>', "\n";
+      }
+      print
+        '</ul>', "\n",
+        '</div>',
+        '</td></tr>';
+    } else {
+
+      my $view = ' id="'.$data->{'name'}.'_row" style="display:'.$data->{'view'}.'"';
+      print
+        '<tr class="template_row"' ,$view, '>', "\n",
+        '<td class="rowlabel"', ($data->{'row_span'} ? ' rowspan="' . $data->{'row_span'} . '"' : ''), '>', $data->{'hdr_label'}, '</td>', "\n";
+
+      my $type = $data->{'type'};
+      if ($type eq 'radio' || $type eq 'checkbox' || $type eq 'blowout') {
+          my ($start, $end, $end_row);
+          if ($data->{'row_span'} || $type eq 'radio') {
+            $start = '<td class="TEMPLATE"';
+            $start .= ' style="border:0px"' if $type eq 'checkbox' || $type eq 'blowout';
+            $start .= '>';
+            $end = '</td>';
+            $end_row = '</tr><tr class="template_row">';
+          }
+          else {
+            print '<td class="TEMPLATE" colspan="3" >';
+            $end_row = '<br style="clear:both">';
+          }
+
+          # Kludge to apply a bottom border to cells in the last row of the section
+          my $cell_num;
+          my $total_cells = @{$data->{'sel_list'}};
+          my $last_row_cells = ($total_cells % 3);
+          my $start_border_cell = $last_row_cells ? ($total_cells - $last_row_cells) : ($total_cells - 3);
+          my $input_type = $type eq 'blowout' ? 'checkbox' : $type;
+
+          foreach my $cell (@{ $data->{'sel_list'} }) {
+            if ($cell_num == $start_border_cell && !$cell->{'end_row'}) {
+              $start =~ s/border:0px/border-top:0px;border-right:0px;border-left:0px/g;
+            }
+            my $span = IBEX::RenderObject::Element->new(
+              'span',
+              { 'id' => $cell->{'val'} . '_span' }
+            );
+            $span->set_style({
+              'float' => 'left',
+              'padding-left' => '5px',
+              'display' => $cell->{'hidden'} ? 'none' : '',
+            });
+            my $input = IBEX::RenderObject::Element->new('input', {
+              'type' => $input_type,
+              'name' => $cell->{'name'},
+              'value' => $cell->{'val'},
+            });
+            if ($REPSEL eq 'u' && substr($cell->{'name'}, 0, 3) eq 'rep') {
+              $input->set_attribs({ 'onclick' => 'report_select(this);' });
+            }
+            if ($cell->{'sel'}) {
+              $input->set_attribs({'checked' => 'true'});
+            }
+            $span->append_child($input);
+            my $label = $cell->{'label'};
+            if ($type eq 'blowout') {
+              $span->set_style({'width' => '33%'});
+              if (@{$cell->{'blowout'}}) {
+                $label .= ' »';## indicate it can expand
+
+                my $span_id = $cell->{'blowout_name'} . '_span';
+                $span_id =~ tr/A-Za-z0-9_-/-/c;
+                $input->set_attribs({'onclick' => "jQuery('#$span_id').toggle();"});
+                my $blowout_span = IBEX::RenderObject::Element->new('span', {
+                  'class' => $cell->{'sel'} ? '' : 'cloaked',
+                  'id' => $span_id,
+                });
+                foreach my $option (@{$cell->{'blowout'}}) {
+                  my $div = IBEX::RenderObject::Element->new('div');
+                  $div->append_child('input', {
+                    'value' => $option->{'val'},
+                    'text' => $option->{'display'},
+                    'type' => 'checkbox',
+                    'name' => $cell->{'blowout_name'},
+                  });
+                  $div->set_style({'padding-left' => '10px'});
+                  $blowout_span->append_child($div);
+                }
+                $input->insert_after($blowout_span);
+                $input->insert_after('br');
+              }
+            }
+            $input->insert_after('#text', {'text' => $label});
+
+            print $start, $span->get_html(), $end;
+            print $end_row if $cell->{'end_row'};
+            $cell_num++;
+          }
+          print '</td>' unless $start;
+      }
+      elsif ($type eq 'radrep') {
+        print '<td class="TEMPLATE"', ($data->{'col_span'} ? ' colspan=' . $data->{'col_span'} : ''), '>', "\n";
+        foreach (@{ $data->{'sel_list'} }) {
+          print '<input type=radio id="', $_->{'val'}, '" name="', $_->{'name'}, '" value="', $_->{'val'}, '"', ($_->{'sel'} ? ' checked' : ''), '>', $_->{'label'}, '&nbsp;', $_->{'match'}, '&nbsp;', "\n";
+          if ($_->{'end_row'}) {
+            print '<br>', "\n";
+          }
+        }
+        print '</td>', "\n";
+      }
+      elsif ($type eq 'text') {
+        print '<td class="TEMPLATE"', ($data->{'col_span'} ? ' colspan=' . $data->{'col_span'} : ''), '>', "\n";
+        foreach (@{ $data->{'sel_list'} }) {
+          print $_->{'label'}, '&nbsp;<input type=text name="', $_->{'name'}, '" value="', $_->{'val'}, '" size="', $_->{'size'}, '"',
+            ($_->{'maxlength'} ? ' maxlength="' . $_->{'maxlength'} . '"' : ''),
+            '>&nbsp;', "\n";
+          if ($_->{'end_row'}) {
+            print '<br>', "\n";
+          }
+        }
+        print '</td>', "\n";
+      }
+      elsif ($type eq 'search') {
+        require IBEX::Autocomplete;
+        print '<td class="TEMPLATE"', ($data->{'col_span'} ? ' colspan=' . $data->{'col_span'} : ''), '>';
+        foreach (@{ $data->{'sel_list'} }) {
+          my $searcher = IBEX::Autocomplete->new(
+            'name'          => $_->{'name'},
+            'api_path'      => $_->{'search_url'},
+            'width'         => '300',
+            'delay'         => '300',
+            'min_length'    => '1',
+            'remote_params' => {},
+            'search_term' => $_->{'search_term'},
+            'multiple' => 1,
+            'presentation_keys' => [{'template' => 'text',        'item' => 'clinical_id'},
+                                    {'template' => 'description', 'item' => 'description'}],
+            'presentation_type' => 'autocomplete.list-with-description-bold-template',
+          );
+          print $searcher->render();
+
+          if ($_->{'pre_selected'} && @{$_->{'pre_selected'}}) {
+            require JSON;
+            my $preselects = JSON::to_json($_->{'pre_selected'});
+            print qq[\n\n<script>require(['lib/autocomplete'],function(auto){\nvar ps = $preselects; var elem = jQuery('#$_->{'name'}'); var opts = {name:'$_->{'name'}', value_key: 'value'}; for(var i=0;i<ps.length;i++){\nauto.select_multiple(ps[i], elem, opts);}});</script>];
+          }
+        }
+        print '</td>', "\n";
+      }
+      elsif ($data->{'info'}) {
+        print '<td class="TEMPLATE">', $data->{'info_data'}, '</td>', "\n";
+      }
+      elsif ($data->{'prt'}) {
+        print '<td class="TEMPLATE"><select name=t><option value="" selected> </option>',"\n";
+        print options_html($data->{'prt_data'});
+        print '</select></td><td class="rowlabel">', $data->{'cpy_label'}, '</td>', "\n", '<td class="TEMPLATE"><select name=c><option value=1 selected>1</option>', "\n";
+        print options_html($data->{'cpy_data'});
+        print '</select></td>', "\n";
+      }
+      print '</tr>', "\n";
+    }
+  }
+
+  if ($param_hash{'age'}) {
+    print '<tr class="template_row">', "\n",
+        '  <td class="rowlabel">', $param_hash{'age_lbl'}, '</td>', "\n",
+        '  <td class="TEMPLATE">', "\n",
+        '    <input size=3 maxlength=3 name=age value="">', "\n",
+        '    <select name=ageunits>',                       "\n";
+      print options_html([
+        {'opt_val' => '',  'opt_name' => '', 'opt_sel' => 1},
+        {'opt_val' => 'Y', 'opt_name' => $param_hash{'age_yrs'}},
+        {'opt_val' => 'M', 'opt_name' => $param_hash{'age_mths'}},
+        {'opt_val' => 'W', 'opt_name' => $param_hash{'age_wks'}},
+        {'opt_val' => 'D', 'opt_name' => $param_hash{'age_dys'}},
+      ]);
+      print
+        '</select>', "\n",
+        '<input type=radio name=filterage value=less checked>',
+        $param_hash{'age_less'}, '&nbsp;&nbsp;',
+        '<input type=radio name=filterage value=more>',
+        $param_hash{'age_more'},
+        '</td></tr>', "\n";
+  }
+
+  if ($param_hash{'deptarea'}) {
+    print '<tr class="template_row">', "\n",
+      '  <td class="rowlabel">', $param_hash{'deptarea_lbl'}, '</td>', "\n",
+      '  <td class="TEMPLATE" colspan="3">',        "\n",
+      '    <select name=deptward multiple size=8>', "\n",
+      '      <option value="" selected></option>',  "\n";
+    print options_html($param_hash{'dept_area'});
+    print '</select></td></tr>', "\n";
+  }
+
+  if ($param_hash{'drill'}) {
+    print '<tr class="template_row">', "\n",
+      '  <td class="rowlabel">', $param_hash{'drill_lbl'}, '</td>', "\n",
+      '    <td class="TEMPLATE" colspan="', $param_hash{'drill_span'}, '">', "\n",
+      '      <input type=radio name=drill value=N',
+      ($param_hash{'cond_no'} ? ' checked' : ''), '>',
+      $param_hash{'drill_no'}, '&nbsp;&nbsp;',
+      '      <input type=radio name=drill value=Y',
+      ($param_hash{'cond_yes'} ? ' checked' : ''), '>',
+      $param_hash{'drill_yes'}, "\n",
+      '</td></tr>', "\n";
+  }
+
+  if ($param_hash{'drc'}) {
+    print '<tr class="template_row">', "\n", '  <td class="rowlabel">', $param_hash{'drc_lbl'}, '</td>', "\n", '  <td class="TEMPLATE" colspan="3">', "\n", '    <select name=drc_status multiple>', "\n";
+    print '<option value=0 selected>', 'All</option>', "\n";
+    print options_html($param_hash{'drc_data'});
+    print '</select></td></tr>', "\n";
+  }
+
+  if ( exists $param_hash{'footer'} ) {
+    print '<tr class="template_footer"><td class="template_footer" colspan=', $param_hash{'col'}, '>', "\n";
+    for ( @{$param_hash{'footer'}} ) {
+      my $disable = $_->{'disable'} ? ' disabled' : '';
+      print '<input class="btn_text btn size_mlrg Blank_mlrg_normal" type=', ($_->{'type'} || 'submit'), $disable, ' name="', $_->{'value'},'" value="', $_->{'name'}, '"', ($_->{'onclick'} ? (' onclick="' . $_->{'onclick'} . '"') : ''), ' onmousedown="btnMouseDown(this)">&nbsp;', "\n",
+    }
+    print '</td></tr>', "\n";
+  }
+  print '</table>', "\n";
+
+  if ($param_hash{'rep_data'}->[0]->{'grouping'}) {
+    my $data = $param_hash{'rep_data'}->[0];
+    print '<input type="hidden" name="list_value_fields" id="list_value_fields" value="', $data->{'list_value_fields'}, '">', "\n";
+    print '<input type="hidden" name="group_names" id="group_names" value="', IBEX::Escape::html_escape($data->{'group_names'}), '">', "\n";
+    foreach my $group (@{$data->{'grouping'}->{'grouped'}}) {
+      print '<input type="hidden" name="list', $group->{'num'}, '_value" id="list', $group->{'num'}, '_value">', "\n";
+    }
+
+    print '<script type="text/javascript">', "\n";
+    foreach my $group (@{$data->{'grouping'}->{'grouped'}}) {
+      print 'dragDropPIR(', $group->{'num'}, ',"list', $group->{'num'}, '_value", 1, "rep03.ibx?ajax=1&r=', GROUP_PIRS, '","list_value_fields");', "\n";
+    }
+    print
+      'dragDropPIR(', $data->{'ungrouped_num'}, ');', "\n", '
+      var tableElem = document.getElementById("reptable");
+      var fc = document.getElementById("fixed_content");
+      document.body.style.overflow = "hidden";
+      fc.style.overflow = "hidden";
+      var newHeight = (fc.offsetHeight - document.getElementById("toprow").offsetHeight) - 5;
+      document.getElementById("div1").style.height = document.getElementById("div2").style.height = (newHeight - 45) + "px";
+      tableElem.style.height = (newHeight - 5) + "px";
+      tableElem.style.width = fc.offsetWidth;
+      </script>';
+  }
+
+  if ($param_hash{'post'}) {
+    if ( $param_hash{'lib38_drill_selects'} ) {
+      require 'lib38.ibx';
+      lib38_drill_selects('rep46', $USER, $ORG->get_all_fields());
+    }
+    print '</form>', "\n";
+  }
+
+  print $param_hash{'extra'}, '</center>', "\n";
+  if ($alert_type) {
+    print <<EOS;
+<script type="text/javascript">;
+  if (!getCookie("${alert_type}Alert")) {
+    alert("Plugin Report $alert_type: $alert_msg");
+  }
+  setCookie("${alert_type}Alert", "1");
+</script>
+EOS
+  }
+
+  return;
+}
+
+## Method: inactive_display
+##
+## Purpose: Change the display text of an inactive code
+##
+## Parameters: 0 - the name of the inactive code
+##
+## Returns: The display to use for the inactive code
+sub inactive_display {
+  my $inactive_name = shift;
+  return '*' . $inactive_name;
+}
+
+sub search_select {
+  my $row_data = shift;
+
+  return make_row($row_data->{'label'}, undef, $row_data->{'cols'} || 4, 'search', [$row_data]);
+}
+
+sub make_user_list {
+  my $param_data = shift;
+  my $current_user_only = shift;
+
+  if ($current_user_only) {
+    $param_data->{'docstat_hidden_value'} = $USER;
+    $param_data->{'docstat_hidden_label'} = $DRS->get_name();
+  }
+  else {
+    my @usr_data;
+    my $sql = 'SELECT num,status,last,first FROM drs WHERE site=? ORDER BY status,last,first';
+    while (my $res = $IDB->select_rows($sql, $SITE)) {
+      if ($res->{'last'}) {
+        push @usr_data, {
+          'opt_val'  => $res->{'num'},
+          'opt_name' => $res->{'last'} . ' ' . $res->{'first'},
+          'opt_stat' => ($res->{'status'} eq 'I'),
+        };
+      }
+    }
+    $param_data->{'docstat_opt1'}  = 'All';
+    $param_data->{'docstat_other'} = 1;
+    $param_data->{'docstat_att'}   = 1;
+    $param_data->{'att_data'}      = \@usr_data;
+  }
+
+  $param_data->{'docstat'}        = 1;
+  $param_data->{'docstat_name'}   = 'person';
+  $param_data->{'docstat_usrtyp'} = 'User';
+
+
+  return;
+}

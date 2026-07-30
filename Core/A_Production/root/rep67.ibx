@@ -1,0 +1,264 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant REQUIRED => {
+    'exittype'  => 1,
+    'exitcode'  => 1,
+    'height'    => 1,
+    'weight'    => 1,
+};
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep67');
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $criteria, $legend, $msg, $limited, @dispos, $hst_col, $chart);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID      = $VAL; }
+  elsif ($NAM eq 'drillb')            { $drilling = $VAL; }
+  elsif (substr($NAM, -2) eq 'rp')    { $drill_downs{substr( $NAM, 0, -2)} = 1; }
+  elsif ($NAM eq 'criteria')          { $criteria = $VAL; }
+  elsif ($NAM eq 'legend')            { $legend = $VAL; }
+  elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+  elsif ($NAM eq 'post_to_chart')     { $chart = $VAL; }
+
+}
+
+my ( $ADFROMYY, $ADFROMMM, $ADFROMDD, $ADFROMHH ) = unpack( "A4A2A2A2", $FROMDATE );
+my ( $ADTHRUYY, $ADTHRUMM, $ADTHRUDD, $ADTHRUHH ) = unpack( "A4A2A2A2", $THRUDATE );
+
+my $daysdiff = IBEX::Time::diff_minutes( $FROMDATE, $THRUDATE, 1 );
+
+my $days_in_month = IBEX::Time::days_in_month( $ADFROMMM - 1, $ADFROMYY);
+my $maxdays = $days_in_month * 24 * 60;    ##convert to minutes
+
+if ( $daysdiff > $maxdays ) {
+  my $range_days = $ADTHRUDD - $ADFROMDD;
+  if ( $range_days < 0 ) {
+    my $diff_from_days = IBEX::Time::days_in_month( $ADTHRUMM - 1 ) - $ADFROMDD;
+    $range_days = $diff_from_days + $ADTHRUDD;
+  }
+
+  $THRUDATE = IBEX::Time::add_days( $days_in_month - 1, $FROMDATE );
+
+  ( $ADTHRUYY, $ADTHRUMM, $ADTHRUDD ) = IBEX::Time::parse_time_info( $THRUDATE );
+
+  if ( $ADFROMHH < 1 ) {
+    $ADTHRUHH = sprintf "%02d", 23;
+  }
+  elsif ( $ADFROMHH == 1 ) {
+    $ADTHRUHH = sprintf "%02d", 0;
+  }
+  else {
+    $ADTHRUHH = sprintf "%02d", $ADFROMHH - 1;
+  }
+
+  $THRUDATE = $ADTHRUYY . $ADTHRUMM . $ADTHRUDD . $ADTHRUHH . '5959';
+  $FROMDATE = $ADFROMYY . $ADFROMMM . $ADFROMDD . $ADFROMHH . '0000';
+}
+
+## setting $ROOT so IBEX::Utils doesn't need to look it up
+my $ROOT = $page->org->get_field('root');
+
+## Ensure that we don't have duplicates in the select clause
+my %cols;
+foreach my $col ( 'ibex', 'medrec', 'mname', 'suffix', 'ageunits', 'age', keys %drill_downs, keys %{REQUIRED()}) {
+  $cols{$col} = 1;
+}
+my $sql_cols = join ',', map { "hst.$_" } keys %cols;
+
+my $dispo_vals = join ',', map { '?' } @dispos;
+
+my $total_cnt = 0;
+my $meets_count = 0;
+my (%no_medrecs, %medrecs);
+
+# declare extra where clause statement vars depending on mode selected
+my ($xtra_where, @xtra_params);
+my $exclude = $chart eq 'E';
+if ( $exclude ) {
+  $xtra_where = 'AND ((age >= ? AND ageunits = ?) OR (age >= ? AND ageunits = ?))';
+  push @xtra_params, 2, 'Y', 24, 'M';
+}
+
+## Find the patients 2 or older (Mode 1/E) or all patients (Mode 2/I)
+my $sql = "SELECT $sql_cols
+           FROM hst
+           WHERE ibex BETWEEN ? AND ? AND
+           site = ? AND
+           hst.$hst_col in ($dispo_vals)
+           $xtra_where";
+while (my $res = $idb->select_rows($sql, $FROMDATE, $THRUDATE, $page->site, @dispos, @xtra_params)) {
+  my $three_plus = ($res->{'age'} >= 3 && $res->{'ageunits'} eq 'Y') || ($res->{'age'} >= 36 && $res->{'ageunits'} eq 'M');
+  my $height_weight = $res->{'height'} > 0 && $res->{'weight'} != '0.00';
+  my $no_check_chart = $exclude ? 0 : ($three_plus ? 0 : 1);
+
+  if ($res->{'medrec'} =~ /\S/) {
+    unless (exists $medrecs{$res->{'medrec'}}) {
+      $total_cnt++;
+    }
+    if (!exists $medrecs{$res->{'medrec'}}->{'meets_criteria'} && $height_weight && ($no_check_chart || check_chart_for_vs($res->{'ibex'}))) {
+      $medrecs{$res->{'medrec'}}->{'meets_criteria'} = 1;
+      $meets_count++;
+    }
+    push @{$medrecs{$res->{'medrec'}}->{'patient_data'}}, $res;
+  }
+  else {
+    $total_cnt++;
+    if ($height_weight && ($no_check_chart || check_chart_for_vs($res->{'ibex'}))) {
+      $no_medrecs{$res->{'ibex'}}->{'meets_criteria'} = 1;
+      $meets_count++;
+    }
+    push @{$no_medrecs{$res->{'ibex'}}->{'patient_data'}}, $res;
+  }
+}
+
+my $grid_file_name = 'rep67' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep67.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&$hst_col=" . (join "&$hst_col=", @dispos) . "&post_to_chart=$chart";
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+if( !$drilling ) {
+  my ($num, $den);
+  if ( $chart eq 'E' ) {
+    $num = 'Patients who have all of these elements documented: Height, Weight, and Blood Pressure';
+    $den = 'Total unique patients age 2 and over for the specified date range with a Disposition Type or Disposition '
+         . 'as selected on the previous page';
+  } else {
+    $num = 'Patients who have Height and Weight documented and Blood Pressure if 3 or older';
+    $den = 'Total unique patients for the specified date range with a Disposition Type or Disposition '
+         . 'as selected on the previous page';
+  }
+  $msg = '<br>This is a one month report'.
+         '<br><br><b>Numerator (Meets Criteria)</b>: ' . $num . '<br>'.
+         '<b>Denominator</b>: ' . $den . '<br><br>' .
+         'Note: Drill-down totals may not match initial totals because the drill-down page displays all visits of a patient that is included in the numerator.';
+  my $havenot_cnt = $total_cnt - $meets_count;
+  my $div = $total_cnt > 0 ? $total_cnt : 1;
+
+  ## Make the header, with blank titles for the minutes, then the calculated values
+  $REPORT->set_header(['', qw(Numerator Denominator Percent)]);
+  if ($total_cnt > 0) {
+    my $vs_pcnt =  $meets_count == 0 ? 0 : ($meets_count / $div) * 100;
+    my $havenot_pcnt = $havenot_cnt == 0 ? 0 : ($havenot_cnt / $div) * 100;
+    my $new_row = $REPORT->add_row('Meets Criteria', $meets_count || 0, $total_cnt, $vs_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" checked VALUE="mc">');
+    my $new_row = $REPORT->add_row('Does not meet Criteria', $havenot_cnt || 0, $total_cnt, $havenot_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" VALUE="dnmc">');
+    $REPORT->add_submit('Drill Down');
+  }
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  else {
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', undef, 'rep67', REQUIRED());
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit = $sqllimit;
+    $limit =~ tr/0-9//dc;
+
+    my @results;
+    RESULTS: foreach my $data (values %medrecs, values %no_medrecs) {
+      if ($criteria eq 'mc' && $data->{'meets_criteria'} || $criteria eq 'dnmc' && !$data->{'meets_criteria'}) {
+        foreach my $patient (@{$data->{'patient_data'}}) {
+          push @results, $patient;
+
+          if (scalar @results == $limit) {
+            $limited = $sqllimit;
+            last RESULTS;
+          }
+        }
+      }
+    }
+
+    foreach my $patient (sort { $a->{'lname'} cmp $b->{'lname'} || $a->{'fname'} cmp $b->{'fname'} } @results) {
+      $REPORT->drill_output($patient, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, undef, 'rep67');
+    }
+  }
+  $BASEURL .= "&dogrid=rep67&drillb=$drilling&criteria=$criteria";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="', ($drilling ? 'ibex37.mpex' : 'rep67.ibx'), '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if ($legend =~ /\S/ && $row_count > 0);
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep67', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep67.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;
+
+sub check_chart_for_vs {
+  my $ibex = shift;
+
+  my $emr = IBEX::EMR->new($page->site, $ibex, {'idb' => $idb});
+
+  while (my $line = $emr->read_active_emr_lines(IBEX::EMR::NCT_FLOWSHEET())) {
+    my $bp = IBEX::EMR::Line->new($line)->data()->[0];
+    my ( $bps, $bpd ) = split /\//, $bp;
+    if ($bps =~ /\S/ && $bpd =~ /\S/) {
+      return 1;
+    }
+  }
+  return;
+}

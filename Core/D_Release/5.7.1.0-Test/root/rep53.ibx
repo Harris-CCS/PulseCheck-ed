@@ -1,0 +1,228 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Report;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Utils;
+use IBEX::Time;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('rep53');
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+my $GRID = $DRS->permissions();
+
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude( IBEX::Permission::SVC_SEARCH_RPT() );
+
+my $ORG = $MP->org();
+my $EXTF = $ORG->org_options->get_option(IBEX::OrgOptions::RPT_EXTRACT_FORMAT());
+
+our ( $REPORT, $GRIDFILE );
+my (
+     $FROMDATE,   $THRUDATE, $DOGRID,   $ACTIVE,
+     $SEARCHABLE, $IGNORE,   $SVC_NAME, $SVC_CODE
+   );
+my $params = IBEX::Utils::get_params();
+
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if    ( $NAM eq 'adfrom_val' )  { $FROMDATE   = $VAL; }
+  elsif ( $NAM eq 'adthru_val' )  { $THRUDATE   = $VAL; }
+  elsif ( $NAM eq 'ignore_date' ) { $IGNORE     = $VAL; }
+  elsif ( $NAM eq 'dogrid' )      { $DOGRID     = $VAL; }
+  elsif ( $NAM eq 'active' )      { $ACTIVE     = $VAL; }
+  elsif ( $NAM eq 'searchable' )  { $SEARCHABLE = $VAL; }
+  elsif ( $NAM eq 'svc_name' ) { $SVC_NAME = substr( $VAL, 0, 80 ); }
+  elsif ( $NAM eq 'svc_code' ) { $SVC_CODE = substr( $VAL, 0, 20 ); }
+}
+
+$GRIDFILE = $ORG->get_field('root') . 'temp' . $IBEX::DIR . $USER . 'rep53.grid';
+my $BASEURL = "rep53.ibx?dogrid=rep53";
+if ( $DOGRID ) {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  $REPORT->extract( $params );
+}
+else {
+  $REPORT = IBEX::Report->new( $GRIDFILE );
+  $REPORT->set_header(
+                       [
+                         'SVC Name',
+                         'SVC Code',
+                         'SVC Type',
+                         'Department',
+                         'Interface Type',
+                         'Searchable',
+                         'Active',
+                         'Date Modified/Added'
+                       ]
+                     );
+
+  my ( $search, $status, $svc_name_code );
+  if ( $SEARCHABLE eq 'Y' || $SEARCHABLE eq 'N' ) {
+    $search = "searchable = '$SEARCHABLE' AND";
+  }
+  elsif ( $SEARCHABLE eq 'B' ) {
+    $search = "searchable IN ('Y', 'N') AND";
+  }
+
+  if ( $ACTIVE eq 'A' || $ACTIVE eq 'I' ) {
+    $status = "status = '$ACTIVE' AND";
+  }
+  elsif ( $SEARCHABLE eq 'B' ) {
+    $status = "status IN ('A', 'I') AND";
+  }
+
+  if ( $SVC_NAME && $SVC_CODE ) {
+    $svc_name_code =
+      "(name LIKE '%$SVC_NAME%' or code LIKE '%$SVC_CODE%') AND";
+  }
+  elsif ( $SVC_NAME ) {
+    $svc_name_code = "name LIKE '%$SVC_NAME%' AND";
+  }
+  elsif ( $SVC_CODE ) {
+    $svc_name_code = "code LIKE '%$SVC_CODE%' AND";
+  }
+
+  my $sqllimit = $ORG->get_field('sqllimit');
+  my $svccs = $ORG->get_field('svccs');
+  my $sql =
+    "SELECT $sqllimit name, code, svctype, searchable, status, datechg, dateadd, svc, department, face
+             FROM svc
+             WHERE site = $svccs AND
+               $status
+                 $search
+                   $svc_name_code
+                   ((dateadd BETWEEN '$FROMDATE' AND '$THRUDATE' AND datechg = '') OR
+                   datechg BETWEEN '$FROMDATE' AND '$THRUDATE') AND
+                   face NOT IN ('S', '')
+                 ORDER BY name";
+
+  if ( $IGNORE eq 'Y' ) {
+    $FROMDATE = $THRUDATE = ''
+      ; ## need to clear these values so "fromdate through thrudate" does not display at top of table
+    $sql =
+      "SELECT $sqllimit name, code, svctype, searchable, status, datechg, dateadd, svc, department, face
+           FROM svc
+           WHERE site = $svccs AND
+             $status
+             $search
+             $svc_name_code
+             face NOT IN ('S', '')
+         ORDER BY name";
+
+  }
+
+  my %interface = (
+                    S => 'Supply (Charge)',
+                    Z => 'Consults',
+                    C => 'CVT',
+                    N => 'EEG',
+                    E => 'EKG',
+                    L => 'Lab',
+                    Q => 'Nurse',
+                    D => 'Nutritional Services',
+                    H => 'Physical Therapy',
+                    X => 'Radiology',
+                    R => 'Respiratory'
+                  );
+
+  my %svc_types;
+  my $type_sql =
+    "SELECT num,name FROM cde WHERE type = 'S' AND status = 'A' AND site = $svccs";
+  while ( my $res = $IDB->select_rows( $type_sql ) ) {
+    $svc_types{ $res->{ 'num' } } = $res->{ 'name' };
+  }
+
+  my %svc_depts;
+  my $dept_sql =
+    "SELECT id,name FROM idx WHERE type = '8' AND status = 'A' AND site = $svccs";
+  while ( my $res = $IDB->select_rows( $dept_sql ) ) {
+    $svc_depts{ $res->{ 'id' } } = $res->{ 'name' };
+  }
+
+  my $display_service = ( $GRID->is_at_least_read( IBEX::Permission::SERVICES() ) && $svccs == $SITE );
+  while ( my $svc_ref = $IDB->select_rows( $sql ) ) {
+    my $date =
+        $svc_ref->{ 'datechg' } =~ /\S/
+      ? $svc_ref->{ 'datechg' }
+      : $svc_ref->{ 'dateadd' };
+
+    my $new_row = $REPORT->add_row(
+                               $svc_ref->{ 'name' },
+                               $svc_ref->{ 'code' },
+                               $svc_types{ $svc_ref->{ 'svctype' } },
+                               $svc_depts{ $svc_ref->{ 'department' } },
+                               $interface{ $svc_ref->{ 'face' } },
+                               $svc_ref->{ 'searchable' },
+                               $svc_ref->{ 'status' },
+                               $date
+    );
+
+    if ( $svc_ref->{ 'status' } eq 'I' ) {
+      $new_row->set_class( "grid_inactive" );
+    }
+    if ( $display_service ) {
+      $new_row->get_cell( 0 )->set_html_href( 'ibex96.ibx?n=' . $svc_ref->{ 'svc' } . '&w=new" TARGET="n' );
+    }
+  }
+}
+
+$MP->set_all_params('screen_name' => 'SVC - Searchable Report');
+print $MP->get_display();
+print '<STYLE TYPE="text/css">', "\n";
+
+## style to make inactive services have a red background
+print 'TR.grid_inactive {', "\n",
+  '  white-space: nowrap;',       "\n",
+  '  border-style:solid;',        "\n",
+  '  border-color:#CCCCCC;',      "\n",
+  '  padding-left: 5px;',         "\n",
+  '  padding-right:2px;',         "\n",
+  '  text-align: left;',          "\n",
+  '  background-color: #FF6666;', "\n",
+  '}',                            "\n",
+  '</STYLE>',                     "\n";
+
+print
+  '<CENTER><SPAN CLASS="title_info">SVC - Searchable Report</SPAN><BR>',
+  "\n";
+print IBEX::Time::date2str( $FROMDATE ), ' - ',
+  IBEX::Time::date2str( $THRUDATE ), '<BR>', "\n"
+  if $FROMDATE && $THRUDATE;
+print "<!--Output Start-->\n";
+print '<TABLE CLASS="grid highlightable">', "\n";
+print '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>';
+
+$REPORT->html_render( $BASEURL );
+
+print "<!--Output Stop-->\n";
+my $row_count;
+$row_count = $REPORT->row_count() if ( $REPORT );
+if ( $REPORT && $row_count > 0 ) {
+  print '<TR CLASS="entry_row"><TD COLSPAN="8" CLASS="grid">', "\n",
+    "&nbsp;\n",
+    '</TD></TR>';
+}
+print '</FORM></TABLE>', "\n", '<DIV CLASS="select_info">', "\n";
+
+if ( $REPORT && $row_count > 0 ) {
+  print $row_count . ' case' . ( $row_count > 1 ? 's' : '' );
+}
+else {
+  print 'No cases found';
+}
+
+print '</DIV>', "\n";
+
+if ( $row_count > 0 && $GRID->is_at_least_read( IBEX::Permission::REPORT_EXTRACT() )) {
+  IBEX::Report::extract_form( 'rep53.ibx', undef, $EXTF, 'rep53' );
+}
+
+print $MP->bottom();

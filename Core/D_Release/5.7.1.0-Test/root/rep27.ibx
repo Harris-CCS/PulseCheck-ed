@@ -1,0 +1,438 @@
+#######################################################################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. (hereinafter referred to as “PulseCheck”). - All rights reserved. ###
+### 844-240-9554                                                                             ###
+#######################################################################################################################
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant {
+  MINIMUM_YEAR => 2006,
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('rep27');
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+$BASEURL = 'rep27.ibx?dogrid=rep27';
+
+my $params = IBEX::Utils::get_params();
+foreach my $param (IBEX::Utils::parse_params($params)) {
+  my $name = $param->{'name'};
+  my $value = $param->{'val'};
+
+  if ($name eq 'proxy')  {
+    $PROXY  = $value;
+  } elsif ($name eq 'dogrid') {
+    $DOGRID = 1;
+  } elsif ($name eq 'w' && $value eq 'd') {
+    $DRILLDOWN = 1;
+    bse($name, $value);
+  } elsif ($name eq 'w' && $value eq 'h') {
+    $ENTERHOURS = 1;
+  } elsif ($name eq 'n') {
+    $value =~ tr/0-9//dc;
+    $NUM = $value;
+  } elsif ($name eq 'y') {
+    $value =~ tr/0-9//dc;
+    $THISYEAR = $value;
+    bse($name, $value);
+  } elsif ($name eq 'd') {
+    $value =~ tr/0-9//dc;
+    $REPDOCTOR = $value;
+    bse($name, $value);
+  } elsif ($name eq 'yy') {
+    $value =~ tr/0-9//dc;
+    $REPYEAR = substr($value, 0, 4);
+    bse($name, $value);
+  } elsif ($name eq 'mm') {
+    $value =~ tr/0-9//dc;
+    $REPMONTH = substr($value, 0, 2);
+    bse($name, $value);
+  } elsif (substr($name, 0, 1) eq 'm') {
+    $value =~ tr/0-9//dc;
+    $value = 0 unless $value =~ /\S/;
+    $INCTR++;
+    $INTOT += $value;
+    $INP{$name} = $value;
+  }
+}
+
+$NBSP = '&nbsp;&nbsp;&nbsp;';
+(undef, undef, undef, undef, $SYSMONTH, $SYSYEAR) = IBEX::Time::formatted_times();
+
+$DRS = $MP->drs()->get_all_fields();
+$SITE = $DRS->{'site'};
+IBEX::Utils::wlr('U') if $MP->drs->is_invalid_user();
+
+my $grid = $MP->drs()->permissions();
+my $rpt_write = $grid->is_write(IBEX::Permission::PHYSICIAN_PROD_RPT());
+IBEX::Utils::wlr('G') if $grid->is_exclude(IBEX::Permission::PHYSICIAN_PROD_RPT());
+
+$THISYEAR = '' if (length($THISYEAR) != 4 || !$rpt_write);
+
+$ACVAL = 'Show Active';
+$ACNAM = 'active';
+if (substr($DRS->{'shw'}, 8, 1) eq 'A') {
+  $AI    = "AND status='A'";
+  $ACVAL = 'Show All';
+  $ACNAM = 'inactive';
+}
+if ($DRS->{'autoscroll'} eq 'Y') {
+  $AUTOSCROLL = 'onClick="reportLocationEnd()"';
+}
+
+$ORG      = $MP->org()->get_all_fields();
+$GRIDFILE = $ORG->{'root'} . 'temp' . $IBEX::DIR . $USER . 'rep27.grid';
+
+# Report or drilldown without filtering - get RN levels so they can be excluded
+# from results with SQL, and get user names for display
+my ($rn_levels, %DRSNAM);
+if ($REPYEAR && $REPMONTH) {
+  if (!$DOGRID) {
+    my @levels;
+    my $sql = 'SELECT code FROM svc WHERE site=? AND status in(?,?) AND code<>? AND svctype=?';
+    while(my $res = $IDB->select_rows($sql, $ORG->{'svccs'}, 'A', 'H', '', $ORG->{'visitsvc'})) {
+      push(@levels, $res->{'code'});
+    }
+    $rn_levels = join("','", @levels);
+  }
+
+  $DRSNAM{0} = '(Not recorded)';
+  $sql = 'SELECT num,first,last FROM drs WHERE site=? AND type=?';
+  my @params = ($SITE, 'D');
+  if ($DOGRID) {
+    $sql = 'SELECT num,first,last FROM drs WHERE num=?';
+    @params = ($REPDOCTOR);
+  }
+  while (my $res = $IDB->select_rows($sql, @params)) {
+    $DRSNAM{$res->{'num'}} = $res->{'last'} . ', ' . $res->{'first'};
+  }
+}
+
+my $report = IBEX::Report->new($GRIDFILE);
+
+# Drilldown
+if ($REPYEAR && $REPMONTH && $DRILLDOWN) {
+  $MP->screen_name('Physician Productivity Report');
+  print
+    $MP->get_display(),
+    '<CENTER><A class="tabbed_link" HREF=rep27.ibx>',
+    $DRSNAM{ $REPDOCTOR }, $NBSP, $NBSP,
+    IBEX::Time::full_months($REPMONTH - 1), ' ', $REPYEAR, '</A>', "\n",
+    '<TABLE class="grid highlightable">',
+    '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>', "\n",
+    '<!--Output Start-->',                              "\n";
+  if ($DOGRID) {
+    $report->extract($params);
+    end();
+  }
+
+  $report->set_header(['Patient', 'Complaint', 'Procedure', 'RVU']);
+
+  # Get all of the RVU entries, making sure to pay attention to sites
+  my $SQLDATE = $REPYEAR . $REPMONTH;
+  my $SQL = "
+    SELECT trx.ibex,cpt.name as 'cpt_name',trx.rvu,hst.lname,hst.fname,
+            hst.mname,hst.suffix,hst.complaint,svc.name as 'svc_name'
+    FROM trx
+    INNER JOIN hst ON trx.ibex=hst.ibex
+    LEFT OUTER JOIN cpt ON trx.alienkey=cpt.code
+    LEFT OUTER JOIN svc ON trx.alienkey=svc.code
+    WHERE trx.site=$SITE AND trx.doctor=$REPDOCTOR AND hst.ibex LIKE '$SQLDATE%'
+      AND trx.status<>'I' AND trx.type='Q' AND trx.service in (210,220)
+      AND trx.rvu>0 AND hst.site=$SITE AND (svc.site=$SITE OR svc.site is null)
+      AND trx.alienkey NOT IN('$rn_levels')
+    ORDER BY trx.ibex,trx.trxdate";
+
+  require IBEX::Patient;
+
+  while (my $data = $IDB->select_rows($SQL)) {
+    my $name = $data->{'cpt_name'} =~ /\S/ ? $data->{'cpt_name'} : $data->{'svc_name'};
+    my $patient = IBEX::Patient->new('ibex' => $data);
+    my $new_row = $report->add_row(
+      $patient->get_name(), $data->{'complaint'}, $name, $data->{'rvu'},
+    );
+    $new_row->get_cell(0)->set_html_prefix(
+      '<INPUT TYPE=RADIO NAME="ibex" VALUE="' . $data->{'ibex'} . '" ' . $AUTOSCROLL . '>'
+    );
+    $TOTRVU += $data->{'rvu'};
+  }
+  if ($TOTRVU > 0) {
+    my $footer = $report->add_footer('All', '&nbsp;', '&nbsp;', $TOTRVU);
+    $footer->get_cell(3)->set_calculation(IBEX::Report::AVERAGE());
+  }
+  end();
+
+# Report
+} elsif ($REPYEAR && $REPMONTH) {
+  $DRILLDOWNURL = '&w=d&&yy=' . $REPYEAR . '&mm=' . $REPMONTH;
+  $SQLDATE      = $REPYEAR . $REPMONTH;
+  $MP->screen_name('Physician Productivity Report');
+  print
+    $MP->get_display(),
+    '<CENTER><A class="tabbed_link" HREF=rep27.ibx>',
+    IBEX::Time::full_months($REPMONTH - 1), ' ', $REPYEAR, '</A>', "\n",
+    '<TABLE class="grid highlightable">',                             "\n",
+    '<FORM NAME=forma ACTION=ibex37.mpex METHOD=POST>', "\n",
+    '<!--Output Start-->',                              "\n";
+  if ($DOGRID) {
+    $report->extract($params);
+    end();
+  }
+  $REPMONTH--;
+  $sql = "SELECT usr,m$REPMONTH FROM rvu WHERE site=? AND yr=?";
+  while ($res = $IDB->select_rows($sql, $SITE, $REPYEAR)) {
+    $DRSHOURS{ $res->{'usr'} } = $res->{ "m$REPMONTH" };
+  }
+
+  $report->set_header(['Physician', 'RVU', 'Hours', 'RVU per Hour']);
+  my $SQL = "SELECT trx.doctor,SUM(trx.rvu) AS rvu FROM trx,hst
+    WHERE hst.ibex LIKE '$SQLDATE%' AND trx.status<>'I' AND trx.rvu>0
+      AND trx.type='Q' AND trx.service in (210,220)
+      AND trx.site=$SITE AND hst.site=$SITE
+      AND trx.ibex=hst.ibex
+      AND alienkey NOT IN('$rn_levels')
+    GROUP BY trx.doctor ORDER BY rvu desc";
+
+  while (my $res = $IDB->select_rows($SQL)) {
+    my $AVG;
+    if ($res->{'rvu'} > 0 && $DRSHOURS{ $res->{'doctor'} } > 0) {
+      $AVG = ($res->{'rvu'} / $DRSHOURS{ $res->{'doctor'} });
+    }
+    my $new_row = $report->add_row($DRSNAM{ $res->{'doctor'} },
+                                $res->{'rvu'},
+                                $DRSHOURS{ $res->{'doctor'} }, $AVG);
+    my $url = 'rep27.ibx?d=' . $res->{'doctor'} . $DRILLDOWNURL;
+    $new_row->get_cell(0)->set_html_href($url, 'Drilldown');
+    $TOTRVU += $res->{'rvu'};
+    $TOTHRS += $DRSHOURS{ $res->{'doctor'} };
+  }
+  my $AVG;
+  if ($TOTRVU > 0) {
+    if ($TOTHRS > 0) {
+      $AVG = $TOTRVU / $TOTHRS;
+    }
+    my $footer = $report->add_footer('All', $TOTRVU, $TOTHRS, $AVG);
+    $footer->get_cell(3)->set_calculation(IBEX::Report::AVERAGE());
+  }
+  end();
+}
+
+# Hour entry
+if ($NUM) {
+  my ($IX, $AX, $RX, $ALL);
+  if ($THISYEAR && $INCTR > 0) {
+    $IDB->execute('DELETE rvu WHERE site=? AND usr=? AND yr=?', $SITE, $NUM, $THISYEAR);
+    if ($INTOT > 0) {
+      $IDB->execute(
+        'INSERT INTO rvu(site,usr,yr,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+         $SITE, $NUM, $THISYEAR, @INP{'m0','m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11'}
+      );
+    }
+    $THISYEAR = '';
+  }
+
+  my $WHO = $IDB->select_row('SELECT num,last,first,init,dateadd FROM drs WHERE type=? AND site=? AND num=?', 'D', $SITE, $NUM);
+  IBEX::Utils::loc('rep27.ibx') unless $WHO->{'num'};
+
+  my $sql = 'SELECT yr,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11 FROM rvu WHERE site=? AND usr=?';
+  while ($res = $IDB->select_rows($sql, $SITE, $NUM)) {
+    for ($AX = 0; $AX < 12; $AX++) {
+      $RVU{ $res->{'yr'} . $AX } = $res->{'m' . $AX };
+      $TOT{ $res->{'yr'} } += $res->{'m' . $AX };
+      $ALL += $res->{'m' . $AX };
+    }
+  }
+
+  my $FROMYEAR = substr($WHO->{'dateadd'}, 0, 4);
+  $FROMYEAR = MINIMUM_YEAR if $FROMYEAR lt MINIMUM_YEAR;
+
+  my $ROWS = ($SYSYEAR - $FROMYEAR) + 2;
+  $MP->screen_name('Physician Hours');
+  $MP->focus('m0') if $THISYEAR;
+  print $MP->get_display();
+  if ($THISYEAR) {
+    print
+      '<FORM METHOD=POST ACTION=rep27.ibx>', "\n",
+      '<INPUT TYPE=HIDDEN NAME="n" VALUE="', $NUM, '">', "\n",
+      '<INPUT TYPE=HIDDEN NAME="y" VALUE="', $THISYEAR, '">', "\n";
+  }
+  print
+    '<CENTER><TABLE class="grid highlightable"><TR class="grid_header"><TH COLSPAN=', $ROWS, '>',
+    '<A HREF=rep27.ibx?w=h>', $WHO->{'last'}, ' ', $WHO->{'first'},
+    $NBSP, $WHO->{'init'}, '</A></TH></TR>', "\n",
+    '<TR class="grid_header"><TH>';
+  if ($THISYEAR && $rpt_write) {
+    print '<A HREF=rep27.ibx?n=', $NUM, '>Month</A></TH>';
+  } else {
+    print 'Month</TH>';
+  }
+  for ($IX = $FROMYEAR; $IX <= $SYSYEAR; $IX++) {
+    print '<TH>', $NBSP;
+    if ($rpt_write) {
+      print '<A HREF=rep27.ibx?n=', $NUM, '&y=', $IX, '>', $IX, '</A>';
+    } else {
+      print $IX;
+    }
+    print '</TH>';
+  }
+  print "</TR>\n";
+  for ($AX = 0; $AX < 12; $AX++) {
+    print '<TR class="data_row', ((++$RX % 2) ? '0' : '1'), '">';
+    print '<TD>', IBEX::Time::full_months($AX), $NBSP, $NBSP, '</TD>';
+    for ($IX = $FROMYEAR; $IX <= $SYSYEAR; $IX++) {
+      print '<TD ALIGN=RIGHT>';
+      my $rvu = $RVU{ $IX . $AX } || '';
+      if ($IX == $THISYEAR) {
+        print '<INPUT SIZE=3 MAXLENGTH=3 NAME="m', $AX, '" VALUE="', $rvu, '">';
+      } else {
+        print $rvu;
+      }
+      print '</TD>';
+    }
+    print "</TR>\n";
+  }
+  if ($ALL > 0) {
+    print '<TR CLASS="grid_footer"><TD CLASS="grid">All Hours</TD>';
+    for ($IX = $FROMYEAR; $IX <= $SYSYEAR; $IX++) {
+      print '<TD ALIGN=RIGHT>', $TOT{ $IX }, '</TD>';
+    }
+    print "</TR>\n";
+  }
+  if ($THISYEAR) {
+    print '<TR CLASS="template_footer"><TD CLASS="template_footer" COLSPAN=', $ROWS, ' ALIGN=CENTER>';
+    print '<INPUT TYPE=SUBMIT VALUE="Enter Hours"></TD></TR></FORM>';
+  }
+  print "</TABLE>\n";
+
+# Display doctors for hour entry
+} elsif ($ENTERHOURS && $rpt_write) {
+  my %role_names = ('' => 'Physicians');
+  my $sql = 'SELECT name,id FROM idx WHERE type=? AND site=?';
+  while (my $res = $IDB->select_rows($sql, '7', $ORG->{'rolecs'})) {
+    $role_names{$res->{'id'}} = $res->{'name'};
+  }
+
+  my %drs;
+  $sql = "SELECT num,status,last + ' ' + first AS name,init,role FROM drs WHERE type=? AND site=? $AI ORDER BY role, last, first";
+  while (my $res = $IDB->select_rows($sql, 'D', $SITE)) {
+    $res->{'role'} = '' unless exists $role_names{$res->{'role'}};
+    push(@{$drs{$res->{'role'}}}, $res);
+  }
+
+  $MP->screen_name('Physician Hours');
+  print
+    $MP->get_display(),
+    '<CENTER><A class="tabbed_link" HREF=rep27.ibx>Physician Productivity Report</A>',
+    '<TABLE class="grid">', "\n";
+
+  my @role_list = (grep { $_ ne ''} sort { lc $role_names{$a} cmp lc $role_names{$b} } keys %drs);
+  foreach my $role ('', @role_list) {
+    prt($role_names{$role}, $drs{$role});
+  }
+
+  print
+    "</TABLE>\n",
+    '<A HREF=ibex25.ibx?t=D&', $ACNAM, '=y class="tabbed_link">', $ACVAL, '</A>', "\n";
+
+  bye();
+}
+
+# Display parameters for report
+$MP->screen_name('Physician Productivity');
+print $MP->get_display(), '<CENTER>';
+@MONTHS = IBEX::Time::abbrev_months();
+my $THRUYEAR = $SYSYEAR;
+if ($SYSMONTH == 1) {
+  $SYSMONTH = 12;
+  $SYSYEAR--;
+} else {
+  $SYSMONTH--;
+}
+
+my $FROMYEAR = substr($ORG->{'dateadd'}, 0, 4);
+$FROMYEAR = MINIMUM_YEAR if $FROMYEAR lt MINIMUM_YEAR;
+
+if ($rpt_write) {
+  print '<A class="tabbed_link" HREF=rep27.ibx?w=h>Enter Physician Hours</A>', "\n";
+}
+print
+  '<TABLE class="grid"><TR class="grid_header"><TH COLSPAN=2>Physician Productivity Report</TH></TR>',
+  '<FORM METHOD=POST ACTION=rep27.ibx>', "\n",
+  '<TR CLASS="template_row"><TD CLASS="rowlabel">Month</TD><TD CLASS="template">',
+  '<SELECT NAME=mm>';
+for ($IX = 1; $IX < 13; $IX++) {
+  $AX = sprintf('%02d', $IX);
+  print '<OPTION VALUE=', $AX;
+  print ' SELECTED' if ($IX == $SYSMONTH);
+  print '>', $MONTHS[ ($AX - 1) ], '</OPTION>';
+}
+print "</SELECT>\n<SELECT NAME=yy>";
+for ($IX = $FROMYEAR; $IX <= $THRUYEAR; $IX++) {
+  print '<OPTION VALUE=', $IX;
+  print ' SELECTED' if ($IX == $SYSYEAR);
+  print '>', $IX, '</OPTION>';
+}
+print
+  "</SELECT>\n",
+  '<INPUT TYPE=SUBMIT VALUE="Enter"></TD></TR></FORM>', "\n",
+  "</TABLE>\n";
+bye();
+
+sub bse {
+  my ($name, $value) = @_;
+
+  $BASEURL .= '&' . $name . '=' . $value;
+}
+
+sub bye {
+  print $MP->bottom();
+  exit 0;
+}
+
+sub end {
+  $report->html_render($BASEURL);
+
+  if ($DRILLDOWN && $report->row_count() > 0) {
+    print '<TR class="entry_row"><TD COLSPAN=4 class="grid" style="text-align:center">',"\n";
+    print IBEX::Report::enter_and_display_dropdowns($DRS->{'grid'}, $ORG);
+    print '</TD></TR>', "\n";
+  }
+  print '<!--Output Stop-->', "\n", '</FORM></TABLE>', "\n";
+  if ($report->row_count() > 0 && $grid->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    IBEX::Report::extract_form('rep27.ibx', undef, substr($ORG->{'opts'}, 58, 1), 'rep27');
+  }
+  bye();
+}
+
+sub prt {
+  my $title = shift;
+  my $user_list = shift;
+
+  my @users = @{$user_list};
+  print '<TR class="grid_header"><TH COLSPAN=4>Hours for ', $title, '</TH></TR>', "\n";
+  my $CX = int(@users / 4);
+  $CX++ if (@users % 4 != 0);
+  for (my $IX = 0; $IX < $CX; $IX++) {
+    print '<TR class="data_row0">', "\n";
+    my $MX = $IX;
+    for (my $AX = $IX; $AX < ($IX + 4); $AX++) {
+      if (ref $users[$MX]) {
+        my $class = $users[$MX]->{'status'} eq 'A' ? 'grid' : 'grid_inactive';
+        print qq(<td class="$class">);
+        print '<A HREF=rep27.ibx?n=', $users[$MX]->{'num'}, '>', $users[$MX]->{'name'};
+        print ' (', $users[$MX]->{'init'}, ')</A></TD>', "\n";
+      } else {
+        print '<TD class="grid">&nbsp;</TD>';
+      }
+      $MX += $CX;
+    }
+    print '</TR>';
+  }
+}

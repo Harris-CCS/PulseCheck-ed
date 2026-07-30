@@ -1,0 +1,283 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CareCoordinator;
+use IBEX::Patient::Signups;
+use IBEX::Patient::Signups::Constants qw(:all);
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Timers;
+use IBEX::Utils;
+use IBEX::RenderObject;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex65');
+
+my ($IBEX, $ROLE, $NEXT, $STAFFCHANGE, $CHNURSE, $MODE, $write_chart_line);
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' ) { $IBEX = $VAL; }
+  elsif ( $NAM eq 't' ) { $ROLE = $VAL; }
+  elsif ( $NAM eq 'n' ) { $NEXT = $VAL; }
+  elsif ( $NAM eq 'w' ) { $STAFFCHANGE = $VAL; $CHNURSE = 1; }
+  elsif ( $NAM eq 'mode' ) { $MODE = $VAL; }
+  elsif ( $NAM eq 'sdk' )  { $IBEX::SDK::ret_xml = 1; }
+  elsif ( $NAM eq 'write' ) { $write_chart_line = 1; }
+}
+
+IBEX::Utils::wlr('K') unless exists ROLES()->{$ROLE};
+$STAFFCHANGE = $USER unless $CHNURSE;
+$STAFFCHANGE = 0 if $CHNURSE && $STAFFCHANGE < 1;
+
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+
+my $PERM = $DRS->permissions();
+if ($CHNURSE && $PERM->is_exclude(IBEX::Permission::CHARGE_RN_VIEW())) {
+  IBEX::Utils::wlr( 'G' );
+}
+
+my $ORG = $MP->org();
+
+my $PAT = $MP->pat($IBEX);
+if ($PAT->archived()) {
+  editcheck('This patient is discharged.');
+}
+$DRS->set_fields({'ibex'=>$IBEX});
+
+my $PAT_HASH = $PAT->get_all_fields();
+my $PAT_HASH_ORIG = {%{$PAT_HASH}};
+
+my %doc_info = (0 => {'name' => '(none)'});
+
+my $SIGNUPS = IBEX::Patient::Signups->new({'pat'=>$PAT});
+
+if ($STAFFCHANGE && !$SIGNUPS->validate_user($ROLE, $STAFFCHANGE)) {
+  editcheck('Invalid provider type.')
+}
+
+my $SYSDATE = IBEX::Time::timestamp();
+
+my $ROLE_DEF = ROLES()->{$ROLE};
+my $CURRENT = $PAT->get_field($ROLE_DEF->{'field'});
+
+my ($title, $style);
+if ($CHNURSE || (!$CHNURSE && $CURRENT != $USER)) {
+  $style = "background-image:'';";
+  if ( $ROLE eq 'D' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+
+    if ( $PAT_HASH_ORIG->{ 'firstdoctor' } == 0 ) {
+      update( 'doctor', 'firstdoctor' );
+    }
+    else {
+      update( 'doctor' );
+      my $firstdoctor = $PAT->get_field('firstdoctor');
+      if ($firstdoctor && $firstdoctor != $STAFFCHANGE) {
+        $title = 'First ATT: ' . doc($firstdoctor)->{'name'} . "\n";
+      }
+      $style .= 'font-weight:bold;';
+    }
+    $title .= 'ATT: ';
+
+    my $res = $IDB->select_row(
+      "SELECT count(losecs) as lo_count FROM trx WHERE ibex='$IBEX' AND site=$SITE and service in (20,16614) and type='S'"
+    );
+    if ( $res->{ 'lo_count' } == 1 ) {
+      create_timer(IBEX::Timers::SECOND_DOCTOR());
+    }
+    elsif ( $PAT_HASH_ORIG->{ 'doctor' } == 0 ) {
+      create_timer(IBEX::Timers::DOCTOR());
+    }
+  }
+  elsif ( $ROLE eq 'R' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'resident' );
+    create_timer(IBEX::Timers::RESIDENT()) if $PAT_HASH_ORIG->{ 'resident' } == 0;
+    $title = 'RES: ';
+  }
+  elsif ( $ROLE eq 'X' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'drextender' );
+    create_timer(IBEX::Timers::DR_EXTENDER()) if $PAT_HASH_ORIG->{ 'drextender' } == 0;
+    $title = 'EXT: ';
+  }
+  elsif ( $ROLE eq 'N' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'primarynurse' );
+    create_timer(IBEX::Timers::NURSE()) if $PAT_HASH_ORIG->{ 'primarynurse' } == 0;
+    $title = 'RN: ';
+  }
+  elsif ( $ROLE eq 'E' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'extender' );
+    create_timer(IBEX::Timers::EXTENDER()) if $PAT_HASH_ORIG->{ 'extender' } == 0;
+    $title = 'EXT: ';
+  }
+  elsif ( $ROLE eq 'S' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'scribe' );
+    $title = 'Scribe: ';
+  }
+  elsif ( $ROLE eq 'C' ) {
+    write_to_chart($ROLE_DEF->{'description'});
+    update( 'care_coordinator' );
+    create_timer(IBEX::Timers::CARE_COORDINATOR()) if $PAT_HASH_ORIG->{ 'care_coordinator' } == 0;
+    $title = 'CC: ';
+  }
+  $title .= doc($STAFFCHANGE)->{'name'};
+}
+
+if ( $MODE eq 'ajax' ) {
+  my $obj = new IBEX::RenderObject();
+  $obj->add_status( 'pass' );
+  
+  my $skip_updates;
+  # For doctor, resident, and extender types, if this site has "seen time"
+  # text defined and this user has not documented that they saw the patient,
+  # skip updating that particular button.
+  if ($ROLE =~ /[DRX]/) {
+    my $col = $ROLE_DEF->{'field'};
+    my $text = $ORG->get_field($col . '_seen_text');
+    if ($text =~ /\S/ && $PAT_HASH_ORIG->{$col} != $USER) {
+      $skip_updates = 1;
+    }
+  }
+  if ($ROLE eq 'C') {
+    my $img = IBEX::CareCoordinator::STATUS_ICON()->{$PAT->get_field('care_coordinator_status')};
+    $obj->update('icon'.$ROLE.'_'.$IBEX,
+      {'src' => 'rmi/images/'.$img->{'src'}, 'title' => $img->{'title'}}
+    );
+  }
+  foreach my $type ( 'D', 'R', 'X', 'N', 'E', 'S' ) {
+    next if ($type eq $ROLE && $skip_updates);
+    $obj->update('MDRN' . $type . '_' . $IBEX,
+      { class => '', onclick => '', onmousedown => '' },
+    );
+  }
+  my $args = {
+    innerHTML => uc( $DRS->get_field('init') ),
+    title     => $title,
+    style     => $style,
+  };
+  if ($skip_updates) {
+    $args->{'onclick'} = '';
+    $args->{'oncontextmenu'} = "patSignup('ibex65.ibx?t=$ROLE&p=', '$IBEX', this, event, '$ROLE', true); return false";
+  } else {
+    $args->{'class'} = '';
+  }
+  $obj->update('MDRN' . $ROLE . '_' . $IBEX, $args);
+  $obj->add_script("var ibex='" . $IBEX . "'");
+  $obj->add_script("var userType='" . $ROLE . "'");
+  $obj->add_script("var sectionName='" . uc($ROLE_DEF->{'description'}) . "'");
+  $obj->send_json();
+}
+else {
+  my $loc;
+  if    ( $NEXT eq 'm' ) { $loc = 'ibex33.ibx?p=' . $IBEX; }
+  elsif ( $NEXT eq 'h' ) { $loc = 'hand11.ibx?p=' . $IBEX; }
+  else                   { $loc = 'index.mpex#' . $IBEX; }
+  IBEX::Utils::loc( $loc );
+}
+
+sub update {
+  my ( $column, $additional ) = @_;
+  my $fields = {
+    $column => $STAFFCHANGE,
+  };
+  my $XP;
+  if ($additional) {
+    $fields->{$additional} = $STAFFCHANGE;
+  }
+  if (exists $PAT_HASH_ORIG->{$column.'_seen'}) {
+    $fields->{$column.'_seen'} = '';
+  }
+  elsif ($column eq 'care_coordinator' && $STAFFCHANGE) {
+    my $status = $PAT_HASH_ORIG->{'care_coordinator_status'};
+    if ($status ne IBEX::CareCoordinator::ENTERED() && $status ne IBEX::CareCoordinator::DONE()) {
+      $fields->{'care_coordinator_status'} = 'A';
+    }
+  }
+  return $PAT->set_fields($fields);
+}
+
+sub doc {
+  my $id   = shift;
+  unless (exists $doc_info{$id}) {
+    my $res = $IDB->select_row('SELECT first,last,type FROM drs WHERE num=? AND status=? AND site=?', $id, 'A', $SITE);
+    editcheck('Invalid user number') unless $res->{'first'};
+    $res->{'name'} = $res->{ 'first' } . ' ' . $res->{ 'last' };
+    $doc_info{$id} = $res;
+  }
+  return $doc_info{$id};
+}
+
+sub write_to_chart {
+  my $provider_type = $ROLE_DEF->{'description'};
+  my $column = $ROLE_DEF->{'field'};
+  
+  require IBEX::EMR;
+  require IBEX::EMR::Line;
+  require IBEX::EMR::Line::DataSegment;
+  
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'for_writing' => 1});
+
+  my $old = doc($PAT_HASH_ORIG->{$column}||0)->{'name'};
+  my $new = doc($STAFFCHANGE)->{'name'};
+  
+  $EMR->write_lines(IBEX::EMR::Line->new({
+    'sys_time' => $SYSDATE,
+    'user'     => $USER,
+    'nct'      => '9',
+    'section'  => IBEX::EMR::SECT_ADMIN(),
+    'part'     => 'PATIENT DATA CHANGE',
+    'data'     => IBEX::EMR::Line::DataSegment->new({
+      'type'  => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+      'value' => "  $provider_type changed from $old to $new",
+    }),    
+  }));
+
+  if ($ORG->get_field('gottriadt') eq 'Y') {
+    foreach my $type ('A08', '65_') {
+      my $FL = $ORG->get_field('root') . 'link' . $IBEX::DIR . 'tri' . $IBEX::DIR . $type . $IBEX;
+      open TX, '>>', $FL;
+      close TX;
+    }
+  }
+}
+
+sub create_timer {
+  my $timer = shift;
+  
+  return IBEX::Timers::create_auto_timer({
+    'timer'   => $timer,
+    'patient' => $PAT_HASH,
+    'db'      => $IDB,
+    'site'    => $SITE,
+    'user'    => $USER,
+  });
+}
+
+sub editcheck {
+  my $message = shift;
+
+  if ( $MODE eq 'ajax' ) {
+    my $obj = IBEX::RenderObject->new();
+    $obj->add_status( 'fail' );
+    $obj->add_message( $message );
+    $obj->update(
+      'MDRN' . $ROLE . '_' . $IBEX,
+      { style => 'border:1px solid #ff0000;width:42px;height:18px;' }
+    );
+    $obj->send_json();
+  }
+  else {
+    $MP->editchecks($message);
+    print $MP->get_display();
+  }
+  exit 0;
+}

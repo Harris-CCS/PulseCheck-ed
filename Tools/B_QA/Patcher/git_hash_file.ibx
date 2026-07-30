@@ -1,0 +1,380 @@
+################################################################################
+#
+#                              git_hash_file.ibx
+#
+# Description:
+#              This script replaces the old sha1_root.ibx script that existed on
+#              a separate host machine. It creates a list of hashes for all
+#              prior service packs on a per file basis that is used for
+#              comparison purposes. It is expected that any machine where a new
+#              service pack is applied will have only files (and loaded sql
+#              procs, funcs, and views) whose hashes match one of the hashes in
+#              its associated hash list. The patch6.0.ibx script does this check
+#              and applies new patches.
+#              
+#
+# Required arguments:
+#                     -ver => argument which represents the version name (e.g., fairmont or edelweiss)
+#                     -letter => patch letter to make the hash file for (e.g., d or g)
+#
+# Optional arguments:
+#                     -base => starting point branch for the first group of hash data which defaults to <version>_refresh
+#
+# Example command:
+#                  perl git_hash_file.ibx -ver fairmont -letter g
+#                  perl git_hash_file.ibx -ver fairmont -letter g -base fairmont_refresh
+################################################################################
+
+use strict;
+use warnings;
+
+use Archive::Extract;
+use Data::Dumper;
+use DBI;
+use Digest::SHA1 qw(sha1_hex);
+use File::Find;
+use File::Path qw(remove_tree);
+use Getopt::Long;
+
+use constant EXPORT_PATH        => 'C:/Patches/dev'; #### 'C:/dev/Patches'; # Maintain - currently tied to ross-patcher
+use constant REPO_PATH          => 'C:/Users/Public/Documents/pulsecheck'; #### 'C:\Users\jh70138\source\pulsecheck'; # Maintain - currently tied to ross-patcher
+
+# SQL module specifications
+use constant PROC_SPEC          => qr/PROCEDURE|PROC/;
+use constant FUNC_SPEC          => qr/FUNCTION/;
+use constant VIEW_SPEC          => qr/VIEW/;
+
+# List of files to skip when processing the search directories
+# Note that any filename that contains one of these strings is skipped
+# See comment to 'wanted' subroutine
+use constant  AVOID       =>  qw( \.scc 1.xml \.log \.zip DELETE );
+
+# List of directories under the ibex directory that are to be searched
+use constant  SEARCH_DIRS =>  qw/ root link utils sql pcng /;
+
+# List of directories under the ibex directory on whose files we want to calculate the hash value
+# If you do not want subdirectories, append a '/' to directory
+# If you want specific subdirectories you must list them individually
+# If you want specific files or filetypes, append a ':' to the directory followed by a regex that
+# will filter the files you want  (i.e, \.ibx|\.mpex -> get only ibx and mpex files)
+# Otherwise, files in directory and all subdirectories will be used.
+use constant  WANTED_DIRS =>  qw#
+                                  root/
+                                  root/IBEX
+                                  root/javascript/
+                                  root/javascript/admin
+                                  root/javascript/erx
+                                  pcng/deploy/:\.war
+                                  root/pulsecheckScanner
+                                  root/res
+                                  root/stylesheet
+                                  root/tbuilder
+                                  link/pie
+                                  link/RulesEngine
+                                  root/scripts:(?:\.ibx|\.cab)
+                                  link:\.ibx
+                                  utils:(?:\.exe|\.pl)
+                                  sql
+                                #;
+
+# Map of version name to cv associated cv entry number
+use constant PATCH_MAP => {
+                           'edelweiss' => {'entry' => '1830'},
+                           'fairmont' => {'entry' => '1875'},
+                           'fairmont_mu' => {'entry' => '571', 'previous_patch' => 'fairmont_patch_p', 'last_letter' => 'p'},
+                          };
+
+use constant CHAR_BEFORE_ZERO => chr(ord('0') - 1);
+
+my ( $version, $base_patch, $patch_letter );
+my %opt = ();
+GetOptions (
+             \%opt,
+             'ver=s'    => \$version,
+             'base=s'   => \$base_patch,
+             'letter=s' => \$patch_letter,
+           );
+
+print 'Start at ', scalar localtime, "\n";
+my $repo_path = REPO_PATH();
+
+# Validate the supplied version name
+die "Must include a valid version argument\n" unless $version && grep {$_ eq $version} keys %{ PATCH_MAP() };
+
+# Validate the base patch branch
+$base_patch = $base_patch ? $base_patch : $version . '_refresh'; # default to $version . '_refresh'
+my $archive_output = `git -C $repo_path branch --list "$base_patch"`;
+$archive_output =~ s/\s+//g;
+if ( $archive_output !~ /${base_patch}/ ) {
+  die "Must include a valid base version argument\n";
+}
+
+# Validate the supplied patch letter
+die "Must include a valid ending patch letter\n" if $patch_letter !~ /^[a-zA-Z0-9]{1}$/;
+my $patch_letter_nonzero = ord($patch_letter) != ord('0');
+my $patch_letter_zero_plus = ord($patch_letter) < ord('a') ? 1 : 0;
+my $patch_letter_one_plus = $patch_letter_zero_plus && $patch_letter > 0;
+my $letter_before = chr( ord( lc $patch_letter ) - 1 ); # value of '/' means that '0' is the $patch_letter
+unless ( -e $version . '_patch_' . $patch_letter . '_hash.txt' ) {
+  my $patch_before = $patch_letter_nonzero ? $version . '_patch_' . $letter_before : PATCH_MAP()->{$version}->{'previous_patch'};
+  $archive_output = `git -C $repo_path branch --list "$patch_before"`;
+  $archive_output =~ s/\s+//g;
+  if ( $archive_output !~ /${patch_before}/ ) {
+    die "Must include a valid end letter argument\n";
+  }
+}
+
+# Check if there is an existing hash file that can be used as a starting point
+my $found_patch_letter;
+my %checksums;
+my $range = !$patch_letter_zero_plus ? ord( $letter_before ) - ord( 'a' ) : 0;
+# if $patch_letter_zero_plus, then will just assume a range value of 0. This means that the previous_patch must be available.
+# TODO: Can fix this to handle all patches rather than just the previous_patch. 
+foreach my $count ( 0 .. $range ) {
+  my $hash_letter = chr( ord( $letter_before ) - $count );
+  my $hash_version = ($range == $count && PATCH_MAP()->{$version}->{'previous_patch'}) ? PATCH_MAP()->{$version}->{'previous_patch'} : $version . '_patch_' . $hash_letter;
+  if ( -e $hash_version . '_hash.txt' ) {
+    $found_patch_letter = $hash_letter;
+	# read file and get checksums
+    open my $hash, '<', $hash_version . '_hash.txt' || die "Cannot open hash.txt: $!";
+    while ( <$hash> ) {
+      chomp;
+      my ( $key, $val ) = split /->/;
+      $checksums{ lc $key } = [ split /\|/, $val ];
+    }
+    close $hash;
+    last;
+  }
+}
+
+# Verify that the branches between the start and end all exist
+# TODO: Rewrite to handle $patch_letter_one_plus
+if (!$patch_letter_nonzero) {
+  # only checking last patch instead of all since $found_patch_letter
+  my $temp_patch = PATCH_MAP()->{$version}->{'previous_patch'};
+  my $archive_output = `git -C $repo_path branch --list "$temp_patch"`;
+  $archive_output =~ s/\s+//g;
+  if ( $archive_output !~ /${temp_patch}/ ) {
+    die "Missing patch $temp_patch\n";
+  }
+} else {
+  my $start_letter = $found_patch_letter ? $found_patch_letter : 'a';
+  foreach my $letter ( $start_letter .. $letter_before ) {
+    my $temp_patch = $version . '_patch_' . $letter;
+    my $archive_output = `git -C $repo_path branch --list "$temp_patch"`;
+    $archive_output =~ s/\s+//g;
+    if ( $archive_output =~ /${temp_patch}/ ) {
+      next;
+    } else {
+      die "Missing patch $temp_patch\n";
+    }
+  }
+}
+
+# If a hash file already exists with the desired name, then rename it
+my $current_patch = $version . '_patch_' . $patch_letter;
+if ( -e $current_patch . '_hash.txt' ) {
+  my ( $sec, $min, $hr, $d, $m, $yr ) = (localtime)[0 ..5];
+  my $ret = rename $current_patch . '_hash.txt', $current_patch . '_hash' . (sprintf '%4d%02d%02d%02d%02d%02d', $yr + 1900, $m + 1, $d, $hr, $min, $sec) . '.txt';
+}
+
+# Loop through all branches between the start and end points
+# Retrieve the branch from archived branch from git, extract its files, and compute the hashes for each file
+# Delete the archive file and the extracted directory of files
+# TODO: review and change as necessary
+my ( @find_files, $patch_dir );
+my @patch_list = !$found_patch_letter ? ( $base_patch, 'a' .. $letter_before ) : ($letter_before ne CHAR_BEFORE_ZERO() ? ( $found_patch_letter .. $letter_before ) : ($letter_before));
+foreach my $letter ( @patch_list ) {
+  my $patch_version = $letter eq $base_patch ? $base_patch : ($letter ne CHAR_BEFORE_ZERO() ? $version . '_patch_' . $letter : PATCH_MAP()->{$version}->{'previous_patch'});
+  @find_files = ();
+  my $patch_name = $letter eq $base_patch ? $version . '_hash' : 'patch_hash_' . PATCH_MAP()->{ $version }->{ 'entry' } . ($letter ne CHAR_BEFORE_ZERO() ? $letter : '0');
+  $patch_dir = EXPORT_PATH() . '/' . $patch_name . '/';
+  print "Processing $patch_version\n";
+  get_files_from_git( $patch_version, $patch_name ) unless -d $patch_dir;
+  get_checksums( \%checksums );
+  # As a safety measure, remove old directory prior to extracting
+  if ( -d EXPORT_PATH() . "/$patch_name" ) {
+    my ($res, $err);
+    my $num_deleted = remove_tree( EXPORT_PATH() . "/$patch_name", {'result' => \$res, 'error' => \$err});
+    unless ( $num_deleted || @{ $err } ) {
+      print 'Failed to remove the patch source folder';
+    }
+  }
+}
+
+# Write out the resultant hash file
+open my $hash, '>', $current_patch . '_hash.txt' || die "Cannot open hash.txt: $!";
+foreach my $file ( sort { $a cmp $b } keys %checksums ) {
+  my $vals = join '|', @{ $checksums{ $file } };
+  my $line = $file . '->' . $vals . "\n";
+  print $hash $line;
+}
+close $hash;
+print 'End at ', scalar localtime, "\n";
+
+sub get_files_from_git {
+  my ( $patch_branch, $new_patch_branch ) = @_;
+
+  my $repo_path = REPO_PATH();
+
+  my $export_path = EXPORT_PATH();
+  my $archive_output = `git -C $repo_path archive -o "$export_path/$new_patch_branch.zip" $patch_branch`;
+
+  # Print success/fail message
+  if ( $? == 0 ) {
+    print "Archive creation SUCCESS\n";
+  } else {
+    print "!!! Archive creation FAIL !!!\n";
+  }
+
+  extract_zip_archive( $new_patch_branch );
+}
+
+sub extract_zip_archive {
+  my $new_patch_branch = shift;
+
+  my $result = eval {
+    my $extractor = Archive::Extract->new( 'archive' => EXPORT_PATH() . "/$new_patch_branch.zip" );
+    $extractor->extract( 'to' => EXPORT_PATH() . "/$new_patch_branch" );
+    unlink EXPORT_PATH() . "/$new_patch_branch.zip";
+  };
+
+  if ( $result ) {
+    print "Archive extract SUCCESS\n";
+  } else {
+    print "Archive extract error: $@\n";
+  }
+
+  return;
+}
+
+sub get_checksums {
+  my $checksum_ref = shift;
+
+  # Get root directory
+  my $ROOT = $patch_dir;
+
+  #
+  # Traverse SEARCH_DIRS to find all regular files
+  #
+  # Strip off root directory path from each file name
+  #
+  foreach my $sdir ( SEARCH_DIRS ) {
+    find( \&wanted, $ROOT . $sdir );
+  }
+
+  #
+  # Process all files
+  #
+  my @sql_files;
+  my $dir_length = length($ROOT);
+  foreach my $file ( sort { lc $a cmp lc $b } @find_files ) {
+    if ( $file =~ /\/sql\// ) {
+      push @sql_files, $file;
+      next;
+    }
+    $file = lc $file;
+    local $/;
+    $/ = undef;
+    open my $prog, '<', $file;
+    my $data = <$prog>;
+    close $prog;
+    # data cleanup for non-sql files should match sql files (below)
+    $data =~ s/\s+//g;
+    $data =~ tr/\012\015\011//d; # skip spaces carriage returns and tabs when comparing hashes
+    my $data_hash = sha1_hex( $data );
+    my $found;
+    my $PREV_NAME = substr( $file, $dir_length );
+    foreach ( @{ $checksum_ref->{ $PREV_NAME } } ) {
+      $found = 1 if $_ eq $data_hash;
+    }
+    push @{ $checksum_ref->{ $PREV_NAME } }, $data_hash unless $found;
+  }
+  #
+  # Process stored procedures, functions, and views
+  #
+  my $sql_objs = handle_sql_objects( \@sql_files );
+  foreach my $sql_name ( sort { $a cmp $b } keys %{ $sql_objs } ) {
+    # sql handling must agree with what patch6.0.ibx is doing for $dest_no_brackets
+    $sql_objs->{ $sql_name } =~ s/\s+//g;
+	$sql_objs->{ $sql_name } =~ s/[^\x20-\x7E]+//;  
+    $sql_objs->{ $sql_name } =~ tr/\012\015\011//d;        # skip spaces carriage returns and tabs when comparing hashes
+    $sql_objs->{ $sql_name } =~ s/[\[\]]//g;               # skip square brackets too! SQL only
+    my $data_hash = sha1_hex( $sql_objs->{ $sql_name } );
+    my $found;
+    foreach ( @{ $checksum_ref->{ $sql_name } } ) {
+      $found = 1 if $_ eq $data_hash;
+    }
+    push @{ $checksum_ref->{ $sql_name } }, $data_hash unless $found;
+  }
+
+  return;
+}
+
+sub handle_sql_objects {
+  my $sql_files = shift;
+
+  my %sql_obj;
+  foreach my $file ( @{ $sql_files } ) {
+    next if ( $file !~ /\/(?:functions|procedures|views)\// );
+
+    my @sql;
+    $file = lc $file;
+    open my $prog, '<', $file;
+    while ( <$prog> ) {
+      push @sql, $_;
+    }
+    close $prog;
+
+    my ($sql_def, $found);
+    # loop through the sql module statements
+    # line handling must agree with what patch6.0.ibx is doing	
+    foreach my $stmt ( @sql ) {
+      chomp $stmt;
+      next if ( $stmt !~ /^\s*CREATE\s+(${\PROC_SPEC}|${\FUNC_SPEC}|${\VIEW_SPEC})\s+([\w\.\[\]]+)/i && !$found );
+      $sql_def .= $stmt . "\r\n";
+      $found = 1;
+    }
+    chomp $sql_def;
+	$sql_def =~ s/^\s+//;  # just to be sure we got all the whitespace
+	$sql_def =~ s/\s+$//;  # ditto
+    $file =~ /\/(sql\/.+)$/;
+    my $name = $1;
+    $sql_obj{ lc $name } = $sql_def;
+  }
+
+  return \%sql_obj;
+}
+
+sub wanted {
+  # Determine if file is in one of the specified search directories
+  my $in_search_dirs = 0;
+  my $files;
+  foreach my $dir ( WANTED_DIRS ) {
+    $files = undef;
+    my $re = $dir;
+    # If we do not want to search subdirectories, set RE appropriately
+    if ( $dir =~ m|/$| ) {
+      $re =~ s|/$||;
+      $re .= '$';
+    }
+    elsif ( $dir =~ /:/ ) {
+      ( $re, $files ) = split /:/, $dir, 2;
+      $re =~ s|/$||;
+      $re .= '$';
+    }
+    if ( $File::Find::dir =~ /$re/ ) {
+      $in_search_dirs = 1;
+      last;
+    }
+  }
+  return unless $in_search_dirs;
+
+  if ( -f ) {
+    foreach my $avoid ( AVOID ) {
+      return if /$avoid/;
+    }
+    return if $files and $_ !~ /$files/;
+    push @find_files, $File::Find::name;
+  }
+}

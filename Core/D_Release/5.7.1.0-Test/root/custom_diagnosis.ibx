@@ -1,0 +1,288 @@
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Utils;
+use IBEX::Settings::Site;
+use CGI;
+
+my ($USER, undef, $DB, $MP) = IBEX::AUTH::ibexinit('custom_diagnosis');
+
+my $org = $MP->org();
+
+my $site_settings = IBEX::Settings::Site->new({
+		'site' => $org->get_field('site'),
+		'db' => $DB
+	});
+
+# Dispatch table of methods
+my %api = (
+  'update_title' => \&update_title,
+  'upload'		 => \&upload,
+  'process_upload' => \&process_upload,
+);
+
+my $upload_file_location = $org->get_field('root') . 'temp' . $IBEX::DIR . 'custom_diagnosis_upload_' . $USER;
+
+my $CGI = new CGI();
+my $parameters = $CGI->Vars();
+
+
+if (defined $parameters->{'action'} && exists $api{$parameters->{'action'}}) {
+	$api{$parameters->{'action'}}->($parameters);
+} else {
+	_index($parameters);
+}
+
+# Output the json response for the ajax request
+sub _json_response {
+	use JSON;
+	my $object = shift;
+
+	my $userAgent = $CGI->user_agent();
+	my $dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_JSON();
+	if ($userAgent =~ m/MSIE [\d]+\.0;/) {
+		$dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_TEXT();
+	}
+
+	print $dataType, "\n", 
+		  IBEX::MasterPage::Constants::HTTP_NO_CACHE(), "\n\n",
+  		  to_json($object);
+  	exit;
+}
+
+
+# Update the site settings (custom diagnosis title)
+sub update_title {
+	my $parameters = shift;
+
+	if (!defined $parameters->{'title'} || length($parameters->{'title'}) > 50) {
+		_json_response({
+				'error' => 'true',
+				'error_message' => 'Title must be 50 characters or less'
+			});
+	}
+
+	
+	$parameters->{'title'} =~ s/[^a-zA-Z0-9 -]//g;
+	my $title = $parameters->{'title'}; # 
+
+	$site_settings->set('custom_diagnosis_title', $title, 0);
+
+	if ($site_settings->save() == 0) {
+		_json_response({
+			'error' => 'true',
+			'error_message' => 'Could not update settings'
+		});
+	}
+
+	_json_response({'error' => 'false'});
+
+}
+
+
+sub process_upload {
+	my $parameters = shift;
+
+	my $table = "temp_custom_diagnosis_" . $USER;
+
+	my @column_mappings = ();
+
+	for my $index (0 .. $parameters->{'numberOfColumns'}-1) {
+		push @column_mappings, {'position' => $index, 
+								'column' => $parameters->{'col' . $index} 
+							};
+	}
+
+	my ($code_column, $description_column) = (-1, -1);
+
+	for my $column (@column_mappings) {
+		if ($column->{'column'} eq 'skip') {
+			next;
+		}
+
+		if ($column->{'column'} eq "code") {
+			$code_column = 'col' . $column->{'position'};
+		}
+		elsif ($column->{'column'} eq "description") {
+			$description_column = 'col' . $column->{'position'};
+		}
+	}
+
+	if ($code_column == -1 || $description_column == -1) {
+		_json_response({
+			'error' => 1,
+			'error_message' => 'Code and Description column mappings are required'
+		});
+	}
+
+
+	my $insert_sql = "INSERT INTO icd (code, type, name, status, valid, code_system, alternate_name) "
+						. "VALUES(?, 'I', ?, 'A', '', 21, '')";
+
+
+	my $deleteTable = $parameters->{'deleteTable'};
+	my $count_sql = "SELECT count(code) AS total FROM icd WHERE code_system = 21";
+	my $delete_sql = "DELETE FROM icd WHERE code_system = 21";
+
+	my $line = 1; # Account for header line
+
+	my $sql = "SELECT * FROM $table";
+	my $row;
+	my @rows;
+
+	my $summary = {
+		'totalRows' => 0,
+		'insertedRows' => 0,
+		'failedRows' => 0,
+		'lines' => [],
+		'columnMapping' => \@column_mappings,
+		'clearTable' => 0,
+	};
+
+	if($deleteTable == 1) {
+
+
+		$summary->{'clearTable'} = 1;
+		$summary->{'deletedRows'} = $DB->select_row($count_sql)->{'total'};
+		$DB->execute($delete_sql);
+	}
+
+	# Split into 2 loops because our db object is dumb 
+	#	-> second query will wipe out the first query resulting in endless loop if a dup row happens
+	while ($row = $DB->select_rows($sql)) {
+		push @rows, $row;
+	}
+
+	my $line_info;
+	for my $row (@rows) {
+		$line++;
+		
+		my $code = $row->{$code_column};
+		my $description = $row->{$description_column};
+
+		my @sorted_keys = sort {$a cmp $b} keys $row;
+
+		my @sorted_row;
+
+		for my $key (@sorted_keys) {
+			push @sorted_row, {'column' => $key, 'value' => $row->{$key}};
+		}
+
+		$line_info = {
+			'line' => $line,
+			'messages' => [],
+			'details' => \@sorted_row,
+			'error_columns' => [],
+			'result' => 'insert',
+		};
+
+		if (length($code) > 25) {
+			push @{$line_info->{'messages'}}, "Code must be less than 25 characters.";
+			push @{$line_info->{'error_columns'}}, $code_column;
+			$line_info->{'result'} = 'error';
+
+		}
+
+		if (length($description) > 50) {
+			push @{$line_info->{'messages'}}, "Description must be less than 50 characters.";
+			push @{$line_info->{'error_columns'}}, $description_column;
+			$line_info->{'result'} = 'error';
+		}
+
+		if ($line_info->{'result'} eq 'error') {
+			push @{$summary->{'lines'}}, $line_info;
+			$summary->{'failedRows'}++;
+			next;
+		}
+
+		my $status = $DB->execute($insert_sql, $code, $description);
+
+		if ($status == 0) {
+			if ($DB->error()->{'num'} == 2601) {
+				$line_info->{'result'} = 'duplicate';
+			} else {
+				$line_info->{'result'} = 'error';
+			}
+			$summary->{'failedRows'}++;
+		} 
+		else {
+			$line_info->{'result'} = 'insert';
+			$summary->{'insertedRows'}++;
+		}
+
+		push @{$summary->{'lines'}}, $line_info;
+
+	}
+
+	$summary->{'totalRows'} = $DB->select_row($count_sql)->{'total'};
+
+	$DB->drop_temp_table($table);
+
+	_json_response($summary);
+}
+
+
+# Upload the file and parse it, create temp table and insert data into temp table
+#  NO file writing
+sub upload {
+	require IBEX::Upload;
+	my $parameters = shift;
+	my $filehandle = $CGI->upload('code_set_file');
+
+	my $options = [
+		{ 'text' => 'Skip...', 'value' => 'skip' },
+		{ 'text' => $site_settings->get('custom_diagnosis_title') . " Code", 'value' => 'code' },
+		{ 'text' => $site_settings->get('custom_diagnosis_title') . " Description", 'value' => 'description' },
+	];
+
+
+	my $uploader = new IBEX::Upload({
+		'filehandle' => $filehandle,
+		'temp_table' => 'temp_custom_diagnosis_' . $USER,
+		'mapping_selection' => $options,
+		'min_column_count' => 2,
+		'clear_existing_data' => $parameters->{'clear'} eq 'on' ? 1 : 0,
+		'db' => $DB,
+	});
+
+	my $response = $uploader->parse_and_load_data();
+
+	_json_response($response);
+}
+
+
+
+# Output the page html
+sub _index {
+	my $parameters = shift;
+
+	my $bootstrappedData = {
+			'max_length' => 50,
+			'title' => $site_settings->get('custom_diagnosis_title'),
+	};
+
+	$MP->single_page_app({
+			'moduleName' => 'admin/custom-diagnosis'
+		},
+		$bootstrappedData
+	);
+
+	$MP->set_all_params(
+	  'screen_name' => $site_settings->get('custom_diagnosis_title'),
+	  'doctype' => IBEX::MasterPage::Constants::DOCTYPE_HTML_5()
+
+	);
+
+	print $MP->get_display();
+
+	print <<"	TEMPLATE";
+		<div id="custom-diagnosis-links"></div>
+		<div id="toast"></div>
+		<div id="main-content"></div>
+		
+	TEMPLATE
+
+	print $MP->get_bottom();
+
+}

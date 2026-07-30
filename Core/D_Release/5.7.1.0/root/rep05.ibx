@@ -1,0 +1,1098 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(DOCTYPE_HTML_5);
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Utils;
+use IBEX::Time;
+use IBEX::WS::ERx::update_prescription_events;
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit( 'rep05' );
+$MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{ 'site' };
+my $GRID = IBEX::Permission->new( $DRS->{ 'grid' } );
+IBEX::Utils::wlr( 'G' ) if $GRID->is_exclude(IBEX::Permission::USAGE_RPTS());
+my $AUTOSCROLL = ( $DRS->{ 'autoscroll' } eq 'Y' ) ? q[onclick="reportLocationEnd()"] : '';
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{ 'root' };
+
+my ( $REP, $REPSEL, $REPTYPE, $RX_REPTYPE, $ROLE, @SVCREPORT, $SITEALL, @STS, $FROMDATE, $THRUDATE, $DOGRID, $FROMDATE_DT, $THRUDATE_DT, @auth_mode );
+
+my $params = IBEX::Utils::get_params();
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'rep' ) { $REP = substr $VAL, 3; }
+  if ( $NAM eq 'repsel' ) { $REPSEL = $VAL; }
+  if ( $NAM eq 'rx_reptype' ) { $RX_REPTYPE = $VAL; }
+  if ( $NAM eq 'person' ) { $ROLE   = $VAL; }
+  if ( $NAM eq 'svcreport' ) { push @SVCREPORT, $VAL; }
+  if ( $NAM eq 'site' ) {
+    if ( $VAL == 0 ) {
+      $SITEALL = 1;
+    }
+    else {
+      push @STS, $VAL;
+    }
+  }
+  if ( $NAM eq 'adfrom_val' ) { $FROMDATE  = $VAL; }
+  if ( $NAM eq 'adthru_val' ) { $THRUDATE  = $VAL; }
+  if ( $NAM eq 'adfrom_dt' ) { $FROMDATE_DT  = $VAL; }
+  if ( $NAM eq 'adthru_dt' ) { $THRUDATE_DT  = $VAL; }
+  if ( $NAM eq 'svcgroup' )  { @SVCREPORT = split /,/, $VAL; }
+  if ( $NAM eq 'dogrid' )    { $DOGRID    = 1; }
+  if ( $NAM eq 'auth' )      { push @auth_mode, $VAL; }
+}
+$REPTYPE = $RX_REPTYPE if $REP eq 'drugs';
+
+my $svcgroup = join(',', @SVCREPORT);
+my $QFILE = $ROOT . 'temp' . $IBEX::DIR . 'rep03$' . $USER . '.txt';
+open my $QFL, '<', $QFILE;
+my @SELS = <$QFL>;
+close $QFL;
+chomp @SELS;
+open $QFL, '>', $QFILE;
+foreach ( @SELS ) {
+  print $QFL $_ . "\n" if substr( $_, 0, length( $REPSEL ) + 1 ) ne $REPSEL . '|';
+}
+print $QFL $REPSEL . '|' . $params . "\n";
+close $QFL;
+
+my $rep_title = ( $REPSEL eq 'u' ) ? 'Usage Reports' : ( $REPSEL eq 's' ) ? 'SVC Report' : 'Medications Report';
+$MP->screen_name($rep_title);
+
+$MP->editchecks('Choose a report') if $REP !~ /\S/;
+$MP->editchecks('Choose a person') if $ROLE !~ /\S/;
+if ( $FROMDATE gt $THRUDATE ) {
+  ($FROMDATE, $THRUDATE) = ($THRUDATE, $FROMDATE);
+  ($FROMDATE_DT, $THRUDATE_DT) = ($THRUDATE_DT, $FROMDATE_DT);
+}
+if ( $REP eq 'svcrep' && !@SVCREPORT && !$DOGRID ) {
+  $MP->editchecks('Please select at least one of the groups for the report to run');
+}
+if ($MP->editchecks) {
+  print $MP->get_display();
+  exit;
+}
+
+my ( $SITENAME, $EXITCS, $FAXCS );
+my $STSTR = ( join ',', @STS ) || $SITE;
+if ($GRID->is_exclude(IBEX::Permission::CHANGE_SITE())) {
+  $SITEALL = 0;
+  $STSTR  = $SITE;
+}
+if ( $SITEALL == 1 ) {
+  $SITENAME = 'All Sites';
+  $EXITCS   = '> 0';
+  $FAXCS    = '> 0';
+}
+elsif ( $STSTR eq $SITE ) {
+  $SITENAME = $ORG->{ 'name' };
+  $EXITCS   = " = $ORG->{exitcs}";
+  $FAXCS    = " = $ORG->{faxcs}";
+}
+else {
+  $SITENAME = '';
+  my ( %exitcs, %faxcs, @sitename );
+  my $SQL = "SELECT name,exitcs,faxcs FROM org WHERE site IN ($STSTR)";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    push @sitename, $res->{ 'name' };
+    $exitcs{ $res->{ 'exitcs' } } = 1;
+    $faxcs{ $res->{ 'faxcs' } }   = 1;
+  }
+  $SITENAME = join ',', @sitename;
+  $EXITCS = 'IN ( ' . join( ',', keys %exitcs ) . ')';
+  $FAXCS  = 'IN ( ' . join( ',', keys %faxcs ) . ')';
+}
+
+# Parameters:
+#  reptype - when multiple reports share code, this is used to select the common code
+#  trxtype - the 'type' check for the 'trx' table used
+#  trxserv - the 'service' check for the 'trx' table used
+#  title   - the 'Title' displayed for the report
+#  trxitem - the column name to be checked (if not specified, the default is 'name')
+#  trxcnt  - the column name used to perform count evaluations (if not specified, the default is 'service')
+#  role    - when specified, it will override the 'role' selected on the report selection page
+#  col1    - the column name to be displayed in the report.
+my %REPORT = (
+  'chartmd' => {
+                 'reptype' => 'xref',
+                 'trxtype' => "='I'",
+                 'trxserv' => ' BETWEEN 400 AND 999 ',
+                 'title'   => 'Charts MD',
+                 'selid'   => 'xChart',
+                 'rephdr'  => 'Chart/',
+               },
+  'chartrn' => {
+                 'reptype' => 'xref',
+                 'trxtype' => "='I'",
+                 'trxserv' => ' BETWEEN 1000 AND 1999 ',
+                 'trxservalt' => q{ OR (trx.service<1000 AND trx.alienkey='P') },
+                 'title'   => 'Charts RN',
+                 'selid'   => 'xChart',
+                 'rephdr'  => 'Chart/',
+               },
+  'chartother' => {
+                    'reptype' => 'xref',
+                    'trxtype' => "='I'",
+                    'trxserv' => " IN ('201','202','203','204','210','211','212')",
+                    'trxservalt' => q{ OR (trx.service IN ('206','207','208') AND trx.alienkey<>'P') },
+                    'title' => 'Charts Other',
+                    'selid'   => 'xChart',
+                    'rephdr'  => 'Chart/',
+                  },
+  'drugs' => {
+               'reptype' => 'xref',
+               'title'   => 'Prescriptions',
+               'selid'   => 'xPrescriptions',
+               'rephdr'  => 'Prescriptions/',
+               'repcnt'  => 'usr',
+             },
+  'meds' => {
+              'reptype' => 'xref',
+              'title'   => 'Medications',
+              'selid'   => 'xMedications',
+              'rephdr'  => 'Medications/',
+            },
+  'bed' => {
+             'reptype' => 'xref',
+             'trxtype' => "='B'",
+             'trxserv' => '>0',
+             'title'   => 'Bed Transfers',
+             'trxitem' => 'service',
+             'selid'   => 'xTransfer',
+             'rephdr'  => 'Transfer/',
+           },
+  'apc' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => "in(210,220,230) AND trx.apc>' '",
+             'title'   => 'Codes APC',
+             'trxitem' => 'apc',
+             'trxcnt'  => 'apc',
+             'selid'   => 'xCode',
+             'rephdr'  => 'Code/',
+           },
+  'cpt' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => '=220',
+             'title'   => 'Codes CPT',
+             'selid'   => 'xCode',
+             'rephdr'  => 'Code/',
+           },
+  'addendum' => {
+                  'reptype' => 'xref',
+                  'trxtype' => "='I'",
+                  'trxserv' => '=225',
+                  'title'   => 'Chart Addendums',
+                  'selid'   => 'xADDENDUM',
+                },
+  'docaddend' => {
+                   'reptype' => 'xref',
+                   'trxtype' => "='I'",
+                   'trxserv' => '=226',
+                   'title'   => 'Physician Addendums',
+                   'selid'   => 'xPHYSICIAN ADDENDUM',
+                },
+  'svc' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => ' in(210,230)',
+             'title'   => 'Codes SVC',
+             'selid'   => 'xCode',
+             'rephdr'  => 'Code/',
+           },
+  'sec' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => '=200',
+             'title'   => 'Diagnoses Secondary',
+             'selid'   => 'xDiagnosis',
+             'rephdr'  => 'Diagnosis/',
+           },
+  'pri' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => '=201',
+             'title'   => 'Diagnoses Primary',
+             'selid'   => 'xDiagnosis',
+             'rephdr'  => 'Diagnosis/',
+           },
+  'icd' => {
+             'reptype' => 'xref',
+             'trxtype' => "='Q'",
+             'trxserv' => 'in(200,201)',
+             'title'   => 'Diagnoses All',
+             'selid'   => 'xDiagnosis',
+             'rephdr'  => 'Diagnosis/',
+           },
+  'tmr' => {
+             'reptype' => 'xref',
+             'trxtype' => "in('S','T')",
+             'trxserv' => '>=0',
+             'title'   => 'Timers',
+             'selid'   => 'xTimer',
+             'rephdr'  => 'Timer/',
+           },
+  'refer'  => {
+                'title' => 'Referrals',
+                'selid' => 'nName',
+              },
+  'dischg' => {
+                'trxtype' => "='S'",
+                'trxserv' => '=30',
+                'title'   => 'Discharge Time',
+              },
+  'beddoc' => {
+                'trxserv' => 20,
+                'title'   => 'Bed to Doctor Time',
+                'role'    => 'doctor',
+              },
+  'bednur' => {
+                'trxserv' => 24,
+                'title'   => 'Bed to Nurse Time',
+                'role'    => 'nurse',
+              },
+  'bedres' => {
+                'trxserv' => 22,
+                'title'   => 'Bed to Resident Time',
+                'role'    => 'resident',
+              },
+  'doctim' => {
+                'title' => 'MD Time with Patient',
+                'role'  => 'doctor',
+              },
+  'form' => {
+              'reptype' => 'xref',
+              'trxtype' => "='I'",
+              'trxserv' => '=5000',
+              'title'   => 'Forms',
+              'selid'   => 'xForm',
+              'rephdr'  => 'Form/',
+            },
+  'svcrep' => {
+                'reptype' => 'xref',
+                'trxtype' => "='Q'",
+                'trxserv' => ' in(210,230)',
+                'title'   => 'SVC',
+                'selid'   => 'xSVC',
+                'rephdr'  => 'SVC/',
+              },
+  'rnt' => {
+             'reptype' => 'usrlist',
+             'trxtype' => "='R'",
+             'title'   => 'RN Timer Expired',
+             'col1'    => 'Total',
+           },
+  'rnv' => {
+             'reptype' => 'usrlist',
+             'trxtype' => "='V'",
+             'trxserv' => "= 210",
+             'title'   => 'Abnormal Vital Signs',
+             'col1'    => 'Total',
+           },
+  'alginterover' => {
+                      'reptype' => 'usrlist',
+                      'trxtype' => "='V'",
+                      'trxserv' => '= 260',
+                      'title'   => 'Allergy Interaction Overrides',
+                      'col1'    => 'Number of Overrides',
+                    },
+  'drginterover' => {
+                      'reptype' => 'usrlist',
+                      'trxtype' => "='V'",
+                      'trxserv' => 'IN (270,275,280,290,295)',
+                      'title'   => 'Drug Interaction Overrides',
+                      'col1'    => 'Number of Overrides',
+                    },
+  'medscan' => {
+                 'reptype' => 'usrlist',
+                 'trxtype' => "='E'",
+                 'trxserv' => '=210',
+                 'title'   => 'Medication Barcode Mismatch',
+                 'col1'    => 'Mismatches',
+               },
+  'signdocedit' => {
+    'reptype' => 'usrlist',
+    'trxtype' => "='E'",
+    'trxserv' => 'in (1,2)',
+    'title'   => 'Edited Signed Entries',
+    'col1'    => 'Edits',
+  },
+  'audiorecording' => {
+                        'title'  => 'Audio Recording',
+                        'selid'  => 'nAudio',
+                        'rephdr' => 'Audio Recording(s)/',
+                      },
+);
+
+IBEX::Utils::wlr( 'K' ) unless exists $REPORT{ $REP };
+
+$ROLE = $REPORT{ $REP }{ 'role' } if ( $REPORT{$REP}{ 'role' } =~ /\S/ );
+
+my $PERSON  =
+    ( $ROLE eq 'usr' || $ROLE eq 'order_usr' ) ? 'Entry By'
+  : ( $ROLE eq 'doctor' )        ? 'Attending Doctor'
+  : ( $ROLE eq 'order_for_usr' ) ? 'Ordering Doctor'
+  : ( $ROLE eq 'resident' )      ? 'Resident'
+  : ( $ROLE eq 'nurse' )         ? 'Primary Nurse'
+  :                                '';
+$PERSON     = $REPORT{$REP}{'rephdr'}.$PERSON if $REPORT{$REP}{'rephdr'};
+my $TRXTYPE = $REPORT{$REP}{'trxtype'};
+my $TRXSERV = $REPORT{$REP}{'trxserv'};
+my $TRXSERVALT;
+if (exists $REPORT{$REP}{'trxservalt'}) {
+  $TRXSERVALT = $REPORT{$REP}{'trxservalt'};
+}
+my $TRXITEM = ( $REPORT{$REP}{'trxitem'} =~ /\S/ ) ? $REPORT{$REP}{'trxitem'} : 'name';
+my $TRXCNT  = ( $REPORT{$REP}{'trxcnt'}  =~ /\S/ ) ? $REPORT{$REP}{'trxcnt'}  : 'service';
+my $SELID   = ( $REPORT{$REP}{'selid'}   =~ /\S/ ) ? $REPORT{$REP}{'selid'}  : 'n'.$PERSON;
+
+my $report_type = {
+  'drugs' => {
+    'pat_hist' => ' / Archived Patients',
+    'erx_status' => ' / e-Rx Status',
+  },
+};
+
+print
+  $MP->get_display(),
+  '<CENTER><SPAN CLASS="title_info">', $REPORT{ $REP }{ 'title' }, ' Report', $report_type->{$REP}->{$REPTYPE}, '</SPAN><BR>', "\n";
+print $SITENAME, '<BR>' if ($STSTR ne $SITE || $SITEALL);
+print IBEX::Time::date2str( $FROMDATE ), ' - ', IBEX::Time::date2str( $THRUDATE ), "\n";
+if ( $REP eq 'rnv' ) {
+  print '<BR>Patients with severely abnormal vital signs when removed from ER.', "\n";
+} elsif ( $REP eq 'dischg' ) {
+  print '<BR>By discharge code. Average time from entry of the first disposition to remove from ER.', "\n";
+} elsif ( $REP eq 'bed' ) {
+  print '<BR>Type of transfer by staff member. Every patient has at least one triage and one discharge transfer.', "\n";
+} elsif ( $REP eq 'doctim' ) {
+  print '<BR>Time doctor spent with patient.';
+  print '<BR>From when patient was assigned to the doctor until the patient was dispositioned/discharged.<BR>', "\n";
+}
+
+my $drill_stat = 1;
+$drill_stat = 0 if ( ( $SITEALL == 1 || $#STS > 0 ) || ( $#STS == 0 && $STS[0] != $SITE ) );
+
+print '<FORM METHOD=POST NAME=repgen ACTION=rep06.ibx>', "\n";
+print qq(<!--Output Start-->\n<TABLE class="grid highlightable">\n);
+
+# The only time $DOGRID is set is when the table was already created.
+# There should be no reason to go through any report generation code when $DOGRID is set.
+my $GRIDFILE = $ROOT . 'temp' . $IBEX::DIR . $USER . 'rep05' . $REP . '.grid';
+my $BASEURL =
+    "rep05.ibx?dogrid=rep05&adfrom_val=$FROMDATE&adthru_val=$THRUDATE&"
+  . "rep=rep$REP&person=$ROLE&c=$REP&from=$FROMDATE&thru=$THRUDATE&r=$ROLE&s=$SELID&"
+  . "adfrom_dt=$FROMDATE_DT&adthru_dt=$THRUDATE_DT&"
+  . "repsel=$REPSEL&" . ($SITEALL ? 'site=0' : join('&', map { "site=$_" } @STS));
+$BASEURL .= "&svcgroup=$svcgroup" if $svcgroup =~ /\S/;
+
+my $REPORT;
+if ( $DOGRID ) {
+  $REPORT = IBEX::Report->new($GRIDFILE);
+  $REPORT->extract( $params );
+  finish_html();
+  exit;
+}
+
+if ( $ORG->{ 'altrepdb' } =~ /\S/ ) {
+  our $PROXYERROR; # this will be set by the altrepdb routine
+  require 'lib25.ibx';
+  &altrepdb( $ORG->{ 'altrepdb' } );
+  print $PROXYERROR;
+}
+
+#  gather commonly used data
+
+# The staff names ( possibly multiple sites)
+my ( %DRSINFO );
+my $GETSITE = ( $SITEALL == 1 ) ? 'site>0' : 'site IN (' . $STSTR . ')';
+if ( $REP ne 'refer' ) {
+  $DRSINFO{ 0 } = {'name' => 'No Entry', 'init' => 'System', 'site' => 0};
+  my $SQL = "SELECT num,init,first,last,site FROM drs WHERE $GETSITE";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    $DRSINFO{$res->{'num'}} = {
+      'name' => $res->{'first'} . ' ' . $res->{'last'},
+      'init' => $res->{'init'},
+      'site' => $res->{'site'},
+    };
+  }
+}
+
+my %APC;
+if ( $REP eq 'apc' ) {
+  my $SQL = 'SELECT apc,name FROM apc';
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    $APC{ $res->{ 'apc' } } = $res->{ 'name' };
+  }
+}
+
+my $SVC_params;
+if ( $REP eq 'svcrep' ) {
+  my $SQL = 'Select code from grp where num in (' . (join ',', @SVCREPORT) . ')';
+  undef @SVCREPORT;
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    push @SVCREPORT, $res->{ 'code' };
+  }
+  $SVC_params = '&svcgroup=' . join( ',', @SVCREPORT );
+  $BASEURL .= $SVC_params;
+
+  print '<INPUT TYPE=HIDDEN NAME="svcgroup" VALUE="', join( ',', @SVCREPORT ), '">', "\n";
+}
+
+# Add param for report type to use in rep06
+print '<INPUT TYPE="HIDDEN" name="repsel" value="' . $REPSEL . '">' . "\n";
+
+#
+## generate the summary reports
+#
+$REPORT = IBEX::Report::Dynamic->new( $GRIDFILE );
+
+if ( $REP eq 'refer' ) {
+  my $SQL = "SELECT name,alienkey,count(alienkey) AS cnt
+             FROM trx,hst
+             WHERE trx.type='F' AND trx.service=0 AND
+                   hst.$GETSITE AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT' AND
+                   trx.ibex_dt=hst.ibex_dt AND trx.site=hst.site
+             GROUP BY name,alienkey
+             ORDER BY name";
+
+  $REPORT->set_header( ["Name", "Cases"] );
+  while (my $res = $IDB->select_rows($SQL)) {
+    my $new_row = $REPORT->add_row( $res->{'name'}, $res->{'cnt'} );
+    $new_row->get_cell( 0 )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="' . IBEX::Escape::html_escape($res->{'alienkey'}) . '|' . $res->{'name'} . '" ' . $AUTOSCROLL . '>' );
+  }
+  my $new_foot = $REPORT->add_footer( 'Total', '' );
+  $new_foot->get_cell( 1 )->set_calculation( IBEX::Report::SUM );
+}
+
+elsif ( $REP eq 'dischg' ) {
+  my ( $TOTCASE, $AVGTIM, $TOTMINS );
+  my ( $HOLDDOC, $HOLDIBEX );
+  my ( %CODEIDX, %CNTR, %TDRCNTR, %TDRTMR, %DRTMR, $BEXIT, @BEXIT );
+
+  sub dsc {
+    return if $TOTCASE == 0;
+    $AVGTIM = int( $TOTMINS / $TOTCASE );
+
+    # bury the hidden data in the row information of the $DOGRID sort operations
+    # to eliminate the need to re-execute code to re-create this information
+    print '<INPUT TYPE=HIDDEN name=i' . $HOLDDOC . ' value="' . $HOLDIBEX . '">' . "\n";
+    my @FLDS = ( $DRSINFO{ $HOLDDOC }->{'name'}, $TOTCASE, $AVGTIM );
+    foreach my  $code ( sort keys %CODEIDX ) {
+      if ( grep { /\Q$CODEIDX{$code}/ } @BEXIT ) {
+        if ( $CNTR{ $CODEIDX{ $code } } ) {
+          $TDRCNTR{ $CODEIDX{ $code } } += $CNTR{ $CODEIDX{ $code } };
+          $TDRTMR{ $CODEIDX{ $code } }  += $DRTMR{ $CODEIDX{ $code } };
+          push @FLDS,
+            int(
+             $DRTMR{ $CODEIDX{ $code } } / $CNTR{ $CODEIDX{ $code } } );
+        }
+        else {
+          push @FLDS, '';
+        }
+      }
+    }
+    my $new_row = $REPORT->add_row( @FLDS );
+    $new_row->get_cell( 0 )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="' . IBEX::Escape::html_escape($HOLDDOC) . '" ' . $AUTOSCROLL . '>' );
+  }
+
+  my @DISCHG;
+  my $SQL_QRY =
+    "SELECT trx.ibex,trx.$ROLE as whonum,trx.mins,hst.exitcode,hst.losmins FROM trx,hst
+        WHERE trx.type $TRXTYPE AND trx.service $TRXSERV AND hst.$GETSITE AND trx.$GETSITE
+        AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT' AND trx.ibex_dt=hst.ibex_dt ORDER BY hst.ibex_dt";
+  while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+    # Get all the possible distinct exit codes into an array.
+    $BEXIT = $res->{ 'exitcode' };
+    push @BEXIT, $BEXIT unless ( grep { /\Q$BEXIT/ } @BEXIT );
+
+    # Store the info for this patient
+    my $BMINS = $res->{ 'losmins' } - $res->{ 'mins' };
+    push @DISCHG, {'doc' => $res->{'whonum'}, 'mins' => $BMINS, 'ibex' => $res->{'ibex'}, 'ecode' => $BEXIT};
+  }
+
+  my $SQL = "SELECT id,name from idx where type='E' and site $EXITCS";
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    $CODEIDX{ $res->{ 'name' } } = $res->{ 'id' };
+  }
+
+  my @FLDNAMES = ( $PERSON, 'Total Cases', 'Average Minutes' );
+  foreach my $code ( sort keys %CODEIDX ) {
+    push @FLDNAMES, $code  if ( grep { /\Q$CODEIDX{$code}/ } @BEXIT );
+  }
+  $REPORT->set_header( \@FLDNAMES );
+
+  %CNTR    = ();
+  %DRTMR   = ();
+  %TDRCNTR = ();
+  %TDRTMR  = ();
+  $HOLDDOC = undef;
+  foreach my $entry (sort { $a->{'doc'} <=> $b->{'doc'} } @DISCHG) {
+    my ( $DOC, $PMINS, $IBEX, $ECODE ) = @{$entry}{'doc','mins','ibex','ecode'};
+    if ( $HOLDDOC ne $DOC ) {
+      dsc();
+      $HOLDDOC  = $DOC;
+      $TOTCASE  = 0;
+      $TOTMINS  = 0;
+      $HOLDIBEX = '';
+      %CNTR     = ();
+      %DRTMR    = ();
+    }
+    $HOLDIBEX .= $IBEX;
+    $TOTMINS += $PMINS;
+    $TOTCASE++;
+    $CNTR{ $ECODE }++;
+    $DRTMR{ $ECODE } += $PMINS;
+  }
+  dsc();
+  my $new_foot = $REPORT->add_footer( "Total", ( '' ) x $#FLDNAMES );
+  $new_foot->get_cell( 1 )->set_calculation( IBEX::Report::SUM );
+  foreach my $cnt ( 3 .. $#FLDNAMES ) {
+    $new_foot->get_cell( $cnt )->set_calculation( IBEX::Report::AVERAGE );
+  }
+}
+
+elsif ( $REP eq 'doctim' ) {
+  my ( %TTDOCTIME, %DISCHDOC, %DISCHTIME, %DISPODOC, %DISPOTIME );
+  my $SQL_QRY =
+    "SELECT hst.ibex,mins,trx.doctor,type,service FROM trx,hst
+    WHERE hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT' AND trx.ibex_dt=hst.ibex_dt AND trx.$GETSITE AND trx.doctor > 0
+    AND ((type='S' AND service=20) OR ((type='B' OR type='S') AND service=30)) ORDER BY hst.ibex_dt,service";
+  while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+    if ( $res->{ 'type' } eq 'S' && $res->{ 'service' } == 20 ) {
+      $TTDOCTIME{ $res->{ 'ibex' } } = $res->{ 'mins' };
+    }
+    elsif ( $res->{ 'type' } eq 'B' && $res->{ 'service' } == 30 ) {
+      $DISCHDOC{ $res->{ 'ibex' } }  = $res->{ 'doctor' };
+      $DISCHTIME{ $res->{ 'ibex' } } = $res->{ 'mins' };
+    }
+    elsif ( $res->{ 'type' } eq 'S' && $res->{ 'service' } == 30 ) {
+      $DISPODOC{ $res->{ 'ibex' } }  = $res->{ 'doctor' };
+      $DISPOTIME{ $res->{ 'ibex' } } = $res->{ 'mins' };
+    }
+  }
+  my ( %TOTALCASES, %DISPOCASES, %DISPOTIMET, %DISCHCASES, %DISCHTIMET );
+  foreach ( keys %TTDOCTIME ) {
+    if ( $DISPODOC{ $_ } || $DISCHDOC{ $_ } ) {
+      if ( $DISCHDOC{ $_ } == $DISPODOC{ $_ } ) {
+        $TOTALCASES{ $DISPODOC{ $_ } }++;
+      }
+      else {
+        $TOTALCASES{ $DISPODOC{ $_ } }++ if ( $DISPODOC{ $_ } );
+        $TOTALCASES{ $DISCHDOC{ $_ } }++ if ( $DISCHDOC{ $_ } );
+      }
+      if ( $DISPODOC{ $_ } ) {
+        $DISPOCASES{ $DISPODOC{ $_ } }++;
+        $DISPOTIMET{ $DISPODOC{ $_ } } += $DISPOTIME{ $_ } - $TTDOCTIME{ $_ };
+      }
+      if ( $DISCHDOC{ $_ } ) {
+        $DISCHCASES{ $DISCHDOC{ $_ } }++;
+        $DISCHTIMET{ $DISCHDOC{ $_ } } += $DISCHTIME{ $_ } - $TTDOCTIME{ $_ };
+      }
+    }
+  }
+
+  my @FLDNAMES = (
+                   'Doctor',
+                   'Total Cases',
+                   'Average Minutes to Disposition',
+                   'Average Minutes to Discharge'
+                 );
+  $REPORT->set_header( \@FLDNAMES );
+  foreach ( keys %TOTALCASES ) {
+    my @FLDS = ();
+    push @FLDS, $DRSINFO{$_}->{'name'};
+    push @FLDS, $TOTALCASES{$_};
+    if ( exists $DISPOCASES{$_} ) {
+      push @FLDS, int( $DISPOTIMET{$_} / $DISPOCASES{$_} );
+    }
+    else {
+      push @FLDS, '';
+    }
+    if ( exists $DISCHCASES{$_} ) {
+      push @FLDS, int( $DISCHTIMET{$_} / $DISCHCASES{$_} );
+    }
+    else {
+      push @FLDS, '';
+    }
+    my $new_row = $REPORT->add_row( @FLDS );
+    $new_row->get_cell( 0 )->set_html_prefix(   '<INPUT TYPE=RADIO NAME="n" VALUE="' . IBEX::Escape::html_escape($_) . '" ' . $AUTOSCROLL . '>' );
+  }
+
+  my $new_foot = $REPORT->add_footer( 'All / Total', '', '', '' );
+  $new_foot->get_cell( 1 )->set_calculation( IBEX::Report::SUM );
+  $new_foot->get_cell( 2 )->set_calculation( IBEX::Report::AVERAGE );
+  $new_foot->get_cell( 3 )->set_calculation( IBEX::Report::AVERAGE );
+
+}
+
+elsif ( $REP eq 'beddoc' || $REP eq 'bednur' || $REP eq 'bedres' ) {
+
+  sub bnd {
+    my ( $doc, $cases, $minutes ) = @_;
+    return unless $cases;
+
+    my $dname = $DRSINFO{$doc}->{'name'};
+    if ( $dname ne '' ) {
+      my $new_row = $REPORT->add_row( $dname, $cases, int( $minutes / $cases ) );
+      $new_row->get_cell( 0 )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="' . IBEX::Escape::html_escape($doc) . '" ' . $AUTOSCROLL . '>' );
+    }
+  }
+
+  my $SQL_QRY =
+    "select trx.mins, trx.$ROLE as role,hst.ibex,trx.service from trx,hst
+                 where trx.$GETSITE and hst.$GETSITE and trx.ibex_dt=hst.ibex_dt
+                 and trx.type = 'S' and (trx.service=$TRXSERV or trx.service=10)
+                 and hst.ibex_dt between '$FROMDATE_DT' AND '$THRUDATE_DT'
+                 and status = 'A'";
+
+  my ( %BEDPAT, %BEDDOC );
+  while ( my $data = $IDB->select_rows( $SQL_QRY ) ) {
+    $BEDPAT{ $data->{ 'ibex' } }{ $data->{ 'service' } } = $data->{ 'mins' };
+
+    # The user who assigned the provider is what we want
+    push @{ $BEDDOC{ $data->{ 'role' } } }, $data->{ 'ibex' } if $data->{ 'service' } eq $TRXSERV;
+  }
+  my @FLDNAMES = ( $PERSON, 'Total Cases', 'Average Minutes' );
+  $REPORT->set_header( \@FLDNAMES );
+
+  foreach my $doc ( sort keys %BEDDOC ) {
+    my ( $TOTMINS, $totcases );
+    foreach my $patibex ( @{ $BEDDOC{ $doc } } ) {
+      if ( defined $BEDPAT{ $patibex }{ 10 } ) {    #make sure we have a Time to Bed timer
+        $TOTMINS += ( $BEDPAT{ $patibex }{ $TRXSERV } - $BEDPAT{ $patibex }{ 10 } );
+        $totcases++;
+      }
+    }
+
+    bnd( $doc, $totcases, $TOTMINS );
+  }
+}
+
+elsif ( $REP eq 'audiorecording' ) {
+  my %audio_cnts;
+
+  foreach my $tbl ( 'pat', 'hst' ) {
+    my $SQL_QRY =
+        "SELECT trx.usr,trx.service FROM trx,$tbl "
+      . "WHERE trx.$GETSITE AND $tbl.$GETSITE AND trx.type='W' AND trx.status<>'I' AND ";
+    if ( $tbl eq 'pat' ) {
+      $SQL_QRY .= "trx.ibex=pat.ibex AND pat.ibex BETWEEN '$FROMDATE' AND '$THRUDATE'";
+    } else {
+      $SQL_QRY .= "trx.ibex_dt=hst.ibex_dt AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'";
+    }
+    while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+      if ( $res->{ 'service' } > 0 ) {
+        $audio_cnts{ $res->{ 'usr' } }{ $tbl . '-done' }++;
+      }
+      else {
+        $audio_cnts{ $res->{ 'usr' } }{ $tbl . '-todo' }++;
+      }
+    }
+  }
+  my @FLDNAMES = (
+                   $PERSON,
+                   'tracking board<BR>transcribed',
+                   'tracking board<BR>not transcribed',
+                   'discharged<BR>transcribed',
+                   'discharged<BR>not transcribed'
+                 );
+  my $COL = $REPORT->drill_columnlinks( 'rep06', $USER, $ORG );
+  my $LINK = "rep06.ibx?r=$ROLE&c=$REP&from=$FROMDATE&thru=$THRUDATE&from_dt=$FROMDATE_DT&thru_dt=$THRUDATE_DT";
+  my %ATYPE = (
+                1 => 'pat-done',
+                2 => 'pat-todo',
+                3 => 'hst-done',
+                4 => 'hst-todo',
+              );
+
+  $REPORT->set_header( \@FLDNAMES );
+  foreach my $usr ( keys %audio_cnts ) {
+    my @FLDS = ( $DRSINFO{$usr}->{'name'} );
+    for ( 1 .. 4 ) {
+      push @FLDS, $audio_cnts{ $usr }{ $ATYPE{ $_ } };
+    }
+    my $new_row = $REPORT->add_row( @FLDS );
+    $new_row->get_cell( 0 )->set_html_prefix(   '<INPUT TYPE=RADIO NAME="n" VALUE="' . $usr . '" ' . $AUTOSCROLL . '>' );
+    my $cobj = $new_row->get_cell( 0 );
+    $cobj->set_html_href( "$LINK&ausr=$usr$COL" );
+    for ( 1 .. 4 ) {
+      $cobj = $new_row->get_cell( $_ );
+      if ( $cobj->get_eval_value() > 0 ) {
+        $cobj->set_html_href( "$LINK&ausr=$usr&astate=$ATYPE{$_}$COL" );
+      }
+    }
+  }
+  my $new_foot = $REPORT->add_footer( 'Total', '', '', '', '' );
+  for ( 1 .. 4 ) {
+    $new_foot->get_cell( $_ )->set_calculation( IBEX::Report::SUM );
+  }
+}
+
+elsif ( $REPORT{ $REP }{ 'reptype' } eq 'usrlist' ) {
+  my @FLDNAMES = ( $PERSON, $REPORT{ $REP }{ 'col1' } );
+  $REPORT->set_header( \@FLDNAMES );
+  my $SERV_SEL = 'AND trx.service ' . $TRXSERV if ( $TRXSERV =~ /\S/ );
+
+  my $SQL_QRY =
+    "SELECT trx.$ROLE AS per1,COUNT(trx.$ROLE) AS cnt FROM trx,hst
+     WHERE hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'
+     AND hst.$GETSITE AND trx.$GETSITE AND trx.ibex_dt=hst.ibex_dt AND trx.type $TRXTYPE $SERV_SEL GROUP BY trx.$ROLE";
+
+  while ( my $res = $IDB->select_rows( $SQL_QRY ) ) {
+    my $new_row = $REPORT->add_row( $DRSINFO{$res->{'per1'}}->{'name'}, $res->{ 'cnt' } );
+    $new_row->get_cell( 0 )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="' . $res->{ 'per1' } . '" ' . $AUTOSCROLL  . '>' );
+  }
+  my $new_foot = $REPORT->add_footer( 'Total', '' );
+  $new_foot->get_cell( 1 )->set_calculation( IBEX::Report::SUM );
+}
+
+elsif ( $REPORT{ $REP }{ 'reptype' } eq 'xref' ) {
+  my ( $SQL_QRY, %DRSYES, @CPY );
+
+  if ( $REP eq 'meds' ) {
+    my ( %info, $name, $drug_name, $drug_id, $pre_mdibex, $pre_mdlosecs, $pre_name, $curr_mdibex, $curr_mdlosecs, $curr_name);
+    my $show_drug_strength = substr($ORG->{'opts'},1,1) eq 'Y';
+    my $show_drug_form     = substr($ORG->{'opts'},0,1) eq 'Y';
+
+    my @sql_params = ($FROMDATE, $THRUDATE, 'A', 'M', 'I');
+
+    $SQL_QRY = "SELECT
+                       hst.site, MD.id, brand_name, drug_id, active_name, drug_form, drug_route, drug_strength,
+                       MD.ibex AS mdibex, MD.losecs AS mdlosecs, med.name, $ROLE
+                FROM   hst, med
+                LEFT JOIN med_details AS MD
+                       ON MD.ibex = med.ibex AND MD.site = med.site AND MD.losecs = med.losecs
+                WHERE
+                       hst.$GETSITE
+                       AND med.site = hst.site
+                       AND med.ibex BETWEEN ? AND ?
+                       AND med.ibex = hst.ibex
+                       AND med.status = ?
+                       AND med.type IN ( ?, ? )";
+
+    my $auth_clause;
+    if (@auth_mode) {
+      my @auths;
+
+      ## map the authentication types to their possibilities
+      my %auth_mapping = ('bio' => 'B', 'pwd' => 'P', 'bio_pwd' => 'T');
+
+      foreach my $mode (@auth_mode) {
+        if ($mode eq 'none') {
+          push @auths, 'authentication is null';
+        }
+        else {
+          push @auths, "authentication = ?";
+          push @sql_params, $auth_mapping{$mode};
+        }
+      }
+      $SQL_QRY .= ' AND (' .  (join ' OR ', @auths) . ')';
+    }
+
+    $SQL_QRY .= ' ORDER BY name, mdibex, mdlosecs, brand_name, id';
+
+    while ( my $res = $IDB->select_rows($SQL_QRY, @sql_params) ) {
+      # is freetext: no id is defined, or id is NULL, or id is just empty
+      if ( ! defined $res->{'id'} || $res->{'id'} =~ /^NULL$/i || $res->{'id'} !~ /\S/ ) {
+        $drug_name = $name = $res->{'name'};
+        $drug_id = $info{$name}->{'type'} = 'FT';
+         ($pre_mdibex, $pre_mdlosecs, $pre_name) = ();
+      }
+      # is combo: name is defined, use mdlosecs mdibex as primary key
+      elsif ( defined $res->{'name'} && $res->{'name'} =~ /\S/) {
+        ($curr_mdibex, $curr_mdlosecs, $curr_name) = ($res->{'mdibex'}, $res->{'mdlosecs'}, $res->{'curr_name'});
+        if ( ($curr_mdibex eq $pre_mdibex) && ($curr_mdlosecs eq $pre_mdlosecs) && ($curr_name eq $pre_name) ) {
+          next;
+        }
+        else {
+          $drug_name = $name = $res->{'name'};
+          ($pre_mdibex, $pre_mdlosecs, $pre_name) = ($curr_mdibex, $curr_mdlosecs, $curr_name);
+        }
+      }
+      #is a drug
+      else {
+        $drug_name = $res->{'brand_name'};
+        $drug_id = $res->{'drug_id'};
+        $name = $res->{'brand_name'}
+              .($res->{'active_name'} ne $res->{'brand_name'} ? ' ('.$res->{'active_name'}.')' : '')
+          .(($show_drug_form and $res->{ 'drug_form' } or $show_drug_strength and $res->{ 'drug_strength' }) ? ' :' : '')
+              .( $show_drug_strength ? ' ' . $res->{ 'drug_strength' } : '' )
+              .( $show_drug_form     ? ' ' . $res->{ 'drug_form' }     : '' )
+              .((defined $res->{'drug_route'} && $res->{'drug_route'} !~ /^NULL$/i) ? ' : '.$res->{'drug_route'} : '');
+        ($pre_mdibex, $pre_mdlosecs, $pre_name) = ();
+      }
+      $info{$name}->{$res->{$ROLE}}++;
+      $info{$name}->{'site'} = $res->{'site'};
+      $info{$name}->{'drug_name'} = $drug_name;
+      $info{$name}->{'drug_id'} = $drug_id;
+    }
+
+    foreach my $med ( sort keys %info ) {
+      my $type = delete $info{$med}->{'type'};
+      my $site = delete $info{$med}->{'site'};
+      my $drug_name = delete $info{$med}->{'drug_name'};
+      my $drug_id = delete $info{$med}->{'drug_id'};
+      foreach my $usr ( keys %{ $info{ $med } } ) {
+        $DRSYES{ $usr } = 1;
+        push @CPY, {
+          'site' => $site,
+          'name' => $med,
+          $ROLE => $usr,
+          'cnt' => $info{ $med }{ $usr },
+          'extra_params' => {
+            'mtype' => $type,
+            'drug_name' => $drug_name,
+            'drug_id' => $drug_id,
+          }
+        };
+      }
+    }
+  }
+  elsif ( $REP eq 'drugs' ) {
+    if ( $RX_REPTYPE eq 'erx_status' ) {
+      # Update any incomplete transactions for the daterange
+      my $erx_update_status = IBEX::WS::ERx::update_prescription_events->new(
+        $IDB,
+        {
+          'org' => $MP->org(),
+          'fromdate' => $FROMDATE_DT,
+          'thrudate' => $THRUDATE_DT,
+        }
+      );
+      my @erx_list = $erx_update_status->get_incomplete_erx();
+      if ( @erx_list ) {
+        my $result = $erx_update_status->send_command('update_prescription_events');
+        $erx_update_status->store( $result );
+      }
+      $SQL_QRY =
+          "SELECT name, site, usr, COUNT(ndc) AS cnt, AVG(losecs/60) as minavg, SUM(losecs/60) as minsum "
+        . "FROM rx WHERE $GETSITE AND erx_status<>'' AND ibex_dt BETWEEN ? AND ? GROUP BY name,site,usr";
+      while ( my $datainfo = $IDB->select_rows( $SQL_QRY, $FROMDATE_DT, $THRUDATE_DT ) ) {
+        $DRSYES{ $datainfo->{ 'usr' } } = 1;
+        push @CPY, $datainfo;
+      }
+    }
+    if ( $RX_REPTYPE eq 'pat_hist' ) {
+      $SQL_QRY =
+          "SELECT rx.name, rx.site, rx.usr,COUNT(rx.ndc) AS cnt, AVG(rx.losecs/60) as minavg, SUM(rx.losecs/60) as minsum "
+        . "FROM rx, hst WHERE hst.$GETSITE AND rx.status<>'I'"
+        . " AND rx.ibex_dt=hst.ibex_dt AND hst.ibex_dt BETWEEN ? AND ? GROUP BY rx.name,rx.site,rx.usr";
+      while ( my $datainfo = $IDB->select_rows( $SQL_QRY, $FROMDATE_DT, $THRUDATE_DT ) ) {
+        $DRSYES{ $datainfo->{ 'usr' } } = 1;
+        delete $datainfo->{'erx_status'};
+        push @CPY, $datainfo;
+      }
+    }
+    @CPY = sort { $a->{'name'} cmp $b->{'name'} } @CPY;
+    print '<INPUT TYPE=HIDDEN NAME="t" VALUE="', $REPTYPE, '">', "\n";
+  } else {
+    $SQL_QRY =
+      "SELECT trx.$TRXITEM,trx.$ROLE,trx.site,COUNT(trx.$TRXCNT) AS cnt,AVG(trx.mins) as minavg,SUM(trx.mins) as minsum "
+      . 'FROM trx,hst '
+      . "WHERE trx.$GETSITE AND hst.$GETSITE AND trx.type $TRXTYPE AND (trx.service $TRXSERV $TRXSERVALT) AND trx.status<>'I' "
+      . "AND trx.ibex_dt=hst.ibex_dt AND hst.ibex_dt BETWEEN '$FROMDATE_DT' AND '$THRUDATE_DT'";
+    $SQL_QRY .=
+      ( $REP eq 'tmr' )
+      ? ' AND trx.mins>0 '
+      : " AND (cr IS NULL OR (cr <> 'Y' AND cr <> 'R')) ";
+    if ( $REP eq 'svcrep' ) {
+      $SQL_QRY .= " and trx.alienkey in ('" . join ( "','", @SVCREPORT ) . "')";
+    }
+    $SQL_QRY .= " GROUP BY trx.site,trx.$TRXITEM,trx.$ROLE ORDER BY trx.site,trx.$TRXITEM,trx.$ROLE";
+    while ( my $datainfo = $IDB->select_rows( $SQL_QRY ) ) {
+      $DRSYES{ $datainfo->{ $ROLE } } = 1;
+      push @CPY, $datainfo;
+    }
+  }
+
+  my @FLDNAMES = ($PERSON, 'Site');
+  my %site_names;
+  my $sql = "SELECT site,name FROM org";
+  while (my $res = $IDB->select_rows($sql)) {
+    $site_names{ $res->{'site'} } = $res->{'name'};
+  }
+
+  my @drs_list = grep { $DRSINFO{$_}->{'init'} } sort { $DRSINFO{$a}->{'init'} cmp $DRSINFO{$b}->{'init'} } keys %DRSYES;
+  foreach ( @drs_list ) {
+    push @FLDNAMES, $DRSINFO{$_}->{'init'};
+  }
+  if ( $REP eq 'tmr' ) {
+    push @FLDNAMES, 'Average';
+  }
+  push @FLDNAMES, 'Count';
+  if ( substr( $REP, 0, 5 ) ne 'chart' && $REP ne 'tmr' ) {
+    push @FLDNAMES, 'Average';
+  }
+
+  my $head_row = $REPORT->set_header( \@FLDNAMES );
+  my $IX = 2;
+  foreach ( @drs_list ) {
+    $head_row->get_cell( $IX )->set_description( $DRSINFO{$_}->{'name'} );
+    if ($DRSINFO{$_}->{'site'} == $SITE) {
+      $head_row->get_cell( $IX )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="' . $_ .'|' . $DRSINFO{$_}->{'name'}. '" ' . $AUTOSCROLL . '>' );
+
+    }
+    $IX++;
+  }
+  $head_row->get_cell( $IX )->set_html_prefix( '<INPUT TYPE=RADIO NAME="n" VALUE="" ' . $AUTOSCROLL . '>' ) if ($drill_stat == 1);
+
+  # create an entry to use as a key to process the last row
+  push @CPY, {};
+  my ($PREV, $found_current_site) = (undef, 0);
+  my ( %DRSCTR, %DRSTOT, %DRSSUM, %DRSAVG, %TIMERCOUNT, %TIMERAVG, %localtimeavg );
+  my $COL = $REPORT->drill_columnlinks( 'rep06', $USER, $ORG ) unless $REP eq 'drugs' && $REPSEL eq 'erx_status';
+  foreach my $sel ( @CPY ) {
+    my ( @FLDS, @TIMS );
+    if ( $PREV && (lc $sel->{$TRXITEM} ne lc $PREV->{$TRXITEM} || $sel->{'site'} ne $PREV->{'site'}) ) {
+      my $LINK = $PREV->{$TRXITEM};
+      my $PREVTEXT = $PREV->{$TRXITEM};
+      if ( $REP eq 'bed' ) {
+        if ( $PREVTEXT eq '10' ) {
+          $LINK = 'Triage';
+        } elsif ( $PREVTEXT eq '20' ) {
+          $LINK = 'Transfer';
+        } elsif ( $PREVTEXT eq '30' ) {
+          $LINK = 'Discharge';
+        } elsif ( $PREVTEXT eq '40' ) {
+          $LINK = 'Readmit';
+        }
+      } elsif ($REP eq 'apc') {
+        $LINK = $PREVTEXT . ' ' . $APC{$PREVTEXT};
+      }
+      push @FLDS, IBEX::Escape::html_escape($LINK), $site_names{$PREV->{'site'}};
+
+      # since first cell with timer starts at two, add two empty strings
+      push @TIMS, '', '';
+      my $CTHEADING = lc $LINK;
+      foreach ( @drs_list ) {
+        my $AX = $DRSCTR{$_} || 0;
+        $DRSTOT{$_} += $AX;
+        $DRSCTR{$_} = 0;
+        if ( $AX > 0 ) {
+          $TIMERCOUNT{ $CTHEADING } += $AX;
+          $TIMERAVG{ $CTHEADING }   += $DRSSUM{$_};
+          $localtimeavg{ $CTHEADING } = $DRSAVG{$_};
+        }
+        push @FLDS, $AX;
+        if ( $REP eq 'tmr' ) {
+          # if the count is at least one, put in the average enclosed in parens
+          # otherwise, put in an empty paren set
+          if ( $AX > 0 ) {
+            push @TIMS, ' (' . $localtimeavg{ $CTHEADING } . ')';
+          } else {
+            push @TIMS, ' ()';
+          }
+        }
+      }
+
+      if ( $REP eq 'tmr' ) {
+        my $timeravg =
+          ( $TIMERCOUNT{ $CTHEADING } > 0 )
+          ? $TIMERAVG{ $CTHEADING } / $TIMERCOUNT{ $CTHEADING }
+          : 0;
+        $timeravg = sprintf "%1i %s", $timeravg;
+        push @FLDS, $timeravg;
+      }
+
+      my $new_row = $REPORT->add_row( @FLDS );
+      $LINK = "rep06.ibx?r=$ROLE&from=$FROMDATE&thru=$THRUDATE&from_dt=$FROMDATE_DT&thru_dt=$THRUDATE_DT&c=$REP&t=$REPTYPE&x=" . IBEX::Escape::url_escape($PREVTEXT) . $SVC_params;
+      my $extra_params;
+      if (exists $PREV->{'extra_params'} && ref $PREV->{'extra_params'} eq ref {}) {
+        $extra_params = join('&', map { $_ . '=' . IBEX::Escape::url_escape($PREV->{'extra_params'}->{$_}) } keys %{$PREV->{'extra_params'}});
+      }
+
+      my $onclick = $AUTOSCROLL;
+      if ($extra_params) {
+        my $extra_onclick = "setExtraParams(this, '$extra_params');";
+        if ($onclick =~ /\S/) {
+          $onclick =~ s/"$/;$extra_onclick"/;
+        } else {
+          $onclick = qq[onclick="$extra_onclick"];
+        }
+        $LINK .= '&' . $extra_params;
+      }
+
+      if ($PREV->{'site'} == $SITE) {
+        my $cell = $new_row->get_cell(0);
+        $cell->set_html_prefix('<INPUT TYPE=RADIO NAME="x" VALUE="' . IBEX::Escape::html_escape($PREVTEXT) . '" ' . $onclick . '>' );
+        $cell->set_html_href( $LINK . $COL ) if $LINK;
+        $found_current_site = 1;
+      }
+
+      my $IX = 2;
+      foreach ( @drs_list ) {
+        my $cobj = $new_row->get_cell( $IX );
+        if ( $cobj ) {
+          if ( $cobj->get_eval_value() ) {
+            $cobj->set_suffix( $TIMS[$IX] );
+            if ($LINK && ($DRSINFO{$_}->{'site'} == $SITE || ($_ == 0 && $PREV->{'site'} == $SITE))) {
+              $cobj->set_html_href( $LINK . '&n=' . $_ . $COL );
+            }
+            $cobj->set_description( IBEX::Escape::html_escape($PREVTEXT . ' - ' . $DRSINFO{$_}->{'name'}) );
+          }
+        }
+        $IX++;
+      }
+    }
+    $PREV = $sel;
+    $DRSCTR{ $sel->{ $ROLE } } = $sel->{ 'cnt' };
+    $DRSAVG{ $sel->{ $ROLE } } = $sel->{ 'minavg' };
+    $DRSSUM{ $sel->{ $ROLE } } = $sel->{ 'minsum' };
+  }
+  $REPORT->add_calculation_column( IBEX::Report::SUM, IBEX::Report::NUMERIC );
+  if ( substr( $REP, 0, 5 ) ne 'chart' && $REP ne 'tmr' ) {
+    $REPORT->add_calculation_column( IBEX::Report::AVERAGE, IBEX::Report::NUMERIC );
+  }
+  $FLDNAMES[0] = 'Totals';
+  $REPORT->add_footer( @FLDNAMES );
+  my @FOOTR = (('') x @FLDNAMES);
+  my $new_foot = $REPORT->add_footer( @FOOTR );
+  $new_foot->set_class( "data_row0" );
+  for ( 1 .. @FOOTR ) {
+    if ($FLDNAMES[$_] eq 'Average' && $REP eq 'tmr') {
+      $new_foot->get_cell($_)->set_calculation(IBEX::Report::AVERAGE);
+    } elsif ($FLDNAMES[$_] ne 'Average') {
+      $new_foot->get_cell($_)->set_calculation( IBEX::Report::SUM );
+    }
+  }
+  $REPORT->results_from_current_site($found_current_site);
+}
+else {
+  print "Report '$REP' not implemented<P>";
+}
+my $drillkey = ('nx');
+if ($drill_stat == 1 || $REPORT->has_results_from_current_site()) {
+  $REPORT->add_submit( 'Drill Down SVC', $drillkey );
+}
+finish_html();
+
+# used at the end of report generation as well as re-display with sorting($DOGRID is set)
+sub finish_html {
+  $REPORT->html_render( $BASEURL );
+  print qq(</TABLE><!--Output Stop-->\n\n);
+  # finish custom drilldowns
+  if ( $REPORT->row_count() > 0 && ($drill_stat == 1 || $REPORT->has_results_from_current_site())) {
+    $REPORT->drill_selects( 'rep06', $USER, $ORG ) unless $REP eq 'drugs' && $REPTYPE eq 'erx_status';
+  }
+  print '</FORM>', "\n";
+  if ($REPORT->row_count() > 0 && $GRID->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+    print '<CENTER>';
+    my $EXTF = substr( $ORG->{ 'opts' }, 58, 1 );
+    IBEX::Report::extract_form( 'rep05.ibx', undef, $EXTF, 'rep05' . $REP );
+  }
+  print $MP->bottom();
+}

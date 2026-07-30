@@ -1,0 +1,192 @@
+#################################################################
+#                                                               #
+#             db_select_rows_building_statements.t              #
+#                                                               #
+#   This program uses the Test::More module to determine if     #
+#   any of the core .mpex, .ibx, or .pm scripts contain         #
+#   calls to IBEX::DB::select_rows with a parameter that        #
+#   contains variables used within the results loop for the     #
+#   statement.                                                  #
+#                                                               #
+#   Things like this can be performance issues (since the       #
+#   parameter is reinterpolated/rebuilt for each call) or       #
+#   worse, they can create infinite loops by accidentally       #
+#   modifying statement variables within the processing loop.   #
+#                                                               #
+#   Examples:                                                   #
+#                                                               #
+#     1. while(my $res = $idb->select_rows("SELECT site         #
+#                FROM org WHERE site IN(" .                     #
+#                join(',', @site_list) . ")")) {                #
+#          push(@site_list, $res->{'site'});                    #
+#        }                                                      #
+#                                                               #
+#        Because @site_list is modified during each iteration   #
+#        of the loop, the statement will keep changing and      #
+#        run forever.                                           #
+#                                                               #
+#     2. while(my $res = $idb->select_rows("SELECT * FROM       #
+#                nct WHERE tname='" . $tname . "' AND hname='". #
+#                $hname . "' AND $SEQ<>0")) {                   #
+#          ...                                                  #
+#        }                                                      #
+#                                                               #
+#        While this statement doesn't seem terrible, the string #
+#        must be rebuilt for each call to select_rows, which    #
+#        could become time-consuming depending on complexity of #
+#        the string and the number of times select_rows is      #
+#        called                                                 #
+#                                                               #
+#   R. Rarey  12/31/2008                                        #
+#                                                               #
+#################################################################
+
+use Test::More no_plan;
+use strict;
+
+my $ignore_files = join('|', qw(ibex01 ctr01 ctr02 apache_deny_attack site));
+
+#################################################################
+# Test code starts below.  Nothing else needs to be changed.    #
+#################################################################
+
+# Get the 'ROOT' information from the database
+use_ok('IBEX::DB');
+use_ok('TestMethods');
+my $DB = IBEX::DB->create();
+ok($DB,"got database");
+our $ROOT = $DB->select_row("SELECT root FROM org WHERE site=?", 1)->{'root'};
+ok($ROOT,'$ROOT has value');
+ok(-e $ROOT, '$ROOT exists');
+
+# Two levels of testing.
+#   1: Only reports variables from statements used within results loops
+#   0: 1 and reports when statements are not a scalar
+my $test_level = 0;
+
+my $ignore_files_regex = qr/(?:$ignore_files)/;
+my (@list, @files);
+
+if (@ARGV) {
+  @files = @ARGV;
+} else {
+  @files = get_file_list($ROOT);
+}
+@files = grep { /\.(?:ibx|pm|mpex)$/ } @files;
+
+# Examine each file in the directory
+my @bad_sql;
+my %bad_count;
+foreach my $file (@files) {
+
+  # No core files have underscores in them (put this here to skip localhost files)
+  next if $file =~ /_/;
+
+  # Ignore files that start with "site" or are in the ignore list
+  if ($file !~ $ignore_files_regex) {
+    chomp($file);
+
+    open(F, $file);
+    my @lines = <F>;
+    close(F);
+    my @newlines;
+    foreach (@lines) {
+      next if (/^\s*#/);
+      my @sublines = split(/;/, $_);
+      foreach my $s (@sublines) {
+        next if ($s =~ /^\s*#/);
+        push(@newlines, $s);
+      }
+    }
+    @lines = @newlines;
+
+    my ($ran_select, $SQL);
+    my ($sql_lines, $statement_lines);
+    my $stack = -1;
+    my @bad;
+    foreach (@lines) {
+      if (/select_rows/) {
+        $sql_lines = $_;
+      } elsif ($sql_lines =~ /\S/) {
+        $sql_lines .= $_;
+      }
+
+      if ($sql_lines =~ /\S/) {
+        my $increase = ($_ =~ tr/{//);
+        my $decrease = ($_ =~ tr/}//);
+
+        if ($stack == -1 && ($increase != $decrease)) {
+          $stack = ($increase - $decrease);
+          $statement_lines = $sql_lines;
+        } elsif ($stack != -1) {
+          $stack += $increase;
+          $stack -= $decrease;
+        }
+      }
+
+      if ($sql_lines =~ /\S/ && !$stack) {
+        $statement_lines =~ /select_rows\s*\(\s*(.+)\s*\)/s;
+        my $statement = $1;
+        $statement =~ s/\)\s*$//;
+
+        if ($statement =~ /^"/ && $statement =~ /\?/) {
+          my @parts = split(/\s*\,\s*/, $statement);
+          my @keep;
+          foreach(@parts) {
+            push(@keep, $_);
+            last if ($_ =~ /"$/);
+          }
+          $statement = join(',', @keep);
+        }
+
+        # Statement contains variables
+        if ($statement =~ /[\$\@\%]/) {
+
+          # Statement is something other than just a scalar, and is not
+          # single-quoted
+          if ($statement !~ /^\s*\$\w+/ && $statement !~ /^\s*'/) {
+            my $c = 1;
+            push(@bad, "\n    Using SQL statement");
+            push(@bad, "    $statement\n\n");
+            push(@bad, "    " . sprintf('%02d', $c) . ". Parameter passed to select_rows contains variables") unless $test_level;
+
+            # TODO: Make this match hash references
+            my @results = ($statement =~ /([\$|\@|\%]\w+)/g);
+            my $results_loop = $sql_lines;
+            $results_loop =~ s/\Q$statement_lines//g;
+            foreach(@results) {
+              next if ($_ =~ /\$(?:SITE|ORG|USER)/);
+              if ($results_loop =~ /\Q$_/) {
+                $c++;
+                push(@bad, "    " . sprintf('%02d', $c) . ". Variable ($_) in select_rows statement is used in results loop");
+              }
+            }
+
+            $bad_count{$file}++;
+          }
+        }
+        $sql_lines = $statement_lines = "";
+        $stack = -1;
+      }
+    }
+
+    unless (ok(!@bad, "No problems found in $file")) {
+      diag(vss_last_modified($file, 1));
+      diag("  $_") foreach(@bad);
+      diag("\n");
+    }
+  }
+}
+
+my $longest_file_length = (length((sort { length($b) <=> length($a) } keys(%bad_count))[0]) + 1);
+my $fmt = '%-' . $longest_file_length . 's';
+
+my $total = 0;
+map { $total += $_ } values(%bad_count);
+if ($total) {
+  diag("\nIn order of failure count:");
+  foreach(sort { $bad_count{$b} <=> $bad_count{$a} || $a cmp $b } keys(%bad_count)) {
+    diag(sprintf($fmt, "$_:") . ' ' . sprintf('%02d', $bad_count{$_}));
+  }
+  diag("$total problems found in " . (keys %bad_count) . " files");
+}

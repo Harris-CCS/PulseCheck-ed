@@ -1,0 +1,1820 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::DisplayOptions;
+use IBEX::EMR;
+use IBEX::HTML::TEMPLATE::Utils;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Utils;
+use File::Copy;
+use Time::Local;
+use IBEX::Escape;
+
+my ( $USER, undef, $IDB, $page ) = IBEX::AUTH::ibexinit( 'ibex5b' );
+$page->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5()); # enable html5/utf8
+binmode(STDOUT, ":utf8"); # actually write out utf8 from print statements
+
+require 'lib34.ibx';
+
+my (
+     $IBEX,    $WHAT,         $FILE,      $PDF,
+     $REPRINT, $SHOW_INACT,   $SHOWMENU,  $VIEW,
+     $DELVIEW, $PARTIAL_VIEW, $load_left, %names_from_chart,
+     $FORM,    $RISK,         $part_name,
+   );
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  if ( $NAM eq 'p' )            { $IBEX         = $VAL; }
+  elsif ( $NAM eq 'w' )         { $WHAT         = $VAL; }
+  elsif ( $NAM eq 'f' )         { $FILE         = $VAL; }
+  elsif ( $NAM eq 'pdf' )       { $PDF          = 'Y'; }
+  elsif ( $NAM eq 'form' )      { $FORM         = $VAL; }
+  elsif ( $NAM eq '0' )         { $REPRINT      = $VAL; }
+  elsif ( $NAM eq 'v' )         { $VIEW         = $VAL; }
+  elsif ( $NAM eq 'm' )         { $SHOWMENU     = $VAL; }
+  elsif ( $NAM eq 'd' )         { $DELVIEW      = $VAL; }
+  elsif ( $NAM eq 'i' )         { $SHOW_INACT   = $VAL; }
+  elsif ( $NAM eq 'vws' )       { $PARTIAL_VIEW = $VAL; }
+  elsif ( $NAM eq 'load_left' ) { $load_left    = 1; }
+  elsif ( $NAM eq 'risk' )      { $RISK         = $VAL; }
+  elsif ( $NAM eq 'H')          { $part_name    = $VAL; }
+}
+
+my $DRS  = $page->drs;
+my $SITE = $DRS->get_field('site');
+my $GRID = $page->drs->permissions;
+IBEX::Utils::wlr('G') unless $GRID->is_at_least_read( IBEX::Permission::PHYSICIAN_CHART() ) ||
+                             $GRID->is_at_least_read( IBEX::Permission::NURSE_CHART() ) ||
+                             $GRID->is_at_least_read( IBEX::Permission::CARE_COORD_CHART() );
+
+my $SEQ = lc($DRS->get_field('type')) . 'seq';
+my $ORG = $page->org->get_all_fields;
+
+##If the nctcs is different than the current site, we need to get the
+## print view names and print settings from the nctcs site
+my $nctcs = $ORG->{'nctcs'};
+if ($nctcs != $SITE) {
+  my $res = $IDB->select_row('select auxprint, prtset from org where site = ?', $nctcs);
+  $ORG->{ 'auxprint' } = $res->{ 'auxprint' };
+  $ORG->{ 'prtset' }   = $res->{ 'prtset' };
+}
+
+my $ROOT = $ORG->{ 'root' };
+
+if ($IBEX lt $ORG->{'firstnct'}) {
+  $page->editchecks('This patient has a 2.x version chart. That chart version is incompatible with this operation.');
+  print $page->get_display;
+  exit;
+}
+
+my $patres = $page->pat($IBEX)->get_all_fields;
+
+my ( @DATS, %SIGNS, $RECON );
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+foreach (@{$EMR->get_emr_lines()}) {
+  push(@DATS, $_);
+  next if (length($_->{'sys_time'}) < 12);
+  $RECON = 1 if ($_->{'nct'} == IBEX::EMR::NCT_MED_REC());
+  if ($_->{'nct'} == IBEX::EMR::NCT_DIG_SIG()) {
+    $SIGNS{$_->{'user'}} = $_->{'sys_time'};
+  } elsif ($_->{'status'} ne IBEX::EMR::INACTIVE()) {
+    # We may be dealing with a Chart entry whose name was changed in a
+    # TRV update.  In order to display the name from the Chart and from
+    # the NCT table, store the name from the Chart.
+    $names_from_chart{$_->{'nct'}}->{$_->{'section'}} = 1;
+  }
+}
+
+my (@chart_data, @form_data, %param_hash);
+
+if ( $FORM eq 'full' ) {
+  $page->screen_name($WHAT eq 'c' ? 'Copies' : 'Forms');
+  $page->no_fixed_header($PDF eq 'Y');
+  print $page->get_display();
+}
+else {
+  $param_hash{'form_nofull'} = 1;
+  my @onload;
+  if ($WHAT eq 'x') {
+    push @onload, "window.parent.document.getElementById('innerframeset').cols = '25%,*'", 'resizeContent()';
+  }
+  elsif ($load_left) {
+    push @onload, 'resizeContent()', "refreshLeft($IBEX)";
+  }
+  else {
+    push @onload, 'resizeContent()';
+  }
+
+
+  $page->onload(@onload);
+  $page->no_fixed_header(1);
+  $page->screen_name('Charting');
+  $page->javascript('javascript/chart_menu.js', 'javascript/charting.js');
+  print $page->get_display;
+
+  $param_hash{'css_cond'} = $DRS->display_options->get_option(IBEX::DisplayOptions::TOUCH_SCREEN_FRIENDLY()) eq IBEX::DisplayOptions::YES();
+
+  if ( $SHOWMENU ne 'n' && $IBEX ) {
+    $param_hash{'show_menu'} = IBEX::CHARTING::menu($ROOT, $USER, $SITE, $IBEX, $GRID, $patres, $ORG);
+  }
+}
+
+## form menu
+if ( $WHAT eq 'f' ) {
+  unless ( $GRID->is_write( IBEX::Permission::FORMS() )) {
+    $page->no_fixed_header(1);
+    $page->editchecks('You do not have permission to perform the task which you tried to perform.');
+    print $page->get_display();
+    exit;
+  }
+  $param_hash{'display_data'} = 1;
+  my $formsfile =
+      $ROOT
+    . 'htdocs'
+    . $IBEX::DIR
+    . $ORG->{ mdtplsite }
+    . $IBEX::DIR . 'forms'
+    . $IBEX::DIR
+    . 'forms.htm';
+  my ( $fh, $OX, $AX, @NUM );
+  open( $fh, $formsfile );
+  while ( <$fh> ) {
+    my $IX = index( $_, '<A ' );
+    next if ( $IX < 0 );
+    tr/|//d;
+    s/\sForm\s/ Form/;
+    s/\sForm<\/A>/<\/A>/;
+    if ( $PDF eq 'Y' ) {
+      s/\.(pdf|htm)"/.$1" TARGET=_top/;
+    }
+    $AX = index( $_, '</A>', $OX );
+    next if ( $AX < 0 );
+    $OX = index( $_, '>', $IX );
+    next if ( $OX < 0 || $OX >= $AX );
+    $OX += 1;
+    my $NAM = substr( $_, $OX, $AX - $OX );
+    $NAM =~ s/^\s+//;
+    $AX += 4;
+    my $pdffile = substr( $_, $IX, $AX - $IX );
+    $pdffile =~ s/href=/HREF=/;
+    $AX = index( $pdffile, 'HREF="' );
+    next if ( $AX < 0 );
+    $AX += 6;
+    $OX = index( $pdffile, '.pdf' );
+
+    if ( $OX > 6 ) {
+      $pdffile =
+          $NAM . '|'
+        . substr( $pdffile, 0, $AX )
+        . "ibex70.mpex?p=$IBEX&pdf="
+        . substr( $pdffile, $AX );
+    }
+    else {
+      $pdffile =
+          $NAM . '|'
+        . substr( $pdffile, 0, $AX )
+        . "ibex5b.mpex?w=ff&form=$FORM&p=$IBEX&f="
+        . substr( $pdffile, $AX );
+    }
+    push( @NUM, $pdffile );
+  }
+  close $fh;
+  @NUM = sort @NUM;
+  @NUM = map { ( split( /\|/, $_ ) )[1] } @NUM;
+  seq( 'Forms', \@NUM, $FORM, \@form_data );
+  $param_hash{'form_data'} = \@form_data;
+}
+
+## copy menu
+elsif ( $WHAT eq 'c' ) {
+  $param_hash{'display_data'} = 1;
+  my $copysdir =
+      $ROOT
+    . 'htdocs'
+    . $IBEX::DIR
+    . $ORG->{ mdtplsite }
+    . $IBEX::DIR . 'copys';
+  my ( $dfh, @NUM );
+  opendir( $dfh, $copysdir );
+  foreach my $FIL ( sort grep !/^\./, readdir( $dfh ) ) {
+    my $ainfo =
+        $FIL
+      . '|<A HREF="ibex1j.ibx?p='
+      . $IBEX . '&f='
+      . $FIL
+      . '" TARGET="_top">'
+      . $FIL . '</A>';
+    push( @NUM, $ainfo );
+  }
+  closedir( $dfh );
+  @NUM = map { ( split( /\|/, $_ ) )[1] } ( sort @NUM );
+  seq( 'Copies', \@NUM, $FORM, \@form_data );
+  $param_hash{'form_data'} = \@form_data;
+}
+
+## display instruction
+elsif ( $WHAT eq '1' ) {
+  my %chart_hash = (
+    'disp_inst'     => 1,
+    'inst_perm'     => $GRID->is_write(IBEX::Permission::INSTRUCTIONS()),
+    'insts_msg'     => 'Instruction can not be viewed or reprinted',
+    'reprint_label' => 'Reprint',
+  );
+  my $DAT;
+  foreach (@DATS) {
+    next unless ($_->{'nct'} == IBEX::EMR::NCT_INSTRUCTION() && $_->{'part'} eq $part_name);
+    my $header_match = make_header($_);
+    $DAT = $_;
+    if ($header_match eq $REPRINT) {
+      $chart_hash{'reprint'}     = $REPRINT;
+      $chart_hash{'ibex'}        = $IBEX;
+      $chart_hash{'insts_label'} = $part_name;
+      $chart_hash{'dte'}         = IBEX::Time::date2str($_->{'sys_time'});
+
+      my $drs = $IDB->select_row('SELECT first,last FROM drs WHERE num=?', $_->{'user'});
+      $chart_hash{'usr_name'}  = $drs->{'last'} . ', ' . $drs->{'first'};
+
+      $chart_hash{'inst'} = IBEX::Escape::chart_unescape($_->{'data'});
+      $chart_hash{'inst'} =~ s/\n/<BR>/g;
+      last;
+    }
+  }
+  if ($DAT->{'data'} =~ /\S/) {
+    if ($DAT->{'part'} eq 'PROCEDURES AND TESTS') {
+      my @parts = split(/<BR>/, $chart_hash{'inst'});
+      my ($found_table, $divider_count, $row_count, $cell_tag);
+      foreach(@parts) {
+        chomp;
+        if (/\Q+----/) {
+          $divider_count++;
+          if (!$found_table) {
+            $_ = '<table class="grid" style="empty-cells:show">';
+            $cell_tag = 'th';
+            $found_table = 1;
+          } else {
+            $_ = undef;
+            $cell_tag = 'td';
+            if ($divider_count == 3) {
+              $_ .= '</table>';
+              $divider_count = $row_count = $found_table = 0;
+            }
+          }
+        } elsif (/\|/ && $found_table) {
+          s/\s*\x1b&[^|]*\|/|/;
+          s/\|//;
+          my @cells = split(/\|/, $_);
+          foreach(@cells) {
+            s/\x1b//;
+            s/^\s+//;
+            s/\s+$//;
+          }
+          $_ = '<tr class="data_row' . ($row_count % 2 ? 0 : 1) . '"><' . $cell_tag . ' class="grid">' . join("</$cell_tag><$cell_tag class=\"grid\">", @cells) . "</$cell_tag></tr>";
+          $row_count++;
+        } elsif ($found_table || /\s*p1x\d+/ ) {
+          $_ = undef;
+        } elsif (/\x1b/) {
+          # Strip PCL control chars
+          s/\x1b[^<]*//;  # Strip to first '<' - this assumes there is HTML markup on the line
+        }
+      }
+      $chart_hash{'inst'} = join("<BR>\n", grep { defined } @parts);
+      $chart_hash{'inst'} =~ s/><BR>/>/g;
+      $chart_hash{'inst'} =~ s/(?:<BR>\n<BR>)+/<BR>/g;
+    } else {
+      # Procedures and Tests cannot be reprinted, so the printer logic is
+      # separated from the Procedures and Tests processing logic
+      $chart_hash{'prnt'} = [];
+      $chart_hash{'prnt_label'} = '<BR><BR>Printer';
+      $chart_hash{'usr_prn'} = $DRS->get_field('prn');
+
+      my $instruction_printer = $DRS->get_field('disprn');
+      my $found;
+      my $sql = 'SELECT descrip,num FROM dvc WHERE type IN (?,?,?,?) AND status=? AND pfunction=? AND site=?';
+      while ( my $res = $IDB->select_rows( $sql, 'P', 'I', 'W', 'D', 'Y', 'D', $SITE ) ) {
+        $chart_hash{'prnt_inst'}  = 1;
+        my $matched_printer = $instruction_printer == $res->{'num'};
+        if ($matched_printer) {
+          $found = 1;
+        }
+        push @{$chart_hash{'prnt'}}, {
+          'rad_val'  => $res->{'num'},
+          'rad_name' => $res->{'descrip'},
+          'rad_sel'  => $matched_printer,
+        };
+      }
+      $chart_hash{'has_printer'} = ($chart_hash{'usr_prn'} || $found);
+    }
+  }
+
+  push @chart_data, \%chart_hash;
+}
+
+## display form
+elsif ( $WHAT eq '0' || $WHAT eq 'ff' ) {
+  my %chart_hash;
+  $chart_hash{'disp_frm'} = 1;
+  $chart_hash{'frm_perm'} = $GRID->is_write( IBEX::Permission::FORMS() );
+  $chart_hash{'ibex'} = $IBEX;
+
+  if ( $WHAT eq 'ff' ) {
+    $chart_hash{'prnt_frm'} = 1;
+    my $infile =
+        $ROOT
+      . 'htdocs'
+      . $IBEX::DIR
+      . $ORG->{ mdtplsite }
+      . $IBEX::DIR . 'forms'
+      . $IBEX::DIR
+      . $FILE;
+    my ( $fh, @prnt, $CX );
+    open( $fh, $infile );
+    while ( <$fh> ) {
+      next if ( index( $_, '<!--HPI-->' ) > -1 );
+      last if ( /SUBMIT/i && ( /\=Enter/ || /\" ?Enter ?\"/ ) );
+      push @prnt, { line => $_ };
+    }
+    $chart_hash{ 'form_print' } = \@prnt;
+    close $fh;
+  }
+  elsif ( $WHAT eq '0' ) {
+    $chart_hash{'reprint'} = $REPRINT;
+    my $formfield;
+    foreach my $data (@DATS) {
+      my $header_match = make_header($data);
+      if ($header_match eq $REPRINT && $data->{'nct'} == IBEX::EMR::NCT_FORM()) {
+        $chart_hash{'reprint_prn'} = 1;
+
+        my $drs = $IDB->select_row('SELECT first,last FROM drs WHERE num=?', $data->{'user'});
+        $chart_hash{'usr_name'} = $drs->{'last'} . ', ' . $drs->{'first'};
+
+        $chart_hash{'dte'} = IBEX::Time::date2str($data->{'sys_time'});
+        $chart_hash{'frm'} = $data->{'part'};
+        $formfield = $data->{'data'};
+        last;
+      }
+    }
+    my ( $HD, $abnormal ) = IBEX::CHARTING::formdata( $formfield, 'html' );
+    $chart_hash{ 'frm_data' } = $HD;
+  }
+  my ( @printer_info, $FOUND, @cpys );
+  my $frm_printer = $DRS->get_field('frmprn');
+  my $sql = 'SELECT descrip,num FROM dvc WHERE type IN (?,?,?,?) AND status=? AND pfunction=? AND site=? order by descrip';
+  while (my $res = $IDB->select_rows($sql, 'P', 'I', 'W', 'D', 'Y', 'F', $SITE)) {
+    my $matched_printer = $frm_printer == $res->{'num'};
+    if ($matched_printer) {
+      $FOUND = 1;
+    }
+    push @printer_info, {'rad_val'  => $res->{'num'},
+                         'rad_name' => $res->{'descrip'},
+                         'rad_sel'  => $matched_printer,
+    };
+  }
+  if ( @printer_info > 1 ) {
+    $chart_hash{'prnt_num'}   = 1;
+    $chart_hash{'prnt_label'} = 'Printer';
+
+    ## if we didn't find the printer, select the first one
+    $printer_info[0]->{'rad_sel'} = 1 unless $frm_printer && $FOUND;
+
+    $chart_hash{'prnt'} = \@printer_info;
+  }
+  elsif (@printer_info == 1) {
+    $chart_hash{'usr_prn'} = $printer_info[0]->{'rad_val'};
+  }
+  else {
+    $chart_hash{'usr_prn'} = $frm_printer;
+  }
+
+  $chart_hash{'copies_label'} = 'Copies';
+  my $copy_setting = $page->org->org_options->get_option(IBEX::OrgOptions::NUM_COPIES_FORMS());
+  for my $copy_count (0 .. 6) {
+    my $VALU = $copy_count == 0 ? '"none"' : $copy_count;
+    push @cpys, {
+      opt_val  => $VALU,
+      opt_name => $copy_count,
+      opt_sel  => ( $copy_setting eq $copy_count )
+    };
+  }
+  $chart_hash{'cpys'} = \@cpys;
+  $chart_hash{'frm_but'} = $WHAT eq 'ff' ? 'Enter' : 'Reprint';
+  push @chart_data, \%chart_hash;
+}
+
+## fax menu
+elsif ( $WHAT eq 'x' ) {
+  require 'lib26.ibx';
+
+  my $chart_hash = {
+      'fax'          => 1,
+      'ibex'         => $IBEX,
+      'fax_label'    => 'Fax',
+      'search_label' => 'Search',
+  };
+
+  my @faxtypes = ( { 'faxtype' => 'D', 'faxtype_desc' => 'Fax' } );
+  push @faxtypes,  { 'faxtype' => 'R', 'faxtype_desc' => 'Medication Reconciliation' } if $RECON;
+  push @faxtypes,  { 'faxtype' => 'S', 'faxtype_desc' => 'PulseCheck Summary' };
+  if ($RECON) {
+    push @faxtypes,  { 'faxtype' => 'M', 'faxtype_desc' => 'PulseCheck Summary with Medication Reconciliation' }
+  }
+  if ($page->org->org_options->get_option(IBEX::OrgOptions::CAREBRIDGE) eq IBEX::OrgOptions::YES() && -e $ORG->{ 'root' }.'soc'.$IBEX::DIR.substr($IBEX,0,4).$IBEX::DIR.substr($IBEX,4,2).$IBEX::DIR.$IBEX.'.pdf') {
+    push @faxtypes,  { 'faxtype' => 'C', 'faxtype_desc' => 'Summary of Care' };
+  }
+
+  my @print_view_names = split /\|/, $ORG->{ 'auxprint' };
+  my @enable_fax = (82 .. 86, 108, 120, 132);
+  for ( 0 .. 7 ) {
+    if ( substr( $ORG->{ 'prtset' }, $enable_fax[$_], 1 ) eq 'Y' ) {
+      push @faxtypes, { 'faxtype' => $_ + 1, 'faxtype_desc' => $print_view_names[$_] };
+    }
+  }
+
+  $chart_hash->{ 'faxtypes' } = \@faxtypes;
+
+  my $fax = {};
+  my $sql = "SELECT type,name,service,alienkey,doctor FROM trx
+             WHERE ibex=? AND site=? AND type=? AND status=? ORDER BY name";
+  while (my $res = $IDB->select_rows($sql, $IBEX, $SITE, 'F', 'A')) {
+    $fax->{$res->{'alienkey'}} = $res->{'name'};
+  }
+  if (my @nums = keys %{$fax}) {
+    $sql = 'SELECT num FROM fax WHERE num in ('.join(', ', ('?') x @nums).') and fax=?';
+    while (my $res = $IDB->select_rows($sql, @nums, '')) {
+      delete $fax->{$res->{'num'}};
+    }
+  }
+
+  IBEX::AJAX::ibex_super_search( 0 );
+  $chart_hash->{ 'inst_data' } = followup_contacts( $fax );
+  push @chart_data, $chart_hash;
+}
+
+# Rule display
+elsif ( $WHAT eq 'r' ) {
+  my %chart_hash;
+
+  $chart_hash{ 'norule_msg' } = 'No rules triggered for this patient';
+  $chart_hash{ 'ibex' }       = $IBEX;
+  if ( $SHOW_INACT ) {
+    $chart_hash{ 'link_info' } = 'Display only Active rules';
+  }
+  else {
+    $chart_hash{ 'link_info' } = 'Display All rules';
+    $chart_hash{ 'r_view' }    = '&i=1';
+  }
+
+  my $md_rule = substr( $patres->{'ord44'}, 0, 1);
+  my $rn_rule = substr( $patres->{'ord44'}, 1, 1);
+  my $md_tsg = substr( $patres->{'ord44'}, 2, 1);
+  my $rn_tsg = substr( $patres->{'ord44'}, 3, 1);
+  my $carebeacon = "risk_high.gif";
+
+  if ($RISK && (($md_rule eq 'Y' && $md_tsg eq 'Y') || ($rn_rule eq 'Y' && $rn_tsg eq 'Y'))) {
+    $chart_hash{'pat_rules'} = 'Patient Risk Management Rules';
+    $chart_hash{'only_risk_rules'} = 1;
+  }
+  else {
+    $chart_hash{'pat_rules'} = 'Patient Chart Rules';
+  }
+
+  use IBEX::Rules;
+  my $rules = IBEX::Rules->new( $IDB, $ORG );
+  my @events = $rules->get_events( $SITE, $IBEX, 'P' );
+  if ( @events ) {
+    my $rs = $rules->get_ruleset( 'ibexrules.xml', 1 );
+    if ( $rs ) {
+      my @ruleset;
+      foreach my $ar ( @events ) {
+
+        # All active triggered rules are displayed on the Chart View screen on initial display.
+        # If there are inactive triggered rules, the header name will be a link allowing the
+        # toggling of the all/active display.
+        my %h;
+        if ( $ar->{ 'status' } eq 'I' ) {
+          $chart_hash{ 'inact_rules' } = 1;
+          next if !$SHOW_INACT;
+        }
+
+        if ($RISK) {
+          next unless( $ar->{ 'risk_rule' } eq 'Y' && $ar->{ 'status' } ne 'I' && $carebeacon );
+        }
+
+        $h{ 'ibex' } = $IBEX;
+        my $r = $rs->get_rule_by_id( $ar->{ 'ruleid' } );
+        if ( !$r ) {
+          $h{ 'rule_noid' } = $ar->{ 'rulename' };
+          $h{ 'noid_msg' }  = 'Rule not found in rule set';
+          push @ruleset, \%h;
+          next;
+        }
+
+        $h{ 'carebeacon' } = $carebeacon if ( $ar->{ 'risk_rule' } eq 'Y' );
+
+        my $ld;
+        if ( $ar->{ 'status' } ne 'I' ) {
+          $h{ 'r_name' } = $r->get_name();
+          $h{ 'r_date' } = IBEX::Time::date2str( $ar->{ 'trxdate' } );
+          if ( $ar->{ 'status' } eq 'E' ) {
+            $ld = "Syntax Error occurred when processing this rule\nContact your system administrator";
+          } elsif ( $ar->{ 'status' } eq 'C' ) {
+            $ld = "Context Error occurred when processing this rule\nIncorrect site settings or invalid data entry can cause this to occur";
+          } else {
+            $ld = $r->get_long_description();
+          }
+        }
+        else {
+          $h{ 'r_name' } = '** ' . $r->get_name();
+          $h{ 'r_date' } = IBEX::Time::date2str( $ar->{ 'trxdate' } );
+          if ( $ar->{ 'inact_by_id' } eq 'E' || $ar->{ 'inact_by_id' } eq 'C' ) {
+            $h{ 'r_date' } .=
+                "' : " . ( $ar->{ 'inact_by_id' } eq 'E' ? 'Syntax' : 'Context' ) . ' Error corrected on '
+              . IBEX::Time::date2str( $ar->{ 'inact_date' } );
+          } else {
+            my $ir = $rs->get_rule_by_id( $ar->{ 'inact_by_id' } );
+            $h{ 'r_date' } .=
+                "' : Inactivated by '"
+              . $ir->get_name() . "' on "
+              . IBEX::Time::date2str( $ar->{ 'inact_date' } );
+            $ld = $r->get_long_description();
+          }
+        }
+        $h{ 'r_text' } = $r->get_rule();
+        if ( $ld ) {
+          $ld =~ s/\n/<BR>/g;
+          $h{ l_desc } = $ld;
+        }
+
+        # A rule's name is displayed as bold if it was flagged on the tracking board for the user, otherwise it is italics.
+        $h{ 't_class' } = (
+                       (
+                              $USER == $patres->{ 'doctor' }
+                           && $r->get_flag( 'flag_on_tracking' ) == 1
+                       )
+                         || ( $USER == $patres->{ 'primarynurse' }
+                         && $r->get_flag( 'rn_flag_on_tracking' ) == 1 )
+                         || $r->get_flag( 'tsg_flag' ) == 1
+        ) ? 'title_info' : 'moderate_info';
+
+        my $view_role =
+            ( $USER == $patres->{ 'doctor' } )       ? 'attview'
+          : ( $USER == $patres->{ 'primarynurse' } ) ? 'rnview'
+          :                                            undef;
+        if ( $view_role ) {
+
+          # If the user was signed up as MD or RN, the rule's text is displayed in normal font on the first viewing
+          # of the rule for that user even if it was already viewed by the other staff member signed up and the time
+          # of the viewing is stored. Otherwise the text is displayed in the weak font.
+          if ( $ar->{ $view_role } == 0 ) {
+            $h{ 'r_class' } = 'norm_info';
+            my $d = IBEX::Time::diff_seconds( $ar->{ 'trxdate' } );
+            $IDB->execute(
+              "UPDATE rul SET $view_role='$d' WHERE ibex='$IBEX' AND site=$SITE AND ruleid='$ar->{'ruleid'}'"
+            );
+          }
+          else {
+            $h{ 'r_class' } = 'weak_info';
+          }
+        }
+        else {
+
+          # If the user is not signed as the MD or RN, the rule's text is displayed in normal font if it has not
+          # been viewed or weak font if it has been viewed by either MD or RN.
+          $h{ 'r_class' } =
+            ( $ar->{ 'attview' } > 0 || $ar->{ 'rview' } > 0 )
+            ? 'weak_info'
+            : 'norm_info';
+        }
+        ( $h{ 'r_link' }, $h{ 'r_link_name' }, $h{ 'r_link_parent' } ) =
+          $rules->get_link_info( $r, $IBEX, $USER, $DRS->get_all_fields );
+
+        ( $h{ 'r_grp_link' }, $h{ 'r_grp_link_name' }, $h{ 'r_grp_link_parent' } ) =
+          $rules->get_group_link_info( $r, $IBEX, $USER, $DRS->get_all_fields );
+
+        push @ruleset, \%h;
+      }
+      $chart_hash{ 'rule_data' } = \@ruleset if @ruleset;
+    }
+    if ( !$rs ) {
+      $chart_hash{'no_rule'} = ( @events ) ? $IBEX::RULESET::ERROR : '';
+    }
+    elsif ( $patres->{ 'ord44' } ) {
+      my $new_ord44 = (
+                        (
+                          substr( $patres->{ 'ord44' }, 0, 1 ) eq 'Y'
+                            && $USER == $patres->{ 'doctor' }
+                        ) ? 'A' : substr( $patres->{ 'ord44' }, 0, 1 )
+                      )
+        . (
+            (
+              substr( $patres->{ 'ord44' }, 1, 1 ) eq 'Y'
+                && $USER == $patres->{ 'primarynurse' }
+            ) ? 'A' : substr( $patres->{ 'ord44' }, 1, 1 )
+          )
+        . (
+            (
+              substr( $patres->{ 'ord44' }, 0, 1 ) eq 'Y'
+                && substr( $patres->{ 'ord44' }, 2, 1 ) eq 'Y'
+                && $USER == $patres->{ 'doctor' }
+            ) ? 'A' : substr( $patres->{ 'ord44' }, 2, 1 )
+          )
+        . (
+            (
+              substr( $patres->{ 'ord44' }, 1, 1 ) eq 'Y'
+                && substr( $patres->{ 'ord44' }, 3, 1 ) eq 'Y'
+                && $USER == $patres->{ 'primarynurse' }
+            ) ? 'A' : substr( $patres->{ 'ord44' }, 3, 1 )
+          );
+      $IDB->execute(
+        "UPDATE pat SET ord44 = '$new_ord44' WHERE ibex='$IBEX' AND site=$SITE"
+      ) if $patres->{ 'ord44' } ne $new_ord44;
+    }
+  }
+  push @chart_data, \%chart_hash;
+}
+
+## CMS 95 score
+if ( $WHAT eq 'F' ) {
+  my ( @HPIS, %chart_hash );
+  my $GOTMDM = $page->org->org_options->get_option(IBEX::OrgOptions::MDM_SCORE()) eq IBEX::OrgOptions::YES();
+
+  $chart_hash{'cms_score'}   = 1;
+  $chart_hash{'score_label'} = 'Score';
+  if ( %names_from_chart ) {
+    my @st;
+    my $sql = 'SELECT id,misc FROM idx WHERE type=? AND site=?';
+    while (my $res = $IDB->select_rows($sql, 'Y', $nctcs)) {
+      push @st, $res->{ 'id' } if substr( $res->{ 'misc' }, 7, 1 ) eq 'Y';
+    }
+    $sql = 'SELECT num FROM nct WHERE num IN (' . (join ',', ('?') x keys %names_from_chart) .')'
+         . ' AND site=? AND doctype IN (' . (join ',', ('?') x @st) . ')';
+    while ( my $res = $IDB->select_rows($sql, (keys %names_from_chart), $ORG->{'nctcs'}, @st) ) {
+      push @HPIS, $res->{ 'num' };
+    }
+  }
+  my $CMS  = 5;
+  my $YEL  = "grid";
+  my $BLU  = "cms cms_result";
+  my $GRN  = "cms cms_select";
+  my $YELC = "cms_level";
+  my $GRNC = "cms_level_select";
+  my $SUR  = "cms cms_surpass";
+
+  my ( $HPI1, $HPI2, $HPI3, $HPI4, $HPI5 ) = ( $YEL ) x 5;
+  my ( $ROS1, $ROS2, $ROS3, $ROS4, $ROS5 ) = ( $YEL ) x 5;
+  my ( $HIS1, $HIS2, $HIS3, $HIS4, $HIS5 ) = ( $YEL ) x 5;
+  my ( $PHY1, $PHY2, $PHY3, $PHY4, $PHY5 ) = ( $YEL ) x 5;
+  my ( $MDM1, $MDM2, $MDM3, $MDM4, $MDM5 ) =
+    ( $GOTMDM ? $YEL : $BLU ) x 5;
+  my ( $HCF1, $HCF2, $HCF3, $HCF4, $HCF5 ) = ( $YELC ) x 5;
+
+  if ( scalar @HPIS > 0 ) {
+    my @cms;
+    $chart_hash{'hpi'} = 1;
+    my $obj = IBEX::CHARTSCORE->new( \@DATS, \@HPIS, $GOTMDM );
+
+    if ( $obj->get_cli() eq 'Y' ) {
+      $chart_hash{'ccmins_info'} =
+        'Critical care minutes have been documented on the patient. CMS score should not be billed in the case of critical care minutes.';
+    }
+
+    ( $CMS, my $hpi_desc, my $hpi_sec, my $hpi_stat ) =
+      $obj->get_hpi( $CMS );
+    if ( $hpi_sec > 0 ) {
+      if ( $hpi_sec < 2 ) { $HPI1 = $GRN; }
+      elsif ( $hpi_sec < 3 ) { $HPI1 = $SUR; $HPI2 = $GRN; }
+      elsif ( $hpi_sec < 4 ) {
+        $HPI1 = $SUR;
+        $HPI2 = $SUR;
+        $HPI3 = $GRN;
+      }
+      else {
+        $HPI1 = $SUR;
+        $HPI2 = $SUR;
+        $HPI3 = $SUR;
+        $HPI4 = $SUR;
+        $HPI5 = $GRN;
+      }
+    }
+    push @cms, &scc( $hpi_desc, $hpi_sec, $hpi_stat );
+
+    ( $CMS, my $ros_desc, my $ros_sec, my $ros_stat ) =
+      $obj->get_ros( $CMS );
+    if ( $ros_sec < 1 ) { $ROS1 = $GRN; }
+    elsif ( $ros_sec < 2 ) { $ROS1 = $SUR; $ROS2 = $SUR; $ROS3 = $GRN; }
+    elsif ( $ros_sec < 10 ) {
+      $ROS1 = $SUR;
+      $ROS2 = $SUR;
+      $ROS3 = $SUR;
+      $ROS4 = $GRN;
+    }
+    else {
+      $ROS1 = $SUR;
+      $ROS2 = $SUR;
+      $ROS3 = $SUR;
+      $ROS4 = $SUR;
+      $ROS5 = $GRN;
+    }
+    my $roshref = &scc( $ros_desc, $ros_sec, $ros_stat );
+    $roshref->{ 'cms_checked' } = 'checked systems';
+    push @cms, $roshref;
+
+    ( $CMS, my $his_desc, my $his_sec, my $his_stat ) =
+      $obj->get_his( $CMS );
+    if ( $his_sec < 1 ) { $HIS1 = $SUR; $HIS2 = $SUR; $HIS3 = $GRN; }
+    elsif ( $his_sec < 2 ) {
+      $HIS1 = $SUR;
+      $HIS2 = $SUR;
+      $HIS3 = $SUR;
+      $HIS4 = $GRN;
+    }
+    else {
+      $HIS1 = $SUR;
+      $HIS2 = $SUR;
+      $HIS3 = $SUR;
+      $HIS4 = $SUR;
+      $HIS5 = $GRN;
+    }
+    push @cms, &scc( $his_desc, $his_sec, $his_stat );
+
+    ( $CMS, my $phy_desc, my $phy_sec, my $com_sec, my $phy_stat ) =
+      $obj->get_phy( $CMS );
+    if ( $com_sec > 8 ) {
+      $PHY1 = $SUR;
+      $PHY2 = $SUR;
+      $PHY3 = $SUR;
+      $PHY4 = $SUR;
+      $PHY5 = $GRN;
+    }
+    elsif ( $com_sec > 5 ) {
+      $PHY1 = $SUR;
+      $PHY2 = $SUR;
+      $PHY3 = $SUR;
+      $PHY4 = $GRN;
+    }
+    elsif ( $phy_sec > 5 ) {
+      $PHY1 = $SUR;
+      $PHY2 = $SUR;
+      $PHY3 = $GRN;
+    }
+    elsif ( $phy_sec > 0 ) {
+      $PHY1 = $GRN;
+    }
+    push @cms, &scc( $phy_desc, $phy_sec, $phy_stat, $com_sec );
+
+    $chart_hash{'cms_result'} = \@cms;
+
+    if ( $GOTMDM ) {
+      $chart_hash{'got_mdm'} = 1;
+      ( $CMS,  my $mdm_desc, my $mdm_sec,  my $mdm_stat,  my $opt_rev,
+        my $data_rev, my $risk, my $opt_desc, my $data_desc, my $risk_desc
+      )  = $obj->get_mdm( $CMS );
+
+      if ( $mdm_sec == 1 ) {
+        $MDM1 = $GRN;
+      }
+      elsif ( $mdm_sec == 2 ) {
+        $MDM1 = $SUR;
+        $MDM2 = $GRN;
+      }
+      elsif ( $mdm_sec == 3 ) {
+        $MDM1 = $SUR;
+        $MDM2 = $SUR;
+        $MDM3 = $SUR;
+        $MDM4 = $GRN;
+      }
+      elsif ( $mdm_sec == 4 ) {
+        $MDM1 = $SUR;
+        $MDM2 = $SUR;
+        $MDM3 = $SUR;
+        $MDM4 = $SUR;
+        $MDM5 = $GRN;
+      }
+      if ( $opt_rev gt '' || $data_rev gt '' || $risk gt '' ) {
+        $chart_hash{'mdm_opt'}  = $opt_rev . ' ' . $opt_desc;
+        $chart_hash{'mdm_data'} = $data_rev . ' ' . $data_desc;
+        $chart_hash{'mdm_risk'} = $risk . ' ' . $risk_desc;
+        $chart_hash{'mdm_head'} = $mdm_desc;
+      }
+    }
+
+    if ( $CMS == 1 ) { $HCF1 = $GRNC; }
+    if ( $CMS == 2 ) { $HCF2 = $GRNC; }
+    if ( $CMS == 3 ) { $HCF3 = $GRNC; }
+    if ( $CMS == 4 ) { $HCF4 = $GRNC; }
+    if ( $CMS == 5 ) { $HCF5 = $GRNC; }
+
+    $chart_hash{'caveat_info'} = 'Emergency Caveat invoked'
+      if ( $obj->get_caveat() eq 'Y' );
+  }
+
+  $chart_hash{'coding_level'} = 'CMS Coding Level';
+  $chart_hash{'hpi_hdr'}      = 'History of Present Illness (HPI)';
+  $chart_hash{'ros_hdr'}      = 'Review of Systems (ROS)';
+  $chart_hash{'his_hdr'}      = 'Past Family/Social History (PFSH)';
+  $chart_hash{'phy_hdr'}      = 'Physical Exam';
+  $chart_hash{'mdm_hdr'}      = 'Medical Decision Making';
+
+  my @td;
+  $chart_hash{'cms'} = $CMS;
+
+  push @td,
+    &sca( $HCF1, 'I', $HPI1, $ROS1, $HIS1, $PHY1, $MDM1, 'Brief',
+          'None', 'None', '1-5 Elements',
+          'Straightforward' );
+  push @td,
+    &sca(
+          $HCF2,                      'II',
+          $HPI2,                      $ROS2,
+          $HIS2,                      $PHY2,
+          $MDM2,                      'Brief',
+          'Problem Pertinent',        'None',
+          'At least 6 Elements', 'Low Complexity'
+        );
+  push @td,
+    &sca(
+          $HCF3,                      'III',
+          $HPI3,                      $ROS3,
+          $HIS3,                      $PHY3,
+          $MDM3,                      'Brief',
+          'Problem Pertinent',        'None',
+          'At least 6 Elements', 'Moderate Complexity'
+        );
+  push @td,
+    &sca(
+          $HCF4,                             'IV',
+          $HPI4,                             $ROS4,
+          $HIS4,                             $PHY4,
+          $MDM4,                             'Extended',
+          'Extended',                        'Pertinent',
+          '2 Elements from 6 organ systems', 'Moderate Complexity'
+        );
+  push @td,
+    &sca(
+          $HCF5,                                'V',
+          $HPI5,                                $ROS5,
+          $HIS5,                                $PHY5,
+          $MDM5,                                'Extended',
+          'High Complexity',                    'Complete',
+          '2 Elements from at least 9 systems', 'High Complexity'
+        );
+
+  $chart_hash{'td_data'} = \@td;
+  push @chart_data, \%chart_hash;
+}
+## display index
+elsif ( $WHAT eq 'S' ) {
+  require IBEX::UserPreferences;
+  my $USER_PREFS = IBEX::UserPreferences->new($IDB, $USER);
+  my $saved_view = $USER_PREFS->get(IBEX::UserPreferences::CHART_VIEW());
+
+  my $DRSFILE =
+      $ROOT
+    . $IBEX::DIR . 'inc'
+    . $IBEX::DIR
+    . $SITE
+    . $IBEX::DIR . 'nct'
+    . $IBEX::DIR . 'drs'
+    . $IBEX::DIR
+    . $USER;
+
+  my $VIEWFILE = $DRSFILE . $IBEX::DIR . 'view.vue';
+
+  # 'defined' check is important here for "Default View" to work properly
+  unlink $VIEWFILE if (defined $VIEW && $VIEW !~ /\S/);
+  $VIEW = $saved_view if ($saved_view =~ /\S/ && !defined $VIEW);
+
+  my %chart_hash = (
+    'disp_index'       => 1,
+    'section_divclass' => 'SECTION_left',
+    'chart_contents'   => 'Contents',
+    'chart_persons'    => 'Persons',
+    'chart_docs'       => 'Documents',
+    'chart_omits'      => 'Omits',
+    'chart_options'    => 'Options',
+    'print_label'      => 'Print',
+    'printto_label'    => 'Print To',
+    'view_settings'    => 'View Settings',
+    'change_view'      => 'Change View',
+    'save_view'        => 'Save View',
+    'delete_view'      => 'Delete View',
+    'default_view'     => 'Default View',
+    'all_persons'      => 'Show All Persons',
+    'all_docs'         => 'All Doctors',
+    'all_rn'           => 'All Nurses',
+    'all_assc'         => 'All Associates',
+    'view_label'       => 'View',
+    'print_options'    => 'Print Options',
+    'print_std'        => 'Standard Chart',
+    'ibex'             => $IBEX,
+    'what'             => $WHAT,
+    'name_view'        => 'Name View',
+    'apply_label'      => 'Apply',
+    'all_contents'     => 'Show All Contents',
+    'sview'            => ($VIEW || $PARTIAL_VIEW),
+  );
+
+  if ( $VIEW ) {
+    my $VFILE = $DRSFILE . $IBEX::DIR . $VIEW;
+    copy( $VFILE, $VIEWFILE );
+  }
+  if ( $DELVIEW ) {
+    unlink( $DRSFILE . $IBEX::DIR . $DELVIEW );
+    unlink( $VIEWFILE );
+  }
+
+  my (
+       $CVIEW, $DVIEW, $UVIEW, $LVIEW, $IVIEW, $TVIEW,
+       $OVIEW, $NVIEW, $SVIEW, $YVIEW, $AVIEW
+     );
+  if ( open( my $fh, $VIEWFILE ) ) {
+    while ( <$fh> ) {
+      chomp $_;
+      my $VN = substr( $_, 0, 1 );
+      my $VV = substr( $_, 1 );
+      if    ( $VN eq 'c' ) { $CVIEW = $VV; }
+      elsif ( $VN eq 'd' ) { $DVIEW = $VV; }
+      elsif ( $VN eq 'u' ) { $UVIEW = $VV; }
+      elsif ( $VN eq 'l' ) { $LVIEW = $VV; }
+      elsif ( $VN eq 'i' ) { $IVIEW = $VV; }
+      elsif ( $VN eq 't' ) { $TVIEW = $VV; }
+      elsif ( $VN eq 'o' ) { $OVIEW = $VV; }
+      elsif ( $VN eq 'n' ) { $NVIEW = $VV; }
+      elsif ( $VN eq 's' ) { $SVIEW = $VV; }
+      elsif ( $VN eq 'y' ) { $YVIEW = $VV; }
+      elsif ( $VN eq 'a' ) { $AVIEW = $VV; }
+    }
+    close $fh;
+  }
+
+  $chart_hash{'all_docs_sel'} = 1 if ( $OVIEW );
+  $chart_hash{'all_rn_sel'}   = 1 if ( $NVIEW );
+  $chart_hash{'all_assc_sel'} = 1 if ( $SVIEW );
+
+  my ( @cont, $PREV, %SKPS, %seen );
+
+  my %selected_content;
+  foreach my $content (split /,/, $CVIEW) {
+    $selected_content{$content} = 1;
+  }
+
+  my ($QRY, @params);
+  if (!keys %names_from_chart) {
+    $QRY = 'doctype = ?';
+    @params = ('CORE');
+  }
+  else {
+    @params = keys %names_from_chart;
+    $QRY = '(num IN (' . (join ',', ('?') x @params) . ') OR (doctype=? AND status=?))';
+    push @params, 'CORE', 'A';
+  }
+  my $sql = "SELECT num,tname,hname,doctype,$SEQ FROM nct WHERE $QRY AND site=? ORDER by tname";
+  while (my $res = $IDB->select_rows($sql, @params, $ORG->{'nctcs'})) {
+    my @whole_list = $res->{'tname'} eq 'ADMIN'
+                   ? ($res->{'hname'})
+                   : ($res->{'tname'});
+
+    # If this NCT num had tnames for it stored in the Chart file, we have to
+    # use the tnames from the Chart instead of the database.  And there might
+    # be multiple names associated with a single NCT num.
+    if (ref $names_from_chart{ $res->{ 'num' } } eq ref {} && $res->{ 'tname' } ne 'ADMIN') {
+      @whole_list = keys %{ $names_from_chart{ $res->{'num'} } };
+      $names_from_chart{ $res->{'num'} } = undef;
+    }
+
+    foreach my $WHOLE ( @whole_list ) {
+      next if $seen{ $WHOLE }++;
+      if ( $res->{ $SEQ } < 1 ) {
+        $SKPS{ $res->{ 'num' } } = $WHOLE;
+        next;
+      }
+      my %cont = chk( 'c', $res->{ 'num' } );
+      $cont{ chk_sel } = $selected_content{ $res->{ 'num' } };
+      my $wholeval;
+	  if ($WHOLE eq 'AUDIT LOG')
+	  {
+		$WHOLE = 'AUDIT LOG';
+		$wholeval = $res->{'tname'};
+	  }
+	  else {
+		$wholeval = $WHOLE;
+	  }
+      $wholeval =~ tr/ //d;
+      $cont{ ibex }      = $IBEX;
+      $cont{ part_val }  = $wholeval;
+      $cont{ part_disp } = $WHOLE;
+      push @cont, \%cont;
+    }
+  }
+
+  @cont = sort { $a->{'part_disp'} cmp $b->{'part_disp'} } @cont;
+
+  $chart_hash{'content_data'} =  IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl(\@cont, 2);
+
+  if ( %SKPS ) {
+    $chart_hash{'omits'} = 1;
+    my @omits;
+    foreach (sort { lc $SKPS{ $a } cmp lc $SKPS{ $b } } keys %SKPS) {
+      my %omits = chk( 'c', $_ );
+      $omits{ part_disp } = $SKPS{ $_ };
+      if ( $selected_content{ $_ } ) {
+        my $skps = $SKPS{ $_ };
+        $skps =~ tr/ //d;
+        $omits{ chk_sel }  = 1;
+        $omits{ ibex }     = $IBEX;
+        $omits{ part_val } = $skps;
+      }
+      push @omits, \%omits;
+    }
+    $chart_hash{'omits_data'} =
+      IBEX::HTML::TEMPLATE::Utils::array_to_ibex48tmpl( \@omits, 2 );
+  }
+
+  my %checked_users;
+  foreach my $checked_user (split /,/, $UVIEW) {
+    $checked_users{$checked_user} = 1;
+  }
+
+  my ( $NUMS, %USRS );
+  foreach my $data (@DATS) {
+    next if $SKPS{$data->{'nct'}} || $data->{'nct'} == IBEX::EMR::NCT_KNOWN_ALLERGY();
+    $USRS{$data->{'user'}} = 1;
+  }
+
+  my @user_list = grep { /\S/ } keys %USRS;
+  $chart_hash{'usr_data'} = [];
+  $sql = 'SELECT num,first,last FROM drs WHERE num IN (' . join(',', @user_list) . ') ORDER BY last,first';
+  while (my $res = $IDB->select_rows($sql)) {
+    my %usr = chk( 'u', $res->{ 'num' } );
+    $usr{'chk_sel'} = 1 if $checked_users{ $res->{ 'num' } };
+    $usr{'usr_name'} = $res->{ 'last' } . ', ' . $res->{ 'first' };
+    push @{$chart_hash{'usr_data'}}, \%usr;
+  }
+
+  $chart_hash{'opt_data'} = [
+    &vue('l', 'l', $LVIEW, 'Expanded view'),
+    &vue('i', 'i', $IVIEW, 'Show deletes'),
+    &vue('t', 't', $TVIEW, 'Chronological by User Entered Time'),
+    &vue('t', 's', $TVIEW, 'Chronological by System Time'),
+    &vue('ms', 'y', $YVIEW, 'All my unsigned'), ##removed temporarily because of unsigned orders section
+    &vue('as', 'a', $AVIEW, 'All unsigned'),    ##removed temporarily because of unsigned orders section
+  ];
+
+  ## there's some wacky parallel array magic with multi-level hashes going on in IBEX::Printers
+  require IBEX::Printers;
+  my %PINFO = IBEX::Printers::printer_info( $IDB, $SITE );
+  my $default_printers = $PINFO{'pfunc'}->{'X'};
+  my @printer_ary;
+
+  my $user_default_printer = $DRS->get_field('prn');
+  for my $printer_count (0 .. $PINFO{'pcnt'}->{'X'}) {# number of default printers available
+    my $num = $default_printers->{'num'}->[$printer_count];
+    push @printer_ary, {
+      'desc' => $default_printers->{'descrip'}->[$printer_count],
+      'num'  => $num,
+      'sel'  => $num == $user_default_printer,
+    };
+  }
+  @printer_ary = sort { $a->{'desc'} cmp $b->{'desc'} } @printer_ary;
+
+  my @ap = split /\|/, $ORG->{ 'auxprint' };
+  my @as = ( 77, 78, 79, 80, 81, 103, 115, 127 ); ## list of org.prtset substring locations for individual printing
+  my @aux_prints_list;
+
+  for ( 0 .. 7 ) {
+    my $p_num;
+    if ( $ap[$_] && substr( $ORG->{ 'prtset' }, $as[$_], 1 ) eq 'Y' ) {
+      $p_num = ( $_ > 0 ) ? ( $_ + 1 ) : "";
+      push @aux_prints_list, { 'num' => "P$p_num", 'disp' => $ap[$_] };
+    }
+  }
+
+  # Since there is always a 'Standard Chart' printout selection, always get the printer list.
+  my @prn = map {
+    { p_num => $_->{ 'num' }, p_disp => $_->{ 'disp' }, ibex => $IBEX }
+  } @aux_prints_list;
+  $chart_hash{'prn_data'}  = \@prn;
+  $chart_hash{'prnt_list'} = \@printer_ary;
+
+  # Display the view settings only if there are any saved views.
+  my @views;
+  if ( opendir( my $fh, $DRSFILE ) ) {
+    foreach ( readdir( $fh ) ) {
+      push( @views, $_ ) if /(.+)\.vws/;
+    }
+    closedir( $fh );
+  }
+  if ( @views > 0 ) {
+    $chart_hash{'vws'} = 1;
+
+    $chart_hash{'vws_data'} = [];
+    foreach ( @views ) {
+      my $vws = $_;
+      $_ =~ tr/_/ /;
+      $_ =~ s/\.vws//;
+      if ( !-z "$DRSFILE" . $IBEX::DIR . "$vws" ) {
+        my $sel_view = $PARTIAL_VIEW || $VIEW;
+        push @{$chart_hash{'vws_data'}}, {
+          'rad_val'  => $vws,
+          'rad_d'    => $vws,
+          'rad_w'    => $WHAT,
+          'rad_disp' => $_,
+          'rad_sel'  => ( $sel_view eq $vws )
+        };
+      }
+    }
+  }
+  push @chart_data, \%chart_hash;
+}
+
+$param_hash{'chart_data'} = \@chart_data;
+html_output( \%param_hash );
+$page->bottom();
+exit;
+
+sub chk {
+  return ( chk_name => $_[0], chk_val => $_[1] );
+}
+
+# May receive a header that doesn't completely match a header generated by
+# IBEX::EMR (pieces are missing). Fix that here by assigning user-entered
+# time and recreating the header.
+# Do this the same way ibex4c does it in _forms_and_instructions(); this is bad
+# because it repeats code, and manually marshalls the data in question, but that
+# seems slightly better than doing it two different ways that happen to produce
+# the same output.
+sub make_header {
+  my $dat = shift;
+
+  my %check_data = %{$dat};
+  $check_data{'user_time'} ||= $check_data{'sys_time'};
+
+  my $new_header = join(':', @check_data{IBEX::EMR::LINE_HEADER()});
+
+  return $new_header;
+}
+
+sub vue {
+  my %vue = chk( $_[0], $_[1] );
+  $vue{ chk_sel } = 1 if ( $_[2] eq $_[1] );
+  $vue{ chk_disp } = $_[3];
+  return \%vue;
+}
+
+sub seq {
+  my ( $title, $rNUM, $FRM, $frm_data ) = @_;
+  my $SX = int( @{ $rNUM } / 3 );
+  $SX++ if ( @{ $rNUM } % 3 != 0 );
+  my $FX   = 0;
+  my $LX   = $SX;
+  my $list = lst( $FX, $LX, $rNUM );
+  $list->{ form_title } = $title if ( $FRM ne 'full' );
+  push @{ $frm_data }, $list;
+  $FX = $SX;
+  $LX = $SX * 2;
+  push @{ $frm_data }, lst( $FX, $LX, $rNUM );
+  $FX = $SX * 2;
+  $LX = @{ $rNUM };
+  push @{ $frm_data }, lst( $FX, $LX, $rNUM );
+}
+
+sub lst {
+  my ( $start, $end, $rNUM ) = @_;
+  my @lst = map { { 'name' => $rNUM->[$_] } } ( $start .. $end - 1 );
+  return { 'list_names' => \@lst, 'form_full' => 1 };
+}
+
+sub sca {
+  my %h = (
+            td_class => $_[0],
+            td_level => $_[1],
+            td_hpi   => $_[2],
+            td_ros   => $_[3],
+            td_his   => $_[4],
+            td_phy   => $_[5],
+            td_mdm   => $_[6],
+            hpi_desc => $_[7],
+            ros_desc => $_[8],
+            his_desc => $_[9],
+            phy_desc => $_[10],
+            mdm_desc => $_[11]
+          );
+  if ( $_[1] eq 'I' ) {
+    $h{ phy_tit } = "Specific abnormal and relevant negative findings of the examination of the affected or symptomatic body area(s) or organ system(s) should be documented. A notation of 'abnormal' without elaboration is sufficient.";
+  }
+  elsif ( $_[1] eq 'II' || $_[1] eq 'III' ) {
+    $h{ phy_tit } = "Abnormal or unexpected findings of the examination of the unaffected or asymptomatic body area(s) or organ system(s) should be described.";
+  }
+  elsif ( $_[1] eq 'IV' ) {
+    $h{ phy_tit } = "A brief statement or notation indicating 'negative' or 'normal' is sufficient to document normal findings related to unaffected area(s) or asymptomatic organ system(s).";
+  }
+  elsif ( $_[1] eq 'V' ) {
+    $h{ phy_tit } = "The medical record for a general multi-system examination should include findings about 8 or more of the 12 organs systems.";
+  }
+  return \%h;
+}
+
+sub scc {
+  my %h = ( cms_head => $_[0], cms_pts => $_[2] );
+  $h{ cms_desc } = $_[1] if ( $_[1] );
+  $h{ cms_sec }  = $_[3] if ( $_[3] );
+  $h{ mdm_opt }  = $_[4] if ( $_[4] );
+  $h{ mdm_data } = $_[5] if ( $_[5] );
+  $h{ mdm_risk } = $_[6] if ( $_[6] );
+  $h{ cms_checked } = 'checked sections';
+  if ( $_[3] =~ /\S/ ) {
+    $h{ cms_checked } = 'Elements';
+    $h{ cms_ext }     = 'Extended';
+  }
+  return \%h;
+}
+
+sub followup_contacts {
+  my $previous_faxes = shift;
+  my $heading = 'Followup<BR>Contacts';
+  my %follup_hash;
+  &est( \%follup_hash, 'fax', 'Followup Contacts',
+        $heading, '/ibex1o.mpex?mode=fax&followup=1&faxonly=1&search=' );
+  $follup_hash{ 'search_tab' }            = 50;
+  $follup_hash{ 'collect_tab' }           = 60;
+  $follup_hash{ search_res }              = 1;
+  $follup_hash{ enter_search_label }      = 'Enter Search';
+  $follup_hash{ search_results_label }    = 'Search Results';
+  $follup_hash{ selected_contacts_label } = 'Selected Contacts';
+
+  $follup_hash{ follup_data } = [
+    map {
+      {
+        follup_name => $previous_faxes->{ $_ },
+        follup_num  => $previous_faxes->{ $_ } . '^' . $_
+      }
+      } sort { $previous_faxes->{ $a } cmp $previous_faxes->{ $b } }
+      keys %{ $previous_faxes }
+  ];
+  return \%follup_hash;
+}
+
+sub est {
+  my $h = $_[0];
+  $h->{ url_txt } = $_[4];
+  $h->{ lbl }     = $_[3];
+  $h->{ ttl }     = $_[2];
+  $h->{ val }     = $_[1];
+  my $FOCUS = 'ONFOCUS="' . ss_init( $_[1], $_[4] ) . '"';
+  $h->{ focus } = $FOCUS;
+}
+
+sub ss_init {
+  my ( $prefix, $ajax ) = @_;
+  my $str =
+      "text_search_init('forma','"
+    . $prefix
+    . "_search_table','"
+    . $prefix
+    . "_search_text','"
+    . $prefix
+    . "_search_list','"
+    . $prefix
+    . "_collect_list','"
+    . $prefix
+    . "_collect_string','"
+    . $prefix
+    . "_search_index','"
+    . $prefix
+    . "_result_count','"
+    . $prefix
+    . "_search_anywhere'";
+  if ( $ajax ) { $str .= ", '$ajax'"; }
+  $str .= ')';
+  $str;
+}
+
+sub html_output {
+  my ( $param_hash ) = @_;
+  my %param_hash = %{ $param_hash };
+  
+  # Tell perl to write unicode to STDOUT, so we actually see the unicode characters
+  binmode(STDOUT, ":utf8");
+  
+  if ( $param_hash{'form_nofull'} ) {
+    print
+      '<LINK rel="stylesheet" type="text/css" href="/touchscreen.css" media="all" />',
+      "\n"
+      if ( $param_hash{'css_cond'} );
+    print
+      '<LINK rel="stylesheet" type="text/css" href="/stylesheet/Charting.css" media="all" />',
+      "\n";
+    if ( $param_hash{'show_menu'} ) {
+      print '<DIV CLASS="fixed_header" ID="fixed_header">', "\n",
+        '<span id="menuSpan">', $param_hash{'show_menu'}, '</span>',
+        "\n",
+        '</div>',                                       "\n",
+        '<DIV ID="fixed_content" class="font_bigger">', "\n";
+    }
+  }
+  if ( $param_hash{'display_data'} ) {
+    print '<CENTER><table border=0>', "\n", '<tr>', "\n";
+    foreach my $form ( @{ $param_hash{'form_data'} } ) {
+      if ( $form->{ form_full } ) {
+        print '<td>', "\n", '<UL CLASS=ibexlist>', "\n";
+        print '<LI>', $_->{ name }, '</LI><BR>', "\n"
+          foreach ( @{ $form->{ list_names } } );
+        print '</UL>', "\n", '</td>', "\n";
+      }
+    }
+    print '</tr>', "\n", '</table></CENTER>', "\n";
+  }
+
+  foreach my $cht ( @{ $param_hash{'chart_data'} } ) {
+
+    # Display Discharge Instructions
+    if ( $cht->{ disp_inst } ) {
+      if ( $cht->{ reprint } ) {
+        if ( $cht->{ inst_perm } ) {
+          print
+            '<FORM METHOD=POST NAME=reprint ACTION=ibex94.ibx TARGET="_top">',
+            "\n",
+            '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $cht->{'ibex'}, '">',
+            "\n",
+            '<INPUT TYPE=HIDDEN NAME="rpr" VALUE="', $cht->{ reprint },
+            '">',                                    "\n";
+        }
+        print '<DIV CLASS="title_info">', $cht->{ insts_label },
+          '&nbsp;(', $cht->{ dte }, ' ', $cht->{ usr_name }, ')</DIV>',
+          $cht->{ inst }, "\n";
+      }
+      if ( $cht->{ inst_perm } ) {
+        if ( $cht->{ prnt_inst } ) {
+          print $cht->{ prnt_label }, ":\n";
+          print '<INPUT TYPE=RADIO NAME=prn VALUE=', $_->{ rad_val },
+            ( ( $_->{ rad_sel } ) ? ' CHECKED' : '' ), '>',
+            $_->{ rad_name }, '&nbsp;', "\n"
+            foreach ( @{ $cht->{ prnt } } );
+        } else {
+          print '<INPUT TYPE=HIDDEN NAME="prn" VALUE="',
+            $cht->{ usr_prn }, '">', "\n";
+        }
+        if ($cht->{'has_printer'}) {
+          print '<INPUT TYPE=SUBMIT VALUE="', $cht->{ reprint_label }, '" NAME=junkrp></FORM>', "\n";
+        }
+      }
+      else {
+        print '<SPAN CLASS="strong_info">', $cht->{ insts_msg }, '</SPAN>', "\n";
+      }
+    }
+
+    # Display Forms
+    if ( $cht->{ disp_frm } ) {
+      if ( $cht->{ frm_perm } ) {
+        print qq[<FORM METHOD="POST" ACTION="ibex1j.ibx" TARGET=_top onsubmit="document.getElementById('submitBtn').disabled=true">],
+          "\n",
+          '<INPUT TYPE=HIDDEN NAME="ibex" VALUE="', $cht->{'ibex'}, '">',
+          "\n",
+          '<INPUT TYPE=HIDDEN NAME="print" VALUE="c">', "\n";
+      }
+      if ( $cht->{ prnt_frm } ) {
+        print '<CENTER>', "\n";
+        print $_->{ line }, "\n" foreach ( @{ $cht->{ form_print } } );
+      }
+      if ( $cht->{ reprint } ) {
+        print '<INPUT TYPE=HIDDEN NAME="0" VALUE="', $cht->{ reprint },
+          '">', "\n";
+        print '<DIV CLASS="title_info">', $cht->{ frm }, '&nbsp;(',
+          $cht->{ dte }, ' ', $cht->{ usr_name }, ')</DIV>', "\n"
+          if ( $cht->{ reprint_prn } );
+        print $cht->{ frm_data }, "\n";
+      }
+      if ( $cht->{ frm_perm } ) {
+        print '<TABLE CLASS="TEMPLATE">', "\n";
+        if ( $cht->{ prnt_num } ) {
+          print '<TR CLASS="template_row"><TD CLASS="template_footer">',
+            $cht->{ prnt_label }, ':', "\n";
+          print '<INPUT TYPE=RADIO NAME=prn VALUE=', $_->{ rad_val },
+            ( ( $_->{ rad_sel } ) ? ' CHECKED' : '' ), '>',
+            $_->{ rad_name }, '&nbsp;', "\n"
+            foreach ( @{ $cht->{ prnt } } );
+          print '</TD></TR>', "\n";
+        }
+        else {
+          print '<INPUT TYPE=HIDDEN NAME="prn" VALUE="',
+            $cht->{ usr_prn }, '">', "\n";
+        }
+      }
+      print '<TR CLASS="template_row"><TD CLASS="template_footer">',
+        $cht->{ copies_label }, ': <SELECT NAME=copies>', "\n";
+      print '<OPTION VALUE=', $_->{ opt_val },
+        ( ( $_->{ opt_sel } ) ? ' SELECTED' : '' ), '>',
+        $_->{ opt_name }, '</OPTION>', "\n"
+        foreach ( @{ $cht->{ cpys } } );
+      print '</SELECT>&nbsp;&nbsp;', "\n",
+        qq[<input type="submit" id="submitBtn" value="$cht->{'frm_but'}"></TD></TR></FORM></TABLE></CENTER>];
+    }
+
+    print <<EOHTML;
+    <table width="100%" border="1" bordercolor="#AAACAE" cellpadding="0" cellspacing="0" class="border_stl Content_table">
+    <tr>
+    <td style="padding:4px">
+EOHTML
+
+    # Fax
+    if ( $cht->{ fax } ) {
+        print <<EOHTML;
+<FORM METHOD="POST" NAME=forma ACTION="ibex4h.mpex">
+  <INPUT TYPE=HIDDEN NAME="w" VALUE="X">
+  <INPUT TYPE=HIDDEN NAME="n" VALUE="1">
+  <INPUT TYPE=HIDDEN NAME="p" VALUE="$cht->{'ibex'}">
+  <div align="right" id="topRow">
+    <span style="float:left;font-weight:bold">$cht->{ fax_label }</span>
+    <B>$cht->{ search_label }: </B>
+    <INPUT TYPE=TEXT SIZE=25 TABINDEX=1 VALUE="--$cht->{'inst_data'}->{ enter_search_label }--" NAME="fax_search_text" ONKEYPRESS="text_search_handle('','forma',true);" ONKEYDOWN="key_down_handle();" $cht->{'inst_data'}->{ focus }>
+    <INPUT TYPE=HIDDEN NAME="$cht->{'inst_data'}->{ val }_search_anywhere" VALUE="1">
+  </div>
+  <SPAN class="margin1" id="contentSpan" style="display:inline-block;">
+    <div class="padding">
+      $cht->{'inst_data'}->{ search_results_label }:<br>
+      <INPUT TYPE=HIDDEN NAME="fax_search_table" VALUE="$cht->{'inst_data'}->{ inst_str }">
+      <SELECT NAME="fax_search_list" $cht->{'inst_data'}->{ focus } TABINDEX=$cht->{'inst_data'}->{ search_tab } SIZE=6 ONKEYPRESS="select_and_wipe(this.options.selectedIndex);" ONKEYDOWN="select_and_wipe2(this.options.selectedIndex);" ONDBLCLICK="select_and_wipe(this.options.selectedIndex);">
+EOHTML
+        foreach ( @{ $cht->{'inst_data'}->{ follup_data } } ) {
+            print '<OPTION VALUE="', $_->{ follup_num }, '">', $_->{ follup_name }, '</OPTION>', "\n";
+        }
+        print <<EOHTML;
+      </SELECT>
+      <br><br>
+      $cht->{'inst_data'}->{ selected_contacts_label }:<BR>
+      <SELECT MULTIPLE NAME="fax_collect_list" $cht->{'inst_data'}->{ focus } TABINDEX=$cht->{'inst_data'}->{ collect_tab } SIZE=6 ONKEYDOWN="collect_handle(this.options.selectedIndex,'forma',false);" ONDBLCLICK="collect_handle(this.options.selectedIndex,'forma',true);">
+      </SELECT>
+      <INPUT TYPE=HIDDEN NAME="fax_collect_string" VALUE="$cht->{'inst_data'}->{ collect_str }">
+    </div>
+  </SPAN>
+  <div align="right" id="bottomDiv">
+    <select name="faxtype">
+EOHTML
+      foreach ( @{ $cht->{ faxtypes } } ) {
+          print '<option value="', $_->{ faxtype }, '">', $_->{ faxtype_desc }, '</option>', "\n";
+      }
+      print <<EOHTML;
+    </select>&nbsp;
+    <button type="button" class="btn size_med Blank_mid_normal" onClick="frmSubmit();" onmousedown="btnMouseDown(this);" title="$cht->{ cancel_label }">
+      <span class="btn_text">$cht->{ fax_label }</span>
+    </button>
+  </div>
+</FORM>
+<script type="text/javascript">
+var currentRatio = window.parent.document.getElementById('innerframeset').cols;
+document.body.onunload = function() { window.parent.document.getElementById('innerframeset').cols = currentRatio; }
+</script>
+EOHTML
+    }
+
+    # CMS Score
+    if ( $cht->{ cms_score } ) {
+      print '<b>', $cht->{ score_label }, '</b>', "\n";
+      if ( $cht->{ hpi } ) {
+        print '<div id="topRow">', "\n";
+        print '<CENTER><SPAN CLASS="strong_info">',
+          $cht->{ ccmins_info }, '</SPAN></CENTER>', "\n"
+          if ( $cht->{ ccmins_info } );
+        print '<BR><SPAN CLASS="strong_info">', $cht->{ caveat_info },
+          '</SPAN>', "\n"
+          if ( $cht->{ caveat_info } );
+        print '<BR></div>', "\n";
+      }
+      print '<INPUT TYPE=HIDDEN NAME="tid" VALUE="', $cht->{ cms },
+        '">',                                                      "\n",
+        '<SPAN class="margin2" id="contentSpan" style="display:block;overflow:auto;">',                 "\n",
+        '<table width="100%" class="border_stl" bgcolor="White">', "\n",
+        '<TR CLASS="grid_header">',                                "\n",
+        '<TH>', $cht->{ coding_level }, '</TH>', "\n",
+        '<TH>',             $cht->{ hpi_hdr }, '</TH>', "\n",
+        '<TH>',             $cht->{ ros_hdr }, '</TH>', "\n",
+        '<TH>',             $cht->{ his_hdr }, '</TH>', "\n",
+        '<TH colspan="2">', $cht->{ phy_hdr }, '</TH>', "\n",
+        '<TH>',             $cht->{ mdm_hdr }, '</TH>', "\n",
+        '</TR>',            "\n";
+      if ( $cht->{ hpi } ) {
+        print '<TR bgcolor="#999999" class="score" align="center">',
+          "\n",
+          '<TD>&nbsp;</TD>', "\n";
+        foreach ( @{ $cht->{ cms_result } } ) {
+          print '<TD class="border_result"';
+          print ' colspan="2"' if ( exists $_->{ 'cms_ext' } );
+          print '>';
+          print $_->{ 'cms_desc' }, ' ', $_->{ 'cms_checked' }, "\n"
+            if ( $_->{ 'cms_desc' } );
+          print "\n";
+          print ' ', $_->{ 'cms_sec' }, ' ', $_->{ 'cms_ext' }, "\n"
+            if ( $_->{ 'cms_sec' } );
+          print '</TD>', "\n";
+        }
+        print '<TD class="border_result">&nbsp;</TD>', "\n",
+          '</TR>', "\n";
+      }
+      foreach ( @{ $cht->{ td_data } } ) {
+        print '<TR>', "\n",
+          '<TD CLASS="', $_->{ td_class }, '">', $_->{ td_level },
+          '</TD>',       "\n",
+          '<TD CLASS="', $_->{ td_hpi },
+          '" style="border-bottom: 1px solid #CCCCCC">',
+          $_->{ hpi_desc }, '</TD>', "\n",
+          '<TD CLASS="', $_->{ td_ros },
+          '" style="border-bottom: 1px solid #CCCCCC">',
+          $_->{ ros_desc }, '</TD>', "\n",
+          '<TD CLASS="', $_->{ td_his },
+          '" style="border-bottom: 1px solid #CCCCCC">',
+          $_->{ his_desc }, '</TD>', "\n",
+          '<TD CLASS="', $_->{ td_phy },
+          '" style="border-bottom: 1px solid #CCCCCC;border-right:0px">',
+          $_->{ phy_desc }, '</TD>', "\n",
+          '<td align="right" CLASS="', $_->{ td_phy },
+          '" style="border: 0px; border-bottom: 1px solid #CCCCCC;padding-right:4px">',
+          "\n",
+          '<IMG width="12" height="11" CLASS=icon src="rmi/images/info.gif" TITLE="',
+          $_->{ phy_tit }, '">', "\n",
+          '</td>', "\n",
+          '<TD CLASS="', $_->{ td_mdm }, ' border_score">',
+          $_->{ mdm_desc }, '</TD>', "\n",
+          '</TR>', "\n";
+      }
+      print '</TABLE>', "\n";
+      if ( $cht->{ got_mdm } ) {
+        print '<SPAN CLASS="cms_explain_bold padding">',
+          $cht->{ mdm_head }, '</SPAN>', "\n";
+        print '<BR><SPAN CLASS="cms_explain padding">',
+          $cht->{ mdm_opt }, '</SPAN>', "\n"
+          if ( $cht->{ mdm_opt } );
+        print ', <SPAN CLASS="cms_explain padding">',
+          $cht->{ mdm_data }, '</SPAN>', "\n"
+          if ( $cht->{ mdm_data } );
+        print ', <SPAN CLASS="cms_explain padding">',
+          $cht->{ mdm_risk }, '</SPAN>', "\n"
+          if ( $cht->{ mdm_risk } );
+      }
+      print '</SPAN>', "\n";
+    }
+
+    # Action->view
+    if ( $cht->{ disp_index } ) {
+
+      print
+        '<FORM METHOD=POST ACTION="ibex4c.mpex" TARGET="left" NAME=forma>',
+        "\n",
+        '<INPUT TYPE=HIDDEN NAME="w" VALUE="Q">', "\n",
+        '<INPUT TYPE=HIDDEN NAME="p" VALUE="', $cht->{'ibex'}, '">',
+        "\n",
+        '<INPUT TYPE="hidden" NAME="save">',   "\n",
+        '<INPUT TYPE="hidden" NAME="change">', "\n",
+        '<table width="100%" style="padding:4px;" border="0" cellpadding="0" cellspacing="0" id="contentTable">',
+        "\n",
+        '<tr id="topRow">',          "\n",
+        '<td align="left">',         "\n",
+        '<span class="title_info">', $cht->{ view_label }, '</span>',
+        "\n",
+        '</td>',                                         "\n",
+        '<td align="right" style="padding-right:4px;">', "\n",
+        '<SELECT NAME="vws" id="vws" class="font_normal" onChange="change_view();">',
+        "\n",
+        '<OPTION VALUE="" SELECTED>', $cht->{ default_view },
+        '</OPTION>',                  "\n";
+      if ( $cht->{ vws } ) {
+        print '<OPTION VALUE="', $_->{ rad_val }, '"',
+          ( ( $_->{ rad_sel } ) ? ' SELECTED' : '' ), '>',
+          $_->{ rad_disp }, '</OPTION>', "\n"
+          foreach ( @{ $cht->{ vws_data } } );
+      }
+      print '</SELECT>&nbsp;', "\n";
+      if ( $cht->{ vws } ) {
+        if ( $cht->{ sview } ) {
+          print
+            '<button type="button" class="btn size_med Blank_mid_normal" onClick="delete_view();" onmousedown="btnMouseDown(this);" title="',
+            $cht->{ delete_view }, '">', "\n",
+            '<span class="btn_text nowrap">', $cht->{ delete_view }, '</span>',
+            "\n",
+            '</button>', "\n";
+        }
+        else {
+          print '<button type="button" class="btn size_med"></button>',
+            "\n";
+        }
+      }
+      print '</td></tr></table>', "\n",
+        '<div id="contentSpan" style="overflow:auto;overflow-y:scroll;overflow-x:auto;height:100%;" class="margin3">', "\n",
+        '<table width="100%" BORDER=0 CELLPADDING=0 CELLSPACING=0>',
+        "\n",
+        '<tr>',         "\n",
+        '<td>',         "\n",
+        '<DIV CLASS="', $cht->{ section_divclass },
+        ' padding" style="overflow:hidden;" ONCLICK="',
+        "accordian(getElementById('acc_1_img'),'acc_1');",
+        '"><IMG NAME="lst" ID="acc_1_img" CLASS="icon" SRC="/rmi/images/down.gif" style="float:left;margin-top:4px;">',
+        "\n",
+        '<span class="title_info" style="float:left;">', $cht->{ print_options }, '</span>',
+        "\n",
+        '</DIV>', "\n",
+        '<DIV style="padding-left:22px;padding-top:4px;padding-bottom:4px" class="SHOW" id="acc_1">',
+        "\n",
+        $cht->{ print_label }, ':', "\n",
+        '<SELECT ID="w2" NAME="w2" class="font_normal">', "\n",
+        '<OPTION VALUE="" SELECTED>', $cht->{ print_std }, '</OPTION>',
+        "\n";
+      print '<OPTION VALUE="', $_->{ p_num }, '"',
+        ( ( $_->{ sel } ) ? ' SELECTED' : '' ), '>', $_->{ p_disp },
+        '</OPTION>', "\n"
+        foreach ( @{ $cht->{ prn_data } } );
+      print '</SELECT>', "\n",
+        '<SPAN style="padding-right:4px">', "\n",
+        $cht->{ printto_label }, ':', "\n",
+        '<SELECT ID="prn_sel" NAME="prn_sel" class="font_normal">', "\n";
+      print '<OPTION VALUE="', $_->{ num }, '"',
+        ( ( $_->{ sel } ) ? ' SELECTED' : '' ), '>', $_->{ desc },
+        '</OPTION>', "\n"
+        foreach ( @{ $cht->{ prnt_list } } );
+      print '</SELECT></span>', "\n",
+        '<span class="padding">', "\n",
+        '<button class="btn size_med Print_normal" NAME="prt_btn" VALUE="1" onClick="this.disabled = true; print_to(',
+        "'ibex4h.mpex?w=B&n=1&p=", $cht->{'ibex'}, "'",
+        ');return false;" onMouseDown="btnMouseDown(this);" onMouseUp="btnMouseUp(this);" onMouseOut="btnMouseUp(this);">',
+        "\n",
+        '<span class="btn_text" style="padding-left:10px">',
+        $cht->{ print_label }, '</span>', "\n",
+        '</button>',    "\n",
+        '</span>',      "\n",
+        '</DIV>',       "\n",
+        '<DIV CLASS="', $cht->{ section_divclass },
+        ' padding" style="overflow:hidden;" ONCLICK="accordian(getElementById(',
+        "'acc_2_img'),'acc_2'", ');">', "\n",
+        '<IMG NAME="lst" ID="acc_2_img" CLASS="icon" SRC="/rmi/images/down.gif" style="float:left;margin-top:4px;">',
+        "\n",
+        '<span class="title_info" style="float:left;">',
+        $cht->{ chart_persons }, '</span>', "\n",
+        '<span class="Content_position person nowrap" style="float:right;margin:-2px;">', "\n",
+        '<INPUT TYPE=CHECKBOX NAME="ap" onClick="checkAll(this,this.form.u);setCheckBoxes(this,',
+        "'persons'", ');">', $cht->{ all_persons }, "\n",
+        '<INPUT TYPE=CHECKBOX NAME="ud" onClick="setCheckBoxes(this,',
+        "'persons'", ',event);"',
+        ( ( $cht->{ all_docs_sel } ) ? ' CHECKED' : '' ), '>',
+        $cht->{ all_docs }, "\n",
+        '<INPUT TYPE=CHECKBOX NAME="un" onClick="setCheckBoxes(this,',
+        "'persons'", ',event);"',
+        ( ( $cht->{ all_rn_sel } ) ? ' CHECKED' : '' ), '>',
+        $cht->{ all_rn }, "\n",
+        '<INPUT TYPE=CHECKBOX NAME="ua" onClick="setCheckBoxes(this,',
+        "'persons'", ',event);"',
+        ( ( $cht->{ all_assc_sel } ) ? ' CHECKED' : '' ), '>',
+        $cht->{ all_assc }, "\n",
+        '</span>',                                  "\n",
+        '</DIV>',                                   "\n",
+        '<DIV class="SHOW Chart_show" id="acc_2">', "\n";
+      print '<INPUT TYPE=CHECKBOX NAME="', $_->{ chk_name },
+        '" VALUE="', $_->{ chk_val }, '"',
+        ( ( $_->{ chk_sel } ) ? ' CHECKED' : '' ),
+        ' onClick="setCheckBoxes(this,', "'persons'", ');">',
+        $_->{ usr_name }, '<BR>', "\n"
+        foreach ( @{ $cht->{ usr_data } } );
+      print '</DIV>', "\n",
+        '<DIV CLASS="', $cht->{ section_divclass },
+        ' padding" style="overflow:hidden;" ONCLICK="accordian(getElementById(',
+        "'acc_3_img'),'acc_3'", ');">', "\n",
+        '<IMG NAME="lst" ID="acc_3_img" CLASS="icon" SRC="/rmi/images/down.gif" style="float:left;margin-top:4px;">',
+        "\n",
+        '<span class="title_info" style="float:left;">',       $cht->{ chart_contents },
+        '</span>',                         "\n",
+        '<span class="Content_position person nowrap" style="float:right;margin:-2px;">', "\n",
+        '<INPUT TYPE=CHECKBOX NAME="ac" onClick="checkAll(this,this.form.c);">',
+        $cht->{ all_contents }, "\n",
+        '</span>',                                  "\n",
+        '</DIV>',                                   "\n",
+        '<DIV class="SHOW Chart_show" id="acc_3">', "\n",
+        '<TABLE BORDER=0 WIDTH = "100%" cellpadding="0" cellspacing="0" class="border_stl">',
+        "\n";
+
+      print_checkbox_columns( $cht->{ content_data } );
+
+      if ( $cht->{ omits } ) {
+        print '<TR colspan=2><TD><br><DIV CLASS="title_info">',
+          $cht->{ chart_omits }, ':</DIV></TD></TR>', "\n";
+        print_checkbox_columns( $cht->{ omits_data } );
+      }
+      print '</TABLE>', "\n", '</DIV>', "\n",
+        '<DIV CLASS="', $cht->{ section_divclass },
+        ' padding" style="overflow:hidden;" ONCLICK="accordian(getElementById(',
+        "'acc_4_img'),'acc_4'", ');">', "\n",
+        '<IMG NAME="lst" ID="acc_4_img" CLASS="icon" SRC="/rmi/images/down.gif" style="float:left;margin-top:4px;">',
+        "\n",
+        '<span class="title_info" style="float:left;">', $cht->{ chart_options }, '</span>',
+        "\n",
+        '</DIV>',                                   "\n",
+        '<DIV class="SHOW Chart_show" id="acc_4">', "\n";
+      print '<INPUT TYPE="checkbox" name="', $_->{ chk_name },
+        '" value="', $_->{ chk_val }, '"',
+        ( ( $_->{ chk_sel } ) ? ' checked' : '' ),
+        ' onclick="setCheckBoxes(this,', "'options'", ')">',
+        $_->{ chk_disp }, '<br>', "\n"
+        foreach ( @{ $cht->{ opt_data } } );
+      print '</DIV></td></TR></table>', "\n",
+        '</div>', "\n",
+        '<div align="right" style="padding-right:4px;padding-top:2px" id="bottomDiv">',
+        "\n",
+        '<INPUT TYPE=TEXT SIZE=20 MAXLENGTH=30 NAME="viewname" VALUE="',
+        $cht->{ name_view },
+        '" onFocus="clearText(this)" class="font_smaller">', "\n",
+        '<span style="padding-right:4px;padding-left:4px">', "\n",
+        '<button type="button" NAME=save_view class="btn size_med Blank_mid_normal" onClick="checkView(this.form.save_view);" onmousedown="btnMouseDown(this);" title="',
+        $cht->{ save_view }, '">', "\n",
+        '<span class="btn_text">', $cht->{ save_view }, '</span>', "\n",
+        '</button>',               "\n",
+        '</span>',                 "\n",
+        '<button type="button" NAME=chg_view class="btn size_med Blank_mid_normal" onClick="checkView(this.form.chg_view);" onmousedown="btnMouseDown(this);">',
+        "\n",
+        '<span class="btn_text">', $cht->{ apply_label }, '</span>',
+        "\n",
+        '</button>', "\n",
+        '</div>',    "\n",
+        '</FORM>',   "\n";
+    }
+
+    # Patient Rules
+    if ( $cht->{ pat_rules } ) {
+      print '<DIV CLASS="title_info">';
+      my $link_to_all = $cht->{'inact_rules'} || $cht->{'only_risk_rules'};
+      if ($link_to_all) {
+        print qq[<A TARGET="right" TITLE="$cht->{'link_info'}" HREF="ibex5b.mpex?w=r&p=$cht->{'ibex'}$cht->{'r_view'}">];
+      }
+      print $cht->{'pat_rules'};
+      print '</A>' if $link_to_all;
+      print '</DIV><BR>', "\n";
+      if ( $cht->{ rule_data } ) {
+        foreach ( @{ $cht->{ rule_data } } ) {
+          if ( $_->{ rule_noid } ) {
+            print '<DIV CLASS="moderate info">', $_->{ rule_noid },
+              ': ', $_->{ noid_msg }, '</DIV>', "\n";
+          }
+          else {
+            print '<TABLE BORDER=0 WIDTH = "100%">', "\n",
+              '<TR><TD><SPAN TITLE="', IBEX::Escape::html_escape ( $_->{ r_text } ), '" CLASS="',
+              $_->{ t_class }, '">', ($_->{carebeacon} ? '<IMG CLASS="icon" SRC="/rmi/images/'.$_->{carebeacon}.'"> ' : ' '), $_->{ r_name },
+              '</SPAN>&nbsp;&nbsp;:&nbsp;&nbsp;', $_->{ r_date },
+              '</TD></TR>',                       "\n";
+            print '<TR><TD COLSPAN=10><SPAN CLASS="', $_->{ r_class },
+              '">', $_->{ l_desc }, '</SPAN></TD></TR>', "\n"
+              if ( $_->{ l_desc } );
+            print '<TR><TD><A ', $_->{ r_link_parent }, ' HREF="',
+              $_->{ r_link }, '">', $_->{ r_link_name },
+              '</A></TD></TR>', "\n"
+              if ( $_->{ r_link } );
+              
+            print '<TR><TD><A ', $_->{ r_grp_link_parent }, ' HREF="',
+              $_->{ r_grp_link }, '">', $_->{ r_grp_link_name },
+              '</A></TD></TR>', "\n"
+              if ( $_->{ r_grp_link } );  
+              
+              
+            print '</TABLE>', "\n";
+          }
+          print '<P>', "\n";
+        }
+      }
+      print '<SPAN CLASS="strong_info">', $cht->{ norule_msg },
+        '</SPAN><P>', $cht->{ no_rule }, "\n"
+        if ( $cht->{ no_rule } );
+    }
+    print '</td>', "\n", '</tr>', "\n", '</table>', "\n";
+  }
+  print '</DIV>', "\n" if ( $param_hash{'show_menu'} );
+}
+
+sub print_checkbox_columns {
+  my $list = shift;
+
+  foreach ( @{ $list->{ SUBSECTION_CELLS } } ) {
+    print '<TR>', "\n";
+    foreach ( @{ $_->{ SUBSECTION_ROW } } ) {
+      next unless $_->{part_disp} =~ /\S/;
+      print '<TD class="font_smaller">', "\n",
+        '<INPUT TYPE=CHECKBOX NAME="', $_->{ chk_name }, '" VALUE="',
+        $_->{ chk_val }, '"', ( ( $_->{ chk_sel } ) ? ' CHECKED' : '' ),
+        '>', "\n";
+      if ( $_->{ 'part_val' } ) {
+        print '<A class="ibexlist" HREF="ibex4c.mpex?p=',
+          $_->{ ibex }, '#', $_->{ part_val }, '" TARGET=left>',
+          $_->{ part_disp }, '</A>', "\n";
+      }
+      else {
+        print $_->{ part_disp }, "\n";
+      }
+      print '</TD>', "\n";
+    }
+    print '</TR>', "\n";
+  }
+
+  return;
+}

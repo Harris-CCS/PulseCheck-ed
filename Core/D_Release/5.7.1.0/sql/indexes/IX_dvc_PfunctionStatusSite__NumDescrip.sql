@@ -1,0 +1,17 @@
+USE [IBEX]
+GO
+
+SET ANSI_PADDING ON
+GO
+
+/****** Object:  Index [IX_dvc_PfunctionStatusSite__NumDescrip]    Script Date: 8/31/2018 9:43:28 AM ******/
+CREATE NONCLUSTERED INDEX [IX_dvc_PfunctionStatusSite__NumDescrip] ON [dbo].[dvc]
+(
+	[pfunction] ASC,
+	[site] ASC,
+	[status] ASC
+)
+INCLUDE ( 	[num],
+	[descrip]) WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON) ON [PRIMARY]
+GO
+

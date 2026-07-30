@@ -1,0 +1,298 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::SitePreferences;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant REQUIRED => {
+    'exittype'  => 1,
+    'exitcode'  => 1,
+    'gender'    => 1,
+    'dob'       => 1,
+    'language'  => 1,
+    'race'      => 1,
+    'ethnicity' => 1,
+    'diagnosis' => 1,
+};
+
+use constant HST_COLS => {
+    'hst.ibex'      => 1,
+    'hst.medrec'    => 1,
+    'hst.mname'     => 1,
+    'hst.suffix'    => 1,
+    'hst.ageunits'  => 1,
+    'hst.diagnosis' => 1,
+    'hst.gender_system' => 1,
+};
+
+use constant TRX_COLS => {
+    'trx.service' => 1,
+    'trx.trxdate' => 1,
+};
+
+use constant TIME_OF_DEATH_SVC => 1696;
+use constant PRELIMINARY_CAUSE_OF_DEATH => 'DN147';
+use constant TIME_OF_DEATH_LABEL => 'Pronounced at:';
+use constant PRELIMINARY_CAUSE_OF_DEATH_LABEL => 'Preliminary Cause of Death:';
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep61');
+
+my $gender_system = IBEX::SitePreferences->new($idb, $page->site)->get(IBEX::SitePreferences::ORG_PREFERENCES)->{'gender_system'};
+my $gender_system_label = IBEX::SitePreferences::GENDER_SYSTEM_TABLE()->{$gender_system};
+
+my ($FROMDATE, $THRUDATE, $DOGRID, %drill_downs, $drilling, $criteria, $legend, $limited, @dispos, $hst_col);
+my $params = IBEX::Utils::get_params();
+
+foreach (IBEX::Utils::parse_params($params)) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  if    ($NAM eq 'adfrom_val')        { $FROMDATE    = $VAL; }
+  elsif ($NAM eq 'adthru_val')        { $THRUDATE    = $VAL; }
+  elsif ($NAM eq 'dogrid')            { $DOGRID      = $VAL; }
+  elsif ($NAM eq 'drillb')            { $drilling = $VAL; }
+  elsif (substr($NAM, -2) eq 'rp')    { $drill_downs{substr( $NAM, 0, -2)} = 1; }
+  elsif ($NAM eq 'criteria')          { $criteria = $VAL; }
+  elsif ($NAM eq 'legend')            { $legend = $VAL; }
+  elsif ($NAM eq 'exitcode' || $NAM eq 'exittype') {
+    push @dispos, $VAL;
+    $hst_col = $NAM;
+  }
+}
+
+# Don't want columns to appear twice in the select list and also must handle columns
+# associated with demographics table (they must be removed from list).
+my %hst_cols = ( %{HST_COLS()}, (map { ("hst.$_" => 1) } keys %drill_downs, keys %{REQUIRED()}) );
+my (@demo_ids, @demo_types, %demo_maps);
+while ( my ( $key, $value ) = each %{IBEX::Patient::DEMOGRAPHICS_MAP()} ) {
+  next unless REQUIRED()->{$value};
+  push @demo_ids, $key;
+  push @demo_types, $value;
+  $demo_maps{$value} = $key;
+}
+delete $hst_cols{"hst.$_"} foreach (@demo_types);
+my $sql_cols = join ',', keys %hst_cols, keys %{TRX_COLS()}, 'demographics.type', 'demographics.id';
+
+my $dispo_vals = join ',', map { '?' } @dispos;
+
+my $from_date_dt = IBEX::Time::sql_datetime($FROMDATE);
+my $thru_date_dt = IBEX::Time::sql_datetime($THRUDATE);
+
+my %clinical_descriptions;
+# Get clinical ID descriptions from the clinical_id_info table
+my $sql = "SELECT description, clinical_id FROM clinical_id_info WHERE site = ? AND clinical_id IN (?, ?)";
+
+while (my $res = $idb->select_rows($sql, $page->site, TIME_OF_DEATH_SVC(), PRELIMINARY_CAUSE_OF_DEATH())) {
+  $clinical_descriptions{$res->{'clinical_id'}} = $res->{'description'};
+}
+
+my (@data, %patients, %ibexes, %demo_flag);
+
+## Find the active Final Dx (type Q, service 201) and time of death entries (type Q, service 210, alienkey TIME_OF_DEATH_SVC)
+my $sql = "SELECT $sql_cols
+           FROM hst
+           LEFT JOIN trx on hst.ibex = trx.ibex AND hst.site = trx.site AND
+                trx.status = ? AND trx.type = ? AND (trx.service = ? OR (trx.service = ? and trx.alienkey = ?))
+           LEFT JOIN demographics ON hst.ibex=demographics.ibex AND demographics.type IN (". join(',',(('?') x @demo_ids)) .")
+           WHERE hst.ibex_dt BETWEEN ? AND ? AND hst.site = ? AND hst.$hst_col in ($dispo_vals)";
+
+while (my $res = $idb->select_rows($sql, 'A', 'Q', 201, 210, TIME_OF_DEATH_SVC(), @demo_ids, $from_date_dt, $thru_date_dt, $page->site, @dispos)) {
+  unless (exists $patients{$res->{'ibex'}}) {
+    $patients{$res->{'ibex'}} = $res;
+  }
+
+  if ($res->{'service'} == 210) {
+    $patients{$res->{'ibex'}}->{'has_time_of_death'} = 1;
+  }
+  $ibexes{$res->{'ibex'}} = 1;
+
+  foreach my $typ ( 'language', 'race', 'ethnicity', 'gender', 'dob' ) {
+    next if $demo_flag{$res->{'ibex'}}{$typ};
+    if ( $demo_maps{$typ} ) {
+      if ($res->{'type'} eq $demo_maps{$typ}) {
+        $demo_flag{$res->{'ibex'}}{$typ} = 1 if $res->{'id'} =~ /\S/;
+      }
+    }
+    else {
+      $demo_flag{$res->{'ibex'}}{$typ} = 1 if $res->{$typ} =~ /\S/;
+    }
+  }
+}
+
+foreach my $ibx (keys %ibexes) {
+  my $demo_flag = 1;
+
+  if (ref $demo_flag{$ibx} eq ref {}) {
+    foreach my $type ('language', 'race', 'ethnicity', 'gender', 'dob') {
+  	  next if $demo_flag{$ibx}{$type};
+  	  $demo_flag = 0;
+  	}
+  }
+  else {
+    $demo_flag = 0;
+  }
+  $patients{$ibx}->{'demographics'} = $demo_flag;
+}
+
+my %death_or_demo;
+my $sql = "SELECT id, value, label, ibex FROM clinical_id WHERE site = ? AND id IN (?, ?)";
+
+while (my $res = $idb->select_rows($sql, $page->site, TIME_OF_DEATH_SVC(), PRELIMINARY_CAUSE_OF_DEATH())) {
+  next unless $ibexes{$res->{'ibex'}};
+  $death_or_demo{$res->{'ibex'}}->{$res->{'id'}} = $res->{'value'};
+  $clinical_descriptions{$res->{'id'}} = $res->{'label'} unless (exists $clinical_descriptions{$res->{'id'}});
+}
+
+my $meets_count = 0;
+my $total_cnt = 0;
+my (%medrecs, %no_medrecs);
+
+foreach my $patient (values %patients) {
+  my $pat_gender_code = IBEX::Patient::get_gender_code($patient->{'gender'}, $patient->{'gender_system'});
+  my $has_death_or_demo = $patient->{'demographics'} &&
+                          (($patient->{'has_time_of_death'} && $patient->{'diagnosis'}) || !$patient->{'has_time_of_death'}) &&
+                          (IBEX::Patient::is_male($pat_gender_code) || IBEX::Patient::is_female($pat_gender_code));
+
+    $patient->{'cause_of_death'} = $death_or_demo{$patient->{'ibex'}}->{PRELIMINARY_CAUSE_OF_DEATH()} || '';
+    $patient->{'diagnosis_date'} = $death_or_demo{$patient->{'ibex'}}->{TIME_OF_DEATH_SVC()} || '';
+
+  if ($patient->{'medrec'} =~ /\S/) {
+    unless (exists $medrecs{$patient->{'medrec'}}) {
+      $total_cnt++;
+    }
+    if ($has_death_or_demo && !exists $medrecs{$patient->{'medrec'}}->{'meets_criteria'}) {
+      $medrecs{$patient->{'medrec'}}->{'meets_criteria'} = 1;
+      $meets_count++;
+    }
+    push @{$medrecs{$patient->{'medrec'}}->{'patient_data'}}, $patient;
+  }
+  else {
+    unless (exists $no_medrecs{$patient->{'ibex'}}) {
+      $total_cnt++;
+    }
+    if ($has_death_or_demo && !exists $no_medrecs{$patient->{'ibex'}}->{'meets_criteria'}) {
+      $no_medrecs{$patient->{'ibex'}}->{'meets_criteria'} = 1;
+      $meets_count++;
+    }
+    push @{$no_medrecs{$patient->{'ibex'}}->{'patient_data'}}, $patient;
+  }
+}
+my $grid_file_name = 'rep61' . ($drilling ? 'drill' : '');
+my $GRIDFILE = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $BASEURL  = "rep61.ibx?adfrom_val=$FROMDATE&adthru_val=$THRUDATE&$hst_col=" . join "&$hst_col=", @dispos;
+
+my $REPORT = IBEX::Report::Dynamic->new($GRIDFILE);
+if( !$drilling ) {
+  my $havenot_cnt = $total_cnt - $meets_count;
+  my $div = $total_cnt > 0 ? $total_cnt : 1;
+
+  ## Make the header, with blank titles for the minutes, then the calculated values
+  $REPORT->set_header(['', qw(Numerator Denominator Percent)]);
+  if ($total_cnt > 0) {
+    my $have_pcnt =  $meets_count == 0 ? 0 : ($meets_count / $div) * 100;
+    my $havenot_pcnt = $havenot_cnt == 0 ? 0 : ($havenot_cnt / $div) * 100;
+    my $new_row = $REPORT->add_row('Meets Criteria', $meets_count || 0, $total_cnt, $have_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" checked VALUE="mc">');
+    my $new_row = $REPORT->add_row('Does not meet Criteria', $havenot_cnt || 0, $total_cnt, $havenot_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<INPUT TYPE=RADIO NAME="criteria" VALUE="dnmc">');
+    $REPORT->add_submit('Drill Down');
+  }
+
+  # hide filter and sort
+  $REPORT->hide_filter();
+  $REPORT->hide_sort();
+}
+else {
+  if ($DOGRID) {
+    $REPORT->extract($params);
+  }
+  else {
+    my @req_header = ($clinical_descriptions{TIME_OF_DEATH_SVC()} || TIME_OF_DEATH_LABEL(), $clinical_descriptions{PRELIMINARY_CAUSE_OF_DEATH()} || PRELIMINARY_CAUSE_OF_DEATH_LABEL());
+    my @req_vals   = ('diagnosis_date', 'cause_of_death');
+
+    $REPORT->drill_header($idb, \%drill_downs, $page->site, \$legend, 'N', \@req_header, 'rep61', REQUIRED());
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit = $sqllimit;
+    $limit =~ tr/0-9//dc;
+
+    my $cnt = 0;
+    my @results;
+    RESULTS: foreach my $data (values %medrecs, values %no_medrecs) {
+      if ($criteria eq 'mc' && $data->{'meets_criteria'} || $criteria eq 'dnmc' && !$data->{'meets_criteria'}) {
+        foreach my $patient (@{$data->{'patient_data'}}) {
+          if ($cnt++ >= $limit) {
+            $limited = $sqllimit;
+            last RESULTS;
+          }
+          push @results, $patient;
+        }
+      }
+    }
+
+    foreach my $patient (sort { $a->{'lname'} cmp $b->{'lname'} || $a->{'fname'} cmp $b->{'fname'} } @results) {
+      $REPORT->drill_output($patient, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, \@req_vals, 'rep61');
+    }
+  }
+  $BASEURL .= "&dogrid=rep61&drillb=$drilling&criteria=$criteria";
+  $BASEURL .= "&legend=$legend" if ($legend);
+}
+
+my $msg = $drilling ? ''
+  : '<br><br><b>Numerator (Meets Criteria)</b>: Patients who have these data elements documented: Language, ' .
+  $gender_system_label . ', Race, Ethnicity, DOB, and no Time of Death OR<br>' .
+  'Language, '. $gender_system_label . ', Race, Ethnicity, DOB, Time of Death and Final Dx<br>'.
+  '<b>Denominator</b>: Total unique patients for the specified date range with a Disposition Type or Disposition as selected on the previous page<br><br>' .
+  'Note: Drill-down totals may not match initial totals because the drill-down page displays all visits of a patient that is included in the numerator.';
+
+print $page->get_display,
+      '<center>',
+      IBEX::Time::date2str($FROMDATE), ' - ',
+      IBEX::Time::date2str($THRUDATE), $msg, '<br><br>',
+      "<!--Output Start-->\n",
+      '<form name="forma" action="', ($drilling ? 'ibex37.mpex' : 'rep61.ibx'), '" method="POST">',
+      '<table class="grid highlightable">', "\n";
+
+my $row_count = ($REPORT && $REPORT->row_count()) ? $REPORT->row_count() : 0;
+
+$REPORT->html_render($BASEURL) if $row_count;
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if ($legend =~ /\S/ && $row_count > 0);
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  }
+  elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited
+        . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $REPORT->drill_selects( 'rep61', $user, $page->org->get_all_fields() );
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep61.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;

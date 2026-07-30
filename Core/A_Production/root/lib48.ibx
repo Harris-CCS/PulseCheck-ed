@@ -1,0 +1,551 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::Escape;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Vital_signs;
+use IBEX::EMR;
+
+require 'lib34.ibx';
+
+1;
+
+#
+# Parameters:
+# $TID   - The Template number
+# $TNAME - The 'template' name
+# $SNAME - The 'section' name
+# $TFILE - The name of the file containing the template
+# $DFILE - The name of the file containing the chart data
+#
+# Returns:
+#   An string with the html text of the template with user data populated
+#
+sub lib48_template_row {
+  my ($TID, $TNAME, $SNAME, $TFILE, $DFILE) = @_;
+  my (@template, @chart);
+
+  my $INFILE;
+  return ('') unless open($INFILE, $TFILE);  # Don't waste time if the file can't be opened.
+  @template = <$INFILE>;
+  close $INFILE;
+
+  # Read the data for the user if it exists
+  if ($DFILE =~ /\S/) {
+
+    # If the data file can't be opened, operate as it this is a new entry
+    require IBEX::EMR::Line;
+    if (open(my $NCT, '<', $DFILE)) {
+      IBEX::CHART::file_lock($NCT, 1);
+      push @chart, IBEX::EMR::Line->new($_) foreach (<$NCT>);
+      close $NCT;
+    }
+  }
+
+  lib48_template_fill($TID, $TNAME, $SNAME, \@template, \@chart, 'Y');
+}
+
+# Parameters:
+# $TID   - The Template number
+# $TNAME - The 'template' name
+# $SNAME - The 'section' name
+# $template - pointer to an array of template lines
+# $chart    - pointer to an array of chart entries ( each entry must be a properhy defined hash pointer )
+# $match    -
+# $defaults - pointer to an array of fill values used as defaults (should only be supplied when on initial charting of the template section).
+# $VSCS     - Vital Signs code sharing site
+#
+# Returns:
+#   An string with the html text of the template with user data populated
+#
+sub lib48_template_fill {
+  my ($TID, $TNAME, $SNAME, $template, $chart, $match, $defaults, $VSCS) = @_;
+
+  my ($SELNAM, @SELVAL, @html, @order, %info, %line_segments);
+  my $EXTRA_CLASS = 'normal';# default .css style for extra data
+
+  # find the data for the entry that is associated with the current template
+  foreach my $emr_line (@{$chart}) {
+    unless (ref $emr_line eq 'IBEX::EMR::Line') {
+      require IBEX::EMR::Line;
+      $emr_line = IBEX::EMR::Line->new($emr_line);
+    }
+
+    if ($emr_line->nct() == $TID && $emr_line->part() eq $SNAME) {
+      # create a hash of the items/values
+      foreach my $segment (@{$emr_line->data()}) {
+        ## $key should be type^javascript_identifier
+        my $key = join '^', $segment->chart_writer(), $segment->javascript();
+        push @order, $key unless exists $info{$key};
+
+        ## TODO: clean this up so it uses the $segment instead of joining things now
+        my $value = join '^', $segment->value(), $segment->cbd(), $segment->abnormal(), $segment->clinical_id();
+        $value =~ s/\^+$//;
+        push @{ $info{$key} }, $value;
+        push @{ $line_segments{$key} }, $segment;
+      }
+      last;
+    }
+  }
+
+  my $skip = 1;
+  my $position = 0;
+  foreach my $LINE ( @{ $template } ) {
+    $position++;
+    # Render the <VITALSIGNS> tag
+    if ( $LINE =~ /\<VITALSIGNS[^>]*>/i ) {
+      my %vs_info;
+      for my $key ( keys %info ) {
+        my $sel = lc substr( $key, index( $key, '^')+4 ); #remove '^VVE'
+        $vs_info{$sel} = $info{$key}[0];
+      }
+      my $new_lines = render_vital_signs_tag($LINE, $VSCS, \%vs_info);
+      splice(@{$template}, $position, 0, @{$new_lines});
+      %info = ();
+      next;
+    }
+
+    # does the line have a '^H' that is not part of a '^^H'
+    if ( $LINE =~ /(=|=")\^H/ ) {
+      push @html, '<!--', $TNAME, '-->' . "\n";
+      $LINE = qq[<INPUT TYPE=HIDDEN NAME="^H" VALUE="] . IBEX::Escape::html_escape($SNAME) . qq[">\n];
+      $skip = 0;
+    }
+    next if ( $skip || $LINE !~ /\S/ );
+
+    # provide default values based on certian associations
+    if ( $match ne 'Y' && $TID eq '2' && $LINE =~ /<INPUT\s+TYPE\s*=\s*CHECKBOX\s+NAME\s*=\s*"[^"]+"\s+VALUE\s*=\s*"(HISTORIAN REPORTS |)([^\^"]+)/i ) {
+      my $value = uc $2;
+      $LINE =~ s/>/ CHECKED>/ if exists $defaults->{$value};
+    }
+
+    # Extract the name to perform identify the checkbox
+    if ( $LINE =~ /<INPUT\s+TYPE\s*=\s*CHECKBOX\sNAME\s*=\s*"([^"]+)"\s+VALUE\s*=\s*"([^"]+)"/i ) {
+      my $CHECKNAM = join '^', ( split /\^/, $1 )[ 1, 2 ];
+      if ( $match ne 'Y' ) {
+        my $TITLE = ( split /\^/, $2 )[0];
+        my $VALUE = $2;
+        $LINE =~ s/"\Q$VALUE\E"/"$VALUE" TITLE="$TITLE"/;
+      }
+      else {
+        # determine if there was a chart value showing that this checkbox is checked.
+        foreach ( @{ $info{ $CHECKNAM } } ) {
+          if ( $2 eq $_ ) {
+            $LINE =~ s/"\Q$_\E"/"$_" CHECKED/;
+            $_ = '';
+          }
+        }
+      }
+    }
+    elsif ( $match ne 'Y' || $LINE =~ /<INPUT\s+TYPE\s*=\s*HIDDEN/ ) {
+      # drop thru to the bottom to simply store the $LINE
+    }
+    # Select the list of values associated with the current name tag
+    elsif ( $LINE =~ /<SELECT\s+NAME\s*=\s*"([^"]+)"/i ) { #"
+      $SELNAM = join '^', ( split /\^/, $1 )[ 1, 2 ];
+      @SELVAL = ( $info{ $SELNAM } ) ? @{ $info{ $SELNAM } } : ();
+    }
+    # Handle 2 forms: 1 where there is an exact match, the other is where the template preceeds the value with '##<ID>##'
+    # Process the options associated with the select
+    elsif ( $LINE =~ /<OPTION.+VALUE\s*=\s*"([^"]+)".*>/i ) { #"
+      my $X = ( $1 =~ /^(##[^#]+##)/ ) ? $1 : '';
+      map { $_ = '' if ( $LINE =~ s/"\Q$X$_\E"/"$X$_" SELECTED/ ) } @SELVAL;    # Remove the individual option from the list
+    }
+    # Remove the data for the select after the options have been processed
+    elsif ( $LINE =~ /<\s*\/SELECT\s*>/i ) {
+      @{ $info{ $SELNAM } } = ();
+      $info{$SELNAM} = [grep { /\S/ } @SELVAL];
+      delete $info{ $SELNAM } if !@{ $info{ $SELNAM } };
+    }
+    # This must be the last of the '<INPUT *> formats to process a single line input box
+    # Match while skipping the textbox size info.
+    elsif ( $LINE =~ /<INPUT\s+\C*\s*NAME\s*=\s*"([^"]+)"\C*>/i ) { #"
+      my @input_name_parts = split /\^/, $1;
+      my $CHECKNAM = join '^', @input_name_parts[1, 2];
+      my $val = IBEX::Escape::html_escape($info{ $CHECKNAM }[0]);
+
+      ## handle entries which accidentally have cbd, clin id, etc on name and value side
+      if (scalar @input_name_parts > 3) {
+        my @val_parts = split /\^/, $val;
+        $val = $val_parts[0];
+
+        ## abnormal should stay on the value side, if it is there
+        if ($val_parts[2] =~ /\S/) {
+          $val .= '^^' . $val_parts[2];
+        }
+      }
+
+      if ( $LINE =~ /VALUE\s*=\s*"\s*"/i ) {
+        $LINE =~ s/VALUE\s*=\s*"\s*"/VALUE="$val"/i;
+      }
+      elsif ( $CHECKNAM =~ />/ ) {
+        $LINE =~ s/>(?=\s*$)/ VALUE="$val">/;
+      }
+      else {
+        $LINE =~ s/>/ VALUE="$val">/;
+      }
+
+      delete $info{ $CHECKNAM };
+    }
+    # Match while skipping the textbox size info.
+    elsif ( $LINE =~ /<TEXTAREA\s+\C*\s*NAME\s*=\s*"([^"]+)"/i ) { #"
+      my $CHECKNAM = join '^', ( split /\^/, $1 )[ 1, 2 ];
+
+      my $VAL = $line_segments{$CHECKNAM}[0];
+      $VAL = IBEX::Escape::html_escape($VAL->value()) if ref $VAL eq 'IBEX::EMR::Line::DataSegment';
+
+      $LINE =~ s/>\s*<\/TEXTAREA>/>$VAL<\/TEXTAREA>/i;
+      delete $info{ $CHECKNAM };
+    }
+    # The last style sheet class in the template will be used by the extra data textarea
+    elsif ( $LINE =~ /<TD\s\C*CLASS\s*=\S*"([^"]+)"/i ) { #"
+      $EXTRA_CLASS = $1;
+    }
+
+    push @html, $LINE;
+  }
+
+
+  # place any extra data not associated with the template in a separate textbox
+  if ( $match eq 'Y' && %info ) {
+    my $extradata;
+    use locale;
+    foreach my $key ( @order ) {
+      next if (!exists $info{ $key });
+      foreach my $DATA ( @{ $info{ $key } } ) {
+        next if ( $DATA !~ /\S/ );
+        my $PC = substr( $key, 0, 1 );
+        my $EC = ( split( /\^/, substr( $key, 1 ) ) )[0];
+        my $VAL = ( split( /\^/, $DATA ) )[0];
+        if ( $VAL =~ /\S/ ) {
+          if ( $PC =~ /^[YCcUuSsE]$/ ) {
+              $VAL =~ s/\n\n/\n/g;
+              $extradata .= "$EC $VAL, ";
+          }
+          elsif ( $PC =~ /^[DdNn]$/ ) {
+              $extradata .= $VAL . ', ';
+          }
+        }
+      }
+    }
+    $extradata =~ s/\s+/ /g;
+    $extradata =~ s/(^\s*|\s*$|<LF>|<BR>$|\,\s$)//g;
+    $extradata =~ s/(\.(\s)?\.)$/\./;
+    if ( substr( $extradata, -1 ) ne '.' ) { $extradata .= '.'; }
+    if ( $extradata =~ /[a-z0-9]/i ) {
+      push @html,
+        '</TABLE><TABLE class="client_template"><TR CLASS="template_row">'
+        . "\n"
+        . '<TD CLASS="rowlabel">Other<BR>'
+        . IBEX::Escape::html_escape($SNAME) . '</TD>' . "\n"
+        . '<TD CLASS="'
+        . $EXTRA_CLASS . '">'
+        . '<TEXTAREA NAME="^U" ID="'.IBEX::Escape::html_escape($SNAME).'" ROWS=4 COLS=60>'
+        . IBEX::Escape::html_escape($extradata)
+        . '</TEXTAREA>'
+        . '</TD></TR></TABLE>' . "\n";
+    }
+  }
+
+  return join '', @html;
+}
+
+#
+# Parameters:
+# $IDB - Open database (IBEX::DB)
+# $ORG - HASH reference used for template location info
+# $TID - Id number of the template to display
+# $FILE- the file used for the data stored for the patient
+#
+# Returns:
+#   An array with the html text of the template with user data populated (1 array element/template)
+#
+
+sub lib48_template_table {
+  my ( $IDB, $ORG, $TID, $FILE ) = @_;
+  my @html;
+
+  # The $TID^$TNAME format of the data changes the primary chart IDS when doing the store. Add the $TNAME later.
+  push @html, '<INPUT TYPE=HIDDEN NAME="^H" VALUE=';
+  my $TNAME;
+
+  # process the templates for the id selected
+  my $SQL =
+    'SELECT tname,hname,fname,gender,age,lvl,doctype,nextnum,chartview FROM nct '
+    . "WHERE num=$TID AND fname>' ' AND status='A' AND readonly<>'Y' AND site=$ORG->{'nctcs'} "
+    . 'ORDER BY hseq';
+  while ( my $res = $IDB->select_rows( $SQL ) ) {
+    $TNAME = $res->{ 'tname' };
+    my $TFILE =
+        $ORG->{ 'root' }
+      . 'htdocs'
+      . $IBEX::DIR
+      . $ORG->{ mdtplsite }
+      . $IBEX::DIR . 'parts'
+      . $IBEX::DIR
+      . $res->{ 'fname' } . '.txt';
+    push @html,
+      lib48_template_row( $TID, $TNAME, $res->{ 'hname' },
+                          $TFILE, $FILE );
+  }
+
+  # complete the contents of the transaction start entry
+  $html[0] .= '"' . IBEX::Escape::html_escape($TNAME) . '^' . $TID . '">' . "\n";
+
+  # The end allows the store to revert to standard template storing if nesting of templates is done
+  push @html, qq[<INPUT TYPE=HIDDEN NAME="^H" VALUE="] . IBEX::Escape::html_escape($TNAME) . qq[ END">\n];
+  return ( @html );
+}
+
+#
+# Parameters:
+# $USER - The ID number for the user
+# $TID - The ID number of the template to display
+# $TNAME - The NCT template title
+# $SNAME - The name associated with the template specification
+# $FILE - the file where the data is stored for the patient
+# $DATA - the address of the ARRAY of the data to be stored.
+#
+# Returns:
+# 0 for a failure to write the file
+#   1 for success
+#
+# The procedure stores the data in the file based on the $TID, $TNAME, $SNAME supplied
+# The "^H" data key can override the data section, in which case, the original values will be saved
+# and later be restored if an "^H$TNAME END" data key is encountered. This allows a single pass to
+# save chart info for multiple template sections.
+#
+
+sub lib48_template_store {
+  my ( $USER, $TID, $TNAME, $SNAME, $FILE, $DATA ) = @_;
+  my ( $POST, %POSTS, @BACK );
+
+  $POST = uc( $TID . '|' . $TNAME . '|' . $SNAME );
+  my $ORDER = 0;
+  foreach ( @$DATA ) {
+    my ( $NAM, $VAL ) = split /\|/, $_, 2;
+    $VAL =~ s/(^\s*|\s*$)//;
+    my $object_type = substr( $NAM, 1, 1 );
+    if ( substr( $NAM, 0, 1 ) eq '^' && $VAL =~ /\S/ ) {
+      if ( $object_type eq 'H' ) {
+        $VAL = uc( $VAL );
+        if ( index( $VAL, '^' ) > -1 )
+        { # this format (as created above) will revert back when the template section ends.
+          push @BACK, $POST;
+          ( $TNAME, $TID ) = split( '\^', $VAL );
+          $POST = join( '|', $TID, $TNAME, $SNAME );
+        }
+        elsif ( $VAL eq "$TNAME END" )
+        {    # revert back to previous $POST id
+          $POST = pop @BACK;
+          ( $TID, $TNAME, $SNAME ) = split( '', $POST );
+        }
+        else {    # Simply change the PART for the new element
+          $POST = join( '|', $TID, $TNAME, $VAL );
+        }
+        if ( !exists $POSTS{ $NAM } ) { $ORDER++; }
+      }
+      else {
+        my ($front, $codes);
+        $front = $VAL;
+        if ( $object_type ne 'C' && $object_type ne 'c' && $object_type ne 'U' ) {
+          if ($front =~ s/((?:\^[^^]*){1,3})$//) { # Up to 3 sequences of a caret followed by non-caret stuff (qcode; U for abnormal; clincal id)
+            $codes = $1;
+            my (undef, $qcode, $abnormal, $cid) = split(/\^/, $codes);
+            if ( ($qcode && $qcode !~ /^Q/) || ( $abnormal && $abnormal ne 'U') ) {
+              $front .= $codes; # If $codes wasn't parsable, put it back in $front, send it all to chart_escape
+              $codes = '';
+            }
+          }
+        }
+
+        $POSTS{ $POST }{ 'order' } = $ORDER;
+        push @{ $POSTS{ $POST }{ 'info' } }, $NAM . '=' . IBEX::Escape::chart_escape($front) . $codes;
+      }
+    }
+  }
+
+  my $SYSDATE = IBEX::Time::timestamp();
+  my $HDR     = $SYSDATE . ':' . $USER . ':';
+
+  # The elements are extracted and can now be stored
+  my $NCT;
+  if ( !open( $NCT, '>', $FILE ) ) { return 0; }
+  IBEX::CHART::file_lock( $NCT, 1 );
+
+  select( $NCT );
+  $| = 1;
+  select( STDOUT );
+
+  foreach my $post (
+    sort {
+      $POSTS{ $a }{ 'order' } <=> $POSTS{ $b }{ 'order' }
+    } keys %POSTS
+    )
+  {
+    print $NCT $HDR, '|', $post, '|',
+      join( '&', @{ $POSTS{ $post }{ 'info' } } ), "\n";
+  }
+  close $NCT;
+
+  return 1;
+}
+
+#
+# Parameters:
+# $IDB   - Open database (IBEX::DB)
+# $USER  - User number to be used for the lib34_on_chart_write operation
+# $PAGE  - The Page name used when an error occurs
+# $UID   - parameter value used for the source selection
+# $UFILE - The filename of the source data to be merged with the patient nct file
+# $IBEX  - The patient selector
+# $SITE  - The site selector for the patient
+# $ORG   - Reference to ORG information
+# $ARRIVED_CALL_IN_TIME - The call in time when merging a call in patient that has arrived
+#
+# Returns:
+# $msg - empty string if passes, error message if failed
+
+
+sub lib48_nct_merge {
+  my ( $IDB, $USER, $PAGE, $UID, $UFILE, $IBEX, $SITE, $ORG,
+       $ARRIVED_CALL_IN_TIME )
+    = @_;
+
+  my $msg;
+  $msg .= "No $PAGE entry selected<BR>" if ( length( $UID ) == 0 );
+  $msg .= 'No Patient selected<BR>'     if ( length( $IBEX ) != 14 );
+  return $msg if $msg;
+
+  $msg .= "$PAGE Information is no longer available<BR>" unless -e $UFILE;
+
+  my $PEMR = IBEX::EMR->new($SITE, $IBEX);
+  $msg .= "Patient information does not exist" unless $PEMR;
+  return $msg if $msg;
+
+  my $SQL = 'SELECT name FROM trx WHERE site = ? AND status = ? AND type = ? AND ibex = ?';
+  my %trx_name;
+  while ( my $res = $IDB->select_rows( $SQL, $SITE, 'A', 'S', $IBEX ) ) {
+    $trx_name{ $res->{ 'name' } } = $res->{ 'name' };
+  }
+
+  my $gtime;
+  my $res = $IDB->select_row(
+    'SELECT type,cip,cit,t,dept,ward,bed FROM grt WHERE site=? AND grt=?',
+    $SITE, $UID
+  );
+  if ( $res->{ 't' } ) {
+    $gtime = IBEX::Time::timestamp_no_seconds( $res->{ 't' } );
+
+    # create trx record for the Greet/Ambulance/Call In
+    my ( $gservice, $service_desc );
+    my $type = $res->{ 'type' };
+    if ( $type eq 'A' ) {
+      ( $gservice, $service_desc ) = ( 2, 'Ambulance' );
+    } elsif ( $type eq 'C' ) {
+      ( $gservice, $service_desc ) = ( 6, 'Call In' );
+    } elsif ( !$type && !$res->{ 'cit' } ) {
+      ( $gservice, $service_desc ) = ( 1, 'Greet' );
+    } elsif ( !$type && $res->{ 'cit' } == 100 ) {
+      if ( $UFILE =~ /\.grt$/ ) {
+        $gservice     = 1;
+        $service_desc = 'Greet';
+      } elsif ( $UFILE =~ /\.call$/ ) {
+        $gservice     = 6;
+        $service_desc = 'Call In';
+        $gtime        = $ARRIVED_CALL_IN_TIME;
+      }
+    }
+
+    my $dept = $res->{ 'dept' };
+    my $ward = $res->{ 'ward' };
+    my $bed  = $res->{ 'bed' };
+
+    # Have the 'Phone In' status apply to the patient
+    my $cip = $res->{ 'cip' };
+    if ( $cip eq 'Y' ) {
+      $IDB->execute('UPDATE pat set ord33=? WHERE site=? AND ibex=?', 'Y', $SITE, $IBEX);
+    }
+    if ( $trx_name{ "Time of $service_desc" } !~ /$service_desc/ ) {
+      my $mins = IBEX::Time::diff_minutes( $gtime, $IBEX ) || 1;
+      my $TRX = {
+        'mins'     => $mins,
+        'type'     => 'S',
+        'name'     => "Time of $service_desc",
+        'service'  => $gservice,
+        'trxdate'  => $gtime,
+        'thrudate' => $IBEX,
+      };
+
+      my $PAT = $IDB->select_row(
+        'select resident, doctor, drextender, primarynurse, extender, bed, dept, ward from pat where ibex=?', $IBEX
+      );
+
+      # Only if greet time is older than triage time then make a trx entry for Time Of Greet
+      my $greet_time = $gtime . '00';
+      if ( $greet_time < $IBEX && $service_desc eq 'Greet' ) {
+        my $trx_ref = $IDB->select_row(
+          'SELECT losecs FROM trx WHERE ibex=? AND site=? AND type=? AND service=? AND status=?',
+          $IBEX, $SITE, 'S', 1, 'A',
+        );
+        unless($trx_ref->{'losecs'}) {
+          IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, $TRX);
+        }
+        $IDB->execute(
+            "update pat set greet_time = ? where ibex = ? and site = ?",
+            $gtime, $IBEX, $SITE,
+        );
+      } elsif ( $service_desc ne 'Greet' ) {
+        IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT, $TRX);
+      }
+    }
+
+    # Remove the bed assignment reserved by the greet/ambulance.
+    if ( $ward =~ /\S/ ) {
+      require IBEX::Bed;
+      IBEX::Bed::update_bed({'bed' => $bed, 'ward' => $ward, 'dept' => $dept, 'site' => $SITE, 'new_status' => IBEX::Bed::EMPTY()});
+    }
+  }
+
+  if ( open my $SRC, '<', $UFILE ) {
+    IBEX::CHART::file_lock( $SRC, 1 );
+    if ($PEMR) {
+      chomp(my @raw_chartlines = <$SRC>);
+      $PEMR->write_lines(@raw_chartlines) or return "Could not merge data to patient chart, error was: " . $PEMR->get_last_error() . "<BR>";
+    }
+    close $SRC;
+    unlink $UFILE;
+  }
+  if ( $USER ) {
+    IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+  }
+
+  return '';
+}
+
+sub render_vital_signs_tag {
+  my ($LINE, $VSCS, $previous_vs) = @_;
+
+  my $vital_signs = IBEX::Vital_signs->new($VSCS, 1, $previous_vs);
+  $vital_signs->render_vs_fields();
+
+  my @vital_sign_html;
+
+  push @vital_sign_html, '<div id="vital-signs"></div>';
+  push @vital_sign_html, $vital_signs->add_validation_javascript();
+  push @vital_sign_html,
+      '<script type="text/javascript">
+          require(["../../javascript/vital_signs"],
+            function(VitalSigns){
+              VitalSigns.render("#vital-signs", {template: true});
+          });
+      </script>';
+
+
+  return \@vital_sign_html;
+
+}

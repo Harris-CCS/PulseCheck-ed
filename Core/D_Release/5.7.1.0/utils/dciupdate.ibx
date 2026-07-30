@@ -1,0 +1,264 @@
+##################################################################################################################
+#Purpose :
+# Update the DCI instructions(title) which was added / modified / deleted(Inactive) for the ExitWriter vendor "M".
+#
+#
+###################################################################################################################
+use Rest::Client;
+use XML::Simple;
+use POSIX qw(strftime);
+use DBI;
+
+use constant {
+  NEEDS_CONTENT => 'Needs content',
+  VENDOR_CODE   => 'M',
+  VERSION       => 'N/A',
+  DB_TRUNCATION_ERR => 8152,
+};
+
+my ($sql, $content_change_sql, $inactive_content_sql, $url, $ROOT, $dbh, $LOG);
+my ($yr, $mon, $day);
+
+BEGIN {
+  $dbh = DBI->connect( 'dbi:ODBC:IBEX') || die "Unable to connect to database: $DBI::errstr";
+
+  my $url_sql = "select root,dci_web_url from org where site=1";
+
+  my %org = %{$dbh->selectrow_hashref($url_sql)};
+  $url = $org{ 'dci_web_url'};
+  $ROOT = $org{'root'};
+  $ROOT=~s/\s//g;
+
+  if ($ROOT =~ /\S/) {
+    push @INC, "$ROOT\\root";
+  }
+
+  ($day, $mon, $yr) = (localtime)[3 .. 5];
+  $yr += 1900;
+  $mon++;
+  my $log_file = $ROOT . sprintf( 'utils/dciupdate_log.%4d%02d%02d.%d.txt', $yr, $mon, $day, $$ );
+  open $LOG,'>>', $log_file or die "Cannot open log file: $!";
+}
+
+use IBEX::Time;
+use IBEX::DB;
+
+my $db = IBEX::DB->allocate();
+
+my %lang_code_hash;
+while ( my $res = $db->select_rows('SELECT type, description FROM dis_languages WHERE vendor = ?', VENDOR_CODE) ) {
+  $lang_code_hash{ $res->{ 'type' } } = $res->{ 'description' };
+}
+
+my $now = IBEX::Time::timestamp_no_seconds();
+my $timestamp = sprintf( "%4d-%02d-%02d %02d:%02d:%02d", reverse( IBEX::Time::formatted_times() ) );
+
+my $date_sql = qq[select date_loaded from dci_version where vendor=?];
+my $dci_ver_ref = $db->select_row( $date_sql, VENDOR_CODE );
+my $date_loaded = $dci_ver_ref->{'date_loaded'};
+
+# Need to account for the case where this is the first time the titles are loaded
+unless (defined $date_loaded) {
+  log_write("Error: no date_loaded field in dci_version table for vendor code " . VENDOR_CODE . " .");
+  log_write("Please make sure the initial_content_load.ibx script has run successfully before rerunning dciupdate.ibx.");
+}
+my @date_array= split(/ /,$date_loaded);
+
+my $client = REST::Client->new({ host => $url . '/Content.svc'});
+my $result = $client->GET( qq[/ListLicenseUpdates?xmlRequest=<LicenseUpdateRequest StartDate="$date_array[0]" IncludeBlocked="false" />] )->responseContent();
+my $xmlins  = XML::Simple->new();
+my $xmlcontent = $xmlins->XMLin($result);
+
+my $error = (exists $xmlcontent->{'Error'} || @{$xmlcontent->{'Errors'}});
+
+my $content_updated = 0;      # Flag to show if update to content occurred
+my ($contentid);
+
+unless ( $error ) {
+  if (exists $xmlcontent->{'ChangedContent'}->{'ContentObject'}) {
+    log_write( sprintf( "Marking the content for update on $timestamp " ) );
+
+    my @content_objects;
+    if ( ref($xmlcontent->{'ChangedContent'}->{'ContentObject'}) eq ref {} ) {
+      push @content_objects, $xmlcontent->{'ChangedContent'}->{'ContentObject'};
+    } else {
+      push @content_objects, @{$xmlcontent->{'ChangedContent'}->{'ContentObject'}};
+    }
+
+    # Updating the language codes with the "Needs content" string for modified / newly added content id's
+    foreach my $content (@content_objects) {
+      my ($title, $language_code, $language) = contentinfo($content->{'ContentId'}, $content->{'ContentTypeId'});
+
+      if ($content->{'ContentTypeId'} == 82) {
+       ($contentid) = $content->{'ContentId'} =~ /^(\d+)/;
+      }
+      else {
+        #Remove the language code if the language is not English
+        #Use it as the data for 'alienkey' column for content type other than 82.
+        if ( $language ne "English")  {
+          my @content_arr = split (/_/,$content->{'ContentId'});
+          my $content_arr_code = pop @content_arr;
+          $contentid = join("_",@content_arr);
+        }
+        else {
+          $contentid = $content->{'ContentId'};
+        }
+      }
+
+      my $alienkey = $content->{'ContentTypeId'} . '-' . $contentid;
+
+      log_write("ContentID: $content->{'ContentId'}, ContentTypeId: $content->{'ContentTypeId'}, lang: $language, language_code: $language_code");
+      unless (exists $lang_code_hash{$language_code}) {
+        new_lang_col_add( $language_code, $language );
+        $lang_code_hash{ $language_code } = $language;
+      }
+
+      $sql = "select title, alienkey from dis where alienkey = ? and vendor = ?";
+      my $res = $db->select_row( $sql, $alienkey, VENDOR_CODE );
+
+      if ($res->{'title'}) {
+        $content_change_sql = "update dis set $language_code = ? where alienkey = ? and vendor = ?";
+        $db->execute( $content_change_sql, NEEDS_CONTENT, $alienkey, VENDOR_CODE ) || die $db->error();
+      }
+      else {
+        my %dis_table_entries = ('title'        => $title,
+                                 'type'         => 'I',
+                                 'alienkey'     => $alienkey,
+                                 'chgusr'       => 0,
+                                 'vendor'       => VENDOR_CODE,
+                                 'chgdate'      => $now,
+                                 $language_code => NEEDS_CONTENT,
+                                 'status'       => 'A',
+                                 'site'         => 0,
+                                );
+
+        $content_change_sql = 'insert into dis(' . join(', ', keys %dis_table_entries) . ') values(' .
+          join(', ', ('?') x scalar(keys %dis_table_entries)) . ')';
+        unless ($db->execute($content_change_sql, values %dis_table_entries)) {
+          if ($db->error()->num() == DB_TRUNCATION_ERR) {
+            log_write("Entry '$title' was too long for existing title field in dis table; attempting to increase field size.");
+            $dbh->do('ALTER TABLE dis ALTER COLUMN title varchar(max)');
+            if ($dbh->err) {
+              log_write("Attempt to increase field size failed.");
+              die $dbh->errstr;
+            }
+            unless ($db->execute($content_change_sql, values %dis_table_entries)) {
+              log_write("Successfully increased size of dis.title; however, another database error was encountered when attempting to write the content.");
+              die $db->error();
+            }
+          } else {
+            die $db->error();
+          }
+        }
+      }
+      $content_updated = 1;
+    }
+
+    log_write( sprintf( "Marked the content for update on $timestamp" ) );
+  }
+  if (exists $xmlcontent->{'DeletedContent'}->{'ContentObject'}) {
+    log_write( sprintf( "Started marking the content as inactive on $timestamp" ) );
+    my ($delcontentid);
+
+    my @delete_objects;
+    if ( ref($xmlcontent->{'DeletedContent'}->{'ContentObject'}) eq ref {} ) {
+      push @delete_objects, $xmlcontent->{'DeletedContent'}->{'ContentObject'};
+    } else {
+      push @delete_objects, @{$xmlcontent->{'DeletedContent'}->{'ContentObject'}};
+    }
+
+    # Updating the status of the content id to inactive for deleted content id's
+    foreach my $delcontent (@delete_objects) {
+      my ($title, $language_code, $language) = contentinfo($delcontent->{'ContentId'},$delcontent->{'ContentTypeId'});
+
+      if ($delcontent->{'ContentTypeId'} == 82) {
+        ($delcontentid) = $delcontent->{'ContentId'} =~ /^(\d+)/;
+      }
+      else {
+        #Remove the language code if the language is not English
+        #Use it as the data for 'alienkey' column for content type other than 82.
+        if ( $language ne "English")  {
+          my @content_arr = split (/_/,$delcontent->{'ContentId'});
+          my $content_arr_code = pop @content_arr;
+          $delcontentid = join("_",@content_arr);
+        }
+        else {
+          $delcontentid = $delcontent->{'ContentId'};
+        }
+      }
+
+      my $alienkey = $delcontent->{'ContentTypeId'} . '-' . $delcontentid;
+
+      log_write("ContentID: $delcontent->{'ContentId'}, ContentTypeId: $delcontent->{'ContentTypeId'}, lang: $delcontentid");
+
+      $sql = "select title, alienkey from dis where alienkey = ? and vendor = ?";
+      my $res = $db->select_row($sql, $alienkey, VENDOR_CODE);
+
+      log_write( "alienkey = |$res->{'alienkey'}|" );
+
+      if ($res->{'title'}) {
+        $inactive_content_sql = "update dis set status='I' where alienkey = ? and vendor = ?";
+        $db->execute($inactive_content_sql, $alienkey, VENDOR_CODE) || die $db->error();
+        $content_updated = 1;
+      }
+    }
+    log_write(sprintf("Marked the content as inactive on $timestamp" ) );
+  }
+}
+
+my $current_date_time = IBEX::Time::sql_datetime();
+my $date_update_sql = "update dci_version set date_loaded = ? where vendor = ?";
+$db->execute($date_update_sql,$current_date_time,VENDOR_CODE) || die $db->error(); 
+
+if ($content_updated) {
+  log_write(sprintf("Updated the loaded date and time in dci_version table on $timestamp"));
+}
+else {
+  log_write("No updates available on $timestamp");
+}
+
+$dbh->disconnect();
+close $LOG;
+
+#
+# Get the title of the new content id added fo insertion
+sub contentinfo {
+  my ($rescontentid) = shift;
+  my ($rescontenttypeid) = shift;
+
+  my $response = $client->GET( qq[/GetContent?xmlRequest=<GetContent ContentTypeId="$rescontenttypeid" ContentId="$rescontentid" IncludeBlocked="false" GetOriginal="false" />] )->responseContent();
+  my $xmlresponse = $xmlins->XMLin($response);
+
+  my $restitle = $xmlresponse->{'ContentObject'}->{'RegularTitle'};
+  my $lang = $xmlresponse->{'ContentObject'}->{'Language'}->{'content'};
+  my $lang_code = $xmlresponse->{'ContentObject'}->{'Language'}->{'Code'};
+
+  return ($restitle, $lang_code, $lang);
+}
+
+# To add a new language column to the dis and dis_languages table
+
+sub new_lang_col_add {
+  my ($lang_code,$lang) = @_;
+
+  my $column_exists = $db->select_row(q{SELECT * FROM sys.columns WHERE name=? AND object_id=object_id('dis')}, $lang_code);
+  unless ($column_exists) {
+    my $alter_sql = "alter table dis add $lang_code varchar(max) null";
+    $dbh->do($alter_sql);
+    if ($dbh->err) {
+      die $dbh->errstr;
+    }
+  }
+
+  my $lang_sql = "insert into dis_languages(vendor, type, description) Values(?,?,?)";
+  $db->execute($lang_sql,VENDOR_CODE, $lang_code, $lang) || die $db->error();
+}
+
+# Write messages to the log
+sub log_write {
+  my $msg = shift;
+
+  print $LOG "$msg\n";
+}
+
+1;

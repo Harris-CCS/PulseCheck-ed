@@ -1,0 +1,364 @@
+use strict;
+
+use CGI;
+
+use IBEX::AUTH;
+use IBEX::die_handler;
+use IBEX::Demographics::Actions;
+use IBEX::DisplayOptions;
+use IBEX::MasterPage::Constants;
+use IBEX::Patient::Constants;
+use IBEX::Permission;
+use IBEX::Utils;
+
+use feature 'state';
+
+use constant UPLOAD_MAP => {
+  'R' => 1,
+};
+
+use constant SORT_MAP => {
+  'GI' => 1,
+  'SX' => 1,
+};
+
+use constant STANDARDS_MAP => {
+  'R' => 1,
+};
+
+use constant ALTCODE_LABEL_MAP => {
+  'R'  => 'Alternate Code',
+  'GI' => 'SNOMED Code',
+  'SX' => 'SNOMED Code',
+};
+
+my ($USER, undef, $DB, $MP) = IBEX::AUTH::ibexinit('demographics.ibx');
+
+my $PARAMS = {};
+my $ORG = $MP->org();
+my $DRS = $MP->drs();
+my $PERM = $DRS->permissions();
+my $SHOW = $DRS->display_options();
+my $SITE = $DRS->get_field('site');
+
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+IBEX::Utils::wlr('G') if $PERM->is_exclude(IBEX::Permission::CODES());
+
+my $input = {};
+
+my $API = {
+  'default'        => \&default,
+  'upload'         => \&upload,
+  'process_upload' => \&process_upload,
+  'extract'        => \&extract,
+};
+
+my $CGI = CGI->new();
+my $PARAMS = $CGI->Vars();
+my $TYPE = $CGI->url_param('t') || $PARAMS->{'t'};
+
+if (!defined $PARAMS->{'action'} || !exists $API->{$PARAMS->{'action'}}) {
+  $PARAMS->{'action'} = 'default';
+}
+$API->{$PARAMS->{'action'}}->($PARAMS);
+
+sub default {
+  my $params = shift;
+
+  my $show = $SHOW->get_option(IBEX::DisplayOptions::RECORD_STATUS_SHOWN());
+  my $write = $PERM->is_write(IBEX::Permission::CODES());
+  my $demo_actions = IBEX::Demographics::Actions->new($ORG, $params->{'t'});
+
+  my $data = {
+    'stickySetting' => $show,
+    'write'         => $write,
+    'staticActions' => $demo_actions->get_demographics(),
+    'demoCode'      => $params->{'t'},
+	'demoType'      => _convert_to_title(IBEX::Patient::Constants::DEMOGRAPHICS_MAP()->{$params->{'t'}}),
+	'demoSite'      => $SITE,
+	'demoUpload'    => UPLOAD_MAP()->{$params->{'t'}},
+	'demoSort'      => SORT_MAP()->{$params->{'t'}},
+	'demoStandard'  => STANDARDS_MAP()->{$params->{'t'}},
+	'demoAltLabel'  => ALTCODE_LABEL_MAP()->{$params->{'t'}},
+	'skipReplace'   => 'Status',
+	
+  };
+  $MP->single_page_app({'moduleName' => 'admin/demographics'}, $data);
+  $MP->screen_name(_convert_to_title(IBEX::Patient::Constants::DEMOGRAPHICS_MAP()->{$params->{'t'}}));
+  $MP->doctype(IBEX::MasterPage::Constants::DOCTYPE_HTML_5());
+
+  $MP->body_content('<div id="app-links"></div><div id="toast"></div><div id="main-content"></div>');
+  print $MP->get_display();
+}
+
+sub upload {
+	require IBEX::Upload;
+	my $parameters = shift;
+	my $filehandle = $CGI->upload('code_set_file');
+
+	my $options = [
+	 	{ 'text' => 'Skip...', 'value' => 'skip' },
+	 	{ 'text' => 'Code', 'value' => 'code' },
+	 	{ 'text' => 'Description', 'value' => 'description' },
+		{ 'text' => 'Alt Code', 'value' => 'altcode' },
+		{ 'text' => 'OMB Standard Code', 'value' => 'ombcode' },
+	];
+
+	my $uploader = IBEX::Upload->new({
+		'filehandle' => $filehandle,
+		'temp_table' => 'temp_demo_codes_' . $USER,
+		'mapping_selection' => $options,
+		'min_column_count' => 2,
+		'clear_existing_data' => $parameters->{'clear'} eq 'on' ? 1 : 0,
+		'db' => $DB,
+	});
+
+	my $response = $uploader->parse_and_load_data();
+	_json_response($response);
+
+}
+
+sub process_upload {
+	require IBEX::Upload::Process;
+	
+	my $parameters = shift;
+
+	my $table = "temp_demo_codes_" . $USER;
+	my @cols;
+
+	for my $index (0 .. $parameters->{'numberOfColumns'} - 1) {
+		push @cols, $parameters->{'col' . $index};
+	}
+
+	my $upload = IBEX::Upload::Process->new({
+		'temp_table' => $table,
+		'number_of_columns' => $parameters->{'numberOfColumns'},
+		'delete_table' => $parameters->{'deleteTable'} == 1 ? 1 : 0,
+		'cols' => \@cols,
+		'db' => $DB,
+		'columns' => {
+			'code' => {
+				'position' => -1,
+				'validate' => sub {
+					my $val = shift;
+
+					if ($val !~ /\S/) {
+						return "Code must have a value";
+					}
+					if (length($val) > 10) {
+						return "Code must be 10 characters or less";
+					}
+
+					return undef;
+				}
+			},
+			'description' => {
+				'position' => -1,
+				'validate' => sub {
+					my $val = shift;
+
+					if ($val !~ /\S/) {
+						return "Description must have a value";
+					}
+					if (length($val) > 80) {
+						return "Description must be 80 characters or less";
+					}
+
+					return undef;
+				}
+			},
+			'altcode' => {
+				'position' => -2,
+				'validate' => sub {
+					my $val = shift;
+
+					if (length($val) > 10) {
+						return "Alt Code must be 10 characters or less";
+					}
+
+					return undef;
+				}
+			},
+			'ombcode' => {
+				'position' => -2,
+				'validate' => sub {
+					my $val = shift;
+
+					return undef unless $val =~ /\S/;
+					if (length($val) > 10) {
+						return "OMB Standard Code must be 10 characters or less";
+					}
+					state %cache;
+					return undef if $cache{$val};
+
+					my $sql = "SELECT code FROM demographics_standards WHERE type = '$TYPE' AND code = ? AND site = $SITE";
+					my $res = $DB->select_row($sql, $val);
+					if ( $res->{'code'} =~ /\S/ ) {
+						$cache{$val} = 1;
+					} else {
+						return "OMB Standard Code must exist";
+					}
+
+					return undef;
+				}
+			},
+
+		},
+		'defaults' => [{
+						'column' => 'status',
+						'value'  => 'Active'
+						}
+		],
+		'sql' => {
+			'count_sql' => "SELECT count(id) AS total FROM idx WHERE status='A' AND type='$TYPE' AND site=$SITE",
+			'select' => "SELECT * FROM $table",
+			'insert' => [{
+						'sql' => "INSERT INTO idx (id, name, misc, type, site, status) VALUES (?, ?, ?, '$TYPE', $SITE, 'A')",
+						'order' => ['code', 'description', 'altcode'],
+						'summary_statement' => 1
+						},
+						{
+						'sql' => "INSERT INTO demographics_admin_map (type, code, standard_code, site) VALUES ('$TYPE', ?, ?, $SITE)",
+						'order' => ['code', 'ombcode'],
+						'conditional_run' => sub {
+							my $columns = shift;
+							my $row = shift;
+							if ($row->{'col' . $columns->{'ombcode'}->{'position'}} =~ /\S+/) {
+								return 1;
+							}
+							return 0;
+						}
+						}],
+			'delete' => "DELETE FROM idx WHERE type='$TYPE' AND site=$SITE",
+			'select_existing' => "SELECT rtrim(i.id) AS code,rtrim(name) AS description,rtrim(misc) AS altcode,dam.standard_code AS ombcode FROM idx i "
+                               . "LEFT JOIN demographics_admin_map dam ON i.id=dam.code AND i.type=dam.type AND i.site=dam.site "
+                               . "WHERE i.type='$TYPE' AND i.site=$SITE ORDER BY i.id",
+			'other_entry_name' => 'Inactivated',
+			'update' => [{
+						'sql' => "UPDATE idx set name=?, misc=? WHERE id=? AND type='$TYPE' AND site=$SITE",
+						'order' => ['description', 'altcode', 'code'],
+						'summary_statement' => 1
+						},
+						{
+						'sql' => "INSERT INTO demographics_admin_map (type, code, standard_code, site) VALUES ('$TYPE', ?, ?, $SITE)",
+						'order' => ['code', 'ombcode'],
+						'delete' => "DELETE FROM demographics_admin_map WHERE type='$TYPE' AND code=? AND site=$SITE",
+						'delete_order' => ['code'],
+						'conditional_run' => sub {
+							my $columns = shift;
+							my $row = shift;
+							if ($row->{'col' . $columns->{'ombcode'}->{'position'}} =~ /\S+/) {
+								return 1;
+							}
+							return 0;
+						}
+						}],
+			'key' => 'code',
+			'select_existing_processing' => sub {
+					my $old = shift;
+					my $new = shift;
+					my $line_num = shift;
+					my $columns = shift;
+
+					my (%col_map, %col_pos, $num_cols);
+					while(my ($column_name, $column) = each %{ $columns }) {
+						$num_cols++;
+						next if $column->{'position'} < 0;
+						$col_map{$column_name} = $column->{'position'};
+						$col_pos{$column->{'position'}} = $column_name;
+					}
+
+					my %old_codes;
+					if (ref $old eq ref []) {
+						%old_codes = map {$_->{'code'} => $_} @{$old};
+					}
+					my (%new_codes, $max_col_elem);
+					if (ref $new eq ref []) {
+						%new_codes = map {$_->{'col'.$col_map{'code'}} => 1} @{$new};
+						$max_col_elem = (keys(%{$new->[0]}) - 1) if @{$new};
+						$max_col_elem = $max_col_elem > ($num_cols - 1) ? ($num_cols - 1) : $max_col_elem;
+					}
+
+					my @lines;
+					foreach my $code (sort keys %old_codes) {
+						unless ( $new_codes{$code} ) {
+							my $sql = "UPDATE idx SET status = ? WHERE id = ? AND type='$TYPE' AND site=$SITE";
+							$DB->execute($sql,'I',$code);
+							my @sorted_row;
+							foreach my $col (0 .. $max_col_elem) {
+								push @sorted_row, {'column' => 'col'.$col, 'value' => $old_codes{$code}->{$col_pos{$col}}};
+							}
+							push @sorted_row, {'column' => 'col'.($max_col_elem+1), 'value' => 'Inactive'};
+							my $line_info = {
+								'line' => ++$line_num,
+								'details' => \@sorted_row,
+								'messages' => [],
+								'error_columns' => [],
+								'result' => 'insert',
+							};
+							push @lines, $line_info;
+						}
+					}
+					return \@lines;
+			}
+		}
+	});
+
+	my $summary = $upload->process_upload();
+
+	_json_response($summary);
+}
+
+sub extract {
+  my $parameters = shift;
+
+  print "Content-type: application/vnd.ms-excel\n\n";
+  my $sql = "SELECT rtrim(i.id) AS code,rtrim(name) AS description,rtrim(misc) AS altcode,dam.standard_code AS ombcode,status FROM idx i "
+          . "LEFT JOIN demographics_admin_map dam ON i.id=dam.code AND i.type=dam.type AND i.site=dam.site "
+          . "WHERE i.type='$TYPE' AND i.site=$SITE ORDER BY i.id";
+  my $results;
+  my @keys = ('code', 'description', 'altcode', 'ombcode', 'status');
+  print join( "\t", ('Code', 'Description', 'Alt Code', 'OMB Standard Code', 'Status') ), "\n";
+
+  while ( my $res = $DB->select_rows( $sql ) ) {
+    $results++;
+    print join( "\t",
+      map {
+        $res->{$_} = $_ ne 'status' ? ' ' . $res->{$_} : $res->{$_} eq 'A' ? ' Active' : ' Inactive';
+      }
+      @keys ), "\n";
+  }
+  unless ( $results ) {
+    print "No Entries\n";
+  }
+
+  exit( 0 );
+
+}
+
+sub _json_response {
+	use JSON;
+	my $object = shift;
+
+	my $userAgent = $CGI->user_agent();
+	my $dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_JSON();
+	if ($userAgent =~ m/MSIE [\d]+\.0;/) {
+		$dataType = IBEX::MasterPage::Constants::HTTP_CONTENT_TEXT();
+	}
+
+	print $dataType, "\n", 
+		  IBEX::MasterPage::Constants::HTTP_NO_CACHE(), "\n\n",
+  		  to_json($object);
+  	exit;
+}
+
+sub _convert_to_title {
+	my $str = shift;
+	
+	my @words = split /_/, $str;
+	my @new_words;
+	foreach my $word (@words) {
+		push @new_words, ucfirst($word);
+	}
+	return join ' ', @new_words;
+}

@@ -1,0 +1,2371 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+
+#
+#  When orders are placed, the Ordering Physician ID is used in the chart and 'trx' entries.
+#
+#  When the actions are 'acknowledge', 'hold', 'give', 'repeat', 'Cancel', 'Delete' , 'Co-sign' or 'Discontinue'
+#  the ID of the current user is used for 'trx' entries.
+#
+use strict;
+use feature 'state';
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CodeShare;
+use IBEX::DataItems;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::EMR::XML;
+use IBEX::Escape;
+use IBEX::MasterPage::Constants qw(:all);
+use IBEX::Medication;
+use IBEX::Medication::Actions;
+use IBEX::Medication::Component;
+use IBEX::OrgOptions;
+use IBEX::Patient::Meds::MedSvc;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Interfaces::Trigger;
+use IBEX::Indication::Actions;
+
+require 'lib34.ibx';
+
+use constant {
+  BIO_AUTH  => 'B',
+  PWD_AUTH  => 'P',
+  BOTH_AUTH => 'T',
+
+  SEARCH            => 'S',
+  GROUPS            => 'G',
+  QUICK_LIST        => 'Q',
+  FREE_TEXT         => 'F',
+  IV                => 'I',
+  ORDER             => 'O',
+  DRUGS             => 'D',
+
+  TRIGGER_HL7   => IBEX::OrgOptions::TRIGGER_MED_SVC_HL7(),
+  TRIGGER_IMAGE => IBEX::OrgOptions::TRIGGER_MED_SVC_IMAGE(),
+};
+
+use constant AUTH_TEXT => {
+  BIO_AUTH()  => 'Authenticated using biometrics.',
+  PWD_AUTH()  => 'Authenticated using password.',
+  BOTH_AUTH() => 'Authenticated using password and biometrics.',
+};
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex4q', undef, 1);
+
+my ($ACTION, $SA, $LO, $LSX, @PRNLOS, $FTIT, $IBEX, $WHO, $med_obj, $FLAG, $IV_SITE, $IV_LOCATION,
+    $NOTES, $FREENAME, $ENTER_MED, $NDC, $ENTERED_TIME, $DOSAGE, $UNIT, $TIME, $REPEAT, $INDICATION,
+    $BRANDNAME, $DRUGNAME, $DRUG,   $ROUTE,  $DRUGCAT, $LISTCAT, $RATE, $RATE_UNIT,
+    $ALIENKEY,  $TRXFACE,  $TRXAPC, $TRXCPT, $RISKRED, $RISKGREEN, $BCDRUG,
+    $XML,       $REMOBS,   $PBGIV,  $PBORD,  $MPRN,    $MODE, %FTIT, $LOSECS,
+    %applytoall, %drationale, %arationale, %override_check, @ED_MESSAGES, @notify_list,
+    %GPN, %GPT, %GPD, %GPU, %RTE, %NTE, %REPEAT, %IND, %NDC, %MED_NAME,
+    %DRC_STATUS, %DRC_MSG, %DRC_PERCENT_OVER, %DRC_RATIONALE, $auth_failure, $want_mail,
+    %VITALSIGNPART, @reasons, $othertext,  %inters,         $tab,
+    @CHG,           @HD,      $GOODLOSECS, $TRUSTED_SIG, %notify_checked, @medopts, $auth_type,
+    $AJAX, $CUSTOM, $MED_ORDERS,
+    %IV_ADD_NAME, %IV_ADD_DRUG, %IV_ADD_PROD_CODE, %IV_ADD_PROC_CODE, %RATE, %RATE_UNIT
+);
+
+our %dr_cache;
+my $MULTUM = 0;
+my $CR     = chr(13);
+
+my $params = IBEX::Utils::get_params();
+my @PRS    = IBEX::Utils::parse_params($params);
+
+if ($PRS[-1]->{'name'} eq 'trusted_signature') {
+  $TRUSTED_SIG = 1;
+
+  require 'lib39.ibx';
+  $USER = ibex_stub::verify_trusted_signature($params);
+  $MP->user($USER);
+}
+IBEX::Utils::wlr('C') unless $USER;
+my $DRS = $MP->drs();
+my $SITE = $DRS->get_field('site');
+
+my %INP;
+foreach (@PRS) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+  $INP{$NAM} = $VAL;
+
+  if ($NAM eq 'a') {
+    $ACTION = $VAL;
+  } elsif ($NAM eq 'ajax') {
+    $AJAX = $VAL;
+  } elsif ($NAM eq 'm') {
+    $MODE = $VAL;
+  } elsif ($NAM eq 'l') {
+    $LO = $VAL;
+  } elsif ($NAM eq 'nty' && $VAL !~ /\D/) {
+    push(@notify_list, $VAL);
+    $notify_checked{$VAL} = 1;
+  } elsif ($NAM eq 'subsl') {
+    $ACTION = 'so';
+  } elsif ($NAM eq 'sa') {
+    $SA     = $VAL;
+    $ACTION = 'sign';
+  } elsif ($NAM eq 'p') {
+    $VAL =~ tr/0-9//dc;
+    $IBEX = substr($VAL, 0, 14);
+  } elsif ($NAM eq 'flag') {
+    $FLAG = $VAL;
+  } elsif ($NAM eq 'ftit') {
+    $FTIT = $VAL;
+  } elsif (substr($NAM, 0, 4) eq 'ftit') {
+    $FTIT{ substr($NAM, 4) } = $VAL;
+  } elsif (($NAM eq 'drs' || $NAM eq 'drsoo') && $VAL =~ /\S/) {
+
+    # Currently, the 'Ordering Physician' field is a required field and is verified using javascript on the entry page
+    # that 1 of the Attending or 1 of the Order Only physicians has been specified but not one from each.
+    # It needs to be investigated as to whether any 'interface' program uses this code to enter medications to
+    # determine whether this code should have appropriate verifications of the same conditions or if the current
+    # method where the current '$USER' is used as the Ordering Physician if the 'drs' or 'drsoo' parameters don't exist
+    $WHO = $VAL;
+  } elsif ($NAM =~ /^drc_status_(\d+)$/) {
+    $DRC_STATUS{$1} = $VAL;
+  } elsif ($NAM =~ /^drc_message_(\d+)$/) {
+    $DRC_MSG{$1} = $VAL;
+  } elsif ($NAM =~ /^drc_percent_over_(\d+)$/) {
+    $DRC_PERCENT_OVER{$1} = $VAL;
+  } elsif ($NAM =~ /^hidden_override_reason_(\d+)$/) {
+    $DRC_RATIONALE{$1} = $VAL;
+  } elsif ($NAM eq 'box' || $NAM eq 'text') {
+    $NOTES = substr($VAL, 0, 255);
+    $NOTES =~ s/\n*$//g;
+  } elsif ($NAM eq 'medopts') {
+    push @medopts, $VAL;
+  } elsif ($NAM eq 'route' or $NAM eq 'rte') {
+    $ROUTE = edt($VAL);
+  } elsif ($NAM eq 'freename') {
+    $FREENAME = edt($VAL);
+  } elsif ($NAM eq 'enter_med') {
+    $ENTER_MED = $VAL;
+  } elsif ($NAM eq 'ndc') {
+    $NDC = $VAL;
+  } elsif ($NAM =~ /^time\d*_val$/) {
+    $ENTERED_TIME = $VAL;
+  } elsif ($NAM eq 'dosage' || $NAM eq 'gpd') {
+    $DOSAGE = dsg(edt($VAL));
+  } elsif ($NAM eq 'unit' || $NAM eq 'gpu') {
+    $UNIT = $VAL;
+  } elsif ($NAM eq 'disp_rate_unit') {
+    $RATE_UNIT = get_unit_id_from_description($VAL);
+  } elsif (substr($NAM, 0, 14) eq 'disp_rate_unit') {
+    $RATE_UNIT{substr($NAM, 14)} = get_unit_id_from_description($VAL);
+  } elsif ($NAM eq 'rate_unit') {
+    $RATE_UNIT = $VAL;
+  } elsif (substr($NAM, 0, 9) eq 'rate_unit') {
+    $RATE_UNIT{substr($NAM, 9)} = $VAL unless exists $RATE_UNIT{substr($NAM, 9)};
+  } elsif ($NAM eq 'rate') {
+    $RATE = $VAL;
+  } elsif (substr($NAM, 0, 4) eq 'rate') {
+    $RATE{substr($NAM, 4)} = $VAL;
+  } elsif ($NAM eq 'time' || $NAM eq 'gpt') {
+    $TIME = edt($VAL);
+  } elsif ($NAM eq 'repeat' ) {
+    $REPEAT = edt($VAL);
+  } elsif ($NAM eq 'ind') {
+    $INDICATION = edt($VAL);
+  } elsif ($NAM eq 'bcdrug') {
+    $BCDRUG = $VAL;
+  } elsif ($NAM eq 'losecs') {
+    $LOSECS = edt($VAL);
+  } elsif ($NAM eq 'obs') {
+    $REMOBS = $VAL;
+  } elsif ($NAM eq 'listcat') {
+    $LISTCAT = $VAL;
+  } elsif (substr($NAM, 0, 6) eq 'prnlos') {
+    $VAL = substr($NAM, 6);
+    $VAL =~ tr/0-9//dc;
+    push @PRNLOS, $VAL;
+    $ACTION = 'print';
+  } elsif ($NAM eq 'pbgiv') {
+    $PBGIV  = 'Y';
+    $ACTION = 'print';
+  } elsif ($NAM eq 'pbord') {
+    $PBORD  = 'Y';
+    $ACTION = 'print';
+  } elsif ($NAM eq 'mprn') {
+    $MPRN = $VAL;
+  } elsif ($NAM eq 'xml') {
+    $XML = 1;
+  }
+
+  # For orders placed from Groups
+  # the three elements in order are the group ordered drug selector, component selector, override selector
+  # this will be expanded upon to allow for apply to all interactions and a separation of the allergy reactions
+  elsif ($NAM =~ /^override_(?:gpn_)?(\d+)_(\d+)_(\d+)$/) {
+    push @{ $drationale{$1}{$2}{$3} }, $VAL;
+    $override_check{$1}{$3} = 1;
+  }
+  elsif ($NAM =~ /^othertext_(?:gpn_)?(\d+)_(\d+)_(\d+)$/) {
+    my $row_pos = $1;
+    my $med_pos = $2;
+    my $override_pos = $3;
+    $VAL =~ tr/\n\r/ /;
+    $VAL =~ tr/ //s;
+    next unless $VAL =~ /\S/;    # Skip empty values
+    push @{ $drationale{$row_pos}->{$med_pos}->{$override_pos} }, $VAL;
+    $override_check{$row_pos}->{$override_pos} = 1;
+  }
+  elsif ($NAM =~ /^aoverride_(?:gpn_)?(\d+)_(\d+)_(\d+)$/) {
+    push @{ $arationale{$1}{$2}{$3} }, $VAL;
+    $override_check{$1}{$3} = 1;
+  }
+  elsif ($NAM =~ /^aothertext_(?:gpn_)?(\d+)_(\d+)_(\d+)$/) {
+    my $row_pos = $1;
+    my $med_pos = $2;
+    my $override_pos = $3;
+    $VAL =~ tr/\n\r/ /;
+    $VAL =~ tr/ //s;
+    next unless $VAL =~ /\S/;    # Skip empty values
+    push @{ $arationale{$row_pos}->{$med_pos}->{$override_pos} }, $VAL;
+    $override_check{$row_pos}->{$override_pos} = 1;
+  }
+
+  # Allergy/Interaction overrides each have 2 values
+  #   1) the selection # of the checkbox for the order
+  #   2) the # associated with interaction override
+  # The value is the string containing the '<severity>: <name>'
+  elsif ($NAM =~ /^inters_(\d+)_(\d+)/) {
+    $inters{$1}{$2} = $VAL;
+  }
+  elsif ($NAM =~ /^override_(\d+)_(\d+)/) {
+    push @{ $drationale{$1}{0}{$2} }, $VAL;
+    $override_check{$1}{$2} = 1;
+  }
+  elsif ($NAM =~ /^othertext_(\d+)_(\d+)$/) {
+    my $row_pos = $1;
+    my $override_pos = $2;
+    $VAL =~ tr/\n\r/ /;
+    $VAL =~ tr/ //s;
+    next unless $VAL =~ /\S/;    # Skip empty values
+    push @{ $drationale{$row_pos}->{0}->{$override_pos} }, $VAL;
+    $override_check{$row_pos}->{$override_pos} = 1;
+  }
+  elsif ($NAM =~ /applytoall_(\d+)_(\d+)/) {
+    # This only appears with the accordian of 0 for the second value in the name
+    # the value for the parameter is the count of additional overrides to be processed from the first override.
+    $applytoall{$1} = $VAL;
+  }
+  elsif ($NAM =~ /^aoverride_(\d+)_(\d+)$/) {
+    push @{ $arationale{$1}{0}{$2} }, $VAL;
+    $override_check{$1}{$2} = 1;
+  }
+  elsif ($NAM =~ /^aothertext_(\d+)_(\d+)$/) {
+    my $row_pos = $1;
+    my $override_pos = $2;
+    $VAL =~ tr/\n\r/ /;
+    $VAL =~ tr/ //s;
+    next unless $VAL =~ /\S/;    # Skip empty values
+    push @{ $arationale{$row_pos}{0}{$override_pos} }, $VAL;
+    $override_check{$row_pos}{$override_pos} = 1;
+  }
+  elsif (substr($NAM, 0, 3) eq 'gpn') {
+    $GPN{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 3) eq 'gpt') {
+    $GPT{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 3) eq 'gpd') {
+    $GPD{ substr($NAM, 3) } = &dsg($VAL);
+  } elsif (substr($NAM, 0, 3) eq 'gpu') {
+    $GPU{ substr($NAM, 3) } = &dsg($VAL);
+  } elsif (substr($NAM, 0, 3) eq 'rte') {
+    $RTE{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 6) eq 'repeat') {
+    $REPEAT{ substr($NAM, 6) } = $VAL;
+  } elsif (substr($NAM, 0, 3) eq 'ind') {
+    $IND{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 3) eq 'nte') {
+    $VAL = substr($VAL, 0, 255);
+    $VAL =~ s/\n*$//g;
+    $NTE{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 3) eq 'ndc') {
+    $NDC{ substr($NAM, 3) } = $VAL;
+  } elsif (substr($NAM, 0, 8) eq 'med_name' && $VAL ) {
+    $MED_NAME{ substr($NAM, 8) } = $VAL;
+  } elsif ($NAM =~ /^iv_add_drug(\d+)_(\d+)$/) {
+    $IV_ADD_DRUG{$1}{$2} = $VAL;
+  } elsif (substr($NAM, 0, 11) eq 'iv_add_name' ) {
+    if ($VAL) {
+      $IV_ADD_NAME{ substr($NAM, 11) } = $VAL;
+    }
+  } elsif (substr($NAM, 0, 16) eq 'iv_add_proc_code' ) {
+    $IV_ADD_PROC_CODE{ substr($NAM, 16) } = $VAL;
+  } elsif (substr($NAM, 0, 16) eq 'iv_add_prod_code' ) {
+    $IV_ADD_PROD_CODE{ substr($NAM, 16) } = $VAL;
+  } elsif (substr($NAM, 0, 1) eq '^') {
+    if ($VAL =~ /\S/) {
+      my $fld = (split /\^/, $NAM)[2];
+      if ($fld =~ /^VVE/) {
+        $VITALSIGNPART{ substr $fld, 3 } = $VAL if $fld =~ /^VVE/;
+      } elsif ($NAM =~ /^\^d\^(?:hold|unhold|cancel|discontinue|discontinued|c_)/i) {
+        push @reasons, $VAL;
+      } elsif ($NAM =~ /^\^c\^?other ?text:?/i) {
+        ($othertext = $VAL) =~ tr/\n\r/ /;
+        $othertext =~ tr/ //s;
+      } elsif ($NAM =~ /^\^d\^hydration1/i || $NAM =~ /^\^d\^ivp1/i || $NAM =~ /^\^d\^ivadd1/i || $NAM =~ /^\^d^drip1/) {
+        $IV_SITE = '1';
+      } elsif ($NAM =~ /^\^d\^ivsite(\d)/i) {
+        my $ivsite = $1;
+        $IV_SITE = $ivsite;
+      } elsif ($NAM =~ /^\^siv site #(\d).*\^iv_location/i && $VAL ne 'Other IV Site') {
+        my $ivsite = $1;
+        $IV_SITE = $ivsite unless $IV_SITE =~ /\S/;
+
+        $IV_LOCATION = (split /\^/, $VAL)[2] if $IV_SITE eq $ivsite;
+      } elsif ($NAM =~ /^\^civ site #(\d).*\^iv_location/i) {
+        my $ivsite = $1;
+        $IV_SITE = $ivsite unless $IV_SITE =~ /\S/;
+
+        $IV_LOCATION = $VAL if $IV_SITE eq $ivsite;
+      } elsif ($NAM =~ /^\^s\^iv_location/i && $VAL ne 'Other IV Site') {
+        $IV_LOCATION = (split /\^/, $VAL)[2];
+      } elsif ($NAM =~ /^\^c.*\^iv_location/i && $NAM !~ /^\^civ site #(\d).*\^iv_location/i) {
+        $IV_LOCATION = $VAL;
+      }
+    }
+  } elsif ($NAM eq 'trusted_signature') {
+    $TRUSTED_SIG = 1;
+  } elsif ($NAM eq 'tab') {
+    $tab = $VAL;
+  } elsif ($NAM eq 'med_auth_type' && $VAL =~ /\S/) {
+    $auth_type = $VAL;
+  } elsif ($NAM eq 'auth_printer') {
+    $MPRN = $VAL;
+    $auth_failure = 1;
+  } elsif ($NAM eq 'want_mail') {
+    $want_mail = $VAL;
+  }
+}
+
+# Set for wlr to know whether or not it should output xml
+$IBEX::SDK::ret_xml = $XML;
+
+my $SYSDATE = IBEX::Time::timestamp();
+my $TRXDATE = substr($SYSDATE, 0, 12);
+$ENTERED_TIME = $SYSDATE unless $ENTERED_TIME;
+my $ORDDATE = IBEX::Time::date2str($TRXDATE);
+
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') unless $GRID->is_write(IBEX::Permission::MEDICATION_SVC()) || ($GRID->is_read(IBEX::Permission::MEDICATION_SVC()) and $ACTION eq 'print');
+
+my $USERNAME = $DRS->get_name();
+my $WHERE    = "WHERE ibex='$IBEX' AND site=$SITE";
+
+# Use $TRUSTED_SIG as the 'no update' flag in pat(), so that drs.ibex is not
+# set to this patient when the screen is called by an interface through lib39.
+my $PAT = $MP->pat($IBEX, $TRUSTED_SIG);
+my $PAT_HASH = $PAT->get_all_fields();
+IBEX::Utils::wlr('K') unless $PAT->get_field('ibex');
+
+# only allow a doctor to order if the ordering doctor is not specified
+$WHO = $WHO || $USER if $DRS->is_physician();
+
+my $ORG  = $MP->org;
+my $ROOT = $ORG->get_field('root');
+
+IBEX::Utils::wlr('G') if $ORG->get_field('gotmeds') ne 'Y';
+
+use IBEX::DrugDB;
+my $drugdb = IBEX::DrugDB->new($ORG, $IDB);
+
+my $MED_ACTIONS = IBEX::Medication::Actions->new($ORG);
+
+my $ESC       = chr(27);
+my $BOLD      = $ESC . '(s1B';
+my $NORM      = $ESC . '(s0B';
+
+my $OPTS = $ORG->org_options();
+my $GOTMEDINT = $OPTS->is_YES(IBEX::OrgOptions::MED_INF()) && $FLAG ne 'I';
+my $AUTOPRINT = $OPTS->get_option(IBEX::OrgOptions::AUTOPRINT_MED_SVC());
+
+my $di_obj = IBEX::DataItems->new({'site'=>$SITE, 'db'=>$IDB, 'page'=>IBEX::DataItems::MEDICATION_SERVICES()});
+my $data_items = $di_obj->get_hash();
+
+my $indication_absent = $data_items->{'indication'} eq 'A' ? 1 : 0;
+
+my $med_ind_obj = IBEX::Indication::Actions->new($ORG);
+my $med_ind_list = $med_ind_obj->get_medication_indication_list();
+
+my $PAT_AGE = $PAT->get_field('age');
+my $PAT_AGE_UNITS = $PAT->get_field('ageunits');
+
+my $ENTERER = doc($USER);
+my $ORDERER = doc($WHO);
+$PAT_HASH->{'drextender'} = $PAT_HASH->{'drextender'} || 0;
+my $PATVS = { 'vsdia'   => $PAT_HASH->{'vsdia'},
+              'vssys'   => $PAT_HASH->{'vssys'},
+              'vspulse' => $PAT_HASH->{'vspulse'},
+              'vsresp'  => $PAT_HASH->{'vsresp'},
+              'vspain'  => $PAT_HASH->{'vspain'},
+              'vso21'   => $PAT_HASH->{'vso2'},
+              'vstemp'  => $PAT_HASH->{'vstemp'}
+};
+
+$med_obj = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $LO, 1) if $LO;
+
+if ($ACTION eq 'print') {
+  prtmed(@PRNLOS);
+  IBEX::Utils::loc("ibex4x.ibx?p=$IBEX");
+}
+elsif ($auth_failure) {
+  prtmed($LO) if $MPRN;
+
+  require IBEX::Event;
+  my $data = {
+    'action' => $ACTION,
+    'ibex'   => $IBEX,
+    'losecs' => $LO,
+    'site'   => $SITE,
+    'user'   => $USER,
+    'type'   => 'medsvc',
+    'name'   => ''
+  };
+  IBEX::Event::authentication_failure($IDB, $data);
+
+  if ($want_mail) {
+    require IBEX::Mail::Internal;
+    my $internal_mail = IBEX::Mail::Internal->new({
+      'db'       => $IDB,
+      'site'     => $SITE,
+      'mailroot' => $ORG->get_field('mailroot'),
+    });
+
+    if ($internal_mail) {
+      my $details = $MED_ACTIONS->get_action_by_name($ACTION);
+      my $patient_name = $PAT->get_name();
+      my $med_name = $med_obj->get_name();
+      $internal_mail->send_message({
+        'from'    => 0,
+        'to'      => $USER,
+        'subject' => 'Medication Service Failed Authentication',
+        'message' => "Since you were unable to authenticate the $details->{'description'} of "
+                  .  "$med_name on $patient_name, follow hospital policy to manually sign.\n\n"
+                  .  qq[<a href="/ibex4p.ibx?p=$IBEX">Medication Services</a>],
+      });
+    }
+  }
+  else {
+    $want_mail = 0;
+  }
+
+  require IBEX::UserPreferences;
+  my $prefs = IBEX::UserPreferences->new($IDB, $USER);
+  if ($want_mail ne $prefs->get(IBEX::UserPreferences::MED_SVC_AUTH_PULSEMAIL())) {
+    $prefs->set(IBEX::UserPreferences::MED_SVC_AUTH_PULSEMAIL(), $want_mail);
+    $prefs->save();
+  }
+}
+
+my %display_indication;
+if ($NDC ne 'ft' && $ACTION ne 'sign' && $ACTION ne 'mgp' && $MODE ne QUICK_LIST && $MODE ne IV) {
+  my $res = $drugdb->get_drug_info_by_ndc([$NDC])->[0] || {};
+
+  IBEX::Utils::wlr('K') if !$res->{'ndc'} && !$ACTION;
+
+  $DRUGNAME = join(' : ', @{$res}{ 'brand', 'dose_form', 'strength', 'route' });
+  $DRUG     = $res->{'drug'};
+  $MULTUM   = $res->{'multum'};
+  $DRUGCAT  = $res->{'drugcat'};
+  $display_indication{$NDC} = exists $med_ind_list->{$DRUGCAT} ? 1 : 0;
+}
+else {
+  $DRUGNAME = $FREENAME;
+}
+
+if ($REMOBS) {
+  dbf("DELETE from rxl WHERE num=? AND site=?", $REMOBS, $SITE);
+}
+
+$NOTES .= ($NOTES =~ /\S/ ? "\n" : '') . join(', ', @medopts) if (@medopts);
+
+if ($AJAX) {
+  my $details = $MED_ACTIONS->get_action_by_name($ACTION);
+  my $description = $details->{'description'};
+  if ($med_obj->is_deleted()) {
+    medorder_info('', $med_obj, 'Cannot '.$description. ' a medication that was already deleted');
+  }
+
+  if ($details->{'custom'}) {
+    my $msg = '';
+    my $display = $details->{'display'};
+    if ($display eq $MED_ACTIONS->DISPLAY_BEFORE_GIVEN() && $med_obj->is_given()) {
+      $msg = 'Cannot '.$description.' after medication is given';
+    }
+    elsif ($display eq $MED_ACTIONS->DISPLAY_AFTER_GIVEN() && !$med_obj->is_given()) {
+      $msg = 'Cannot '.$description.' before medication is given';
+    }
+    elsif ($details->{'template'} && !@reasons && !$othertext) {
+      $msg = 'Must supply reason for '.$description;
+    }
+    elsif ($med_obj->get_custom_action($details->{'code'})) {
+      $msg = 'Cannot '.$description.' the same medication more than once';
+    }
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC)};
+    my $EMR   = open_lock($SITE, $IBEX);
+
+    my $status = $med_obj->custom_action($USER, $details, $ENTERED_TIME);
+
+    if ($status) {
+      my $reason = join ':', @reasons;
+      if ($othertext) {
+        $reason .= ':' if @reasons;
+        $reason .= $othertext;
+      }
+      my ($new_entry, @inactive);
+      for my $chartline (@DATS) {
+        my %losecs;
+        @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+        if (exists $losecs{$LO}) {
+          $new_entry = IBEX::EMR::Line->new($chartline);
+          my $ENTDATE = IBEX::Time::date2str($ENTERED_TIME);
+          my $msg = $details->{'verbiage'};
+          my @data_segments = @{$new_entry->data()};
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+            'value'        => "\n$msg by: $USERNAME $ENTDATE Reason: $reason",
+          });
+          $new_entry->data(\@data_segments);
+          push @inactive, $chartline->{'line_number'};
+          last;
+        }
+      }
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive);
+        if ($GOTMEDINT) {
+          gotmedint(uc($details->{'code'}), $LO);
+        }
+      } else {
+        $status = 0;
+      }
+    }
+
+    commit_entry($status, $USER);
+    medorder_info(join(', ', @reasons), $med_obj);
+  }
+  elsif ($ACTION eq 'give') {
+    my $msg = '';
+
+    # Medication has already been given; some sticky of keys on client has caused this... skip further processing
+    if ($med_obj->is_given()) {
+      $msg = 'Cannot give the same medication more than once';
+      IBEX::Utils::dtfl("", $msg, $ROOT, $SITE);
+    } elsif ($med_obj->is_cancelled()) {
+      $msg = 'Cannot give a medication that was already canceled';
+    }
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+
+    foreach (@PRS) {
+      my $NAM = $_->{'name'};
+      next if substr($NAM, 0, 1) ne '^';
+
+      my $ds = IBEX::EMR::Line::DataSegment->new($_->{'name'} . '=' . $_->{'val'});
+
+      my ($VAL, $VALQ);
+      # Chart-escape of the value field is done in DataSegments->get_text, so it does not need to be done here
+      if (substr($NAM, 1, 1) =~ /[uc]/i) {
+        $VAL = $_->{'val'};
+      } else {
+        ($VAL, $VALQ) = split /\^/, $_->{'val'};
+      }
+
+      my $PC    = substr($NAM, 1, 1);
+      my @PFLDS = split /\^/, $NAM;
+      my $EC = substr $PFLDS[1], 1;
+      $VALQ = $PFLDS[3] if substr($PFLDS[3], 0, 1) eq 'Q';
+
+      if ($PC eq 'H') {
+        my $reason = ' ' . $ds->value() . '  ';
+        $ds->value($reason);
+        push @HD, $ds;
+        push @reasons, $reason;
+      } elsif ($PC eq 'D' || $PC eq 'd' || $PC eq 'N' || $PC eq 'n') {
+        next if ($VAL =~ /^IV SITE #\d$/ && $IV_LOCATION =~ /\S/);
+        push @HD, $ds;
+        push @reasons, $ds->value();
+      } elsif (($PC eq 'C' || $PC eq 'S' || $PC eq 's') && $VAL =~ /\S/) {
+        ## if 'Other IV Site' is selected from the site menu in the give template
+        ## don't use that value use the value that is in the text box for the chart entry
+        if ($VAL ne 'Other IV Site') {
+          push @HD, $ds;
+          push @reasons, $ds->value();
+        }
+      } elsif ($PC eq 'E' && $VAL =~ /\S/) {
+        push @HD, $ds;
+        push @reasons, $ds->value();
+      }
+
+      svc($PC, substr($NAM, 2)) if $PC eq 'Q';
+      svc(substr($VALQ, 1, 1), substr($VALQ, 2)) if substr($VALQ, 0, 1) eq 'Q';
+    }
+
+    my %SVCs;
+    my @components = $med_obj->get_components();
+    my @cat_list;
+    if (@components) {
+      my $FL = $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'medsvc.grps';
+
+      if (open my $FP, '<', $FL) {
+        @cat_list = <$FP>;
+        chomp @cat_list;
+        close $FP;
+      }
+    }
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines()};
+    my $EMR  = open_lock($SITE, $IBEX);
+
+    foreach my $comp (@components) {
+
+      # Fire a trx record type Q service 210 if the medication has a valid svc code
+      my $NDC = $comp->get_packaging_id();
+      if (!$SVCs{$NDC}) {
+        my $res = $IDB->select_row("SELECT svc from frm WHERE ndc=? AND site=?", $NDC, $ORG->get_field('frmcs'));
+        $SVCs{$NDC} = $res->{'svc'};
+      }
+      my $SVCCODE = $SVCs{$NDC};
+      push @CHG, "^QS$SVCCODE" if (length $SVCCODE);
+
+      # Fire a trx record type=S, service=<from table> if the drugs 'catagory' is tracked for 'Time to'
+      my %svcname;
+      my $cat = $comp->{'drug_category_id'};
+      foreach (@cat_list) {
+        my ($service, $status, $name, @subcat) = split /\|/, $_;
+        if ($status eq 'A' && grep (/^$cat$/, @subcat)) {
+          $svcname{$service} = $name;
+        }
+      }
+      if ($cat && %svcname) {
+
+        # Delete the %svcname entries that already have a trx entry for the timer
+        my @services = keys %svcname;
+        my $sql = "SELECT service FROM trx $WHERE AND type='S' AND service IN (" . join(',', map { '?' } @services) . ")";
+        while (my $res = $IDB->select_rows($sql, @services)) {
+          delete $svcname{ $res->{'service'} };
+        }
+
+        my $mins = IBEX::Time::diff_minutes($IBEX, $ENTERED_TIME);
+
+        # store the 'trx' record for any new timer events.
+        foreach my $s (keys %svcname) {
+          trx('type'     => 'S',
+              'service'  => $s,
+              'svctype'  => $cat,
+              'name'     => 'Time to ' . $svcname{$s},
+              'alienkey' => '',
+              'face'     => '',
+              'apc'      => '',
+              'mins'     => $mins,
+              'trxdate'  => $IBEX,
+              'thrudate' => substr($ENTERED_TIME, 0, 12)
+          );
+        }
+      }
+    }
+
+    my %trxnum = ('I' => 200,
+                  'P' => 201,
+                  'S' => 210,
+                  'C' => 220
+    );
+    my %trxsql = ('I' => 'name FROM icd WHERE',
+                  'P' => 'name FROM icd WHERE',
+                  'S' => 'name,amt,svctype,face,apc,lvlpts,cpt FROM svc WHERE site=' . $ORG->get_field('svccs') . ' AND',
+                  'C' => 'name,apc,lvlpts FROM cpt WHERE'
+    );
+
+    foreach my $chg (@CHG) {
+      my $tabid = substr $chg, 2, 1;
+      my $TRXKEY = substr $chg, 3;
+      if (exists $trxnum{$tabid}) {
+        my $res = $IDB->select_row("SELECT $trxsql{$tabid} code=?", $TRXKEY);
+        my $TRXNAME = $res->{'name'};
+        if ($TRXNAME =~ /\S/) {
+          $TRXNAME = substr($TRXNAME, 0, 80);
+          my $TRXSVCTYPE = 0;
+          my $TRXAMT     = 0;
+          my $TRXLVL     = 0;
+          if ($tabid eq 'S') {
+            $TRXAPC     = $res->{'apc'};
+            $TRXAMT     = $res->{'amt'};
+            $TRXLVL     = $res->{'lvlpts'};
+            $TRXSVCTYPE = $res->{'svctype'};
+            $TRXFACE    = $res->{'face'};
+            $TRXCPT     = substr($res->{'cpt'}, 0, 5);
+          }
+          if ($tabid eq 'C') {
+            $TRXAPC = $res->{'apc'};
+            $TRXLVL = $res->{'lvlpts'};
+          }
+          trx(
+            'type'     => 'Q',
+            'service'  => $trxnum{$tabid},
+            'name'     => $TRXNAME,
+            'qty'      => '1',
+            'alienkey' => $TRXKEY,
+            'amt'      => $TRXAMT,
+            'face'     => $TRXFACE,
+            'svctype'  => $TRXSVCTYPE,
+            'apc'      => $TRXAPC,
+            'lvlpts'   => $TRXLVL,
+            'cpt'      => $TRXCPT,
+            ## use the current time for ICD codes, user-entered for CPT and SVC
+            'trxdate'  => $tabid eq 'I' || $tabid eq 'P' ? $TRXDATE : $ENTERED_TIME,
+          );
+          $RISKRED   = '';
+          $RISKGREEN = '';
+          $TRXFACE   = '';
+          $ALIENKEY  = '';
+          $TRXAPC    = '';
+          $LSX .= $GOODLOSECS . '&';
+        }
+      }
+    }
+
+    if ($GOTMEDINT) {
+      gotmedint('GIVEN', $LO);
+    }
+
+    if (scalar keys %VITALSIGNPART) {
+      my $VS = {
+        vspulse => $VITALSIGNPART{'Pulse'},
+        vsresp  => $VITALSIGNPART{'Resp'},
+        vstemp  => $VITALSIGNPART{'Temp'},
+        vspain  => $VITALSIGNPART{'Pain'},
+        vso21   => $VITALSIGNPART{'O21'},
+        vsdia   => $VITALSIGNPART{'BPD'},
+        vssys   => $VITALSIGNPART{'BPS'},
+        vso22   => $VITALSIGNPART{'O22'},
+      };
+      if ($GRID->is_write(IBEX::Permission::FLOWSHEET())) {
+        push @DATS, IBEX::EMR::Line->new({
+          'sys_time' => $SYSDATE,
+          'user'     => $USER,
+          'doc_id'   => IBEX::Utils::crand(4),
+          'nct'      => IBEX::EMR::NCT_FLOWSHEET(),
+          'section'  => IBEX::EMR::SECT_FLOWSHEET(),
+          'data'     => [
+            $VS->{'vssys'} . '/' . $VS->{'vsdia'},
+            $VS->{'vspulse'},
+            $VS->{'vsresp'},
+            $VS->{'vstemp'},
+            $VS->{'vspain'},
+            $VS->{'vso21'} . '/' . $VS->{'vso22'},
+            $VITALSIGNPART{'Time'},
+          ],
+        })->emr_line();
+      }
+      require 'lib04.ibx';
+      my %vsflags = IBEX::VITALS::vscompare($PAT_AGE, $PAT_AGE_UNITS, $VS, $PATVS);
+      if ($VS->{'vso21'} and $VS->{'vso22'}) {
+        $VS->{'vso21'} = $VS->{'vso21'} . '/' . $VS->{'vso22'};
+      } elsif ($VS->{'vso22'}) {
+        $VS->{'vso21'} = $VS->{'vso22'};
+      }
+      my ($ORD11, $ORD12, $ORD13, $ORD14, $ORD15, $ORD23) = ($vsflags{'vsbp'}, $vsflags{'vspulse'}, $vsflags{'vsresp'}, $vsflags{'vstemp'}, $vsflags{'vspain'}, $vsflags{'vso21'});
+      $IDB->execute(
+      "UPDATE pat SET vsuser=$USER,vsdate='$TRXDATE',vssys='$VS->{vssys}',vsdia='$VS->{vsdia}',
+              vspulse='$VS->{vspulse}',vsresp='$VS->{vsresp}',vstemp='$VS->{vstemp}',vspain='$VS->{vspain}',
+              vso2='$VS->{vsO2}',ord11='$ORD11',ord12='$ORD12',ord13='$ORD13',ord14='$ORD14',ord15='$ORD15',
+              ord23='$ORD23' $WHERE"
+      );
+    }
+
+    my $status;
+    if ($status = $med_obj->give($USER, $ENTERED_TIME, $IV_SITE, $IV_LOCATION, $BCDRUG)) {
+      my (@inactive, $new_entry);
+      my $showed_verification = $OPTS->is_YES(IBEX::OrgOptions::MED_SVC_CONFIRM_ALERT()) &&
+                                $OPTS->is_YES(IBEX::OrgOptions::MED_SVC_CONFIRM_DOCUMENT());
+      for my $chartline (@DATS) {
+        next unless $chartline->{'nct'} eq IBEX::EMR::NCT_MED_SVC();
+        my %losecs;
+        @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+        if (exists $losecs{$LO}) {
+          $LSX =~ s/\&$//;
+          $new_entry = IBEX::EMR::Line->new($chartline);
+          $new_entry->level('');
+          $new_entry->losecs($new_entry->losecs() . "&$LSX") if $LSX;
+          $new_entry->user_time($ENTERED_TIME);
+          my @data_segments = @{$new_entry->data()};
+          $data_segments[-1]->value($data_segments[-1]->value() . "\n");
+          my $documented_text = "Documented as given by: $ENTERER " . IBEX::Time::date2str($ENTERED_TIME) . ' ';
+          if ($showed_verification) {
+            require IBEX::CodeShare;
+            require IBEX::Medication::Rights;
+
+            my $cs = $ORG->code_share();
+            my $med_rights_site = $cs->get_cs_site(IBEX::CodeShare::MED_RIGHTS());
+            my $med_rights = IBEX::Medication::Rights->new($med_rights_site);
+            my $rights = $med_rights->get_active();
+
+            my $rights_text = join ', ', map {$_->{'description'}} grep {!$med_obj->is_freetext() || ($_->{'name'} ne 'Dosage and Units' && $_->{'name'} ne 'Schedule')} @{$rights};
+            $documented_text .= "\n $rights_text verified prior to administration.";
+          }
+          if (@HD) {
+            $documented_text .= "\n";
+            if (!ref($HD[0])) {
+              $documented_text .= shift(@HD);
+            }
+          }
+          $documented_text =~ s/\s+$//;    # strip trailing whitespace
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+            'value'        => $documented_text,
+          });
+          $new_entry->data([@data_segments, @HD]);
+          push @inactive, $chartline->{'line_number'};
+          last;
+        }
+      }
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive); # write_lines accepts numbers for inactivation; but here the write must be verified before inactivating
+        $IDB->execute('UPDATE pat SET rntimer=?,rntimerusr=? WHERE site=? AND ibex=?', time(), $USER, $SITE, $IBEX);
+      } else {
+        $status = 0;
+      }
+    }
+    commit_entry($status, $USER);
+
+    medorder_info(join(", ", @reasons), $med_obj);
+
+  }
+  elsif ($ACTION eq 'cancel' || $ACTION eq 'del') {
+    my $reason;
+    my $status;
+    my $msg = '';
+    my $cancel = $ACTION eq 'cancel';
+
+    if ($cancel) {
+      if ($med_obj->is_cancelled()) {
+        # Already canceled - error
+        $msg = 'Cannot cancel an order that was already canceled';
+      } elsif ($med_obj->is_given()) {
+        # Already given - error
+        $msg = 'Medication cannot be canceled because it has already been documented as given';
+      }
+    }
+    else {
+      if ($med_obj->is_given()) {
+        $msg = 'Medication cannot be deleted because it has already been documented as given';
+      } elsif ($med_obj->is_cancelled()) {
+        $msg = 'Cannot delete an order that was already canceled';
+      }
+    }
+
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+
+    if ($cancel) {
+      # At least one reason is required
+      unless (@reasons or $othertext) {
+        $msg = 'Must supply reason for cancel';
+        push(@ED_MESSAGES, $msg);
+        medorder_info('', $med_obj, $msg, 1);
+      }
+
+      # Remove Other from reasons list if there is a duplication
+      @reasons = grep !/^other$/i, @reasons;
+
+      $status = $med_obj->cancel($USER, $ENTERED_TIME);
+      $reason = join ':', @reasons;
+      if ($othertext) {
+        $reason .= ':' if @reasons;
+        $reason .= $othertext;
+      }
+    }
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines()};
+    my $EMR   = open_lock($SITE, $IBEX);
+
+    my $OPERATION = $cancel ? 'CANCELED' : 'DELETED';
+    my @inactive;
+    my $new_entry;
+    my $signed = 0;
+    my ($CANDRUG, $CANTIME);
+    for my $chartline (@DATS) {
+      next unless $chartline->{'nct'} eq IBEX::EMR::NCT_MED_SVC;
+
+      # Cancel/del should inactivate all Chart records associated with the particular medication
+      if (index("&$LO&", "&$chartline->{'losecs'}&") > -1) {
+        $new_entry = IBEX::EMR::Line->new($chartline);
+        $signed  = 0;
+        $new_entry->part() =~ /(\(.*\))*(.*)/;
+        $CANDRUG = $2;
+        $CANTIME = $new_entry->user_time();
+        for my $sig_line (@DATS) {
+          next unless $sig_line->{'nct'} eq IBEX::EMR::NCT_DIG_SIG;
+          next unless $sig_line->{'sys_time'} ge $new_entry->sys_time();
+          # Check for a signature entry that occured after the order was placed.
+          # If this medication is already signed for, it cannot be canceled/deleted.
+          if ($new_entry->user() eq $sig_line->{'user'}) {
+            $signed = 1;
+            last;
+          }
+        }
+        if (!$signed) {
+          $new_entry->level('');
+          $new_entry->status(IBEX::EMR::INACTIVE) if !$cancel;
+          $new_entry->inactive_time($SYSDATE);
+          $new_entry->inactive_user($USER);
+          $new_entry->user_time($ENTERED_TIME);
+          $new_entry->part("($OPERATION) $CANDRUG") if $cancel;
+          my @data_segments = @{$new_entry->data()};
+          if (@data_segments) {
+            $data_segments[-1]->value($data_segments[-1]->value() . "\n");
+          }
+          my $enter_text = (ucfirst lc $OPERATION) . " by: $ENTERER. " . IBEX::Time::date2str($ENTERED_TIME);
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+            'value'        => $enter_text,
+          });
+          if ($cancel) {
+            push @data_segments, IBEX::EMR::Line::DataSegment->new({
+              'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_ABNORMAL,
+              'value'        => "Cancel reason: $reason",
+            });
+          }
+          $new_entry->data(\@data_segments);
+          push @inactive, $chartline->{'line_number'};
+
+          if (!$cancel) {
+            $status = $med_obj->delete($USER);
+
+            # remove charges that are associated with this medication order.
+            my $losecs_sql = $new_entry->losecs();
+            $losecs_sql =~ s/&/','/g;
+            dbf("UPDATE trx SET status='I',datechg='$TRXDATE' $WHERE AND status='A' AND LOSECS IN ('$losecs_sql')");
+
+            # Also, remove follow-ups and associated charges
+            for my $follow_dat (@DATS) {
+              next unless $follow_dat->{'sys_time'} ge $new_entry->sys_time();
+              if ($LO eq $follow_dat->{'chart_xref'}) {
+                push @inactive, $follow_dat->{'line_number'};
+                $follow_dat->{'losecs'} =~ s/&/','/g;
+                dbf("UPDATE trx SET status='I',datechg='$TRXDATE' $WHERE AND status='A' AND LOSECS IN ('$follow_dat->{'losecs'}')");
+              }
+            }
+          }
+        }
+        else {
+          # if cancel is done on a medication that was signed for, The original information is not
+          # removed, and any charges in the 'trx' table are still retained
+          $new_entry->sys_time($SYSDATE);
+          $new_entry->user($USER);
+          $new_entry->chart_xref("$LO&1");
+          $new_entry->user_time($ENTERED_TIME);
+          $new_entry->part("($OPERATION) $CANDRUG");
+          my @data_segments;
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+            'value'        => 'Originally ordered ' . IBEX::Time::date2str($CANTIME),
+          });
+          if ($cancel) {
+            $data_segments[-1]->value($data_segments[-1]->value() . "\n");
+            push @data_segments, IBEX::EMR::Line::DataSegment->new({
+              'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_ABNORMAL,
+              'value'        => "Cancel reason: $reason",
+            });
+          }
+          $new_entry->data(\@data_segments);
+        }
+        last;
+      }
+    }
+
+    # if the operation is 'del' for a signed medication, don't change anything (the user must do a 'cancel').
+    # the web page should not have allowed the 'delete' for a signed order.
+    if ($status && !(!$cancel && $signed)) {
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive) if !$signed;
+        if ($GOTMEDINT) {
+          gotmedint(($cancel ? 'CANCELED' : 'DELETED'), $LO);
+        }
+      } else {
+        $status = 0;
+      }
+    }
+    commit_entry($status, $USER);
+
+    medorder_info(join(", ", @reasons), $med_obj);
+
+  }
+  elsif ($ACTION eq 'cosign') {
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC)};
+    my $EMR   = open_lock($SITE, $IBEX);
+    my $status;
+
+    trx('type'       => 'I',
+         'service'    => 303,
+         'name'       => 'Co-sign',
+         'qty'        => '1',
+         'alienkey'   => $ALIENKEY,
+         'face'       => $TRXFACE,
+         'svctype'    => 0,
+         'apc'        => $TRXAPC,
+         'cpt'        => $TRXCPT,
+         'losecslink' => $LO
+    );
+
+    my $new_entry;
+    my @inactive;
+    foreach my $chartline (@DATS) {
+      my %losecs;
+      @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+      if (exists $losecs{$LO}) {
+        $new_entry = IBEX::EMR::Line->new($chartline);
+        my @data_segments = @{$new_entry->data()};
+        push @data_segments, IBEX::EMR::Line::DataSegment->new({
+          'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+          'value'        => "\nCo-signed by: $USERNAME $ORDDATE",
+        });
+        $new_entry->data(\@data_segments);
+        push @inactive, $chartline->{'line_number'};
+        last;
+      }
+    }
+    if ($status = $EMR->write_lines($new_entry)) {
+      $EMR->inactive(@inactive);
+      if ($GOTMEDINT) {
+        gotmedint('COSIGNED', $LO);
+      }
+    } else {
+      $status = 0;
+    }
+
+    commit_entry($status, $USER);
+    medorder_info();
+
+  }
+  elsif ($ACTION eq 'ack') {
+    my $msg = '';
+
+    # Already have an acknowledge - error
+    if ($med_obj->is_acknowledged()) {
+      $msg = 'Cannot acknowledge an order that was already acknowledged';
+    } elsif ($med_obj->is_given()) {
+      $msg = 'Cannot acknowledge an order that was already given';
+    } elsif ($med_obj->is_cancelled()) {
+      $msg = 'Cannot acknowledge an order that was already canceled';
+    }
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+    else {
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC)};
+    my $EMR   = open_lock($SITE, $IBEX);
+    my $status;
+    if ($status = $med_obj->ack($USER)) {
+      my $new_entry;
+      my @inactive;
+      foreach my $chartline (@DATS) {
+        my %losecs;
+        @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+        if (exists $losecs{$LO}) {
+          $new_entry = IBEX::EMR::Line->new($chartline);
+      $new_entry->data()->[0]->{'value'} .= "<LF>Acknowledged by: $USERNAME $ORDDATE";
+          my @data_segments = @{$new_entry->data()};
+
+          $new_entry->data(\@data_segments);
+          push @inactive, $chartline->{'line_number'};
+          last;
+        }
+      }
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive);
+        if ($GOTMEDINT) {
+          gotmedint('ACKNOWLEDGED', $LO);
+        }
+      } else {
+        $status = 0;
+      }
+    }
+
+    commit_entry($status, $USER);
+    medorder_info();
+
+    } # Nested code not indented for git
+
+  }
+  elsif ($ACTION =~ /^((?:un)?)hold$/) {
+    my $msg = '';
+    my $hold = !$1;
+
+    my $act_type = $hold ? 'hold' : 'cancel hold of';
+    if ($med_obj->is_given()) {
+      $msg = "Cannot $act_type an order that was already given";
+    } elsif ($med_obj->is_cancelled()) {
+      $msg = "Cannot $act_type an order that was already canceled";
+    } elsif ($hold && $med_obj->is_on_hold()) {
+      $msg = "Cannot hold an order that was already held";
+    } elsif (!$hold && !$med_obj->is_on_hold()) {
+      $msg = "Cannot cancel hold of an order that was not on hold";
+    }
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+
+    # The following piece of code is done before the chart read/open since the
+    # chart open_lock routine generates an Sql transaction that would be left
+    # open if either checks would terminate the operation
+    unless (@reasons or $othertext) {    # At least one reason is required
+      $msg = 'Must supply reason for '.($hold ? '' : 'cancel of ').'hold';
+      medorder_info('', $med_obj, $msg, 1);
+    }
+    @reasons = grep !/^other$/i, @reasons;
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC)};
+    my $EMR   = open_lock($SITE, $IBEX);
+    my $status;
+    $ENTERED_TIME .= ('0' x (14-length($ENTERED_TIME))); # force to be 14 chars if it comes in as 13
+    $status = $hold ? $med_obj->hold($USER, $ENTERED_TIME) :
+                      $med_obj->unhold($USER, $ENTERED_TIME);
+    if ($status) {
+      my $reason = join ':', @reasons;
+      if ($othertext) {
+        $reason .= ':' if @reasons;
+        $reason .= $othertext;
+      }
+      my ($new_entry, @inactive);
+      for my $chartline (@DATS) {
+        my %losecs;
+        @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+        if (exists $losecs{$LO}) {
+          $new_entry = IBEX::EMR::Line->new($chartline);
+          my $ENTDATE = IBEX::Time::date2str($ENTERED_TIME);
+          my $msg = $hold ? 'Held' : 'Hold canceled';
+          my @data_segments = @{$new_entry->data()};
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+            'value'        => "\n$msg by: $USERNAME $ENTDATE Reason: $reason",
+          });
+          $new_entry->data(\@data_segments);
+          push @inactive, $chartline->{'line_number'};
+          last;
+        }
+      }
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive);
+        if ($GOTMEDINT) {
+          gotmedint($hold ? ':HOLD' : ':UNHOLD', $LO);
+        }
+      } else {
+        $status = 0;
+      }
+    }
+    commit_entry($status, $USER);
+    medorder_info(join(", ", @reasons), $med_obj);
+  }
+  elsif ($ACTION =~ /^discontinue((?:d)?)$/) {
+    my $msg = '';
+    my $discontinue = !$1;
+
+    my $act_type = $discontinue ? 'discontinue' : 'discontinued';
+    if ($med_obj->is_cancelled()) {
+      $msg = "Cannot $act_type an order that was already canceled";
+    } elsif ($discontinue && $med_obj->is_on_discontinue()) {
+      $msg = "Cannot discontinue an order that was already on discontinue";
+    } elsif ($med_obj->is_discontinued()) {
+      $msg = "Cannot discontinue an order that was already discontinued";
+    }
+    if ($msg) {
+      medorder_info('', $med_obj, $msg);
+    }
+
+    # The following piece of code is done before the chart read/open since the
+    # chart open_lock routine generates an Sql transaction that would be left
+    # open if either checks would terminate the operation
+
+    unless (@reasons or $othertext) {    # At least one reason is required
+      $msg = 'Must supply reason for '.$description;
+      medorder_info('', $med_obj, $msg, 1);
+    }
+    @reasons = grep !/^other$/i, @reasons;
+
+    my @DATS = @{IBEX::EMR->new($SITE, $IBEX)->get_active_emr_lines(IBEX::EMR::NCT_MED_SVC)};
+    my $EMR   = open_lock($SITE, $IBEX);
+    my $status = $discontinue ? $med_obj->discontinue($USER, $ENTERED_TIME) :
+                                $med_obj->discontinued($USER, $ENTERED_TIME);
+    if ($status) {
+      my $reason = join ':', @reasons;
+      if ($othertext) {
+        $reason .= ':' if @reasons;
+        $reason .= $othertext;
+      }
+      my ($new_entry, @inactive);
+      my $OPERATION = $discontinue ? 'DISCONTINUE' : 'DISCONTINUED';
+      for my $chartline (@DATS) {
+        my %losecs;
+        @losecs{(split(/&/, $chartline->{'losecs'}))} = ();
+        if (exists $losecs{$LO}) {
+          $new_entry = IBEX::EMR::Line->new($chartline);
+          $new_entry->part() =~ /(\(.*\))*(.*)/;
+          my $drug = $2;
+          $new_entry->level('');
+          $new_entry->inactive_time($SYSDATE);
+          $new_entry->inactive_user($USER);
+          $new_entry->user_time($ENTERED_TIME);
+          $new_entry->part("($OPERATION) $drug");
+          my @data_segments = @{$new_entry->data()};
+          if (@data_segments) {
+            $data_segments[-1]->value($data_segments[-1]->value() . "\n");
+          }
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN,
+            'value'        => (ucfirst lc $OPERATION) . " by: $ENTERER. " . IBEX::Time::date2str($ENTERED_TIME) ."\n",
+          });
+          push @data_segments, IBEX::EMR::Line::DataSegment->new({
+            'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_ABNORMAL,
+            'value'        => (ucfirst lc $OPERATION) . " Reason: $reason",
+          });
+          $new_entry->data(\@data_segments);
+          push @inactive, $chartline->{'line_number'};
+          last;
+        }
+      }
+      if ($status = $EMR->write_lines($new_entry)) {
+        $EMR->inactive(@inactive);
+        if ($GOTMEDINT) {
+          gotmedint($discontinue ? ':DISCONTINUE' : ':DISCONTINUED', $LO);
+        }
+      } else {
+        $status = 0;
+      }
+    }
+    commit_entry($status, $USER);
+    medorder_info(join(", ", @reasons), $med_obj);
+  }
+}
+#
+# The remainder of the code handles the actual ordering operations
+# The orders can come from 'search', 'quick list', 'group' or 'free text' entries.
+# The 'search' or 'free text' entries can be saved as quick list entries as part of this operation
+# 'group' orders can process 1 or more medications in a single order.
+#
+
+if ($ACTION eq 'so') {    # process an entry into the users 'quick list'
+  my $SQL = '';
+  my @params;
+  my $usage = $ENTER_MED ? 1 : 0;
+  my $med_ind = $indication_absent ? '' : $INDICATION;
+
+  my $res;
+  if ($NDC eq 'ft') {
+    $res = $IDB->select_row("SELECT num FROM rxl WHERE brand=? AND usr=? AND type=? AND site=?", $FREENAME, $USER, 'M', $SITE);
+    if ($res->{'num'} eq '') {
+      $res->{'ndc'} = 'ft';
+      $res->{'brand'} = $FREENAME;
+    }
+  }
+  else {
+    $res = $drugdb->get_drug_info_by_ndc([$NDC])->[0] || {};
+  }
+
+  if ($res->{'ndc'}) {
+    $drugdb->insert_quick_list_data( {
+       'site'         => $SITE,
+       'usr'          => $USER,
+       'type'         => 'M',
+       'brand'        => $MED_NAME{''} || $res->{'brand'},
+       'doseform'     => $res->{'doseform'} || '',
+       'strength'     => $DOSAGE || '',
+       'route'        => ( $ROUTE ? $ROUTE : $res->{'route'} ),
+       'multum'       => $res->{'multum'} || '',
+       'ndc'          => $NDC,
+       'dnum'         => $res->{'drug'} || '',
+       'dispense'     => '',
+       'qty'          => '',
+       'unit'         => $UNIT || '',
+       'schedule'     => $TIME || '',
+       'drugcat'      => $res->{'drugcat'} || '',
+       'listcat'      => $LISTCAT,
+       'interactions' => '',
+       'notes'        => $NOTES,
+       'repeat'       => $REPEAT || '',
+       'usage'        => $usage,
+       (defined($INP{'q_prod'}) ? ('product_id'   => $INP{'q_prod'}) : ()),
+       (defined($INP{'q_proc'}) ? ('procedure_id' => $INP{'q_proc'}) : ()),
+    } );
+  }
+}
+
+notify_users('', @notify_list);
+#IBEX::Utils::loc($redirect) if ($redirect =~ /\S/);
+
+# Old code has the option of saving to short list in addition to writing the
+# order with no means of supressing the write.  For the Free Text entry,
+# 'FREENAME' is required and is only entered on that page. So if it contains
+# text and the flag for enter_med is not set, exit here. lib39 provides
+# interface access, and now provides the 'ENTER_MED' parameter.
+
+IBEX::Utils::loc("ibex4p.ibx?p=$IBEX") if ($FREENAME =~ /\S/ && !$ENTER_MED);
+
+my $patmeds = IBEX::Patient::Meds::MedSvc->new($IDB, $IBEX, $SITE, 1);
+
+my (%INTEROVER_LIST);
+
+# Gather all the medications and prescriptions to display the actual
+# medication being received when interactions exist. The alienkey value for
+# the type V entry should display the drug id of the interacting drug and not
+# the id of the drug that is being ordered
+my $sql = "SELECT name,alienkey FROM trx $WHERE AND type='P' AND status<>'I'";
+while (my $res = $IDB->select_rows($sql)) {
+  $INTEROVER_LIST{ substr($res->{'name'}, 0, (index($res->{'name'}, ':') - 1)) } = substr($res->{'alienkey'}, 11, 6);
+}
+my @losecs;
+$sql = "SELECT losecs FROM med $WHERE AND status<>'I'";
+while (my $res = $IDB->select_rows($sql)) {
+  push @losecs, $res->{'losecs'};
+}
+my $losecs = join("','", @losecs);
+$sql = "SELECT brand_name,active_id FROM med_details $WHERE AND losecs in (" . join(',', map { '?' } @losecs) . ')';
+while (my $res = $IDB->select_rows($sql, @losecs)) {
+  $INTEROVER_LIST{ $res->{'brand_name'} } = $res->{'drug_id'};
+}
+
+my (@meds, @required, @ql_med_nums) = ();
+if ($ACTION eq 'mgp' || $MODE eq QUICK_LIST) {
+  $ENTER_MED = 1;
+
+  foreach my $lup (sort keys %GPN) {
+    my $med;
+    # Create the medication information from a group
+    if ($ACTION eq 'mgp') {
+      my %med_info = (
+        'dose'           => (($GPD{$lup} !~ /\S/) ? '*' : $GPD{$lup}),
+        'unit'           => $GPU{$lup},
+        'route'          => $RTE{$lup},
+        'time'           => $GPT{$lup},
+        'notes'          => $NTE{$lup} . ($NTE{$lup} && $NOTES ? "\n" : '') . $NOTES,
+        'repeat'         => $REPEAT,
+        'indication'     => $IND{$lup},
+        'authentication' => $auth_type,
+        'no_wlr'         => 1,
+      );
+
+      $med = IBEX::Medication->load_from_group($IDB, $USER, $IBEX, $SITE, $GPN{$lup}, \%med_info);
+      $med->set_rate($RATE{$lup});
+      $med->set_rate_unit($RATE_UNIT{$lup});
+
+      if ($med->get_type() eq IBEX::Medication::TYPE_IV) {
+        $med->set_rate($RATE{$lup});
+        $med->set_rate_unit($RATE_UNIT{$lup});
+
+        my @comps = $med->get_components();
+        for my $comp (@comps) {
+          $comp->set_type($comp->{'group_type'});
+          for my $iv_order ( keys %IV_ADD_DRUG ) {
+            for my $iv_comp ( keys %{$IV_ADD_DRUG{$iv_order}} ) {
+              if ( $comp->get_packaging_id() eq $IV_ADD_DRUG{$lup}{$iv_comp} ) {
+                my $iv_sel = $lup.'_'.$iv_comp;
+                $comp->set_procedure_code($IV_ADD_PROC_CODE{$iv_sel});
+                $comp->set_product_code($IV_ADD_PROD_CODE{$iv_sel});
+                $comp->set_entered_dose($GPD{$iv_sel});
+                $comp->set_entered_unit($GPU{$iv_sel});
+              }
+            }
+          }
+        }
+      }
+    }
+    elsif ($MODE eq QUICK_LIST) {
+      $med = IBEX::Medication->load_from_quick_list($IDB, $USER, $IBEX, $SITE, $FTIT{$lup}, 1);
+      my $NAME;
+      if ($NDC{$lup} eq 'ft') {
+        $med->set_name($MED_NAME{$lup});
+        $NAME = $MED_NAME{$lup};
+      }
+      else {
+        $NAME = $med->get_med_name();
+        push @ql_med_nums, $FTIT{$lup};
+      }
+      $med->set_dose(($GPD{$lup} !~ /\S/) ? '*' : $GPD{$lup});
+      $med->set_unit($GPU{$lup});
+      $med->set_route($RTE{$lup});
+      $med->set_med_time($GPT{$lup});
+      $med->set_schedule(substr($GPT{$lup}, 0, 10)); # 'schedule' field in med table is limited to 10 characters
+      $med->set_med_repeat($REPEAT{$lup});
+      $med->set_med_notes($NTE{$lup} . ($NTE{$lup} && $NOTES ? "\n" : '') . $NOTES);
+      $med->{'authentication'} = $auth_type;
+      $med->set_type(IBEX::Medication::TYPE_MEDICATION());
+      $med->set_indication($IND{$lup});
+    }
+
+    $med->{'lup'} = $lup;
+    $med->{'drc_status'} = $DRC_STATUS{$GPN{$lup}};
+    $med->{'drc_message'} = $DRC_MSG{$GPN{$lup}};
+    $med->{'drc_percent_over'} = $DRC_PERCENT_OVER{$GPN{$lup}};
+    $med->{'drc_rationale'} = $DRC_RATIONALE{$GPN{$lup}};
+    push @meds, $med;
+    push @required, check_required($GPN{$lup}, $med->get_med_name(), $GPD{$lup}, $GPU{$lup}, $RTE{$lup}, $GPT{$lup}, $REPEAT{$lup}, check_overrides($lup), $NOTES, $NTE{$lup}, $RATE{$lup}, $RATE_UNIT{$lup}, $IND{$lup});
+  }
+}
+elsif ($MODE eq 'Q' && !$LOSECS) {
+  $ENTER_MED = 1;
+  my $NAME;
+  foreach my $qmed (sort keys %GPN) {
+    my $med = IBEX::Medication->load_from_quick_list($IDB, $USER, $IBEX, $SITE, $FTIT{$qmed}, 1);
+    if ( $NDC{$qmed} eq 'ft' ) {
+      $med->set_name($MED_NAME{$qmed});
+      $NAME = $MED_NAME{$qmed};
+    } else {
+      $NAME = $med->get_med_name();
+      push @ql_med_nums, $FTIT{$qmed};
+    }
+    $med->{'lup'} =  $qmed;
+    $med->set_dose(($GPD{$qmed} !~ /\S/) ? '*' : $GPD{$qmed});
+    $med->set_unit($GPU{$qmed});
+    $med->set_route($RTE{$qmed});
+    $med->set_med_time($GPT{$qmed});
+    $med->set_schedule(substr($GPT{$qmed}, 0, 10)); # 'schedule' field in med table is limited to 10 characters
+    $med->set_med_repeat($REPEAT{$qmed});
+    $med->set_med_notes($NTE{$qmed} . ($NTE{$qmed} && $NOTES ? "\n" : '') . $NOTES);
+    $med->set_indication($IND{$qmed});
+    $med->{'authentication'} = $auth_type;
+    $med->{'drc_status'} = $DRC_STATUS{$GPN{$qmed}};
+    $med->{'drc_message'} = $DRC_MSG{$GPN{$qmed}};
+    $med->{'drc_percent_over'} = $DRC_PERCENT_OVER{$GPN{$qmed}};
+    $med->{'drc_rationale'} = $DRC_RATIONALE{$GPN{$qmed}};
+    push @meds, $med;
+    push @required, check_required($NDC{$qmed}, $NAME, $GPD{$qmed}, $GPU{$qmed}, $RTE{$qmed}, $GPT{$qmed}, $REPEAT{$qmed}, check_overrides($qmed), $NOTES, $NTE{$qmed}, $RATE{$qmed}, $RATE_UNIT{$qmed}, $IND{$qmed});
+  }
+}
+else {
+  my $NAME;
+  # Create the medication for the single order
+  my $med = IBEX::Medication->new($IDB, $USER, $ORG, 1);
+  if ($MODE eq IV || $INP{'iv_base_drug'}) {
+    my $base = IBEX::Medication::Component->new_from_packaging_id($IDB, undef, $INP{'iv_base_drug'}, $ORG);
+    $base->set_brand_name($INP{'iv_base_name'}) if $INP{'iv_base_name'};
+    $base->set_entered_dose($DOSAGE);
+    $base->set_entered_unit($UNIT);
+    $base->set_product_code($INP{'iv_base_prod_code'});
+    $base->set_procedure_code($INP{'iv_base_proc_code'});
+    $base->set_type(IBEX::Medication::Component::TYPE_BASE());
+    $med->add_component($base);
+    $med->set_type(IBEX::Medication::TYPE_IV());
+    $med->set_rate($RATE);
+    $med->set_rate_unit($RATE_UNIT);
+
+    my @additive_names = process_additives($med, \@required);
+    if ( @additive_names ) {
+      $NAME = join ( ' & ', @additive_names ) . ' - in - ' . $base->get_med_name();
+    }
+    else {
+      $NAME = $base->get_med_name();
+    }
+    $med->set_name($NAME);
+  }
+  elsif ($NDC ne 'ft') {
+    my $component = IBEX::Medication::Component->new_from_packaging_id($IDB, undef, $NDC, $ORG);
+
+    if (exists $INP{'q_prod'}) {
+      $component->set_product_code($INP{'q_prod'});
+      $component->set_procedure_code($INP{'q_proc'});
+    }
+
+    $med->add_component($component);
+    $med->set_type(IBEX::Medication::TYPE_MEDICATION());
+    if (exists $MED_NAME{''}) {
+      $NAME = $MED_NAME{''};
+
+      ## QCPR needs to use the name from the group, not the drug's official name
+      if ($OPTS->is_MEDISPAN(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+        $med->set_name($NAME);
+      }
+    }
+    else {
+      $NAME = $med->get_med_name();
+    }
+  }
+  else {
+    $med->set_name($FREENAME);
+    $med->set_type(IBEX::Medication::TYPE_FREE_TEXT());
+    $NAME = $FREENAME;
+  }
+  $med->set_dose(($DOSAGE !~ /\S/) ? '*' : $DOSAGE);
+  $med->set_unit($UNIT);
+  $med->set_route($ROUTE);
+  $med->set_med_time($TIME);
+  $med->set_med_notes($NOTES);
+  $med->set_med_repeat($REPEAT);
+  $med->set_indication($INDICATION);
+  $med->{'authentication'} = $auth_type;
+  $med->{'lup'} = 0;
+  $med->{'drc_status'} = $DRC_STATUS{'0'};
+  $med->{'drc_message'} = $DRC_MSG{'0'};
+  $med->{'drc_percent_over'} = $DRC_PERCENT_OVER{'0'};
+  $med->{'drc_rationale'} = $DRC_RATIONALE{'0'};
+  push @meds, $med;
+
+  @required = check_required($NDC, $NAME, $DOSAGE, $UNIT, $ROUTE, $TIME, $REPEAT, check_overrides(0), $NOTES, '', $RATE, $RATE_UNIT, $INDICATION);
+}
+
+if ( ( $WHO !~ /\S/ || $WHO == 0 ) && ( $MODE ne ORDER || ( $MODE eq ORDER && $ENTER_MED ) ) ) {
+  unshift @required, "  'Ordering Physician' is required";
+}
+
+if (@required) {
+  $MP->editchecks(\@required);
+  print $MP->get_display(), $MP->bottom();
+  exit;
+}
+
+# Either all the medications will be ordered or none of the medications will be ordered
+#
+# First, store to the database. If any entry fails, don't write the chart and roll back.
+#
+# Second, gather all the Chart entries into a single string, then perform a single write.
+# This simplifies the write operation to a single 'print' since it would be a pain to remove
+# any entries that had already been written.
+if ($ENTER_MED) {
+  my (@stored, @not_stored);
+  my $EMR    = open_lock($SITE, $IBEX);
+  my $status = 1;
+
+  my @order_params = ($WHO);
+  push(@order_params, 0) if $TRUSTED_SIG;
+  foreach my $med (@meds) {
+    # if any entry fails, we will roll back
+    unless ($status = $patmeds->add_order($med, @order_params)) {
+      last;
+    }
+  }
+
+  my @med_names;
+  if ($status) {
+    # the database operations all worked, so run the Chart write
+    my @chart_info;
+    foreach my $med (@meds) {
+      push @chart_info, chart_entry($med);
+      push @PRNLOS, $med->get_losecs();
+      $GOODLOSECS = $med->{'losecs'};
+      push @med_names, $med->get_full_name();
+    }
+
+    $status = $EMR->write_lines(@chart_info);
+  }
+  commit_entry($status, $WHO);
+
+  if ($status) {
+    if ($GOTMEDINT) {
+      gotmedint('ENTERED', $_->{'losecs'}) foreach @meds;
+    }
+    prtmed(@PRNLOS) if $AUTOPRINT;
+    set_ord30();
+
+    ## If the user is not the ordering physician, mail the orderer (if they aren't Ordering-Only)
+    if ($USER != $WHO &&
+        $OPTS->is_YES(IBEX::OrgOptions::MED_SVC_NOTIFY_ORD_PHYS()) &&
+        $IDB->select_row('select ordonly from drs where num = ?', $WHO)->{'ordonly'} ne 'Y'
+    ) {
+      require IBEX::Mail::Internal;
+      my $mailobj = IBEX::Mail::Internal->new({
+        'db'       => $IDB,
+        'site'     => $SITE,
+        'mailroot' => $ORG->get_field('mailroot')
+      });
+
+      my $message = 'You are the ordering physician listed for a medication order entered by ' . $MP->drs->get_name()
+                  . ' for ' . $PAT->get_name() . ".\n\n"
+                  . (join "\n", @med_names) . "\n\n"
+                  . qq[<a href="/ibex4p.ibx?p=$IBEX">Medication Services</a>];
+
+      $mailobj->send_message({
+        'to'      => $WHO,
+        'subject' => 'Medication Services Order',
+        'message' => $message,
+        'from'    => 0,
+      });
+    }
+  }
+
+  # Increment usage of non-freetext QL meds
+  if (@ql_med_nums) {
+    $IDB->execute("UPDATE rxl SET usage=ISNULL(usage,0)+1 WHERE usr=? AND site=? AND type=? AND num IN(" . join(',', (('?') x @ql_med_nums)) . ')', $USER, $SITE, 'M', @ql_med_nums);
+  }
+}
+
+create_trigger($ACTION);
+
+if ($XML) {    # there will only be one medication for XML operations
+  my $bb = '<ibexml losecs="' . $GOODLOSECS . '" />' . "\n";
+  print "Content-type: text/xml\n\n", $bb;
+  exit;
+}
+
+#primary exit point for entry of new med
+IBEX::Utils::loc("ibex4p.ibx?p=$IBEX&tab=$tab");
+
+sub check_overrides {
+  my $drug_sel = shift;
+  my $override = 1;
+  my $checks = $applytoall{$drug_sel} ? 1 : scalar keys %{$inters{$drug_sel}};
+  for (my $override_sel = 0; $override_sel < $checks; $override_sel++) {
+    $override = 0 if !exists $override_check{$drug_sel}{$override_sel} && !$override_check{$drug_sel}{$override_sel}
+  }
+  $override;
+}
+
+sub check_required {
+  my ($ndc, $name, $dosage, $unit, $route, $time, $repeat, $override, $notes, $med_notes, $rate, $rate_unit, $ind) = @_;
+  my @error;
+
+  $notes .= $med_notes if($med_notes =~ /\S/);
+
+  if ($ndc eq 'ft') {
+    if ($name !~ /\S/) {
+      push @error, "Name of 'Medication' for 'Free Text' entry is required.";
+    }
+
+    if ($route !~ /\S/ && $data_items->{IBEX::DataItems::ROUTE()} eq 'R') {
+      push @error, "'Route' is required";
+    }
+
+  	if ($ind !~ /\S/ && $data_items->{IBEX::DataItems::INDICATION()} eq 'R') {
+  	  push @error, "'Antimicrobial Indication' is required";
+  	}
+  } else {
+    if ($dosage !~ /\S/ &&
+        $unit !~ /\S/ &&
+        $data_items->{IBEX::DataItems::DOSAGE()} eq 'R') {
+      push @error, "  'Dosage' is required";
+    }
+
+    if ($route !~ /\S/ && $data_items->{IBEX::DataItems::ROUTE()} eq 'R') {
+      push @error, "  'Route' is required";
+    }
+
+    if (((defined $rate && $rate !~ /\S/) || (defined $rate_unit && $rate_unit !~ /\S/)) && $data_items->{IBEX::DataItems::RATE()} eq 'R') {
+      push @error, " 'Rate' is required";
+    }
+
+    if ($time !~ /\S/ && $data_items->{IBEX::DataItems::SCHEDULE()} eq 'R') {
+      push @error, "  'Schedule' is required";
+    }
+
+    if ($repeat !~ /\S/ &&
+        $data_items->{IBEX::DataItems::REPEAT()} eq 'R' &&
+        $ACTION ne 'mgp') {
+      push @error, "  'Repeat' is required";
+    }
+
+    if ($display_indication{$ndc}) {
+      if ($ind !~ /\S/ && $data_items->{IBEX::DataItems::INDICATION()} eq 'R') {
+        push @error, "'Antimicrobial Indication' is required";
+      }
+    }
+
+    if ((!$override) && $data_items->{IBEX::DataItems::RATIONALE()} eq 'R') {
+      push @error, "  'Override' is required for each interaction/reaction";
+    }
+
+    if ($notes !~ /\S/ && $data_items->{IBEX::DataItems::NOTES()} eq 'R') {
+      push @error, "  'Notes' is required";
+    }
+
+    if (@error) {
+      unshift @error, $name;
+    }
+  }
+  return @error;
+}
+
+sub chart_entry {
+  my $med = shift;
+
+  my $write_trx = sub {
+    my ($inttype, $drug, $NCTNAME, $component_name) = @_;
+    my $svtxt = (split / /, $inttype)[0];
+    my %SVCTYPE = (
+      'ALLERGY'         => 260,
+      'MINOR'           => 270,
+      'UNDETERMINED'    => 275,
+      'MODERATE'        => 280,
+      'SEVERE'          => 290,
+      'CONTRAINDICATED' => 295,
+    );
+    $RISKRED   = $component_name;
+    $RISKGREEN = '';
+    $drug =~ s/^'//;    #'
+    $drug =~ s/'$//;    #'
+
+    for (split "', '", $drug) {
+      trx(
+        'type'       => 'V',
+        'service'    => $SVCTYPE{$svtxt},
+        'name'       => substr("$_ interacts with $NCTNAME", 0, 80),
+        'qty'        => '1',
+        'alienkey'   => ($INTEROVER_LIST{$drug} || ''),
+        'face'       => $TRXFACE,
+        'svctype'    => $DRUGCAT,
+        'riskred'    => $RISKRED,
+        'apc'        => $TRXAPC,
+        'losecslink' => $med->{'losecs'}
+      );
+    }
+  };
+
+  # $medinfo will be the value field of a DataSegment object, and DataSegment->get_text calls chart_escape on the value field.
+  # So none of the text added to $medinfo needs to go through chart_escape.
+  my ($medinfo, $NCTNAME);
+  my $lup = $med->{'lup'};
+
+  my @component = $med->get_components();
+
+  ## QCPR needs to use the name from the group, not the drug's official name
+  if (exists $MED_NAME{''} && $OPTS->is_MEDISPAN(IBEX::OrgOptions::DRUG_DB_VENDOR())) {
+    $NCTNAME = $MED_NAME{''};
+  }
+  else {
+    $NCTNAME = $med->get_med_name();
+  }
+
+  my $notes = $med->get_med_notes();
+  $notes =~ tr/ //s;
+
+  if ($med->is_freetext()) {
+    $medinfo = "Free Text order: $NCTNAME : $notes : " . $med->get_route_description();
+	 $medinfo .= "\nAntimicrobial Indication: " . ($med->get_indication_description() || $INDICATION);
+  }
+  else {
+    $medinfo = "Order: " . $med->get_full_name();
+
+    my $rate = $med->get_rate() . ' ' . $med->get_rate_unit_description();
+    if ($rate =~ /\S/) {
+      $medinfo .= ' <b>Rate: </b>' . $rate;
+    }
+
+    # The operation of using this 'dsel' ordering is very dependent on the ordering of the components
+    # being the same when returned from the IBEX::Medication::get_components() function for both ibex4w and ibex4q.
+    my $dsel = 0;
+    foreach (@component) {
+      if ( $applytoall{$lup} ) {
+         for ( 1 .. $applytoall{$lup} ) {
+           # create the rational for all the ineteractions when alpplytoall is set
+           $drationale{$lup}{$dsel}{$_} = $drationale{$lup}{$dsel}{0};
+         }
+      }
+      my $brand_name = '';
+      if ($med->is_combo()) {
+        $medinfo .= "\n** " . $_->get_full_name();
+        $brand_name = $_->get_brand_name();
+      }
+      foreach my $override (sort { int $a <=> int $b } keys %{ $drationale{$lup}{$dsel} }) {
+        $medinfo .= "\nPOTENTIAL $inters{$lup}{$override}";
+        $medinfo .= ' - ' . join ', ', @{ $drationale{$lup}{$dsel}{$override} };
+        my ($inttype, $drug) = split(': ', $inters{$lup}{$override}, 2);
+        &$write_trx($inttype, $drug, $NCTNAME, $brand_name);
+      }
+      foreach my $override (sort { int $a <=> int $b } keys %{ $arationale{$lup}{$dsel} }) {
+        $medinfo .= "\nPOTENTIAL $inters{$lup}{$override}";
+        $medinfo .= ' - ' . join ', ', @{ $arationale{$lup}{$dsel}{$override} };
+        my ($inttype, $drug) = split(': ', $inters{$lup}{$override}, 2);
+        &$write_trx($inttype, $drug, $NCTNAME, $brand_name);
+      }
+      $dsel++;
+    }
+    if (defined $med->{drc_status}) {
+      # If override rationale exists, write it into chart
+      if ($med->{drc_rationale}) {
+        $medinfo .= "\n$med->{drc_message} - Rationale: $med->{drc_rationale}";
+      }
+
+      # Record drc transaction into drc_results table.
+      my $drc_losecslink = $med->{'losecs'};
+      # Insert an entry to drc_results table
+      $sql = "INSERT INTO drc_results(ibex, site, num, type, usr, status, message, percent_over, override_description, sysdate)
+              values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+      if (!$IDB->execute($sql, $IBEX, $SITE, $drc_losecslink, 'M', $USER, $med->{drc_status}, $med->{drc_message}, $med->{drc_percent_over}, $med->{drc_rationale}, $SYSDATE)) {
+        # If there is database transaction error, don't throw any animal error
+        my $drc_error_msg = $IDB->error();
+        IBEX::Utils::dtfl( IBEX::Utils::stack_trace($sql), $drc_error_msg, IBEX::Utils::get_root(), $SITE);
+        $IDB->execute( 'ROLLBACK' );
+      }
+    } # End of processing DRC information
+
+    if ($REPEAT =~ /\S/ || $REPEAT{$lup} =~ /\S/ || $TIME =~ /\S/ || $GPT{$lup} =~ /\S/) {
+      my @line_parts;
+      push(@line_parts, 'Schedule: ' . ($med->get_med_time_description() || $med->get_med_time()))
+        if ($med->get_med_time_description() || $med->get_med_time());
+      push(@line_parts, 'Repeat: ' . ($REPEAT || $REPEAT{$lup})) if ($REPEAT =~ /\S/ || $REPEAT{$lup} =~ /\S/);
+      $medinfo .= "\n" . join(' ', @line_parts);
+    }
+
+  if ($INDICATION =~ /\S/ || $IND{$lup} =~ /\S/) {
+    my @line_parts;
+	  push(@line_parts, 'Antimicrobial Indication: ' . ($med->get_indication_description() || $INDICATION || $IND{$lup}))
+    if ($med->get_indication_description() || $INDICATION || $IND{$lup});
+      $medinfo .= "\n" . join(' ', @line_parts);
+    }
+
+    $medinfo .= "\nNotes: " . $notes if $notes;
+  }
+
+  # If a trusted signature was provided, this is an entry from an interface.
+  my $entry_user = $TRUSTED_SIG ? 'Interface' : $ENTERER;
+  $medinfo .= "\nOrdered by: $ORDERER\nEntered by: $entry_user $ORDDATE ";
+
+  if ($auth_type) {
+    $medinfo .= ' ' . AUTH_TEXT()->{$auth_type};
+  }
+
+  return IBEX::EMR::Line->new({'sys_time' => $SYSDATE,
+                               'user'     => $WHO,
+                               'losecs'   => $med->{'losecs'},
+                               'nct'      => IBEX::EMR::NCT_MED_SVC(),
+                               'section'  => IBEX::EMR::SECT_MED_SVC(),
+                               'part'     => $NCTNAME, # this gets chart-escaped by Line->get_text (called by EMR->write_lines)
+                               'data'     => [IBEX::EMR::Line::DataSegment->new({'chart_writer' => IBEX::EMR::Line::DataSegment::TYPE_DROPDOWN(),
+                                                                                 'value' => $medinfo,
+                                                                                })
+                                             ],
+                              });
+}
+
+
+# Enter the Medication Service order to the chart......
+
+sub set_ord30 {
+  if (!$MED_ORDERS) {
+    require 'lib07.ibx';
+    $MED_ORDERS = med_orders({
+      'idb'         => $IDB,
+      'pat'         => $PAT,
+      'drs'         => $DRS,
+      'org'         => $ORG,
+      'losecs'      => $LO,
+      'notify'      => \%notify_checked,
+      'med_actions' => $MED_ACTIONS,
+    });
+  }
+
+  my $statuses = {};
+  foreach my $med (@{$MED_ORDERS->{'med_data'}}) {
+    my $status = $med->{'med_obj'}->get_med_status();
+    if ($status->{'custom'}) {
+      $statuses->{'color'}->{$status->{'color'}}++;
+    }
+    else {
+      $statuses->{'code'}->{$status->{'code'}}++;
+    }
+  }
+  my $index = '';
+  foreach my $lookup (@{$MED_ACTIONS->SORTED_STATUSES()}) {
+    next if $lookup->{'for'} && $lookup->{'for'} ne 'indicator';
+    my $color = $lookup->{'color'};
+    if (my $code = $lookup->{'code'}) {
+      if ($statuses->{'code'}->{$code}) {
+        $index = $color;
+      }
+    }
+    elsif ($statuses->{'color'}->{$color}) {
+      $index = $color;
+    }
+    last if $index;
+  }
+  return $PAT->set_fields({'ord30'=>$index});
+}
+
+sub trx {
+
+  # gather the passed parameters
+  my (%trxinfo) = @_;
+
+  # initialize defaults to the commonly used values for passable parameters
+  my %trxbase = ('type'       => 'M',
+                 'service'    => $MULTUM,
+                 'name'       => $DRUGNAME,
+                 'qty'        => '',
+                 'tid'        => '',
+                 'alienkey'   => "$NDC$DRUG",
+                 'amt'        => 0,
+                 'face'       => 'P',
+                 'svctype'    => $DRUGCAT,
+                 'apc'        => $ROUTE,
+                 'lvlpts'     => 0,
+                 'cpt'        => '',
+                 'mins'       => 0,
+                 'losecslink' => 0,
+                 'riskred'    => $RISKRED,
+                 'riskgreen'  => $RISKGREEN,
+                 'trxdate'    => substr($ENTERED_TIME || IBEX::Time::timestamp_no_seconds(), 0, 12),
+                 'thrudate'   => ''
+  );
+
+  # update to use the passed parameters
+  foreach (keys %trxbase) {
+    if (exists $trxinfo{$_}) { $trxbase{$_} = $trxinfo{$_}; }
+  }
+
+  $trxbase{'name'} = substr($trxbase{'name'}, 0, 80);
+  $trxbase{'qty'}  = substr($trxbase{'qty'},  0, 5);
+  $trxbase{'service'} = $trxbase{'service'} || 0;
+  $trxbase{'svctype'} = $trxbase{'svctype'} || 0;
+
+  $GOODLOSECS = IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT_HASH, \%trxbase, { 'yesroll' => 1 });
+}
+
+#
+# The following 2 subroutines are used assure that the chart and database are both written properly
+#
+# The file should be opened and locked first, and then the Sql writes should be performed and verified,
+# followed by the writing to the chart and verifying the write, and lastly, the commit or rollback.
+# This is done because setting the Sql to a 'transaction' state will lock write operations for all users
+# until the transaction is either committed or rolled back and delays that could occur if a file is locked
+# by another user.
+#
+# The call to lib34_flock will automatically generate a 'dtfl' if a timeout of the lock occurs.
+# If a write of the 'trx' entry (add_transaction) fails, the 'dtfl' error generated will prevent the chart
+# from being written. Any failure will cause a Data Write Failure fatal errror after the rollback.
+#
+sub open_lock {
+  my ($SITE, $IBEX) = @_;
+  my $EMR = IBEX::EMR->new($SITE, $IBEX, {'for_writing'   => 1,
+                                         });
+
+  if ( !$EMR ) {
+    $MP->editchecks('Unable to access patient Chart information.');
+    print $MP->get_display(), $MP->bottom();
+    exit;
+  }
+
+  # begin an SQL transaction called MED_SERVICES
+  $IDB->execute( 'BEGIN TRANSACTION MED_SERVICES' );
+
+  return $EMR;
+}
+
+sub commit_entry {
+  my $status      = shift;
+  my $sigaud_user = shift;
+
+  if ( $status ) {
+    IBEX::CHART::on_chart_write($IDB, $IBEX, $sigaud_user, $SITE, $ORG->get_all_fields());
+    $IDB->execute( 'COMMIT TRANSACTION MED_SERVICES' );
+  } else {
+    $IDB->execute( 'ROLLBACK TRANSACTION MED_SERVICES' );
+    IBEX::Utils::wlr( 'F' ) if $IBEX::AUTH::USER;
+  }
+}
+
+sub gotmedint {
+  my ($msg, $los) = @_;
+  ######### entered from ibex4s ###############
+  my $opt = $OPTS->get_option(IBEX::OrgOptions::TRIGGER_MED_CUSTOM());
+
+  if ($opt eq IBEX::OrgOptions::OFF()) {
+    return;
+  }
+
+  my $medfile = $ROOT . 'link' . $IBEX::DIR . 'med' . $IBEX::DIR . $IBEX . $los . '_' . $SYSDATE;
+  open my $MED, '>', $medfile;
+  print $MED $USER, ':', $msg;
+  close $MED;
+  #############################################
+}
+
+sub edt {
+  my $VAL = shift;
+
+  $VAL =~ s/$CR//g;
+  $VAL =~ s/\s+/ /g;
+  $VAL =~ s/\s+$//;
+
+  return $VAL;
+}
+
+sub dsg {
+  my $VAL = shift;
+
+  $VAL =~ s#(?<!\d)(\.\d)#0$1#g;
+
+  return $VAL;
+}
+
+sub doc {
+  my $num = shift;
+  unless ($dr_cache{$num}) {
+    my $res = $IDB->select_row("SELECT first,last FROM drs WHERE num=?", $num);
+    $dr_cache{$num} = $res->{'first'} . ' ' . $res->{'last'};
+  }
+  return $dr_cache{$num};
+}
+
+sub dbf {
+  my $SQL    = shift;
+  my @params = @_;
+  foreach (@params) {
+    $_ = '' unless defined $_;
+  }
+  $IDB->execute($SQL, @params);
+  my $ERR = $IDB->error();
+  if ($ERR->num() > 0) {
+    IBEX::Utils::dtfl($SQL, $ERR->text(), $ROOT, $SITE);
+    IBEX::Utils::wlr('F');
+  }
+}
+
+sub svc {
+  my $tableid = $_[0];
+  my $TRXKEY  = $_[1];
+  my $TRXNAME;
+  my $res;
+  if ($tableid eq 'I' || $tableid eq 'P') {
+    $res = $IDB->select_row("SELECT name FROM icd WHERE code=?", $TRXKEY);
+  } elsif ($tableid eq 'S') {
+    $res = $IDB->select_row("SELECT name FROM svc WHERE code=? AND site=?", $TRXKEY, $ORG->get_field('svccs'));
+  } elsif ($tableid eq 'C') {
+    $res = $IDB->select_row("SELECT name FROM cpt WHERE code=?", $TRXKEY);
+  } elsif ($tableid eq 'X' && $TRXKEY =~ /\S/) {
+    my $SQL = "select grp.type as type,grp.code as code
+            FROM grp,cde
+            WHERE cde.num=grp.num AND cde.altcode=?
+              AND cde.status='A' AND cde.site=? AND cde.type='G' AND grp.type<>'X' and cde.site=grp.site";
+    my @alts;
+    while (my $res = $IDB->select_rows($SQL, $TRXKEY, $ORG->get_field('svccs'))) {
+      push @alts, [ $res->{'type'}, $res->{'code'} ];
+    }
+    foreach (@alts) {
+      svc($_->[0], $_->[1]);
+    }
+  }
+  $TRXNAME = $res->{'name'};
+  if (length $TRXNAME) {
+    unless ($tableid eq 'S') {
+      my $trx_text = "$TRXKEY $TRXNAME";
+      if (@HD && ref $HD[0]) {
+        $HD[-1]->value($HD[-1]->value() . $trx_text);
+      } else {
+        $HD[0] .= $trx_text; # if no data segments so far, append to a string that will eventually get included in the documentation data segment
+      }
+    }
+    $TRXKEY = '^Q' . $tableid . $TRXKEY;
+    push @CHG, $TRXKEY;
+  }
+}
+
+# Process notifications once we are sure an action has occurred.
+sub notify_users {
+  my $action_reason = shift;
+  my @notify_list   = @_;
+  my $patname = $PAT->get_name();
+  if (@notify_list) {
+    my $details = $MED_ACTIONS->get_action_by_name($ACTION);
+    my $maildata      = $USERNAME . " has made an entry on the chart of patient: " . $patname . " " . $ORDDATE . "\n" . "Medication Services: " . $details->{'description'} . "\n" . $action_reason;
+    $maildata .= "\n$othertext" if ($ACTION ne 'give');
+
+    require IBEX::Mail::Internal;
+    my $mailobj = IBEX::Mail::Internal->new({ 'db'       => $IDB,
+                                              'site'     => $SITE,
+                                              'mailroot' => $ORG->get_field('mailroot')
+                                            }
+    );
+    my %mail_hash = ('subject' => 'Medication Services Notification',
+                     'message' => $maildata,
+                     'from'    => $USER
+    );
+    foreach (@notify_list) {
+      $mailobj->send_message({ 'to' => $_, %mail_hash });
+    }
+  }
+}
+
+sub medorder_info {
+  my $reason = shift;
+  my $med_obj = shift;
+  my $msg = shift;
+  my $norefresh = shift;
+
+  my $ord30_set = set_ord30();
+
+  print HTTP_CONTENT_JSON, "\n", HTTP_NO_CACHE, "\n\n";
+  my %results = ('action' => $ACTION);
+
+  ## deleting refreshes the page, so it doesn't need all the other info
+  if ($ACTION ne 'del' && $ACTION ne 'discontinued') {
+    $results{'losecs'} = $LO;
+    $results{'pat'} = $IBEX;
+    $results{'header'} = $ord30_set;
+    if ($msg) {
+      $results{$norefresh ? 'msg1' : 'msg'} = $msg;
+    }
+    if ($ACTION eq 'cancel' && !$msg) {
+      $results{'refresh'} = 1;
+    }
+    foreach my $med (@{$MED_ORDERS->{'med_data'}}) {
+      if ($med->{'losecs'} eq $LO || ($med_obj && $med_obj->is_deleted() && $LO eq $med_obj->{'losecs'})) {
+        $results{'info'} = med_display($med, $MED_ACTIONS);
+        last;
+      }
+    }
+  }
+  if ($med_obj && $ACTION eq 'discontinued') {
+    my $med_name = $med_obj->get_name();
+    $results{'link'} = "ibex70.mpex?f=d&p=$IBEX&l=$LO&n=210&M=$med_name";
+  }
+  require JSON;
+  print JSON::objToJson(\%results);
+  if (keys %notify_checked) {
+    $reason = "Order: " . $med_obj->get_full_name() . "\n" . $reason;
+    notify_users($reason, keys %notify_checked) if (!$msg);
+  }
+  create_trigger($ACTION);
+  exit;
+}
+
+sub prtmed {
+  my @ORDLIST = @_;
+
+  my $meds = IBEX::Patient::Meds::MedSvc->new($IDB, $IBEX, $SITE, $USER, {'org' => $ORG, 'patient' => $PAT, 'drs' => $DRS});
+
+  my @med_list;
+  # If no selections were provided, pick entries based on Ordered/Given status
+  # pickers from the frontend, setting both status picker flags for later.
+  if (!@ORDLIST) {
+    $PBORD = $PBGIV = 1 if (!$PBORD && !$PBGIV);
+    foreach my $sel ($meds->get_orders()) {
+      next if ($sel->get_status() eq 'I' && $sel->{'cancel_date'}); # deleted, skip
+      if (($PBORD && !$sel->is_given()) || ($PBGIV && $sel->is_given())) {
+        push @med_list, $sel;
+      }
+    }
+
+  # If selections were provided, find the status of the entries and set the
+  # Ordered/Given status picker flags based on the status.
+  } else {
+    foreach my $losecs (@ORDLIST) {
+      my $sel = IBEX::Medication->load_from_patient($IDB, $USER, $IBEX, $SITE, $losecs, 1);
+      if ($sel->is_given()) {
+        $PBGIV = 1;
+      } else {
+        $PBORD = 1;
+      }
+      push @med_list, $sel;
+    }
+  }
+
+  # If we get here without orders loaded, we're done.
+  return unless @med_list;
+
+  if ($PBORD || $PBGIV) {
+    open my $OUT, '>', $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $USER . '.mpt';
+    print $OUT '|' . $PBGIV . '|' . $PBORD;
+    close $OUT;
+  }
+
+  $meds->print_med({'meds' => \@med_list, 'copies' => $AUTOPRINT, 'printer' => $MPRN ? $MPRN : ''});
+}
+
+sub create_trigger {
+  my $action = shift;
+
+  my $opt = $OPTS->get_option(IBEX::OrgOptions::TRIGGER_MED_HSF());
+
+  if ($opt eq IBEX::OrgOptions::OFF()) {
+    return;
+  }
+
+  my $trigger_settings = _get_trigger_settings();
+
+  ## The age is compared in years, so if a patient is days or weeks old, they're less than 1
+  if ($PAT_AGE_UNITS eq 'D' || $PAT_AGE_UNITS eq 'W') {
+    $PAT_AGE = 0;
+  }
+  elsif ($PAT_AGE_UNITS eq 'M') {
+    $PAT_AGE = $PAT_AGE / 12;
+  }
+
+  my @med_list = $med_obj ? ($med_obj) : @meds;
+  foreach my $trigger_id (TRIGGER_HL7, TRIGGER_IMAGE) {
+    my $current_trigger_settings = $trigger_settings->{$trigger_id};
+
+    # Treat blank or missing values as extreme of range.
+    if (!exists $current_trigger_settings->{'min_age'} || $current_trigger_settings->{'min_age'} !~ /\S/) {
+      $current_trigger_settings->{'min_age'} = 0;
+    }
+    if (!exists $current_trigger_settings->{'max_age'} || $current_trigger_settings->{'max_age'} !~ /\S/) {
+      $current_trigger_settings->{'max_age'} = 10000;
+    }
+
+    if (($opt eq IBEX::OrgOptions::TRIGGER_MED_SVC_BOTH() || $opt eq $trigger_id) &&
+        ($PAT_AGE_UNITS !~ /\S/ ||
+          ($current_trigger_settings->{'min_age'} =~ /^\d+$/ && $current_trigger_settings->{'min_age'} <= $PAT_AGE &&
+           $current_trigger_settings->{'max_age'} =~ /^\d+$/ && $current_trigger_settings->{'max_age'} >= $PAT_AGE)
+        )
+    ) {
+      foreach my $medication (@med_list) {
+        if (_check_formulary_for_trigger($medication, $current_trigger_settings) && _check_action_for_trigger($action, $current_trigger_settings)) {
+          my $error = _create_db_trigger($trigger_id, $medication);
+          if ( $error =~ /\S/ ) {
+            last;
+          }
+        }
+      }
+    }
+  }
+
+  return;
+}
+
+sub get_unit_id_from_description {
+  my $description = shift;
+  my $med_unit_site = IBEX::CodeShare->new($IDB, $SITE)->get_cs_site(IBEX::CodeShare::MEDICATION_UNIT());
+
+  my $res = $IDB->select_row(q{SELECT id FROM idx WHERE type='BE' AND site=? AND name=?}, $med_unit_site, $description);
+
+  return exists $res->{'id'} && $res->{'id'} =~ /\S/ ? $res->{'id'} : $description;
+}
+
+sub _check_action_for_trigger {
+  my $action = shift;
+  my $trigger_setting = shift;
+
+  state $opts_mapping = {
+    'ack'    => 'order_ack',
+    'hold'   => 'order_held',
+    'unhold' => 'order_unheld',
+    'give'   => 'order_given',
+    'cancel' => 'order_cancel',
+    'del'    => 'order_delete',
+    'place'  => 'order_placed',
+    'discontinue' => 'order_discontinue',
+    'discontinued' => 'order_discontinued',
+  };
+
+  my $opt;
+  if ($action =~ /^c_(.*)$/) {
+    $opt = 'order_custom_'.$1;
+  }
+  else {
+    my $action_to_use = $ENTER_MED ? 'place' : $action;
+    $opt = $opts_mapping->{$action_to_use};
+  }
+
+  return $trigger_setting->{$opt} eq IBEX::OrgOptions::YES();
+}
+
+sub _check_formulary_for_trigger {
+  my $med_obj = shift;
+  my $trigger_settings = shift;
+
+  my $trigger_in = $trigger_settings->{'in_form'};
+  my $trigger_out = $trigger_settings->{'out_form'};
+  my $trigger_mach = $trigger_settings->{'machine_form'};
+
+  ## Don't send anything if they're all turned off
+  ## Free text should be considered never on formulary
+  if (($trigger_in eq 'N' && $trigger_out eq 'N' && $trigger_mach eq 'N') || $med_obj->is_freetext()) {
+    return;
+  }
+  ## If the machine setting if Don't send exact match (the most-powerful switch) and one of the others is on, we'll send
+  ## Combo meds are always considered on formulary
+  elsif (($trigger_mach ne 'D' && ($trigger_in eq 'A' || $trigger_out eq 'A')) || $med_obj->is_combo()) {
+    return 1;
+  }
+
+  my $ndc = ($med_obj->get_components())[0]->get_packaging_id();
+  require IBEX::Formulary;
+  state $formu = IBEX::Formulary->new($ORG->get_field('frmcs'), $IDB);
+  my ($pyxis, $inpat, $outpat) = $formu->get_flags($ndc);
+
+  return if $trigger_mach eq 'D' && $pyxis > IBEX::Formulary::EQUIV_MATCH();
+
+  return ($trigger_in eq 'F' && $inpat > IBEX::Formulary::NON_MATCH()) ||
+         ($trigger_out eq 'F' && $outpat > IBEX::Formulary::NON_MATCH()) ||
+         (($trigger_mach eq 'F' || $trigger_mach eq 'D') && $pyxis > IBEX::Formulary::NON_MATCH()) ||
+         ($trigger_in eq 'M' && $inpat > IBEX::Formulary::EQUIV_MATCH()) ||
+         ($trigger_out eq 'M' && $outpat > IBEX::Formulary::EQUIV_MATCH());
+}
+
+sub _get_trigger_settings {
+  require IBEX::SitePreferences;
+
+  my $sp = IBEX::SitePreferences->new($IDB, $SITE, IBEX::SitePreferences::MED_SVC_TRIGGER_HL7(), IBEX::SitePreferences::MED_SVC_TRIGGER_IMAGE());
+  return {
+    TRIGGER_HL7() => $sp->get(IBEX::SitePreferences::MED_SVC_TRIGGER_HL7()),
+    TRIGGER_IMAGE() => $sp->get(IBEX::SitePreferences::MED_SVC_TRIGGER_IMAGE()),
+  };
+}
+
+## Creates the DB trigger for service broker
+##
+## Params
+##   $trigger_id - Identifies trigger type i.e. I:IMAGE H:HL7
+##   $medication - IBEX::Medication object
+##
+## returns blank or error message
+##
+sub _create_db_trigger {
+  my $trigger_id = shift;
+  my $medication = shift;
+
+  # This is the open/close tags for all the child elements
+  my $open_tag  = '<medication_services>';
+  my $close_tag = '</medication_services>';
+
+  # Get the med service XML output
+  my $emr_xml     = IBEX::EMR::XML->new($USER, $SITE, $IDB);
+  my $med_svc_xml = $emr_xml->make_one_med_svc($medication);
+
+  my $arguments = {
+      'data'      => $open_tag . $med_svc_xml . $close_tag,
+      'interface' => 'med' . lc($trigger_id eq TRIGGER_IMAGE() ? 'image' : 'hl7'),
+      'ibex'      => $IBEX,
+      'org'       => $ORG,
+      'source'    => '4q',
+      'userid'    => $USER,
+  };
+
+  # Create trigger
+  my $error = IBEX::Interfaces::Trigger::create( $arguments );
+
+  if ( defined $error ) {
+    IBEX::Utils::dtfl( "Cannot create ensemble trigger for Medication Services interface. IBEX: $IBEX ERROR: $error" );
+  }
+
+  return $error;
+
+}
+
+sub process_additives {
+  my $med = shift;
+  my $required = shift;
+
+  my @additive_names;
+  foreach my $iv_order (sort keys %IV_ADD_DRUG) {
+    foreach my $iv_add (sort keys %{$IV_ADD_DRUG{$iv_order}}) {
+      next unless $IV_ADD_DRUG{$iv_order}{$iv_add};
+      my $component = IBEX::Medication::Component->new_from_packaging_id($IDB, undef, $IV_ADD_DRUG{$iv_order}{$iv_add}, $ORG);
+      my $iv_comp = $iv_order.'_'.$iv_add;
+      $component->set_brand_name($IV_ADD_NAME{$iv_comp}) if $IV_ADD_NAME{$iv_comp};
+      $component->set_product_code($IV_ADD_PROD_CODE{$iv_comp});
+      $component->set_entered_dose($GPD{$iv_comp});
+      $component->set_entered_unit($GPU{$iv_comp});
+      $component->set_type(IBEX::Medication::Component::TYPE_ADDITIVE());
+      $med->add_component($component);
+      push @{$required}, check_required($NDC{$iv_comp}, $component->get_name(), $GPD{$iv_comp}, $GPU{$iv_comp}, $RTE{$iv_comp}, $GPT{$iv_comp}, $REPEAT{$iv_comp}, check_overrides($iv_comp), $NOTES, $NTE{$iv_comp});
+      push @additive_names, $component->{'med_name'};
+    }
+  }
+
+  return @additive_names;
+}

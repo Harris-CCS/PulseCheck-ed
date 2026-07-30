@@ -1,0 +1,330 @@
+#!/perl/bin/perl
+use strict;
+
+use CGI;
+use CGI::Cookie;
+use CGI::Carp qw(warningsToBrowser fatalsToBrowser);
+use P4Driver;
+use Update::Templater;
+use Update::Permissions;
+use Update::Session;
+use Update::XML;
+
+
+use Data::Dumper;
+
+
+my $QUERY = CGI->new();
+my $PARAMS = $QUERY->Vars();
+my $session = Update::Session->load_session();
+my $permissions = new Update::Permissions( 'session'  =>  $session);
+
+my %HTML = {};
+
+$HTML{'USERNAME'} = $session->get('username');
+$HTML{'PAGE_TITLE'} = 'View CV Entries';
+
+
+my $template = new Update::Templater;
+
+
+
+
+
+
+
+
+# Open and process CV Entries XML file
+my $xml_reader = new Update::XML('file'  => 'E:\\www\\cv_entries\\main_cv_entries.xml');
+my %VERSIONS = $xml_reader->parse_xml();
+
+
+my %group_info = _generate_groups();
+_output_group();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+_render_page();
+
+
+
+# Functions ----------------------------------------------------------------------------
+
+
+
+# Return the minimum and maximum version number
+sub _find_minmax {
+  my $min = 100000;
+  my $max = 0;
+  for my $ver (keys %VERSIONS) {
+    if ($ver < $min) {
+      $min = $ver;
+    }
+    if ($ver > $max) {
+      $max = $ver;
+    }
+  }
+
+  return($min..$max);
+}
+
+
+
+
+
+# Break the entries into groups based on the mversion
+sub _generate_groups {
+  my $current_group = 1;
+  my %group_info;
+  my @min_max = _find_minmax();
+  my $future_release;
+  for my $version ( @min_max ) {
+    $group_info{$current_group}{'min_vsn'} = $version unless exists $group_info{$current_group}{'min_vsn'};
+    $group_info{$current_group}{'max_vsn'} = $version;
+    foreach my $sql ( @{$VERSIONS{$version}->{'SQL'}} ) {
+      if ( $sql =~ /^\s*update\s+org\s+set\s+mversion\s*=\s*'(\d\d\d\d)'/i ) {
+        $group_info{$current_group}{'mversion'} = $1;
+        if ($version == $min_max[-1]) {
+          $group_info{$current_group}{'mversion'} .= ' DEVELOPMENT';
+          $future_release = 1;
+        } else {
+          $current_group++;
+        }
+      }
+    }
+  }
+  unless($future_release) {
+    $group_info{$current_group}{'mversion'} = 'DEVELOPMENT';
+  }
+
+  $group_info{'num_groups'} = $current_group;
+
+  return %group_info;
+}
+
+
+
+
+
+# Generate the SQL for outputting into clipboard ready format
+# ARGUMENTS  -  Version Number
+#               SQL Statements Array (ref)
+sub _generate_clipboard_sql {
+  my ($cv_number, $sql_statements) = @_;
+
+  my $output = "-- BEGIN CV ENTRY $cv_number SQL\n";
+
+  for my $sql (@{ $sql_statements} ) {
+     # Put GO statements after each ALTER TABLE statement
+     if ($sql =~ m/^\s*alter table\s+/i) {
+        $output .= "$sql;\nGO;\n"
+     } else {
+        $output .= "$sql;\n";
+     }
+  }
+
+  $output .= "-- END CV ENTRY $cv_number SQL\n\n";
+
+  return $output;
+}
+
+
+
+
+
+sub _output_group {
+
+  for my $group ( $group_info{'num_groups'}-1 .. $group_info{'num_groups'}) {
+      my $group_template = new Update::Templater;
+      $group_template->set_filename('cv_entry_group');
+      my $entries_output = '';
+
+      for my $version ($group_info{ $group }->{'min_vsn'} .. $group_info{ $group }->{'max_vsn'} ){
+         my $current_entry = $VERSIONS{$version};
+ 
+         if (!defined $current_entry) { next; }
+
+
+         $template->param('VERSION',     $current_entry->{'VERSION'    });
+         $template->param('AUTHOR_INFO', $current_entry->{'ENTRYDATE'  } . ' ' .$current_entry->{'AUTHOR'});
+         $template->param('DESCRIPTION', $current_entry->{'DESCRIPTION'});
+         $template->param('JIRA_TICKET', $current_entry->{'JIRA'       });
+
+         if (defined $current_entry->{'SQL'}) {
+            $template->param('SQL', _process_sql($current_entry->{'SQL'}) );
+            $template->param('COPY_SQL', _generate_clipboard_sql($current_entry->{'VERSION'}, $current_entry->{'SQL'}));
+         }
+         else {
+            $template->param('SQL', 0);
+         }
+
+         if (defined $current_entry->{'MOVEFOLDER'}) {
+            $template->param('MOVEFOLDER', _process_movefolder($current_entry->{'MOVEFOLDER'}) );
+         }
+
+         if (defined $current_entry->{'MOVEFILES'}) {
+            $template->param('MOVEFILES', _process_movefiles($current_entry->{'MOVEFILES'}) );
+         }
+
+         if (defined $current_entry->{'DELETEFILES'}) {
+            $template->param('DELETEFILES', _process_deletefiles($current_entry->{'DELETEFILES'}) );
+         }
+        if (defined $current_entry->{'SCRIPT'}) {
+            $template->param('SCRIPT', $current_entry->{'SCRIPT'}) ;
+            $template->param('ASYNC', defined $current_entry->{'ASYNC'} ? 'Y' : 'N');
+            $template->param('SCRIPT_TARGET', $current_entry->{'SCRIPTTARGET'});
+         } 
+         else {
+            $template->param('SCRIPT', 0);
+         }
+
+
+         $template->param('LAST_STEP',     $current_entry->{'LASTSTEP'   });
+         $template->param('SAFE_TO_FAIL',  $current_entry->{'SAFETOFAIL' });
+         $template->param('FINAL_PROCESS', $current_entry->{'FINALPROC'  });
+
+
+         $template->set_filename('cv_entry'); 
+         $entries_output .= $template->output;
+      }
+      my $cv_range_str = $group_info{$group}->{'min_vsn'} . ' - ' . $group_info{$group}->{'max_vsn'};
+      my $collapsed = $group == $group_info{'num_groups'} ? 0 : 1;
+
+
+      $group_template->param('MVERSION',  $group_info{$group}->{'mversion'});
+      $group_template->param('CV_RANGE',  $cv_range_str);    
+      $group_template->param('COLLAPSED', $collapsed);
+      $group_template->param('ENTRIES',   $entries_output);
+
+      $HTML{'ENTRIES'} .= $group_template->output;
+  }
+}
+
+
+
+
+
+# Process each file in DeleteFiles array
+# ARGUMENTS  -  DeleteFiles Array
+sub _process_deletefiles {
+  my $file_entries = shift;
+  my $output = '';
+  my $counter = 1;
+
+  for my $file ( @{ $file_entries }) {
+    $output .= "<p class='deletefile_item'>$counter. $file</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each file in MoveFiles array
+# ARGUMENTS  -  MoveFiles Array
+sub _process_movefiles {
+  my $file_entries = shift;
+  my $output = '';
+  my $counter = 1;
+
+  for my $file ( @{ $file_entries }) {
+    $output .= "<p class='movefile_item'>$counter. $file</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each folder in MoveFolder array and make into presentable format
+# ARGUMENTS  -  MoveFolder Array
+sub _process_movefolder {
+  my $folder_entries = shift;
+  my $output = '';
+  my $counter = 1;
+
+  for my $folder ( @{ $folder_entries }) {
+    $output .= "<p class='movefolder_item'>$counter. $folder</p>";
+    $counter++;
+  }
+
+  return $output;
+}
+
+
+
+
+
+# Process each line of SQL in the array and make it into a presentable format
+# ARGUMENTS  -  SQL Array
+sub _process_sql {
+  my $sql_entries = shift;
+
+  my $output = '';
+
+   for my $sql (@{ $sql_entries }) {
+      my $statement = $sql;
+
+      $statement  =~  s/^\s*//;
+      $statement  =~  s/\t*//g;
+      $statement  =~  s/\n/<br>/g;
+      $statement  =~  s/ /&nbsp;/g;
+      $sql        =~  s/(\s+|\t+)/ /g;
+
+      $output .= "<p class='sql_item'>$statement</p>";
+   }
+
+   return $output;
+
+}
+
+
+
+
+
+# Render the page
+sub _render_page {
+
+  print $QUERY->header();
+
+  $template->set_permissions($permissions);
+
+  $template->param_loop_data('CSS', [ {'file' => 'cv_entries'}] );
+  $template->param_loop_data('JS',  [ {'file' => 'cv_entries'}] );
+  $template->param('PAGE_TITLE', $HTML{'PAGE_TITLE'});
+
+
+  my $page_content = <<EOHTML;
+
+    $HTML{'ENTRIES'}
+
+
+   <div id='copy_sql_area'>
+     <p class='close_btn'>Close</p>
+     <textarea id='copy_sql_textarea'></textarea>
+
+   </div>
+EOHTML
+
+  $template->param('PAGE_CONTENT', $page_content);
+  $template->set_filename('Main_Template');
+  print $template->output;
+  
+}

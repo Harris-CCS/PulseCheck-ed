@@ -1,0 +1,235 @@
+use strict;
+
+use IBEX::AUTH;
+use IBEX::Permission;
+use IBEX::Report;
+use IBEX::Report::Dynamic;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant {
+  RECORD_GIVEN_ALIENKEY => 'RNP145',
+};
+
+my ($user, undef, $idb, $page) = IBEX::AUTH::ibexinit('rep79');
+
+my ($fromdate,    $thrudate,  $dogrid, $legend,  $criteria, @components,
+    %drill_downs, $drilling,  @dispos, $limited, $exit_col);
+
+my %component_names = (
+  '10' => 'Discharge Instructions',
+  '20' => 'Medication Reconciliation',
+  '30' => 'Procedures and Tests',
+);
+
+my $params = IBEX::Utils::get_params();
+foreach (IBEX::Utils::parse_params($params)) {
+  my $name  = $_->{'name'};
+  my $value = $_->{'val'};
+
+  if ($name eq 'adfrom_dt') {
+    $fromdate = $value;
+  } elsif ($name eq 'adthru_dt') {
+    $thrudate = $value;
+  } elsif ($name eq 'dogrid') {
+    $dogrid = $value;
+  } elsif ($name eq 'drillb') {
+    $drilling = $value;
+  } elsif (substr($name, -2) eq 'rp') {
+    $drill_downs{substr($name, 0, -2)} = 1;
+  } elsif ($name eq 'component' && exists $component_names{$value}) {
+    push(@components, $value);
+  } elsif ($name eq 'criteria') {
+    $criteria = $value;
+  } elsif ($name eq 'legend') {
+    $legend = $value;
+  } elsif ($name eq 'exittype' || $name eq 'exitcode') {
+    $exit_col = $name;
+    push @dispos, $value;
+  }
+}
+
+my $grid_file_name = 'rep79' . ($drilling ? 'drill' : '');
+my $gridfile = $page->org->get_field('root') . 'temp' . $IBEX::DIR . $user . $grid_file_name . '.grid';
+my $baseurl =
+  "rep79.ibx?adfrom_dt=$fromdate&adthru_dt=$thrudate&$exit_col=" . (join "&$exit_col=", @dispos) . '&component=' .
+  (join "&component=", @components);
+
+my $report = IBEX::Report::Dynamic->new($gridfile);
+my $site = $page->site;
+
+my $dispos_placeholders = join(',', (('?') x @dispos));
+my $hst_sql = "SELECT ibex FROM hst WHERE ibex_dt BETWEEN ? AND ? AND $exit_col IN ($dispos_placeholders) AND site = ?";
+
+if (!$drilling) {
+  my $denominator_sql = "SELECT COUNT(*) AS denominator FROM hst WHERE ibex IN ($hst_sql) AND site=?";
+  my $denominator = $idb->select_row($denominator_sql, $fromdate, $thrudate, @dispos, $site, $site)->{'denominator'};
+  $denominator ||= 0;
+
+  my $numerator_sql = "SELECT COUNT(*) AS numerator FROM hst,trx WHERE hst.ibex IN ($hst_sql) AND hst.site=?
+    AND trx.type='Q' AND trx.service='210' AND trx.alienkey='" . RECORD_GIVEN_ALIENKEY . "'
+    AND trx.ibex=hst.ibex AND trx.site=hst.site";
+
+  foreach(@components) {
+    $numerator_sql .= " AND (SELECT COUNT(ibex) FROM trx WHERE type='X' and service=? AND trx.ibex=hst.ibex AND trx.site=hst.site) > 0";
+  }
+
+  my $numerator = $idb->select_row($numerator_sql, $fromdate, $thrudate, @dispos, $site, $site, @components)->{'numerator'};
+  $numerator ||= 0;
+
+  if ($denominator) {
+    $report->set_header(['', 'Numerator', 'Denominator', 'Percent']);
+
+    my $numerator_pcnt = $denominator == 0 ? 0 : ($numerator / $denominator) * 100;
+    my $denominator_pcnt = (($denominator - $numerator) / $denominator) * 100;
+
+    my $new_row = $report->add_row('Meets Criteria', $numerator, $denominator, $numerator_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<input type=radio name="criteria" checked value="mc">');
+
+    $new_row = $report->add_row('Does not meet Criteria', ($denominator - $numerator), $denominator, $denominator_pcnt);
+    $new_row->get_cell(0)->set_html_prefix('<input type=radio name="criteria" value="dnmc">');
+
+    $report->add_submit('Drill Down');
+  }
+
+  $report->hide_filter();
+  $report->hide_sort();
+
+} else {
+  if ($dogrid) {
+    $report->extract($params);
+  } else {
+    my %component_choices;
+    my $trans_header = 'Transition Record Given to Patient';
+    my @all_components = (sort { lc $component_names{$a} cmp lc $component_names{$b} } keys %component_names);
+    my @required_components = ('210', @components);
+
+    my $ibex_sql = "SELECT ibex,site,type,service,alienkey FROM trx WHERE ibex IN ($hst_sql) AND site=?
+      AND ((type='X') OR (type='Q' AND service='210' AND alienkey='" . RECORD_GIVEN_ALIENKEY . "')";
+
+    # If drilling down on patients who do not meet criteria, make trx SQL more specific by including
+    # an entry that all patients receive ("Triage to...") so that fewer rows to process are returned.
+    if ($criteria eq 'dnmc') {
+      $ibex_sql .= " OR (type='B' AND service='10')";
+    }
+    $ibex_sql .= ')';
+
+    # Store which components apply to each patient
+    my %ibex_numbers;
+    while (my $res = $idb->select_rows($ibex_sql, $fromdate, $thrudate, @dispos, $site, $site)) {
+      $ibex_numbers{$res->{'ibex'}}++;
+      if (($res->{'type'} eq 'X' && exists $component_names{$res->{'service'}}) ||
+          ($res->{'type'} eq 'Q' && $res->{'service'} eq '210' && $res->{'alienkey'} eq RECORD_GIVEN_ALIENKEY)) {
+        $component_choices{$res->{'ibex'}}->{$res->{'service'}}++
+      }
+    }
+
+    # Determine which patients meet drill down criteria and which do not
+    my (@meets_list, @does_not_meet_list);
+    foreach my $ibex (keys %ibex_numbers) {
+      if ((grep { /\S/ } @{$component_choices{$ibex}}{@required_components}) == @required_components) {
+        push(@meets_list, $ibex);
+      } else {
+        push(@does_not_meet_list, $ibex);
+      }
+    }
+    my @ibex_list = sort { $b <=> $a } (($criteria eq 'mc') ? @meets_list : @does_not_meet_list);
+
+    $report->drill_header($idb, \%drill_downs, $site, \$legend, 'N',
+      [$trans_header, map { $component_names{$_} } @all_components], 'rep79',
+      {'exittype' => 1, 'exitcode' => 1},
+    );
+
+    my $sqllimit = $page->org->get_field('sqllimit');
+    my $limit = $sqllimit;
+    $limit =~ tr/0-9//dc;
+    $limited = $sqllimit if (@ibex_list > $limit);
+
+    my $sql = "SELECT $sqllimit * FROM hst WHERE ibex IN('" . join("','", @ibex_list) . "') AND site=?";
+    my @column_keys = ('210', @all_components);
+    while(my $res = $idb->select_rows($sql, $site)) {
+      @{$res}{@column_keys} = (map { /\S/ ? 'Y' : 'N' } @{$component_choices{$res->{'ibex'}}}{@column_keys});
+      $report->drill_output($res, \%drill_downs, $page->drs->get_all_fields(), 'N', 0, \@column_keys, 'rep79');
+    }
+  }
+
+  $baseurl .= "&dogrid=rep79&drillb=$drilling&legend=$legend";
+}
+
+my $msg;
+my $patient_total_msg = 'Total patients for the specified date range with the selected Disposition Type or Disposition';
+my $sub_msg;
+if (@components) {
+  $sub_msg = ' containing ' . join_with_and(map { $component_names{$_} } @components) . '<br>';
+}
+my $numerator_msg = "a transition record$sub_msg at the time of Emergency Department discharge as documented by user";
+if (!$drilling) {
+  $msg = "<b>Numerator (Meets Criteria)</b>:Patients who received $numerator_msg<br><b>Denominator</b>: $patient_total_msg.";
+} else {
+  if ($criteria eq 'mc') {
+    $msg = "Patients who received $numerator_msg";
+  } else {
+    $msg = "Patients who did not receive $numerator_msg";
+  }
+}
+
+print $page->get_display, '<center>', IBEX::Time::date2str(IBEX::Time::sql_datetime_to_timestamp($fromdate)), ' - ', IBEX::Time::date2str(IBEX::Time::sql_datetime_to_timestamp($thrudate)), '<br><br>', $msg,
+  '<br><br>', "<!--Output Start-->\n", '<form name="forma" action="', ($drilling ? 'ibex37.mpex' : 'rep79.ibx'),
+  '" method="POST">', '<table class="grid highlightable">', "\n";
+
+my $row_count = ($report && $report->row_count()) ? $report->row_count() : 0;
+
+$report->html_render($baseurl);
+
+if ($drilling && $row_count) {
+  print '<tr class="entry_row"><td colspan="60" class="grid">', "\n";
+  print IBEX::Report::enter_and_display_dropdowns($page->drs->get_field('grid'), $page->org->get_all_fields());
+  print '</td></tr>', "\n";
+}
+
+print '</table>', "<!--Output Stop-->\n";
+
+print "<br>$legend\n" if $legend =~ /\S/;
+
+if ($drilling || !$row_count) {
+  my $cases = '1 case';
+  if ($row_count > 1) {
+    $cases = $row_count . ' cases';
+  } elsif ($row_count < 1) {
+    $cases = 'No cases found';
+  }
+  print '<div class="select_info">', $cases, '</div>';
+}
+
+if ($limited) {
+  print '&nbsp;&nbsp;<SPAN CLASS="moderate_info">Only ' . $limited . ' rows are displayed</SPAN>', "\n";
+}
+
+if (!$drilling && $row_count) {
+  $report->drill_selects('rep79', $user, $page->org->get_all_fields());
+}
+print '</form>';
+
+if ($row_count && $page->drs->permissions->is_at_least_read(IBEX::Permission::REPORT_EXTRACT())) {
+  IBEX::Report::extract_form('rep79.ibx', undef, undef, $grid_file_name);
+}
+
+print $page->bottom;
+
+## Method: join_with_and
+##
+## Purpose: Join a list of words together in a grammatically correct fashion
+##
+## Parameters: 0+ - A list of words
+##
+## Returns: Resulting scalar with words joined together
+sub join_with_and {
+  my @words = @_;
+
+  if (@words <= 2) {
+    return join(' and ', @words);
+  } else {
+    my $last_word = pop(@words);
+    return join(', ', @words) . ' and ' . $last_word;
+  }
+}

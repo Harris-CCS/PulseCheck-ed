@@ -1,0 +1,172 @@
+# verify access to the program and all modules for hie_core.pm
+
+use strict; 
+use POESIM;
+use TPED::DB;
+use Test::More 'no_plan';
+use Data::Dumper;
+
+my ($site,$instance,$type,$path) = (1,6,'outbound','ccd');
+
+my $dbh    = TPED::DB->new();
+my $kernel = POESIM->new($type,$path);  
+my $paths  = $kernel->{'paths'};
+
+$kernel->cleanup();
+
+my $ibex = POESIM::PATIBEX();
+
+eval{$kernel->set_pat();};
+eval{$kernel->set_address();};
+
+if ($@) {
+	ok(0,"FAILED to set test patient for ibex: $ibex");
+	$kernel->cleanup();
+	exit;
+}
+
+my $heap = $kernel->create_heap('',$path,$site,$instance,$type);
+_add_noderep($heap);
+my @args = $kernel->get_poe_args();
+
+my $module = 'hie_core';
+
+use_ok($module);
+my $obj = $module->new(@args);
+isa_ok($obj,$module);
+
+can_ok($obj, 'new');
+for my $key qw( db path paths trace logger options msh_site ) {
+	ok(exists $obj->{$key} && $obj->{$key} =~ /\S/,"new() object key: $key set");
+	delete $obj->{$key};
+}
+
+can_ok($obj, '_init');
+$obj->_init($heap);
+for my $key qw( db path paths trace logger options msh_site ) {
+	ok(exists $obj->{$key} && $obj->{$key} =~ /\S/,"init() object key: $key initialized");
+}
+
+my $patinfo = $obj->_get_patinfo($ibex);
+can_ok($obj, '_get_patinfo');    
+ok(exists $patinfo->{'medrec'} && $patinfo->{'medrec'} eq 'MEDRECTPED99',"_get_patinfo() medrec");
+ok(exists $patinfo->{'addressinfo'}->{'zip'} && $patinfo->{'addressinfo'}->{'zip'} == 60000,"_get_patinfo() address zip");
+
+can_ok($obj, '_check_args'); 
+ok($obj->_check_args($heap,$site,$patinfo->{'acctnum'},$patinfo->{'person'}),"_check_args() site, acctnum, personID");
+ok(! $obj->_check_args($heap,'',$patinfo->{'acctnum'},$patinfo->{'person'}),"_check_args() NO site");
+
+can_ok($obj, '_set_sched');
+ok(! $obj->_set_sched('outbound_ccd_1',$kernel),"_set_sched()");
+
+can_ok($obj, '_add_logging');
+push(@{$obj->{'add_logging'}},{ '1' => {'error' => 'an error','doctype' => 'xml'}});
+ok(! $obj->_add_logging(12345,$heap->{'logger'}),"_add_request_errors()");
+
+can_ok($obj, '_set_confidentiality_code_values');
+$obj->_set_confidentiality_code_values($heap);
+ok($heap->{'confidentiality_oid_code'} eq 'Connect-a-thon confidentialityCodes',"_set_confidentiality_code_values() oid code");
+ok($heap->{'confidentiality_code_system_name'} eq 'Confidential',"_set_confidentiality_code_values() code system name");
+
+can_ok($obj, '_get_convert_to_dbtype');
+ok($obj->_get_convert_to_dbtype() =~ /(MULTUM|FDB)/,"_get_convert_to_dbtype() is set for $1");
+
+can_ok($obj, '_get_current_ntp');    
+ok($obj->_get_current_ntp() =~ /(\d{14})/,"_get_current_ntp() set $1");
+
+can_ok($obj, '_update_hie_trans');  
+$obj->_update_hie_trans(1,'PERSONTPED99');  
+my $trans_time = $dbh->exec_sql("select last_transtime from hie_trans where person = 'PERSONTPED99'",'touchpoint')->[0]->{'last_transtime'};
+ok($trans_time =~ /\d{14}/,"_update_hie_trans() set $trans_time");
+
+can_ok($obj, '_get_last_transtime');
+ok($trans_time == $obj->_get_last_transtime(1,'PERSONTPED99'),"_get_last_transtime()");       
+
+my $parser = _set_xml_parser();
+
+_insert_pix_domain();
+_create_queue_file($heap);
+can_ok($obj, '_get_pix_list');
+ok(defined $obj->_get_pix_list('PERSONTPED99',1),"_get_pix_list()");
+push @{$heap->{'queuefiles'}},{'1' => $ibex};
+@args = $kernel->get_poe_args();
+can_ok($obj, 'process_message');  
+$obj->process_message(@args);  
+eval{_cleanup_hie();};
+
+$heap->{'provider_metadata'} =~ /(<soapenv:Envelope.*soapenv:Envelope>)/is;
+ok(_check_xml($1),"process_message() PnR type metadata verification");
+ok(_check_xml($heap->{'xmlcontent'}),"process_message() CCD/CDA XML content verification");
+
+$heap->{'xmlcontent'} = '';
+$heap->{'provider_metadata'} = '';
+can_ok($obj, '_get_source_settings');
+$obj->_get_source_settings($heap,$ibex,$heap->{'options'},$patinfo);
+$heap->{'provider_metadata'} =~ /(<soapenv:Envelope.*soapenv:Envelope>)/is;
+ok(_check_xml($1),"_get_source_settings() PnR type metadata verification");
+ok(_check_xml($heap->{'xmlcontent'}),"_get_source_settings() CCD/CDA XML content verification");
+
+can_ok($obj, '_init_request');
+can_ok($obj, '_get_documents');  
+
+eval{_cleanup_hie();};
+
+$kernel->cleanup();
+
+sub _create_queue_file {
+	my $heap = shift;
+	$heap->{queuelist}->{queue} = $heap->{'paths'}->{'root'}."link\\pie\\t\\queue";
+	open(FO,">$heap->{queuelist}->{queue}\\1\\$ibex");
+	print FO " ";
+	close FO;
+}
+
+sub _cleanup_hie {
+	$dbh->exec_sql("delete from hie_trans where person = 'PERSONTPED99'",'touchpoint');
+	$dbh->exec_sql("delete from pix_domain where person = 'PERSONTPED99'",'ibex');
+	unlink("$heap->{queuelist}->{queue}\\1\\$ibex");
+}
+
+sub _insert_pix_domain {
+	my $sql = "insert into pix_domain (person,site,acctnum,medrec,domain,pixid,request,entrydate) VALUES ";
+	$sql .= "('PERSONTPED99','1','ACCTTPED99','MEDRECTPED99','&amp;1.3.6.1.4.1.21367.2005.3.7&amp;ISO','PERSONTPED99','7b2cfc300a2426^^^&amp;1.3.6.1.4.1.21367.2008.2.1&amp;ISO','$trans_time')";
+	$dbh->exec_sql("$sql");
+}
+
+sub _check_xml {
+	my $xml = shift;
+
+	eval{
+		my $obj = $parser->XMLin($xml);
+	};
+
+	if ($@) {
+		print STDERR "$@\n\n$xml\n\n";
+		return 0;	
+	}
+
+	return 1;	
+}
+
+sub _set_xml_parser {
+	my $parser;
+
+	eval{
+		$parser  = new XML::Simple(
+			'KeyAttr'	=> '',
+			'KeepRoot'      => 1,
+			'ForceArray'    => 1,
+			'SuppressEmpty' => 1
+
+		) || undef;
+	};
+
+	return $parser;
+}
+
+sub _add_noderep {
+	for my $rule (@{$heap->{'noderep rules'}->{'ccd'}->{'noderep'}}) {
+		$heap->{'noderepmap'}->{$rule->{'classscheme'}->{'val'}} = $rule;
+	}
+}
+

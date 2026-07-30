@@ -1,0 +1,1050 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+#Crypt::OpenSSL::DSA MODULE CODE FOR SIGNING AND VERIFYING DIGITAL SIGNATURES
+
+package IBEX::SIGN;
+use strict;
+use feature 'state';
+
+#
+# public methods:
+#
+#  queue_new_chart_for_signing
+#  sign_new_chart
+#  sign_done
+#  verify_new_chart
+#  undo_chart_signing
+#  create_queue_file
+#  make_keys
+#  sign_chunk
+#  bin2hex
+#  hex2bin
+#  get_signature_date
+#
+# private methods:
+#
+#  _is_pending_sig_entry
+#  _trx
+#  _write_new_line_to_chart
+#  _staff_lookup
+#
+
+use IBEX::die_handler;
+use IBEX::DB;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::OrgOptions;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use Encode;
+use Time::Local;
+use Crypt::OpenSSL::DSA;
+use Digest::SHA1( 'sha1' );
+use Crypt::TripleDES;
+
+# DSA-related constants
+use constant {
+  PRIVATE_KEY_EXT => '.prv.decrypt',
+  PUBLIC_KEY_EXT  => '.pub.decrypt',
+  PRIME_LENGTH    => 1024, # In bits - see Crypt::OpenSSL::DSA documentation
+
+  # trx constants
+  TRXNUM          => 302,
+  TRXNAME         => 'Digital Signature',
+  TRX_TYPE_CHARTS => 'I',
+};
+
+# Miscellaneous constants
+use constant DIG_SIG => 'DIGITAL SIGNATURE';
+use constant {
+  VER_3X_CHART          => 3,
+  SIG_PENDING           => 'SIGNATURE PENDING',
+  UNKNOWN_VAL           => 'UNKNOWN',
+  SIGN_DIRECTORY        => 'sign',
+};
+
+# Error messages
+use constant SIG_FAILED_PREFIX => 'Signature failed: ';
+use constant {
+  PK_FILE_NOT_EXIST      => 'Private key file does not exist',
+  PK_ERROR               => 'Private key error',
+  SIG_FAIL_UNKNOWN_ERROR => SIG_FAILED_PREFIX . 'unknown error',
+  VERIFY_ERR_SIG_PENDING => "Cannot verify for user %s.\nAt least one signature is pending.",
+  VERIFY_ERR_PUB_KEY_FILE_NOT_EXIST => 'ERROR Public key file %s does not exist',
+  VERIFY_ERR_PUB_KEY_ERROR => 'ERROR Public key error %s',
+  VERIFY_ERR_SIG_MISSING   => 'ERROR Signature missing',
+  CHART_FILE_WRITE_ERROR   => 'Error writing %s to chart',
+  CHART_READ_ERROR         => 'Cannot read chart',
+};
+
+# Verify messages
+use constant {
+  RECORD_NOT_CHANGED =>
+    "Signature verified with public key, signer authenticated.\nRecord has NOT changed.",
+  RECORD_MAY_CHANGED =>
+    "ERROR Signature NOT verified with INVALID public key.\nRecord MAY have changed.",
+  RECORD_HAS_CHANGED =>
+    "ERROR Signature NOT verified with VALID public key.\nRecord HAS changed.",
+};
+
+#
+#  Subroutine: queue_new_chart_for_signing
+#
+#  Purpose: queue signature request for processing by
+#           digital signature daemon
+#
+#  Input Parameters:
+#    ibex - ibex number of patient whose chart is being signed
+#    site - site number
+#    root - root directory of PulseCheck application
+#    user - ID of user submitting signature request
+#
+#  Return Value(s):
+#    on success - 0
+#    on failure - error message
+#
+sub queue_new_chart_for_signing {
+  my ( $ibex, $site, $root, $user, $db ) = @_;
+
+  # Check for private key
+  my $PRIV =
+    $root . SIGN_DIRECTORY . $IBEX::DIR . $user . PRIVATE_KEY_EXT;
+  return PK_FILE_NOT_EXIST unless -e $PRIV;
+  my $priv_key = Crypt::OpenSSL::DSA->read_priv_key( $PRIV );
+  return PK_ERROR unless $priv_key;
+
+  # Write trx record
+  my $TX = _trx( $db, $ibex, $site, $user );
+
+  # Remove sigaud record
+  $db->execute(
+           "DELETE FROM sigaud WHERE ibex = ? AND usr = ? AND site = ?",
+           $ibex, $user, $site );
+
+  # Write signature pending record to chart
+  my $name = _staff_lookup( $db, $user );
+
+  my $line = IBEX::EMR::Line->new({
+    'sys_time' => IBEX::Time::timestamp( IBEX::Time::site_time($site) ),
+    'user' => $user,
+    'losecs' => $TX,
+    'nct'  => IBEX::EMR::NCT_DIG_SIG(),
+    'section' => IBEX::EMR::SECT_ADMIN(),
+    'part' => DIG_SIG(),
+    'data' => "^C=$name&" . SIG_PENDING(),## Dig sig does a funny data section, so just use the string
+  }, 1);
+
+  unless ( _write_new_line_to_chart( $site, $ibex, $line ) ) {
+    undo_chart_signing( $root, $site, $ibex, $user, $TX );
+    return sprintf CHART_FILE_WRITE_ERROR, SIG_PENDING;
+  }
+
+  # Create queue file - undo chart signing if any error is encountered
+  my $msg = create_queue_file( $root, $site, $ibex, $user, $TX );
+  if ( $msg ) {
+    undo_chart_signing( $root, $site, $ibex, $user, $TX );
+    return $msg;
+  }
+
+  0;
+}
+
+#
+#  Subroutine: sign_new_chart
+#
+#  Purpose: Process signature request and add appropriate entry to chart
+#
+#  Input Parameters:
+#    ibex - ibex number of patient whose chart is being signed
+#    site - site number
+#    root - root directory of PulseCheck application
+#    user - ID of user submitting signature request
+#    losecs - losecs value of signature request entry in chart
+#
+#  Return Value(s):
+#    on success - 0
+#    on failure - error message
+#
+sub sign_new_chart {
+  my ( $ibex, $site, $root, $user, $losecs ) = @_;
+
+  # Check for private key
+  my $PRIV = $root . SIGN_DIRECTORY . $IBEX::DIR . $user . PRIVATE_KEY_EXT;
+  return PK_FILE_NOT_EXIST unless -e $PRIV;
+  my $priv_key = Crypt::OpenSSL::DSA->read_priv_key( $PRIV );
+  return PK_ERROR unless $priv_key;
+
+  # Determine if we sign forms and instructions
+  my $DB = IBEX::DB->allocate();
+  my $res = $DB->select_row( "SELECT opts FROM org WHERE site=?", $site );
+  my $signforms = substr $res->{'opts'}, IBEX::OrgOptions::SIGN_FORMS_INSTR(), 1;
+
+  # Search chart for all signable entries for this user
+  my @CHART;
+  my $line_number = 0;
+  my $emr = IBEX::EMR->new($site, $ibex);
+
+  return CHART_READ_ERROR unless $emr;
+
+  while (my $chart_line = $emr->read_emr_lines()) {
+    state $current_line_number = 0;
+    # Skip entries by other users
+    next if $chart_line->{'user'} ne $user;
+
+    # Skip form or instructions if site setting turned on
+    next if $signforms eq 'N' and ($chart_line->{'nct'} == IBEX::EMR::NCT_INSTRUCTION() or $chart_line->{'nct'} == IBEX::EMR::NCT_FORM());
+
+    # Skip imaging entries
+    next if $chart_line->{'nct'} == IBEX::EMR::NCT_IMAGING();
+
+    # If this is a signature entry and the losecs match
+    # then this marks the end of the signable "chunk" we are looking for
+    if ($chart_line->{'nct'} == IBEX::EMR::NCT_DIG_SIG()) {
+      if ($chart_line->{'losecs'} == $losecs){
+        # If the entry is pending then the signature has not been calculated
+        # so break out of loop and calculate it
+        if (_is_pending_sig_entry($chart_line)) {
+          $line_number = $chart_line->{'line_number'};
+          last;
+        }
+
+        # Otherwise, we already calculated the signature so just return
+        # This is to handle the case where the dig. sig. process is stopped/killed
+        # in the middle of processing a signature request
+        return 0;
+      }
+
+      ## IBEX::EMR makes the user_time for a dig sig match the sys_time for the pending signature entry.
+      ## Unfortunately, lib34 had not been doing that, so we need force the user_time to match up with old
+      ## signatures.
+      $chart_line->{'user_time'} = $chart_line->{'sys_time'};
+    }
+
+    # A signature request entry (SIGNATURE PENDING) marks the end of a signable
+    # "chunk" in chart file. Clear out the accumulated chart entries
+    @CHART = () if $chart_line->{'nct'} == IBEX::EMR::NCT_DIG_SIG() and _is_pending_sig_entry( $chart_line );
+
+    # Save signable entry
+    my $signable_line = IBEX::EMR::Line->new($chart_line, 1)->get_text() . "\n";
+
+    ## handle the dumb way lib34 would add an extra \n on inactive lines
+    if ($chart_line->{'status'} eq IBEX::EMR::INACTIVE()) {
+      $signable_line .= "\n";
+    }
+    unshift @CHART, $signable_line;
+
+    $current_line_number++;
+  }
+
+  my ($sig, $hash) = sign_chunk((join '', @CHART), $priv_key);
+  return SIG_FAIL_UNKNOWN_ERROR unless $sig;
+
+  # Check to see if we already entered this signature into the database
+  # This is to handle the case where the dig. sig. process is stopped/killed
+  # in the middle of processing a signature request
+  my $sql = 'select count(*) as cnt
+             from sgn
+             where ibex = ?
+               and losecs = ?
+               and site = ?';
+
+  my $href = $DB->select_row( $sql, $ibex, $losecs, $site );
+  unless ( $href->{'cnt'} ) {
+    $sig = IBEX::SIGN::bin2hex( $sig );
+    my $type = VER_3X_CHART;
+    my $SQL  = "INSERT INTO sgn (ibex, losecs, site, type, page, data)
+                         VALUES (?,    ?,      ?,    ?,    '',   ?)";
+
+    $DB->execute( $SQL, $ibex, $losecs, $site, $type, $sig );
+    my $error = $DB->error();
+    if ( $error ) {
+      IBEX::Utils::dtfl( $SQL, $error, undef, $site );
+      return SIG_FAILED_PREFIX . $error;
+    }
+  }
+
+  # Write signature to chart
+  #
+  # Don't need to check if dig sig entry already written since that was done above
+  #
+  # Create a losecs link to the pending signature entry
+
+  # Inactivate pending signature entry
+  $emr->inactive($line_number) if $emr;
+  my $name = _staff_lookup( $DB, $user );
+
+  my %line_info = (
+    'sys_time' => IBEX::Time::timestamp( IBEX::Time::site_time($site) ),
+    'user' => $user,
+    'losecs' => $losecs,
+    'chart_xref' => $losecs,
+    'data' => "^C=$name&" . IBEX::SIGN::bin2hex($hash), ## Dig sig does a funny data section, so just use the string
+    'nct' => IBEX::EMR::NCT_DIG_SIG(),
+    'section' => IBEX::EMR::SECT_ADMIN(),
+    'part' => DIG_SIG(),
+  );
+
+  if ($signforms eq 'N') {
+    $line_info{'data'} .= '&forms and instructions not signed';
+  }
+
+  my $line = IBEX::EMR::Line->new(\%line_info, 1);
+
+  unless (_write_new_line_to_chart($site, $ibex, $line)) {
+    undo_chart_signing($root, $site, $ibex, $user, $losecs);
+    return sprintf CHART_FILE_WRITE_ERROR, DIG_SIG;
+  }
+
+  return 0;
+}
+
+#
+#  Subroutine: sign_done
+#
+#  Purpose: Identify the completion status of a signature rerequest
+#
+#  Input Parameters:
+#    ibex - ibex number of patient whose chart is being signed
+#    site - site number
+#    losecs - losecs value of signature request entry in chart
+#
+#  Return Value(s):
+#    Chart already signed - 1
+#    Chart not yer signed - 0
+#
+sub sign_done {
+  my ( $ibex, $site, $losecs ) = @_;
+
+  my $db = IBEX::DB->allocate();
+
+  my $sql = 'SELECT ibex FROM sgn WHERE ibex=? AND site=? AND losecs=?';
+  my $info = $db->select_row ( $sql, $ibex, $site, $losecs );
+  return ( exists $info->{'ibex'} ? 1 : 0 );
+}
+
+#
+#  Subroutine: undo_chart_signing
+#
+#  Purpose: Reverse all actions associated with submitting signature request
+#
+#  Input Parameters:
+#    root - root directory of PulseCheck application
+#    site - site number
+#    ibex - ibex number of patient whose chart is being signed
+#    user - ID of user submitting signature request
+#    losecs - losecs value of signature request entry in chart
+#
+#  Return Value(s):
+#    None
+#
+sub undo_chart_signing {
+  my ( $root, $site, $ibex, $user, $losecs ) = @_;
+
+  my $db = IBEX::DB->allocate();
+
+  # Insert record into sigaud table
+  my $sql =
+    "INSERT INTO sigaud (ibex,usr,site,chgdate) VALUES (?, ?, ?, ?)";
+  my $rc = $db->execute( $sql, $ibex, $user, $site,
+                         get_signature_date( $ibex, $losecs ) );
+
+  # Delete trx record
+  $sql = qq/delete from trx
+              where ibex = ?
+                and site = ?
+                and type = ?
+                and service = ?
+                and name = ?
+                and losecs = ?/;
+  $rc =
+    $db->execute( $sql, $ibex, $site, TRX_TYPE_CHARTS, TRXNUM, TRXNAME,
+                  $losecs );
+
+  # Search chart for all signable entries for this user and inactivate pending signature entry
+  my $line_number;
+
+  if (my $emr = IBEX::EMR->new($site, $ibex)) {
+    while (my $chart_line = $emr->read_active_emr_lines(IBEX::EMR::NCT_DIG_SIG())) {
+      next if $chart_line->{'user'} ne $user;
+      $line_number = $chart_line->{'line_number'} if $chart_line->{'losecs'} == $losecs
+    }
+    $emr->inactive($line_number);# Inactivate pending signature entry
+  }
+}
+
+#
+#  Subroutine: verify_new_chart
+#
+#  Purpose: Verify all digital signatures calculated for the given patient's chart
+#
+#  Input Parameters:
+#    ibex - ibex number of patient whose chart is being signed
+#    site - site number
+#    root - root directory of PulseCheck application
+#
+#  Return Value(s):
+#    a list of verification messages
+#    if there are no signatures to verify, an empty list
+#
+sub verify_new_chart {
+  my ( $ibex, $site, $root ) = @_;
+
+  my (%SIGNS, %NAMES, %pending_sigs, %signature_dates);
+
+  my $emr = IBEX::EMR->new($site, $ibex, {'keep_raw_lines' => 1});
+  return CHART_READ_ERROR unless $emr;
+  my @chart = @{$emr->get_emr_lines()};
+
+  foreach my $chart_line ( @chart ) {
+    # Skip non-signature entries
+    next unless $chart_line->{'nct'} == IBEX::EMR::NCT_DIG_SIG();
+
+    # Keep track of users with pending signatures
+    if (_is_pending_sig_entry($chart_line)) {
+      if ($chart_line->{'status'} ne IBEX::EMR::INACTIVE()) {
+        $pending_sigs{ $chart_line->{'user'} } = 1;
+      }
+      push @{$signature_dates{$chart_line->{'user'}}}, $chart_line->{'sys_time'};
+    }
+
+    ## IBEX::EMR makes the user_time for a dig sig match the sys_time for the pending signature entry.
+    ## Unfortunately, lib34 had not been doing that, so we need force the user_time to match up with old
+    ## signatures.
+    $chart_line->{'user_time'} = $chart_line->{'sys_time'};
+
+    $SIGNS{ $chart_line->{'user'} }++;
+  }
+  return unless scalar keys %SIGNS;
+
+  # Get all names of users that have signed this chart
+  my $users = join ',', keys %SIGNS;
+  my $DB    = IBEX::DB->allocate();
+  my $sql   = "SELECT num,last,first FROM drs WHERE num IN ($users)";
+  while ( my $res = $DB->select_rows( $sql ) ) {
+    $NAMES{ $res->{'num'} } = $res->{'first'} . ' ' . $res->{'last'};
+  }
+
+  my @raw_lines = @{$emr->get_raw_lines()};
+
+  my @valid;
+  foreach my $user ( keys %SIGNS ) {
+    next unless $user;    # Skip interface entries - user = 0
+    if ( exists $pending_sigs{ $user } ) {
+      push @valid, sprintf VERIFY_ERR_SIG_PENDING, $NAMES{ $user };
+      next;
+    }
+
+    my ( @CHART, @CHARTNOFORMS );
+
+    my $pub = $root . SIGN_DIRECTORY . $IBEX::DIR . $user . PUBLIC_KEY_EXT;
+    unless ( -e $pub ) {
+      push @valid, sprintf VERIFY_ERR_PUB_KEY_FILE_NOT_EXIST, $pub;
+      next;
+    }
+
+    my $pub_key = Crypt::OpenSSL::DSA->read_pub_key( $pub );
+    unless ( $pub_key ) {
+      push @valid, sprintf VERIFY_ERR_PUB_KEY_ERROR, $pub;
+      next;
+    }
+
+    my %signed_chart_sections;
+    my $current_line = 0;## keep track of the current line so we can inactivate entries correctly
+    foreach my $chart_line ( @chart ) {
+      state $current_chunk = 0;## keep track of which signed chunk we're looking at
+
+      my $emr_line = IBEX::EMR::Line->new($chart_line, 1);
+      next if $emr_line->user() ne $user || $emr_line->nct() == IBEX::EMR::NCT_IMAGING();
+
+      ## If we inactivated something after the signature, use the orignal line
+      if ($emr_line->status() eq IBEX::EMR::INACTIVE() &&
+          $emr_line->nct() ne IBEX::EMR::NCT_DIG_SIG() &&
+          $emr_line->inactive_time() =~ /\S/ &&
+          $emr_line->inactive_time() > $signature_dates{$user}->[$current_chunk]
+      ) {
+         $emr_line = IBEX::EMR::Line->new($raw_lines[$current_line]);
+      }
+
+      if ( $emr_line->nct() == IBEX::EMR::NCT_DIG_SIG() ) {
+        my $losecs = $emr_line->losecs();
+        unless (exists $signed_chart_sections{$losecs}){
+          $signed_chart_sections{$losecs}->{'message prefix'} =
+            'Signature dated '
+            . IBEX::Time::date2str(substr($emr_line->sys_time(), 0, 12))
+            . " by $NAMES{$user}\n";
+
+          $signed_chart_sections{$losecs}->{'chart'} = join '', @CHART;
+          $signed_chart_sections{$losecs}->{'chartnoforms'} = join '', @CHARTNOFORMS;
+          $signed_chart_sections{$losecs}->{'sysdate'} = $emr_line->sys_time();
+
+          @CHART        = ();
+          @CHARTNOFORMS = ();
+          last if $current_chunk++ == $SIGNS{ $chart_line->{'user'} };
+        }
+        $signed_chart_sections{$losecs}->{'skipforms'} = ( $chart_line->{'data'} =~ /forms and instructions not signed/ );
+      }
+
+      my $changed_line = $emr_line->get_text() . "\n";
+
+      ## lib34 had been adding \n to lines that were inactivated (thanks, Eric!),
+      ## so we want to check that here
+      if ($emr_line->status() eq IBEX::EMR::INACTIVE()) {
+        $changed_line .= "\n";
+      }
+      unshift @CHART, $changed_line;
+      unless ($emr_line->nct() == IBEX::EMR::NCT_INSTRUCTION() or $emr_line->nct() == IBEX::EMR::NCT_FORM()) {
+        unshift @CHARTNOFORMS, $changed_line;
+      }
+    }
+    continue {
+      $current_line++;
+    }
+
+    # Validate all signed sections - sort by losecs
+    for my $losecs ( sort { $signed_chart_sections{$a}->{'sysdate'} <=> $signed_chart_sections{$b}->{'sysdate'} } keys %signed_chart_sections ) {
+      my $chart =
+          $signed_chart_sections{ $losecs }->{'skipforms'}
+        ? $signed_chart_sections{ $losecs }->{'chartnoforms'}
+        : $signed_chart_sections{ $losecs }->{'chart'};
+
+      my $digest = sha1(Encode::encode_utf8( $chart ));
+      my $sig = hex2bin(
+        $DB->select_row("SELECT data FROM sgn WHERE ibex = ? AND site = ? AND losecs = ?", $ibex, $site, $losecs)->{'data'}
+      );
+
+      unless ( $sig ) {
+        push @valid, $signed_chart_sections{$losecs}->{'message prefix'} . VERIFY_ERR_SIG_MISSING;
+        next;
+      }
+      my $ret = $pub_key->verify( $digest, $sig );
+      my $msg = ( $ret == 1 )  ? RECORD_NOT_CHANGED
+              : ( $ret == -1 ) ? RECORD_MAY_CHANGED
+              :                  RECORD_HAS_CHANGED;
+      push @valid, $signed_chart_sections{ $losecs }{'message prefix'} . $msg;
+    }
+  }
+
+  return @valid;
+}
+
+#
+#  Subroutine: create_queue_file
+#
+#  Purpose: Creates queue file that the digital signature uses to process a signature request
+#
+#  Input Parameters:
+#    root - root directory of PulseCheck application
+#    site - site number
+#    ibex - ibex number of patient whose chart is being signed
+#    user - ID of user submitting signature request
+#    losecs - losecs value of signature request entry in chart
+#    retry - optional count of current retry attempt
+#
+#  Return Value(s):
+#    on success - 0
+#    on failure - error message
+#
+sub create_queue_file {
+  my ( $root, $site, $ibex, $user, $losecs, $retry ) = @_;
+
+  # Check input parameters
+  my $errmsg;
+  $errmsg .= 'Missing site number.  '   unless $site;
+  $errmsg .= 'Missing ibex number.  '   unless $ibex;
+  $errmsg .= 'Missing user number.  '   unless $user;
+  $errmsg .= 'Missing losecs number.  ' unless $losecs;
+  return $errmsg if $errmsg;
+
+  # Naming convention for dig sig request files:
+  #
+  # {site #}_{ibex #}_{drs #}_{losecs}{_R{retry #}}?
+  my $queue_file =
+      $root
+    . $IBEX::DIR . 'link'
+    . $IBEX::DIR
+    . 'digsig'
+    . $IBEX::DIR
+    . ( join '_', $site, $ibex, $user, $losecs );
+  $queue_file .= "_R$retry" if $retry;
+
+  my $fh;
+  unless ( open $fh, '>', $queue_file ) {
+    return "Unable to create queue file $queue_file: $!";
+  }
+  close $fh;
+  0;
+}
+
+#
+#  Subroutine: make_keys
+#
+#  Purpose: Generates public and private key files for the given user
+#
+#  Input Parameters:
+#    user - ID of user submitting signature request
+#    root - root directory of PulseCheck application
+#
+#  Return Value(s):
+#    on success - 1
+#    on failure - 0
+#
+sub make_keys {
+  my ( $user, $root ) = @_;
+
+  return 0 unless $user and $root;
+
+  my $priv_key =
+    $root . SIGN_DIRECTORY . $IBEX::DIR . $user . PRIVATE_KEY_EXT;
+  my $pub_key =
+    $root . SIGN_DIRECTORY . $IBEX::DIR . $user . PUBLIC_KEY_EXT;
+
+  unless ( -e $priv_key and -e $pub_key ) {
+    my $dsa = Crypt::OpenSSL::DSA->generate_parameters( PRIME_LENGTH );
+
+    if ( $dsa->generate_key ) {
+      $dsa->write_pub_key( $pub_key );
+      $dsa->write_priv_key( $priv_key );
+    }
+    else {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+#
+#  Subroutine: sign_chunk
+#
+#  Purpose: Calculates the signature for the given text
+#
+#  Input Parameters:
+#    message - text to sign
+#    priv - private key object
+#
+#  Return Value(s):
+#    Signed chunk
+#    Text to sign that is SHA1-encrypted
+#
+sub sign_chunk {
+  my ( $message, $priv ) = @_;
+  my $hash = sha1(Encode::encode_utf8( $message ));
+  my $sig  = $priv->sign( $hash );
+  return ( $sig, $hash );
+}
+
+#
+#  Subroutine: bin2hex
+#
+#  Purpose: Converts a binary value into hexadecimal
+#
+#  Input Parameters:
+#    binary value
+#
+#  Return Value(s):
+#    hexadecimal value
+#
+sub bin2hex {
+  my $ret;
+  for ( my $i = 0; $i < length( $_[0] ); $i++ ) {
+    $ret .= join '', unpack 'H*', substr( $_[0], $i, 1 );
+  }
+  $ret;
+}
+
+#
+#  Subroutine: hex2bin
+#
+#  Purpose: Converts a hexadecimal value into a binary value
+#
+#  Input Parameters:
+#    hexadecimal value
+#
+#  Return Value(s):
+#    binary value
+#
+sub hex2bin {
+  my $ret;
+  for ( my $i = 0; $i < length( $_[0] ); $i += 2 ) {
+    $ret .= chr( hex( substr( $_[0], $i, 2 ) ) );
+  }
+  $ret;
+}
+
+#
+#  Subroutine get_signature_date
+#
+#  - Calculates the time the signature request was made
+#  - This is done by taking the triage time (ibex number) and
+#    adding the losecs
+#
+#  Inputs:
+#    ibex      - Ibex number of patient
+#    losecs    - losecs number of digital signature trx entry
+#
+#  Outputs:
+#    Formatted time stamp of date signature request was made
+#    Unknown value is error is encountered
+#
+sub get_signature_date {
+  my ( $ibex, $losecs ) = @_;
+  my ( $y, $m, $d, $h, $min, $s ) = IBEX::Time::parse_time_info( $ibex );
+  my $ttime = eval { timelocal( $s, $min, $h, $d, $m - 1, $y); };
+  return UNKNOWN_VAL if $@;
+  return IBEX::Time::timestamp( $ttime + $losecs );
+}
+
+##
+## Private methods
+##
+
+#
+#  Subroutine: _is_pending_sig_entry
+#
+#  Purpose: Determine if the given chart line is a pending signature entry
+#
+#  Input Parameters:
+#    chart_line - line of chart
+#
+#  Return Value(s):
+#    0 - not a pending signature entry
+#    1 - is a pending signature entry
+#
+sub _is_pending_sig_entry {
+  my $chart_line = shift;
+  return grep {index($_->inactivate_line(), SIG_PENDING) >= 0} @{IBEX::EMR::Line->new($chart_line)->data()};
+}
+
+#
+#  Subroutine: _trx
+#
+#  Purpose:
+#
+#  Input Parameters:
+#    DB - database handle
+#    ibex - ibex number of patient whose chart is being signed
+#    site - site number
+#    user - ID of user submitting signature request
+#
+#  Return Value(s):
+#    losecs of trx entry
+#
+sub _trx {
+  my ( $DB, $ibex, $site, $user ) = @_;
+  my $cols =
+    'ibex,resident,drextender,doctor,primarynurse AS nurse,extender,dept,ward';
+  my $res = $DB->select_row(
+               "SELECT $cols, bed FROM pat WHERE site = ? AND ibex = ?",
+               $site, $ibex );
+  unless ( $res->{ 'ibex' } ) {
+    $res = $DB->select_row(
+                    "SELECT $cols FROM hst WHERE site = ? AND ibex = ?",
+                    $site, $ibex );
+  }
+
+  my $trxhash = {
+                  service => TRXNUM,
+                  type    => TRX_TYPE_CHARTS,
+                  name    => TRXNAME,
+                  qty     => 1,
+                };
+
+  return
+    IBEX::Transaction::add_transaction( $DB, $site, $ibex, $user, $res,
+                                        $trxhash );
+}
+
+#
+#  Subroutine: _write_new_line_to_chart
+#
+#  Purpose: Writes the given line to the chart
+#
+#  Input Parameters:
+#    site - site number
+#    ibex - ibex number of patient whose chart is being signed
+#    line - text to write to chart file
+#
+#  Return Value(s):
+#    0 - unsuccessful write
+#    1 - successful write
+#
+sub _write_new_line_to_chart {
+  my ( $site, $ibex, $line ) = @_;
+  if (my $emr = IBEX::EMR->new($site, $ibex, {'for_writing' => 1})) {
+    return $emr->write_lines($line);
+  }
+  return;
+}
+
+#
+#  Subroutine: _staff_lookup
+#
+#  Purpose: Gets name of given user
+#
+#  Input Parameters:
+#    DB - database handle
+#    user - ID of user who made chart entry
+#
+#  Return Value(s):
+#    Name of user formatted lastname, firstname
+#
+sub _staff_lookup {
+  my ( $DB, $user ) = @_;
+  my $drs =
+    $DB->select_row( "SELECT first,last FROM drs WHERE num=?", $user );
+  return $drs->{ 'last' } . ', ' . $drs->{ 'first' };
+}
+
+###########################
+##BEGIN 2.x code section
+#DO NOT modify without the permission of the Director of Application Development
+package main;
+use IBEX::die_handler;
+use IBEX::Utils;
+use Crypt::OpenSSL::DSA;
+use Digest::SHA1( 'sha1' );
+use Crypt::TripleDES;
+use Fcntl qw(:DEFAULT :flock);
+no strict;
+$SIG_CHECK = $ROOT . 'temp' . $IBEX::DIR . 'sig_check';
+
+sub sign_chart {
+  my $ESC  = chr( 27 );
+  my $BOLD = $ESC . '(s1B';
+  my $NORM = $ESC . '(s0B';
+  my $DB    = IBEX::DB->allocate();
+  my ( $ibex, $type ) = @_;
+  my $DIR;
+  if ( $type eq 'n' ) {
+    $TRXNUM  = 301;
+    $TRXNAME = 'Digital Signature Nursing Record';
+    $DIR     = 'nurse';
+  }
+  else {
+    $TRXNUM  = 300;
+    $TRXNAME = 'Digital Signature Physician Record';
+    $DIR     = 'house';
+  }
+  my $PRIV     = $ROOT . 'sign' . $IBEX::DIR . $USER . '.prv.decrypt';
+  my $priv_key = Crypt::OpenSSL::DSA->read_priv_key( $PRIV );
+  if ( !$priv_key ) { return ( 'Private key error' ); }
+  my $chart_file =
+      $ROOT
+    . $DIR
+    . $IBEX::DIR
+    . substr( $ibex, 0, 4 )
+    . $IBEX::DIR
+    . substr( $ibex, 4, 2 )
+    . $IBEX::DIR
+    . $ibex . '.txt';
+  my $LIB09_CHART;
+  if ( !open( $LIB09_CHART, '+>>' . $chart_file ) ) {
+    return ( 'Signature failed' );
+  }
+  flock( $LIB09_CHART, $LOCK_EX );
+  if ( !-e $SIG_CHECK || time() - ( stat( $SIG_CHECK ) )[9] < 2 ) {
+    sleep( 1 );
+  }
+  seek( $LIB09_CHART, 0, 0 );
+  my $CHART = '';
+  {
+    my $buf;
+    while ( read( $LIB09_CHART, $buf, 400 ) ) {
+      $CHART = $CHART . $buf;
+    }
+  }
+  my ( $sig, $hash ) = IBEX::SIGN::sign_chunk( $CHART, $priv_key );
+  if ( !$sig ) {
+    close( $LIB09_CHART );
+    return ( 'Signature failed' );
+  }
+  my $site_time = IBEX::Time::site_time($site);
+  $TRXDATE   = IBEX::Time::timestamp_no_seconds( $site_time );
+  $TRXDATESS = IBEX::Time::timestamp( $site_time );
+  $DB->execute( "SET TRANSACTION ISOLATION LEVEL READ COMMITTED" );
+  $DB->execute( $IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION' );
+  $TX   = lib09_trx( $DB, $ibex );
+  $type = uc( $type );
+  $sig  = IBEX::SIGN::bin2hex( $sig );
+  $SQL =
+    "INSERT INTO sgn (ibex,losecs,site,type,page,data) VALUES ('$ibex',$TX,$SITE,'$type','','$sig')";
+  $DB->execute( $SQL );
+  my ( $ERN, $ERT, $ERC ) = $DB->error();
+
+  if ( $ERN > 0 ) {
+    $DB->execute( "ROLLBACK" );
+    $DB->Close();
+    $LOC = 'F';
+    IBEX::Utils::dtfl( $SQL, $ERT, $ROOT, $SITE );
+    close( $LIB09_CHART );
+    IBEX::Utils::wlr( $LOC );
+  }
+  $DB->execute( "COMMIT" );
+  $DB->execute( "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED" );
+  my $line = "\n" . '  ' . $BOLD . 'DIGITAL SIGNATURE' . $NORM;
+  $line .= '  ('
+    . IBEX::Time::date2str( $TRXDATE ) . ' by '
+    . $USERNAME . ')' . "\n";
+  $line .=
+      '<!--SHA '
+    . $TRXDATE
+    . ' SHA Message Digest <'
+    . IBEX::SIGN::bin2hex( $hash ) . '>'
+    . $_[2] . "\n" . '-->' . "\n";
+  print $LIB09_CHART $line;
+  open my $SC,
+    '>'
+    . $SIG_CHECK
+    ;    # create a file that has the appropriate name as a queuing file
+  close( $SC );
+  close( $LIB09_CHART );
+  0;
+}
+
+sub verify_chart {
+  my ( $ibex, $type ) = @_;
+  my $ESC  = chr( 27 );
+  my $BOLD = $ESC . '(s1B';
+  my $NORM = $ESC . '(s0B';
+  my $DB   = IBEX::DB->allocate();
+  my $DIR;
+  my $TRXNUM;
+  my $title;
+  my $lennl = length( "\n" );
+
+  if ( $DRRN eq 'n' ) {
+    $TRXNUM = 301;
+    $DIR    = 'nurse';
+    $title  = 'Nurse';
+  }
+  else { $TRXNUM = 300; $DIR = 'house'; $title = 'Physician'; }
+  my @los;
+  my %los;
+  my %days;
+  my $sql = "SELECT losecs,usr,trxdate,trxday FROM trx WHERE ibex='$ibex' AND service=$TRXNUM AND site=$SITE ORDER BY trxdate,losecs";
+  while ( my $res = $DB->select_rows($sql) ) {
+    push @los, $res->{ 'losecs' };
+    $los{$res->{'losecs'}} = $res->{'trxdate'} . $res->{ 'usr' };
+    $days{$res->{'losecs'}} = $res->{'trxday'};
+  }
+  my $chart_file =
+      $ROOT
+    . $DIR
+    . $IBEX::DIR
+    . substr( $ibex, 0, 4 )
+    . $IBEX::DIR
+    . substr( $ibex, 4, 2 )
+    . $IBEX::DIR
+    . $ibex . '.txt';
+  my @chart;
+  my $CHART;
+  if ( open( $CHART, $chart_file ) ) {
+    @chart = <$CHART>;
+    close( $CHART );
+  }
+  my $temp = '';
+  my @valid;
+  foreach ( @chart ) {
+    if ( /^\s+\Q${BOLD}DIGITAL SIGNATURE$NORM/ ) {
+      my $los = shift @los;
+      if ( !$los ) {
+        push @valid, 'ERROR Signature mismatch. Can not verify signature.';
+        $temp = $temp . $_;
+        next;
+      }
+      my $user = substr( $los{ $los }, 12 );
+      my $pre = 'Signature dated ' . IBEX::Time::date2str( substr( $los{ $los }, 0, 12 ) ) .
+                ' by '. staff_lookup( $user ) . ".\n";
+      my $pub = $ROOT . 'sign' . $IBEX::DIR . $user . '.pub.decrypt';
+      my $pub_key = Crypt::OpenSSL::DSA->read_pub_key( $pub );
+      if ( !$pub_key ) {
+        push @valid, $pre . 'ERROR Public key error';
+        $temp = $temp . $_;
+        next;
+      }
+      my $res = $DB->select_row( "SELECT data FROM sgn WHERE ibex='$ibex' AND site=$SITE AND losecs = $los" );
+      my $sig = IBEX::SIGN::hex2bin( $res->{ 'data' } );
+      if ( !$sig ) {
+        push @valid, $pre . 'ERROR Signature missing';
+        $temp = $temp . $_;
+        next;
+      }
+
+      if ( !$err ) {
+        my $hex = sha1( substr( $temp, 0, length( $temp ) - $lennl ) );
+        my $ret = $pub_key->verify( $hex, $sig );
+        if ( $ret == 1 ) {
+          push @valid,
+              $pre
+            . 'Signature verified with public key, signer authenticated.'
+            . "\n"
+            . $title
+            . ' record has NOT changed.';
+        }
+        elsif ( $ret == -1 ) {
+          push @valid,
+              $pre
+            . 'ERROR Signature NOT verified with INVALID public key.'
+            . "\n"
+            . $title
+            . ' record MAY have changed.';
+        }
+        else {
+          push @valid,
+              $pre
+            . 'ERROR Signature NOT verified with VALID public key.'
+            . "\n"
+            . $title
+            . ' record HAS changed.';
+        }
+      }
+    }
+    $temp = $temp . $_;
+  }
+  if ( scalar @los > 0 ) {
+    foreach ( @los ) {
+      my $pre = 'Signature dated '
+        . IBEX::Time::date2str( substr( $los{ $_ }, 0, 12 ) ) . ' by '
+        . staff_lookup( substr( $los{ $_ }, 12 ) ) . ".\n";
+      push @valid, $pre . 'ERROR Database mismatch. Can not verify signature.';
+    }
+  }
+  return @valid;
+}
+
+sub lib09_trx {
+  my %patinfo = (
+                  resident   => $TRXRES,
+                  drextender => $DREXTENDER,
+                  doctor     => $TRXDOC,
+                  nurse      => $TRXNUR,
+                  extender   => $EXTENDER,
+                  bed        => $TRXBED,
+                  dept       => $TRXDEPT,
+                  ward       => $TRXWARD
+                );
+
+  my %trxhash = (
+                  service => $TRXNUM,
+                  type    => 'I',
+                  name    => $TRXNAME,
+                  qty     => 1
+                );
+
+  return
+    IBEX::Transaction::add_transaction( $_[0], $SITE, $_[1], $USER,
+                                        \%patinfo, \%trxhash );
+}
+
+sub staff_lookup {
+  my ( $num ) = @_;
+  my $DB = IBEX::DB->allocate();
+  my $res =
+    $DB->select_row( "SELECT last,first FROM drs WHERE num=$num" );
+  return ( $res->{ 'first' } . ' ' . $res->{ 'last' } );
+}
+
+1;

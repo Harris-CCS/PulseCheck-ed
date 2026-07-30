@@ -1,0 +1,1253 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Utils;
+use Fcntl qw(:DEFAULT :flock);
+
+our ( $USER, undef, $IDB ) = IBEX::AUTH::ibexinit( 'ibex5v' );
+
+require 'lib34.ibx';
+
+my $params = IBEX::Utils::interface_params( $ARGV[0] );
+foreach ( IBEX::Utils::parse_params( $params ) ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+  $VAL =~ tr/+/ /;
+  if ( $INPS{ $NAM } ) {
+    $INPS{ $NAM } .= ':' . $VAL;
+  }
+  else {
+    $INPS{ $NAM } = $VAL;
+  }
+  if ( substr( $NAM, 0, 11 ) eq 'instruction' ) {
+    $INSTR{ substr( $NAM, 11 ) } = $VAL;
+    $INPS{ 'Instruction' } = $VAL;
+  }
+}
+
+$INPS{ 'Display Type (and Codeset)' } = $INPS{ 'Display Type' };
+if ( $INPS{ '(and Codeset)' } =~ /\S/ ) {
+  $INPS{ 'Display Type (and Codeset)' } .=
+    ':' . $INPS{ '(and Codeset)' };
+}
+$INPS{ 'Maximum Length' } =~ tr/0-9//dc;
+
+$DRS = $IDB->select_row(
+  "SELECT site,shw,grid,tb,first,last,timeout,init FROM drs WHERE num=$USER"
+);
+$SITE = $DRS->{ 'site' };
+$GRID = $DRS->{ 'grid' };
+IBEX::Utils::wlr( 'U' ) if ( $GRID eq '' );
+
+if ( $INPS{ 'f' } eq 'bedbord' ) {
+  $PERM = 97;
+}
+elsif ( $INPS{ 'f' } eq 'order' ) {
+  $PERM = 37;
+}
+if (    substr( $GRID, $PERM, 1 ) ne 'W'
+     && substr( $GRID, $PERM, 1 ) ne 'R' )
+{
+  IBEX::Utils::wlr( 'G' );
+}
+
+$ORG = $IDB->select_row(
+  "SELECT timeout,nct,opts,name,root,reasoncs,transportcs,orderdeptcs,exitcs,svccs,gotmail FROM org WHERE site=$SITE"
+);
+$ROOT = $ORG->{ 'root' };
+$OPTS = $ORG->{ 'opts' };
+
+%FLAGS = ( 'order' => 'O', 'bedbord' => 'A' );
+$idxtypes{ '8' } = 'department';
+if ( $INPS{ 'f' } eq 'bedbord' ) {
+  $idxtypes{ 'E' } = 'Disposition';
+}
+%idxshares = (
+               'department'  => 'orderdeptcs',
+               'codes'       => 'svccs',
+               'Disposition' => 'exitcs',
+             );
+
+my $TYPES = join( "','", keys %idxtypes );
+my $sql =
+  "SELECT id,name,site,type FROM idx WHERE status = 'A' AND type IN ('$TYPES') and site=$SITE";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  if ( $res->{ 'site' } !=
+       $ORG->{ $idxshares{ $idxtypes{ $res->{ 'type' } } } } )
+  {
+    next;
+  }
+  $idxcodes{ $idxtypes{ $res->{ 'type' } } }{ $res->{ 'id' } } =
+    $res->{ 'name' };
+}
+
+$sql =
+  "SELECT typeid, name, site FROM ord_code_set WHERE status = 'A' AND flag='$FLAGS{$INPS{'f'}}' AND site=$ORG->{ $idxshares{'codes'} }";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $idxtypes{ $res->{ 'typeid' } } = $res->{ 'name' };
+}
+
+$sql =
+  "SELECT id,name,site,type FROM ord_codes WHERE status = 'A' AND flag='$FLAGS{$INPS{'f'}}' AND site=$ORG->{ $idxshares{'codes'} }";
+while ( my $res = $IDB->select_rows( $sql ) ) {
+  $idxcodes{ $idxtypes{ $res->{ 'type' } } }{ $res->{ 'id' } } =
+    $res->{ 'name' };
+}
+
+$FIL    = $INPS{ 'f' } . 'defaults.txt';
+$CONFIG = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $FIL;
+$FIL2   = $INPS{ 'f' } . 'displaytypes.txt';
+$CODFL2 = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $FIL2;
+$FIL3   = $INPS{ 'f' } . 'instructions.txt';
+$CODFL3 = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . $FIL3;
+
+if ( $INPS{ 'Mnemonic' } eq 'quantity' ) {
+  $INPS{ 'PARAM' } = 'second';
+}
+
+if (
+     ( $INPS{ 'defreq' } !~ /\S/ )
+     && (    $INPS{ 'defval' } =~ /\S/
+          || $INPS{ 'defvalmale' }   =~ /\S/
+          || $INPS{ 'defvalfemale' } =~ /\S/ )
+   )
+{
+  $INPS{ 'PARAM' } = 'second';
+}
+if (    ( $INPS{ 'enter' } || $INPS{ 'enter1' } )
+     && ( $INPS{ 'PARAM' } eq 'third' ) )
+{
+  unless ( $INPS{ 'enter1' } ) {
+    my $err = '';
+    $INPS{ 'Maximum Value' } =~ tr/0-9//dc;
+    @REQUIREDFIELDS = (
+                        'Mnemonic',      'Description',
+                        'Department(s)', 'Display Type (and Codeset)'
+                      );
+    my $disp_type = $INPS{ 'Display Type' };
+    if (    $disp_type eq 'text'
+         || $disp_type eq 'textarea'
+         || $disp_type eq 'diagnosis'
+         || $disp_type eq 'other' )
+    {
+      push @REQUIREDFIELDS, 'Maximum Length';
+    }
+    elsif (    $disp_type eq 'code'
+            || $disp_type eq 'radio'
+            || $disp_type eq 'checkbox'
+            || $disp_type eq 'codemult'
+            || $disp_type eq 'other' )
+    {
+      push @REQUIREDFIELDS, '(and Codeset)';
+    }
+    elsif ( $disp_type eq 'instruction' ) {
+      push @REQUIREDFIELDS, 'Instruction';
+    }
+    elsif ( $disp_type eq 'number' ) {
+      push @REQUIREDFIELDS, 'Maximum Value';
+      if ( $INPS{ 'defval' } =~ /\D/ ) {
+        $err .= 'Field must be numeric<br>'
+      }
+    }
+    if ( $INPS{ 'Display on Orders Screen' } eq 'Y' ) {
+      push @REQUIREDFIELDS, 'Display Once';
+    }
+    foreach $req ( @REQUIREDFIELDS ) {
+      if ( $INPS{ $req } !~ /\S/ || $INPS{ $req } eq 'X' ) {
+        $err .= $req . ' is required<br>' . "\n";
+      }
+    }
+    if (
+         ( $INPS{ 'defreq' } =~ /\S/ )
+         && (    $INPS{ 'defval' } =~ /\S/
+              || $INPS{ 'defvalmale' }   =~ /\S/
+              || $INPS{ 'defvalfemale' } =~ /\S/ )
+       )
+    {
+      if ( $INPS{ 'Maximum Length' } < length( $INPS{ 'defval' } ) ) {
+        $err .= 'Default value greater than maximum<br>';
+      }
+      if ( $INPS{ 'Maximum Length' } < length( $INPS{ 'defvalmale' } ) )
+      {
+        $err .= 'Default male value greater than maximum<br>';
+      }
+      if (
+         $INPS{ 'Maximum Length' } < length( $INPS{ 'defvalfemale' } ) )
+      {
+        $err .= 'Default female value greater than maximum';
+      }
+    }
+    if ( $err =~ /\S/ ) {
+      &top( $err );
+    }
+    if ( $INPS{ 'Maximum Value' } =~ /\S/ ) {
+      $INPS{ 'Display Type (and Codeset)' } .=
+        ':' . $INPS{ 'Maximum Value' };
+      $INPS{ 'Maximum Length' } = $INPS{ 'Maximum Value' };
+    }
+  }
+
+  open( IN, $CONFIG );
+  my @FDS;
+  my $IX = 0;
+  my %NAMES;
+  my %SIZES;
+  my %NAMES1;
+  while ( <IN> ) {
+    chomp( $_ );
+    my $CT = $_;
+    if ( substr( $CT, 0, 8 ) eq 'Mnemonic' ) {
+      my @flds = split( /\|/, $CT );
+      foreach $fd ( @flds ) {
+        my ( $fd, $fdsize ) = split( /:/, $fd );
+        $NAMES{ $IX }  = $fd;
+        $NAMES1{ $fd } = $IX;
+        $SIZES{ $IX }  = $fdsize;
+        $IX++;
+      }
+    }
+    push @FDS, $CT;
+    my @flds = split( /\|/, $CT );
+  }
+  close( IN );
+
+  my $UPD     = 0;
+  my $LASTNUM = 0;
+  if ( $INPS{ 'enter' } || $INPS{ 'enter1' } ) {
+    open( IN, ">$CONFIG" );
+    IBEX::CHART::file_lock( \*IN, 1 );
+    foreach $CT ( @FDS ) {
+      my @flds = split( /\|/, $CT );
+      if (    $INPS{ 'Mnemonic' } eq $flds[0]
+           || $INPS{ $flds[0] . '|Display Order' } =~ /\S/ )
+      {
+        $INPS{ $flds[0] . '|Display Order' } =~ tr/0-9//dc;
+        $INPS{ 'Display Order' } = $INPS{ $flds[0] . '|Display Order' };
+        my $hxlimit = $IX;
+        my $hx      = 0;
+        for ( $hx = 0; $hx < $hxlimit; $hx++ ) {
+          if ( $INPS{ $NAMES{ $hx } } =~ /\S/ ) {
+            print IN $INPS{ $NAMES{ $hx } }, "|";
+          }
+          else {
+            print IN $flds[$hx], "|";
+          }
+        }
+        $UPD = 1;
+        print IN "\n";
+      }
+      else {
+        print IN $CT, "\n";
+      }
+      if ( $flds[ $NAMES1{ 'Display Order' } ] > $LASTNUM ) {
+        $LASTNUM = $flds[ $NAMES1{ 'Display Order' } ];
+      }
+    }
+    #### no match found -> add a new field
+    if ( $UPD == 0 ) {
+      $INPS{ 'Display Order' } = $LASTNUM + 1;
+      unless ( $INPS{ 'Maximum Length' } ) {
+        $INPS{ 'Maximum Length' } = 50;
+      }
+      my $hxlimit = $IX;
+      my $hx      = 0;
+      for ( $hx = 0; $hx < $hxlimit; $hx++ ) {
+        print IN $INPS{ $NAMES{ $hx } }, "|";
+      }
+    }
+    close( IN );
+    open( IN3, $CODFL3 );
+    my @FDS3;
+    while ( <IN3> ) {
+      chomp( $_ );
+      my $CT3 = $_;
+      push @FDS3, $CT3;
+    }
+    close( IN3 );
+    my $CT3  = '';
+    my $UPD3 = 0;
+    open( IN3, ">$CODFL3" );
+    IBEX::CHART::file_lock( \*IN3, 1 );
+    foreach $CT3 ( @FDS3 ) {
+      my @flds3 = split( /\|/, $CT3 );
+      if ( $INSTR{ $flds3[0] } ) {
+        $INSTR{ $flds3[0] } =~ s/\n+/\n/g;
+        $INSTR{ $flds3[0] } =~ s/\n/\^/g;
+        print IN3 $flds3[0], '|', $INSTR{ $flds3[0] };
+        $UPD3 = 1;
+        print IN3 "\n";
+      }
+      else {
+        print IN3 $CT3, "\n";
+      }
+    }
+    #### no match found -> add a new field
+    if ( $UPD3 == 0 ) {
+      use locale;
+      foreach $fd ( sort keys %INSTR ) {
+        $INSTR{ $fd } =~ s/\n+/\n/g;
+        $INSTR{ $fd } =~ s/\n/\^/g;
+        print IN3 $fd, '|', $INSTR{ $fd }, "\n";
+      }
+    }
+    close( IN3 );
+    if (    $INPS{ 'defval' } =~ /\S/
+         || $INPS{ 'defreq' }       =~ /\S/
+         || $INPS{ 'defvalmale' }   =~ /\S/
+         || $INPS{ 'defvalfemale' } =~ /\S/ )
+    {
+      ###### UPDATE ORDDEFAULTS ##############
+      my %orddefaults;
+      my %defaultformat = (
+                            'svc'          => 0,
+                            'code'         => 1,
+                            'Mnemonic'     => 2,
+                            'defval'       => 3,
+                            'defreq'       => 4,
+                            'defvalmale'   => 5,
+                            'defvalfemale' => 6
+                          );
+      my $FIELDSFILE =
+          $ROOT . 'inc'
+        . $IBEX::DIR . ''
+        . $SITE . ''
+        . $IBEX::DIR
+        . 'ORDdefaults.txt';
+      open INFILE, $FIELDSFILE;
+      while ( <INFILE> ) {
+        chomp;
+        my @LN = split( /\|/, $_ );
+        my %defs;
+        foreach my $defname ( keys %defaultformat ) {
+          $defs{ $defname } = $LN[ $defaultformat{ $defname } ];
+        }
+        if ( $defs{ 'svc' } eq '' || $defs{ 'code' } eq '' ) {
+          next;
+        }
+        $orddefaults{ $defs{ 'svc' } . '-' . $defs{ 'Mnemonic' } } =
+          \%defs;
+      }
+      close INFILE;
+      my %neworddefaults;
+      my @reqdeps = split( /:/, $INPS{ 'Department(s)' } );
+      my $SQL =
+        "SELECT svc, code from svc WHERE site=$SITE and department in ('"
+        . join( "','", @reqdeps ) . "')";
+      while ( my $res = $IDB->select_rows( $SQL ) ) {
+        my %defs;
+        $defs{ 'svc' }  = $res->{ 'svc' };
+        $defs{ 'code' } = $res->{ 'code' };
+        if ( $defs{ 'svc' } eq '' || $defs{ 'code' } eq '' ) {
+          next;
+        }
+        foreach my $defname ( keys %defaultformat ) {
+          if ( $defname eq 'svc' || $defname eq 'code' ) { next; }
+          $defs{ $defname } = $INPS{ $defname };
+        }
+        $neworddefaults{ $res->{ 'svc' } . '-' . $INPS{ 'Mnemonic' } } =
+          \%defs;
+      }
+
+      open OUTFILE1, ">$FIELDSFILE" || IBEX::Utils::wlr( 'K' );
+      IBEX::CHART::file_lock( \*OUTFILE1, 1 );
+      #### print existing orddefaults (if any) ######
+      if ( %orddefaults ) {
+        foreach my $svcmnemonic ( sort keys %orddefaults ) {
+          my %defs = %{ $orddefaults{ $svcmnemonic } };
+          if ( $defs{ 'svc' } eq '' || $defs{ 'code' } eq '' ) {
+            next;
+          }
+          ### update with new values, if any ##########
+          if ( exists $neworddefaults{ $svcmnemonic } ) {
+            my %newdefs = %{ $neworddefaults{ $svcmnemonic } };
+            foreach my $defname ( keys %defaultformat ) {
+              my $new_val = $newdefs{ $defname };
+              if ( $newdefs{ $defname } =~ /\S/ ) {
+                if ( $defname =~ /^defval/ ) {
+                  my @vals = split( /:/, $defs{ $defname } );
+                  $defs{ $defname } = shift( @vals );
+                  if ( @vals > 0 ) {
+                    my @found = grep( /^$newdefs{$defname}$/, @vals );
+                    unless ( @found > 0 ) {
+                      push( @vals, $newdefs{ $defname } );
+                    }
+                    $newdefs{ $defname } .= ':' . join( ':', @vals );
+                  }
+                }
+                $defs{ $defname } = $newdefs{ $defname };
+              }
+            }
+            ### make sure we don't print the same line second time #####
+            $neworddefaults{ $svcmnemonic } = 'skip';
+          }
+          ###########
+          if ( $defs{ 'defreq' } eq 'A' ) {
+            next;
+          }
+          ###########################
+          my @LN;
+          foreach my $defname ( keys %defs ) {
+            $LN[ $defaultformat{ $defname } ] = $defs{ $defname };
+          }
+          print OUTFILE1 join( '|', @LN ), "\n";
+          ############################
+        }
+      }
+      ##### print new orddefaults, if any ######
+      if ( %neworddefaults ) {
+        foreach $svcmnemonic ( sort keys %neworddefaults ) {
+          if ( $neworddefaults{ $svcmnemonic } eq 'skip' ) { next; }
+          my %defs = %{ $neworddefaults{ $svcmnemonic } };
+          if ( $defs{ 'svc' } eq '' || $defs{ 'code' } eq '' ) {
+            next;
+          }
+          if ( $defs{ 'defreq' } eq 'A' ) {
+            next;
+          }
+          ###########################
+          my @LN;
+          foreach my $defname ( keys %defs ) {
+            $LN[ $defaultformat{ $defname } ] = $defs{ $defname };
+          }
+          print OUTFILE1 join( '|', @LN ), "\n";
+          ###########################
+        }
+      }
+      close OUTFILE1;
+      my $LOG_FILE =
+          "${ROOT}inc"
+        . $IBEX::DIR . "$SITE"
+        . $IBEX::DIR
+        . "orderadminlog.txt";
+      open( LOG_FILE, ">> $LOG_FILE" );
+      print LOG_FILE IBEX::Time::timestamp(),
+        "|$USER|$INPS{'Department(s)'}|$INPS{'Mnemonic'}|$INPS{'defval'}|$INPS{'defreq'}|$INPS{'defvalmale'}|$INPS{'defvalfemale'}\n";
+      close LOG_FILE;
+      #####
+    }
+  }
+  if ( $INPS{ 'enter1' } ) {
+    $LOC = 'ibex5v.ibx?f=' . $INPS{ 'f' } . '&PARAM=third';
+  }
+  else {
+    $LOC = 'ibex5v.ibx?f=' . $INPS{ 'f' };
+  }
+  IBEX::Utils::loc();
+}
+
+%FILES = ( 'order' => 'Order Entry', 'bedbord' => 'Admission Request' );
+
+$TITLE = 'Query Manager (' . $FILES{ $INPS{ 'f' } } . ')';
+if ( $INPS{ 'PARAM' } eq 'third' ) {
+  $TITLE = 'Sequence Queries (' . $FILES{ $INPS{ 'f' } } . ')';
+}
+require 'lib14.ibx';
+IBEX::HEADER::top( $DRS, $TITLE, $ORG );
+if ( $ERR ) {
+  print '<span class="edit_check">Error: ', $ERR, '</span>';
+}
+my $ADD;
+unless ( open( CD1, $CODFL2 ) ) {
+  print '<span class="edit_check">Error opening ', $FIL2, "</span>\n";
+  &end;
+}
+while ( <CD1> ) {
+  chomp;
+  my @FLDS = split( /\|/, $_ );
+  if ( $FLDS[2] eq 'I' ) { next; }
+  $disptypes{ $FLDS[0] } = $FLDS[1];
+}
+close( CD1 );
+open( IN3, $CODFL3 );
+my @FDS3;
+my $IX3 = 0;
+while ( <IN3> ) {
+  chomp( $_ );
+  my $CT3 = $_;
+  my @fds3 = split( /\|/, $CT3 );
+  $fds3[1] =~ s/\^/\n/g;
+  $fds3[1] =~ s/\n+/\n/g;
+  unless ( $INPUTS{ 'instruction' . $fds3[0] } =~ /\S/ ) {
+    $INPUTS{ 'instruction' . $fds3[0] } = $fds3[1];
+  }
+}
+close( IN3 );
+
+if ( !-e $CONFIG ) {
+  open( IN, ">$CONFIG" )
+    || print '<span class="edit_check">Error opening ', $CONFIG,
+    "</span>\n";
+  if ( $INPS{ 'f' } eq 'order' ) {
+    print IN
+      'Mnemonic:15|Description:25|Department(s):10|Maximum Length:2|JS:2|Display Type (and Codeset):10|Display Order:2|Display on Orders Screen:1|Display Once:1|Use Gender-Based Defaults:1',
+      "\n";
+    print IN 'prio|Priority|LAB:RAD|50||code:Priority|1|N|N|',    "\n";
+    print IN 'spec|Specimen|LAB|50||code:Specimen Source|2|N|N|', "\n";
+    print IN 'REASON|Reason for test|LAB:RAD|75||text|3|N|N|',    "\n";
+    print IN 'trans|Transport|RAD|50||code:Transport|4|N|N|',     "\n";
+    print IN 'nurscoll|Nurse Collect|LAB|2||code:Nurse Collect|5|N|N|',
+      "\n";
+    print IN 'COMMENT|Comment|LAB:NUR:RAD|75||text|6|N|N|', "\n";
+  }
+  elsif ( $INPS{ 'f' } eq 'bedbord' ) {
+    print IN
+      'Mnemonic:20|Description:30|Department(s):4|Maximum Length:2|JS:2|Display Type (and Codeset):10|Display Order:2|Default Value:5|Required(Y)/ Present(N)/ Absent(A):2|Extra Field|Extra Field:7',
+      "\n";
+  }
+  close( IN );
+}
+
+unless ( open( IN, $CONFIG ) ) {
+  print '<span class="edit_check">Error opening ', $CONFIG, "</span>\n";
+  &end;
+}
+if ( !$INPS{ 'PARAM' } ) {
+  $INPS{ 'PARAM' } = $INPS{ 'FINAL' };
+}
+
+print '<TABLE CLASS="norm" WIDTH="100%"><TR CLASS="grid_header">';
+
+if ( $INPS{ 'PARAM' } eq 'third' ) {
+  print '<TD CLASS="rowlabel"><SPAN CLASS="title_info">';
+  print '<A HREF="ibex5v.ibx?f=', $INPS{ 'f' }, '">Query Manager</A>';
+  print '</SPAN></TD><TD CLASS="norm"><SPAN CLASS="title_info">';
+  print 'Sequence Queries';
+}
+else {
+  print '<TD CLASS="norm"><SPAN CLASS="title_info">';
+  print 'Query Manager';
+  print '</SPAN></TD><TD CLASS="rowlabel"><SPAN CLASS="title_info">';
+  print '<A HREF="ibex5v.ibx?f=', $INPS{ 'f' },
+    '&PARAM=third">Sequence Queries</A>';
+}
+print '</TD>';
+print '</TR></TABLE>';
+
+print '<CENTER><P>',                                       "\n";
+print '<FORM METHOD=POST NAME="FRM" ACTION="ibex5v.ibx">', "\n";
+print '<INPUT TYPE=HIDDEN NAME="f" VALUE="', $INPS{ 'f' }, '">', "\n";
+if ( !$INPS{ 'PARAM' } || $INPS{ 'PARAM' } =~ /\S/ ) {
+  if ( $INPS{ 'PARAM' } eq 'third' ) {
+    $TXT = 'Sequence Queries (' . $FILES{ $INPS{ 'f' } } . ')';
+    print '<TABLE CLASS="grid">',               "\n";
+    print '<TR CLASS="grid_header">',           "\n";
+    print '<TH COLSPAN=2 CLASS="grid_header">', $TXT, '</TH></TR>',
+      "\n";
+    print '<TR CLASS="info_row"><TD CLASS="grid">Query</TD>', "\n";
+    print '<TD CLASS="grid">Sequence Order</TD>',             "\n";
+    print '</TR>',                                            "\n";
+  }
+  else {
+    if ( $INPS{ 'PARAM' } ) {
+      $TXT =
+        '<A HREF="ibex5v.ibx?f=' . $INPS{ 'f' } . '">Query Manager</A>';
+    }
+    else {
+      $TXT = 'Query Manager';
+    }
+    print '<TABLE CLASS="template">',               "\n";
+    print '<TR CLASS="template_header">',           "\n";
+    print '<TH COLSPAN=2>', $TXT, '</TH></TR>',
+      "\n";
+    print '<TR CLASS="template_row">',                             "\n";
+    print '<TD CLASS="rowlabel">Select query to edit or add</TD>', "\n";
+    print '<TD CLASS="template">',                                 "\n";
+    if ( !$INPS{ 'PARAM' } ) {
+      print '<INPUT TYPE=HIDDEN NAME="PARAM" VALUE="">', "\n";
+    }
+    print
+      q[<SELECT NAME="field_name" onmouseover="sortSelect(document.forms['FRM'].field_name); selchoice(']
+      . $INPS{ 'field_name' }
+      . q[');" onChange="goThere('first');"><OPTION VALUE=""></OPTION>];
+    print '<OPTION VALUE="ADD|"';
+    if ( $INPS{ 'field_name' } eq 'ADD|' ) {
+      print ' SELECTED';
+    }
+    print '>Add a query</OPTION>', "\n";
+  }
+  my $IX = 0;
+  my $row;
+  my %FIELDORDER;
+  while ( <IN> ) {
+    chomp;
+    my @FLDS = split( /\|/, $_ );
+    if ( substr( $FLDS[0], 0, 8 ) eq 'Mnemonic' ) {
+      foreach $fd ( @FLDS ) {
+        my ( $fd, $size ) = split( /:/, $fd );
+        $NAMES{ $fd } = $IX;
+        $SIZES{ $fd } = $size;
+        $IX++;
+      }
+      next;
+    }
+    $QUERIES{ $FLDS[0] } = 1;
+    $QUERIES1{ uc( $FLDS[1] ) } = 1;
+    my ( $type, $options ) =
+      split( /:/, $FLDS[ $NAMES{ 'Display Type (and Codeset)' } ] );
+    unless ( $disptypes{ $type } ) {
+      next;
+    }
+    my $val =
+        $FLDS[ $NAMES{ 'Mnemonic' } ] . '|'
+      . $FLDS[ $NAMES{ 'Description' } ];
+    if ( $INPS{ 'PARAM' } eq 'third' ) {
+      my $seqnum = $FLDS[ $NAMES{ 'Display Order' } ];
+      my $limit  = 5 - length( $seqnum );
+      for ( $ix = 0; $ix < $limit; $ix++ ) {
+        $seqnum = '0' . $seqnum;
+      }
+      $FIELDORDER{ $seqnum . '|' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+        $FLDS[ $NAMES{ 'Description' } ];
+    }
+    else {
+      print '<OPTION VALUE="', $val, '"';
+      if ( $val eq $INPS{ 'field_name' } ) {
+        print ' SELECTED';
+        $INPUTS{ 'dept' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Department(s)' } ];
+        $INPUTS{ 'type' . $FLDS[ $NAMES{ 'Mnemonic' } ] } = $type;
+        $INPUTS{ 'type_options' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $options;
+        $INPUTS{ 'max_length' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Maximum Length' } ];
+        $INPUTS{ 'default_value' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Default Value' } ];
+        $INPUTS{ 'required' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Required(Y)/ Present(N)/ Absent(A)' } ];
+        $INPUTS{ 'site01show' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Display on Orders Screen' } ];
+        $INPUTS{ 'site01once' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Display Once' } ];
+        $INPUTS{ 'gender_defaults' . $FLDS[ $NAMES{ 'Mnemonic' } ] } =
+          $FLDS[ $NAMES{ 'Use Gender-Based Defaults' } ];
+      }
+      my ( $name1, $rest ) =
+        split( /<br>/, $FLDS[ $NAMES{ 'Description' } ] );
+      print '>', $FLDS[ $NAMES{ 'Mnemonic' } ], ' - ', $name1,
+        '</OPTION>', "\n";
+    }
+  }
+  if ( $INPS{ 'PARAM' } eq 'third' ) {
+    foreach $ordfd ( sort keys %FIELDORDER ) {
+      my ( $seqnum, $mnemonic ) = split( /\|/, $ordfd );
+      if ( $row eq '0' ) {
+        $row = '1';
+      }
+      else {
+        $row = '0';
+      }
+      my $limit = 5;
+      for ( $ix = 0; $ix < $limit; $ix++ ) {
+        if ( substr( $seqnum, 0, 1 ) eq '0' ) {
+          $seqnum = substr( $seqnum, 1 );
+        }
+      }
+      print '<TR CLASS="data_row', $row, '"><TD CLASS="grid">',
+        $FIELDORDER{ $ordfd }, '</TD>', "\n";
+      print '<TD CLASS="grid"><INPUT TYPE=TEXT NAME="', $mnemonic,
+        '|Display Order" VALUE="', $seqnum, '"></TD>', "\n";
+      print '</TR>', "\n";
+    }
+    print '<INPUT TYPE=HIDDEN NAME="enter" VALUE="1">',     "\n";
+    print '<INPUT TYPE=HIDDEN NAME="PARAM" VALUE="third">', "\n";
+    print
+      '<TR class="grid_footer"><TH CLASS="grid_footer" COLSPAN=2><INPUT TYPE=SUBMIT NAME="enter1" VALUE=" Enter "></TH></TR>',
+      "\n";
+  }
+  else {
+    print '</SELECT>';
+    print <<EOJ;
+<SCRIPT LANGUAGE="JavaScript">
+function makeempty(fieldname) {
+  var fn = eval("document.FRM.elements[\'" + fieldname + "\']");
+  fn.value = "";
+}
+
+function selchoice(selection) {
+  for(var i = 0; i < document.FRM.elements["field_name"].options.length; i++) {
+    if(document.FRM.elements["field_name"].options[i].value == selection) {
+      document.FRM.elements["field_name"].options[i].selected = true;
+    }
+  }
+}
+
+function goThere(place) {
+  document.FRM.elements[\'PARAM\'].value = place;
+  document.FRM.submit();
+}
+
+function sortFuncAsc(record1, record2) {
+  var value1 = record1.optText.toLowerCase();
+  var value2 = record2.optText.toLowerCase();
+  // Assure that the empty selector and 'Add a query' selector are listed
+  // before the rest of the queries
+  if (value1 == "") {
+     return(-1);
+  }
+  if (value2 == "") {
+     return(1);
+  }
+  if (value1 == "add a query") {
+     return(-1);
+  }
+  if (value2 == "add a query") {
+     return(1);
+  }
+  if (value1 > value2) {
+     return(1);
+  }
+  if (value1 < value2) {
+    return(-1);
+  }
+  return(0);
+
+}
+
+function sortSelect(selectToSort) {
+  // copy options into an array
+  var myOptions = [];
+  for (var loop=0; loop<selectToSort.options.length; loop++) {
+    myOptions[loop] = { optText:selectToSort.options[loop].text, optValue:selectToSort.options[loop].value };
+  }
+
+  myOptions.sort(sortFuncAsc);
+
+
+  // copy sorted options from array back to select box
+  selectToSort.options.length = 0;
+  for (var loop=0; loop<myOptions.length; loop++) {
+    var optObj = document.createElement(\'option\');
+    optObj.text = myOptions[loop].optText;
+    optObj.value = myOptions[loop].optValue;
+    selectToSort.options.add(optObj);
+  }
+}
+
+function updateMaxLength() {
+  var max_Length = document.getElementById('maxlength');
+  var max_Male = document.getElementById('maxmale');
+  var max_Female = document.getElementById('maxfemale');
+  if (max_Male) {
+      document.getElementById('maxmale').maxLength=max_Length.value;
+  }
+  if (max_Female) {
+      document.getElementById('maxfemale').maxLength=max_Length.value;
+  }
+  document.getElementById('maxval').maxLength=max_Length.value;
+}
+
+</SCRIPT>
+EOJ
+  }
+  print '</TD></TR>', "\n";
+}
+$ADD = 0;
+if ( $INPS{ 'PARAM' } eq 'first' || $INPS{ 'PARAM' } eq 'second' ) {
+  ( $mnemonic, $field_name ) = split( /\|/, $INPS{ 'field_name' } );
+  $ADD = ( $mnemonic eq 'ADD' ) ? 1 : 0;
+
+  if ( $INPS{ 'PARAM' } eq 'second' ) {
+    $err             = '';
+    $err1            = '';
+    $err2            = '';
+    $err3            = '';
+    $mnemonic        = $INPS{ 'Mnemonic' };
+    $field_name      = $INPS{ 'Description' };
+    $type_mnemonic   = 'HIDDEN';
+    $type_field_name = 'TEXT';
+    if ( $mnemonic !~ /\S/ ) {
+      $err      = 'Mnemonic is required.<br> ';
+      $mnemonic = 'ADD';
+    }
+    if ( $mnemonic eq 'quantity' ) {
+      $err = 'The word "quantity" cannot be used as mnemonic.<br> ';
+      $mnemonic = 'ADD';
+    }
+    if ( $field_name !~ /\S/ ) {
+      $err .= 'Description is required.<br> ';
+    }
+    if ( $ADD == 1 && $QUERIES{ $mnemonic } =~ /\S/ ) {
+      $err .= 'This mnemonic (' . $mnemonic . ') is already used.<br> ';
+      $mnemonic = 'ADD';
+    }
+    if ( $ADD == 1 && $QUERIES1{ uc( $field_name ) } =~ /\S/ ) {
+      $err .=
+        'This description (' . $field_name . ') is already used.<br> ';
+    }
+    if ( $INPS{ 'Department(s)' } !~ /\S/ ) {
+      $err1 .= 'Department is required.<br> ';
+    }
+    if ( $INPS{ 'Display Type' } !~ /\S/ ) {
+      $err2 .= 'Display type is required.<br> ';
+    }
+    if (
+         ( $INPS{ 'defreq' } !~ /\S/ )
+         && (    $INPS{ 'defval' } =~ /\S/
+              || $INPS{ 'defvalmale' }   =~ /\S/
+              || $INPS{ 'defvalfemale' } =~ /\S/ )
+       )
+    {
+      $err3 .=
+        'Required/Optional/Absent Query Setting is required.<br> ';
+    }
+    if ( $err =~ /\S/ || $err1 =~ /\S/ || $err2 =~ /\S/ ) {
+      $INPS{ 'PARAM' } = 'first';
+    }
+    elsif ( $err3 =~ /\S/ ) {
+      $INPS{ 'PARAM' } = 'second';
+    }
+  }
+  my ( $JS1, $JS2 );
+  if ( $mnemonic eq 'ADD' && $INPS{ 'PARAM' } eq 'first' ) {
+    $mnemonic        = '';
+    $mnemonic_ttl    = $mnemonic;
+    $field_name      = '';
+    $field_name_ttl  = $field_name;
+    $type_mnemonic   = 'TEXT';
+    $type_field_name = 'TEXT';
+    $JS1             = ' onClick="makeempty(\'Mnemonic\');"';
+    $JS2             = ' onClick="makeempty(\'Description\');"';
+  }
+  elsif ( $INPS{ 'PARAM' } eq 'first' ) {
+    $type_mnemonic   = 'HIDDEN';
+    $type_field_name = 'TEXT';
+  }
+  print '<TR CLASS="template_row">',                              "\n";
+  print '<TD CLASS="rowlabel">Enter/Edit query description</TD>', "\n";
+  print '<TD CLASS="template">',                                  "\n";
+  if ( $err =~ /\S/ ) {
+    print '<span class="edit_check">', $err, '</span>', "\n";
+  }
+
+  $DESC1 = 'Query Mnemonic: ';
+  $DESC2 = ' Query Description: ';
+  if ( $type_mnemonic eq 'HIDDEN' ) {
+    $DESC1 = '';
+    $DESC2 = 'Query Description: ';
+  }
+  if ( $DESC1 eq '' ) {
+    print 'Query Mnemonic: ' . $mnemonic . "&nbsp";
+  }
+  print $DESC1, '<INPUT TITLE="', $mnemonic_ttl, '" TYPE=',
+    $type_mnemonic, ' NAME="Mnemonic" VALUE="', $mnemonic, '"', $JS1,
+    ' SIZE="', $SIZES{ 'Mnemonic' }, '" MAXLENGTH="',
+    $SIZES{ 'Mnemonic' }, '"><br>', "\n";
+  print $DESC2, '<INPUT TITLE="', $field_name_ttl, '" TYPE=',
+    $type_field_name, ' NAME="Description" VALUE="', $field_name, '"',
+    $JS2, ' SIZE="', $SIZES{ 'Description' }, '" MAXLENGTH="',
+    $SIZES{ 'Description' }, '">', "\n";
+
+  print '</TD></TR>', "\n";
+
+  if (    ( $INPS{ 'Department(s)' } =~ /\S/ )
+       && ( $INPS{ 'Mnemonic' } eq $mnemonic ) )
+  {
+    $INPUTS{ 'dept' . $mnemonic } = $INPS{ 'Department(s)' };
+  }
+  my @deptvals = split( /:/, $INPUTS{ 'dept' . $mnemonic } );
+  foreach ( @deptvals ) {
+    $deptvals{ $_ } = 1;
+  }
+  print '<TR CLASS="template_row">', "\n";
+  print '<TD CLASS="rowlabel">Associate query with department(s)</TD>',
+    "\n";
+  print '<TD CLASS="template">', "\n";
+  if ( $err1 =~ /\S/ ) {
+    print '<span class="edit_check">', $err1, '</span>', "\n";
+  }
+  my %depts = %{ $idxcodes{ 'department' } };
+  use locale;
+  foreach my $dept ( sort keys %depts ) {
+    print '<INPUT TYPE=CHECKBOX NAME="Department(s)" VALUE="', $dept,
+      '"';
+    if ( $deptvals{ $dept } ) {
+      print ' CHECKED';
+    }
+    print '>', $depts{ $dept }, ' ', "\n";
+  }
+  print '</TD></TR>', "\n";
+  if ( $INPS{ 'f' } eq 'order' ) {
+    if (    ( $INPS{ 'Display on Orders Screen' } =~ /\S/ )
+         && ( $INPS{ 'Mnemonic' } eq $mnemonic ) )
+    {
+      $INPUTS{ 'site01show' . $mnemonic } =
+        $INPS{ 'Display on Orders Screen' };
+    }
+    print '<TR CLASS="template_row">',                          "\n";
+    print '<TD CLASS="rowlabel">Display on Orders Screen</TD>', "\n";
+    print '<TD CLASS="template">',                              "\n";
+    print '<SELECT NAME="Display on Orders Screen">',           "\n";
+    my %opts = ( 'Y' => 'Yes', 'N' => 'No' );
+    foreach $opt ( sort keys %opts ) {
+      print '<OPTION VALUE="', $opt, '"';
+      if ( $opt eq $INPUTS{ 'site01show' . $mnemonic } ) {
+        print ' SELECTED';
+      }
+      print '>', $opts{ $opt }, '</OPTION>', "\n";
+    }
+    print '</SELECT>',  "\n";
+    print '</TD></TR>', "\n";
+    if (    ( $INPS{ 'Display Once' } =~ /\S/ )
+         && ( $INPS{ 'Mnemonic' } eq $mnemonic ) )
+    {
+      $INPUTS{ 'site01once' . $mnemonic } = $INPS{ 'Display Once' };
+    }
+    print '<TR CLASS="template_row">', "\n";
+    print '<TD CLASS="rowlabel">Display Query on Orders Screen</TD>',
+      "\n";
+    print '<TD CLASS="template">',        "\n";
+    print '<SELECT NAME="Display Once">', "\n";
+    print '<OPTION VALUE="X"></OPTION>',  "\n";
+    %opts = ( 'Y' => 'Once', 'N' => 'Every order' );
+    foreach $opt ( sort keys %opts ) {
+      print '<OPTION VALUE="', $opt, '"';
+      if ( $opt eq $INPUTS{ 'site01once' . $mnemonic } ) {
+        print ' SELECTED';
+      }
+      print '>', $opts{ $opt }, '</OPTION>', "\n";
+    }
+    print '</SELECT>',  "\n";
+    print '</TD></TR>', "\n";
+    if (    $INPS{ 'Use Gender-Based Defaults' } =~ /\S/
+         && $INPS{ 'Mnemonic' } eq $mnemonic )
+    {
+      $INPUTS{ 'gender_defaults' . $mnemonic } =
+        $INPS{ 'Use Gender-Based Defaults' };
+    }
+    print '<TR CLASS="template_row">',                           "\n";
+    print '<TD CLASS="rowlabel">Use Gender-Based Defaults</TD>', "\n";
+    print '<TD CLASS="template">',                               "\n";
+    print '<SELECT NAME="Use Gender-Based Defaults">',           "\n";
+    %opts = ( 'Y' => 'Yes', 'N' => 'No' );
+    foreach $opt ( sort keys %opts ) {
+      print '<OPTION VALUE="', $opt, '"';
+      if ( $opt eq $INPUTS{ 'gender_defaults' . $mnemonic } ) {
+        print ' SELECTED';
+      }
+      print '>', $opts{ $opt }, '</OPTION>', "\n";
+    }
+    print '</SELECT>',  "\n";
+    print '</TD></TR>', "\n";
+  }
+  if (    ( $INPS{ 'Display Type' } =~ /\S/ )
+       && ( $INPS{ 'Mnemonic' } eq $mnemonic ) )
+  {
+    $INPUTS{ 'type' . $mnemonic } = $INPS{ 'Display Type' };
+  }
+  print '<!-- ', $INPUTS{ 'type' . $mnemonic }, ' -->', "\n";
+  print '<TR CLASS="template_row">',                       "\n";
+  print '<TD CLASS="rowlabel">Enter/Edit query type</TD>', "\n";
+  print '<TD CLASS="template">',                           "\n";
+  if ( $err2 =~ /\S/ ) {
+    print '<span class="edit_check">', $err2, '</span>', "\n";
+  }
+  print '<SELECT NAME="Display Type" onChange="goThere(\'second\');">',
+    "\n";
+  print '<OPTION VALUE=""></OPTION>', "\n";
+  use locale;
+  foreach $dd ( sort keys %disptypes ) {
+    print '<OPTION VALUE="', $dd, '"';
+    if ( $dd eq $INPUTS{ 'type' . $mnemonic } ) {
+      print ' SELECTED';
+    }
+    print '>', $disptypes{ $dd }, '</OPTION>', "\n";
+  }
+  print '</SELECT></TD></TR>', "\n";
+  if ( $INPS{ 'PARAM' } eq 'first' ) {
+    print '<INPUT TYPE=HIDDEN NAME="PARAM" VALUE="second">', "\n";
+    print
+      '<TR class="template_footer"><TH COLSPAN=2 class="template_footer"><INPUT TYPE=SUBMIT NAME="Enter" VALUE=" Next "></TH></TR>',
+      "\n";
+  }
+}
+
+if ( $INPS{ 'PARAM' } eq 'second' ) {
+  my $disp_type = $INPS{ 'Display Type' };
+  if (    $disp_type eq 'code'
+       || $disp_type eq 'radio'
+       || $disp_type eq 'checkbox'
+       || $disp_type eq 'codemult'
+       || $disp_type eq 'other' )
+  {
+    $parameter = 'codeset';
+  }
+  elsif (    $disp_type eq 'text'
+          || $disp_type eq 'textarea'
+          || $disp_type eq 'diagnosis' )
+  {
+    $parameter = 'maxlength';
+  }
+  elsif ( $disp_type eq 'number' ) {
+    $parameter = 'number';
+  }
+  elsif ( $disp_type eq 'instruction' ) {
+    $parameter = 'instruction';
+  }
+  my $codeset;
+  if ( $parameter =~ /\S/ ) {
+    if ( $parameter eq 'codeset' ) {
+      print '<TR CLASS="template_row"><TD CLASS="rowlabel">Select ',
+        $FILES{ $INPS{ 'f' } }, ' code type</TD>', "\n";
+      print '<TD CLASS="template">', "\n";
+      print
+        '<SELECT NAME="(and Codeset)" onChange="goThere(\'second\')">',
+        "\n";
+      if ( $INPS{ '(and Codeset)' } ) {
+        $codeset = $INPS{ '(and Codeset)' };
+      }
+      else {
+        $codeset = $INPUTS{ 'type_options' . $mnemonic };
+      }
+      use locale;
+      foreach $cd ( sort keys %idxcodes ) {
+        if ( $cd eq 'department' ) {
+          next;
+        }
+        print '<OPTION VALUE="', $cd, '"';
+        if ( $cd eq $codeset ) {
+          print ' SELECTED';
+        }
+        print '>', $cd, '</OPTION>', "\n";
+      }
+      print '</SELECT>',  "\n";
+      print '</TD></TR>', "\n";
+    }
+    if (    $parameter eq 'maxlength'
+         || $INPS{ 'Display Type' } eq 'other' )
+    {
+      print
+        '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/Edit query maximum length</TD>',
+        "\n";
+      print '<TD CLASS="template">', "\n";
+      ###   Call maxLength function if max length is changed   ###
+      print
+        '<SELECT NAME="Maximum Length" ID="maxlength" onChange="updateMaxLength();">',
+        "\n";
+      for ( 1 .. 75 ) {
+        print '<OPTION VALUE="', $_, '"';
+        if ( $_ eq $INPUTS{ 'max_length' . $mnemonic } ) {
+          print ' SELECTED';
+        }
+        print '>', $_, '</OPTION>', "\n";
+      }
+      print '</SELECT>',  "\n";
+      print '</TD></TR>', "\n";
+    }
+    if ( $parameter eq 'number' ) {
+      print
+        '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/Edit query maximum value</TD>',
+        "\n";
+      print '<TD CLASS="template">',   "\n";
+      print '<INPUT TYPE=TEXT SIZE="', $SIZES{ 'Maximum Length' },
+        '" NAME="Maximum Value" VALUE="',
+        $INPUTS{ 'type_options' . $mnemonic }, '">', "\n";
+      print '</TD></TR>', "\n";
+    }
+    if ( $parameter eq 'instruction' ) {
+      print
+        '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/Edit instruction description</TD>',
+        "\n";
+      print '<TD CLASS="template">', "\n";
+      print '<TEXTAREA NAME="instruction', $mnemonic, '">',
+        $INPUTS{ 'instruction' . $mnemonic }, '</TEXTAREA>', "\n";
+      print '</TD></TR>', "\n";
+    }
+  }
+  if ( $INPS{ 'f' } eq 'bedbord' ) {
+    print '<!-- ', $INPUTS{ 'default_value' . $mnemonic }, ' -->', "\n";
+    print
+      '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/change default value</TD>',
+      "\n";
+    print '<TD CLASS="template">', "\n";
+    ###   Text box now has a maximum size tied to the screen selection   ###
+    print '<INPUT TYPE=TEXT SIZE="', $SIZES{ 'Default Value' }, '"',
+      ' maxLength="', $SIZES{ 'Default Value' }, '"',
+      ' NAME="Default Value" VALUE="',
+      $INPUTS{ 'default_value' . $mnemonic }, '" ID="maxval" >',
+      "\n";
+    print '</TD></TR>', "\n";
+    print '<!-- ', $INPUTS{ 'required' . $mnemonic }, ' -->', "\n";
+    my %reqs = (
+                 'Y' => 'Required',
+                 'N' => 'Present',
+                 'A' => 'Do not display prompt'
+               );
+    print
+      '<TR CLASS="template_row"><TD CLASS="rowlabel">Indicate if it is a required prompt/disable its view</TD>',
+      "\n";
+    print '<TD CLASS="template">', "\n";
+    print
+      '<SELECT NAME="Required(Y)/ Present(N)/ Absent(A)"><OPTION VALUE=""></OPTION>',
+      "\n";
+
+    foreach ( sort keys %reqs ) {
+      print '<OPTION VALUE="', $_, '"';
+      if ( $_ eq $INPUTS{ 'required' . $mnemonic } ) {
+        print ' SELECTED';
+      }
+      print '>', $reqs{ $_ }, '</OPTION>', "\n";
+    }
+    print '</SELECT></TD></TR>', "\n";
+  }
+  elsif ( $INPS{ 'f' } eq 'order' ) {
+    if ( ( $tp ne 'time' ) && ( $tp ne 'instruction' ) ) {
+      my %codes;
+      my $maxlength = $INPUTS{ 'max_length' . $mnemonic } || 75;
+      if ( $tp eq 'code' || $tp eq 'other' ) {
+        my $SQL =
+          "select oc.id, oc.name from ord_codes oc inner join ord_code_set ocs on oc.type=ocs.typeid
+                   where ocs.site=$SITE and oc.site=$SITE and ocs.name='$codeset' and oc.status='A'";
+
+        while ( my $res = $IDB->select_rows( $SQL ) ) {
+          $codes{ $res->{ 'id' } } = $res->{ 'name' };
+        }
+      }
+      my $addvaluetext = '';
+      if ( $INPS{ 'Use Gender-Based Defaults' } eq 'Y' ) {
+        $addvaluetext = ' (other/unknown)';
+      }
+      print
+        '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/change default value',
+        $addvaluetext, '</TD>', "\n";
+      print '<TD CLASS="template">', "\n";
+      if ( $tp eq 'code' || $tp eq 'other' ) {
+        print '<SELECT NAME="defval" ><OPTION VALUE=""></OPTION>', "\n";
+        use locale;
+        foreach $code (
+                        sort { $codes{ $a } cmp $codes{ $b } }
+                        keys %codes
+                      )
+        {
+          print '<OPTION VALUE="' . $code . '" ';
+          if ( $code eq $INPS{ 'defval' } ) {
+            print 'SELECTED';
+          }
+          print '>', $codes{ $code }, '</OPTION>', "\n";
+        }
+        print '</SELECT>', "\n";
+        print '</TD>';
+      }
+      else {
+        print '<INPUT TYPE=TEXT SIZE="', $maxlength, '" MAXLENGTH= "',
+          $maxlength, '" NAME="defval" VALUE="', $INPS{ 'defval' },
+          '" ID="maxval" >', "\n";
+      }
+      print '</TD></TR>', "\n";
+      ###   Display Gender-Based Default fields   ###
+      if ( $INPS{ 'Use Gender-Based Defaults' } eq 'Y' ) {
+        print
+          '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/change default value (male)</TD>',
+          "\n";
+        print '<TD CLASS="template">', "\n";
+        if ( $tp eq 'code' || $tp eq 'other' ) {
+          print '<SELECT NAME="defvalmale"><OPTION VALUE=""></OPTION>',
+            "\n";
+          use locale;
+          foreach $code (
+                          sort { $codes{ $a } cmp $codes{ $b } }
+                          keys %codes
+                        )
+          {
+            print '<OPTION VALUE="' . $code . '" ';
+            if ( $code eq $INPS{ 'defvalmale' } ) {
+              print 'SELECTED';
+            }
+            print '>', $codes{ $code }, '</OPTION>', "\n";
+          }
+          print '</SELECT>', "\n", '</TD>';
+        }
+        else {
+          print '<INPUT TYPE=TEXT SIZE="', $maxlength, '"',
+            ' maxLength="', $maxlength, '"',
+            ' NAME="defvalmale" ID="maxmale" VALUE="',
+            $INPS{ 'defvalmale' }, '">', "\n";
+        }
+        print '</TD></TR>', "\n";
+        print
+          '<TR CLASS="template_row"><TD CLASS="rowlabel">Enter/change default value (female)</TD>',
+          "\n";
+        print '<TD CLASS="template">', "\n";
+        if ( $tp eq 'code' || $tp eq 'other' ) {
+          print
+            '<SELECT NAME="defvalfemale"><OPTION VALUE=""></OPTION>',
+            "\n";
+          use locale;
+          foreach $code (
+                          sort { $codes{ $a } cmp $codes{ $b } }
+                          keys %codes
+                        )
+          {
+            print '<OPTION VALUE="' . $code . '" ';
+            if ( $code eq $INPS{ 'defvalfemale' } ) {
+              print 'SELECTED';
+            }
+            print '>', $codes{ $code }, '</OPTION>', "\n";
+          }
+          print '</SELECT>', "\n", '</TD>';
+        }
+        else {
+          print '<INPUT TYPE=TEXT SIZE="', $maxlength, '"',
+            ' maxLength="', $maxlength, '"',
+            ' NAME="defvalfemale" ID="maxfemale" VALUE="',
+            $INPS{ 'defvalfemale' }, '">', "\n";
+        }
+        print '</TD></TR>', "\n";
+      }
+    }
+
+    my %reqs = (
+                 'Y' => 'Required',
+                 'N' => 'Present',
+                 'A' => 'Do not display prompt'
+               );
+    print
+      '<TR CLASS="template_row"><TD CLASS="rowlabel">Indicate if it is a required prompt/disable its view</TD>',
+      "\n";
+    print '<TD CLASS="template">', "\n";
+    if ( $err3 =~ /\S/ ) {
+      print '<span class="edit_check">', $err3, '</span>', "\n";
+    }
+    print '<SELECT NAME="defreq"><OPTION VALUE=""></OPTION>', "\n";
+    foreach my $opt ( "Required,Y", "Optional,N", "Absent,A" ) {
+      my @opt = split( /,/, $opt );
+      print '<OPTION VALUE="', $opt[1], '"';
+      if ( $opt[1] eq $INPS{ 'defreq' } ) {
+        print ' SELECTED';
+      }
+      print '>', $opt[0], '</OPTION>', "\n";
+    }
+
+  }
+  print '<INPUT TYPE=HIDDEN NAME="PARAM" VALUE="third">', "\n";
+  if ( $ADD == 1 ) {
+    print '<INPUT TYPE=HIDDEN NAME="add" VALUE="', $ADD, '">', "\n";
+  }
+  print '<INPUT TYPE=HIDDEN NAME="enter" VALUE="1">', "\n";
+  print
+    '<TR class="template_footer"><TH COLSPAN=2 class="template_footer"><INPUT TYPE=SUBMIT NAME="enter" VALUE=" Enter " ></TH></TR>',
+    "\n";
+}
+print '</FORM>',  "\n";
+print '</TABLE>', "\n";
+
+close( IN );
+end();
+
+sub end {
+  print IBEX::HEADER::bottom();
+  exit( 0 );
+}
+
+sub top {
+  require 'lib14.ibx';
+  IBEX::HEADER::top( $DRS, 'Query Manager', $ORG );
+  print '<DIV CLASS="edit_check">Edit check 5v</DIV>', "\n",
+    '<DIV CLASS="edit_check_message">', $_[0], "</DIV>\n",
+    '<DIV CLASS="back"><INPUT CLASS="back" TYPE=BUTTON VALUE="Back" ONCLICK=window.history.go(-1)></DIV>',
+    "\n", '</BODY></HTML>';
+  exit 0;
+}

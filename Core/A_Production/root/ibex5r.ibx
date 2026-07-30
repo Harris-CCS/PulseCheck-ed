@@ -1,0 +1,1996 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::CodeSystem;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::EMR::Line::DataSegment;
+use IBEX::Escape;
+use IBEX::Permission;
+use IBEX::Print;
+use IBEX::Results;
+use IBEX::Results::Config;
+use IBEX::Results::Levels;
+use IBEX::Settings::Site;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+use constant RESULTS_LIST_TOP => 'rlt';
+use constant PROG             => 'ibex5r.ibx';
+
+my($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit( 'ibex5r' );
+
+##############################
+$D1  = '|';
+$D1e = '\\' . $D1;
+$D2  = '^';
+$D2e = '\\' . $D2;
+$D3  = '~';
+$D3e = '\\' . $D3;
+##############################
+my $overwrite = -1;
+
+foreach ( IBEX::Utils::get_params() ) {
+    my $NAM = $_->{'name'};
+    my $VAL = $_->{'val'};
+    if ( substr( $NAM, 0, 4 ) eq 'main' ) {
+        IBEX::Utils::loc( substr( $NAM, 4 ) );
+    }
+    elsif ( $NAM eq 'p' )   { $IBEX         = $VAL; }
+    elsif ( $NAM eq 't' )   { $TEST         = $VAL; }
+    elsif ( $NAM eq 't1' )  { $TESTFIELDS   = $VAL; }
+    elsif ( $NAM eq 't2' )  { $RESULTFIELDS = $VAL; }
+    elsif ( $NAM eq 'frm' ) { $FRM          = $VAL; $FRMLNK = '&frm=1'; }
+    elsif ( $NAM eq 'w' )   { $WINDOW       = 'Y'; }
+    elsif ( $NAM eq 'pr' && $VAL ne '' ) { $DOONCHART = 1; }
+    elsif ( $NAM eq 'hstresult' ) { $HSTRESULT = 'N'; }
+    elsif ( $NAM eq 'prt' && $VAL ne '' ) { $DOPRINT = 1; }
+    elsif ( $NAM eq 'prn' ) { $PRN = $VAL; }
+    elsif ( substr( $NAM, 0, 2 ) eq 'pc' )  { push( @PCHART, $VAL ); }
+    elsif ( substr( $NAM, 0, 3 ) eq 'prc' ) { push( @PRTDEV, $VAL ); }
+    elsif ( $NAM eq 'diag' ) { push( @CHART_DIAGNOSIS, $VAL ); }
+    elsif ( $NAM eq 'o' ) { $overwrite = ( $VAL eq 'N' ) ? 0 : 1; }
+    elsif ( $NAM eq 'cpw' ) { $CPW              = $VAL; }
+    elsif ( $NAM eq 'c' )   { $INCHARTVIEW      = $VAL; }
+    elsif ( $NAM eq 'cat' ) { $desired_category = $VAL; }
+    elsif ( $NAM eq 'po' && $VAL ne '' ) { $OIBEX         = $VAL; }
+    elsif ( $NAM eq 'co' && $VAL ne '' ) { $critical_only = 1; }
+    elsif ( $NAM eq 'av' ) { $all_visits = $VAL; }
+}
+
+$OIBEX = $IBEX unless $OIBEX;
+$IBEX = $OIBEX if !$overwrite && $OIBEX;
+
+$DRS = $MP->drs()->get_all_fields();
+$SITE     = $DRS->{'site'};
+$HOME     = "ibex70.mpex?f=d&p=$IBEX";
+IBEX::Utils::wlr('U') if ( $DRS->{'grid'} eq '' );
+$GRID = IBEX::Permission->new( $DRS->{'grid'} );
+IBEX::Utils::wlr('G')
+  if ( $GRID->get_perm( IBEX::Permission::ORDERS() ) eq IBEX::Permission::EXCLUDE_PERM() );
+$options{'site'} = $SITE;
+$SYSDATE         = IBEX::Time::timestamp();
+$TRXDATE         = substr($SYSDATE, 0, 12);
+
+$ORG = $MP->org()->get_all_fields();
+$ROOT            = $ORG->{'root'};
+$RESULTDIAGCS    = $ORG->{'resultdiagcs'};
+$options{'root'} = $ROOT;
+
+our %DOCNAME = ();
+
+$CONFIG = $ROOT . 'inc' . $IBEX::DIR . $SITE . $IBEX::DIR . 'configresults.xml';
+unless ( -e $CONFIG ) {
+    $CONFIG = $ROOT . 'inc' . $IBEX::DIR . '1' . $IBEX::DIR . 'configresults.xml';
+}
+
+my $config = new IBEX::Results::Config( { config_file => $CONFIG } );
+IBEX::Utils::wlr('K') unless $config;
+
+my $dflt_cbox = ($overwrite == -1) ? $config->get_entry('default checkbox') : undef;
+$overwrite = $config->get_entry('overwrite') if ( $overwrite == -1 );
+$config->set_entry( 'overwrite', 0 ) if $overwrite == 0;
+$abnormalflag  = $config->get_entry('abnormalflag')  || 'N';
+$abnormalarrow = $config->get_entry('abnormalarrow') || 'Y';
+$abnormalchart = $config->get_entry('abnormalchart') || 'N';
+
+my $patient = $MP->pat($IBEX);
+$HST = $patient->archived();
+$PAT = $patient->get_all_fields();
+IBEX::Utils::wlr('K') if ( $PAT->{'ibex'} eq '' );
+
+$ACCTNUM    = $PAT->{'acctnum'};
+$ACCTNUM =~ s/\s+//;
+$MEDREC = $PAT->{'medrec'};
+$MEDREC =~ s/\s+$//;
+$DOC = $PAT->{'doctor'};
+
+$HST = 2 if $PAT->{'hstresult'} eq 'Y';
+
+if ( $PAT->{'doctor'} == $USER ) {
+    $IDB->execute( "UPDATE pat set ord27='' WHERE ibex=? AND site=$SITE", $IBEX );
+}
+if ( $HSTRESULT eq 'N' ) {
+    $IDB->execute( "UPDATE hst set hstresult='' WHERE ibex=? AND site=$SITE", $IBEX );
+}
+
+foreach my $chart_diagnosis (@CHART_DIAGNOSIS) {  
+    my ($code, $code_system) = split /\|/, $chart_diagnosis;
+    my $code_system_sql = 'code_system ';
+    my @code_system_vals;
+    if ($code_system eq IBEX::CodeSystem::ICD10_DIAG()) {
+        $code_system_sql .= ' in (?, ?)';
+        push @code_system_vals, IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG(); 
+    }
+    else {
+        $code_system_sql .= ' = ?';
+        push @code_system_vals, IBEX::CodeSystem::ICD9_DIAG()
+    }
+    my $res = $IDB->select_row("SELECT name FROM icd WHERE code=? and $code_system_sql", $code, @code_system_vals);
+    $TRXNAME = $res->{'name'};
+    $TRXALIENKEY = $code;
+    $TRXQTY      = 1;
+    trx();
+}
+if ( $DOONCHART || $DOPRINT ) {
+    if ( @PCHART > 0 && $DOONCHART == 1 ) {
+        my $results_obj = IBEX::Results->new();
+        $results_obj->pchart( $IBEX, @PCHART );
+    }
+    if ( $ORG->{'resultsprtcopy'} > 0 && $PRN > 0 && $DOPRINT == 1 ) {
+        my $printby_name;
+
+        my $site_settings = IBEX::Settings::Site->new({'db'   => $IDB,
+                                                       'site' => $SITE,
+                                                      });
+        my $results_printed_by = $site_settings->get('results_printed_by');
+        my $format_txt_top = <<'EOFMT';
+format TXT_TOP =
+PAGE: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$%
+@||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$ORG->{'name'}
+@||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+$TTL
+
+PATIENT: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< TRIAGE DATE: @<<<<<<<<<<<<<<<<<<<<<
+$PRINAME,$PRINTRIAGE
+IBEX   : @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< PRINT DATE : @<<<<<<<<<<<<<<<<<<<<<
+$IBEX,$PRINDATE
+MED REC: @<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< ACCOUNT NUM: @<<<<<<<<<<<<<<<<<<<<<
+IBEX::Print::mask_medrec($MEDREC),$ACCTNUM
+EOFMT
+        $format_txt_top .= 'REVIEWING DOCTOR: @<<<<<<<<<<<<<<<<<<<<<<<<';
+        if ($results_printed_by eq 'F' || $results_printed_by eq 'I') {
+          $format_txt_top .= ' PRINTED BY : @<<<<<<<<<<<<<<<<<<<<<';
+        }
+        $format_txt_top .= "\n" . '$DOCNAME{$DOC}'; # _single_ quotes here; the variable is not yet prepared, but will later be read by the format
+        if ($results_printed_by eq 'F' || $results_printed_by eq 'I') {
+          $format_txt_top .= ',$printby_name';
+        }
+        $format_txt_top .= <<'EOFMT';
+
+-------------------------------------------------------------------------------
+.
+EOFMT
+
+        eval $format_txt_top;
+
+        $PRINAME    = $patient->get_name({'truncate' => 1});
+        $PRINTRIAGE = IBEX::Time::date2str( $PAT->{'ibex'} );
+        $PRINDATE   = IBEX::Time::date2str($TRXDATE);
+        if ($results_printed_by eq 'F') {
+          $printby_name = $DRS->{'first'} . ' ' . $DRS->{'last'};
+        } elsif ($results_printed_by eq 'I') {
+          $printby_name = $DRS->{'init'};
+        }
+        $DOCNAME{$DOC} = $IDB->select_row("SELECT first + ' ' + last AS name FROM drs WHERE num=?", $DOC)->{'name'};
+
+        $TF = $ROOT . 'temp\\' . PROG . '$' . $USER . '.txt';
+        open( TXT, ">$TF" );
+        TXT->format_lines_per_page(59);
+        $TTL = 'ED PulseCheck Results';
+        prtdev();
+        print TXT "\n", chr(27), 'E';
+        close(TXT);
+        IBEX::Print::make_print( $PRN, $TF, $ORG->{'resultsprtcopy'}, 'C' );
+    }
+
+    # Because of how 5r works after E ink redesign, the IBEX number must be
+    # passed back after printing to avoid a parameter fault.  Other params
+    # are passed back to keep the screen the same as it was before the print
+    # command was issued.
+    $referer = $ENV{'HTTP_REFERER'};
+    if ( $referer =~ /ibex5r/ ) {
+        $referer =~ s/\?.*$//;
+        $referer .= "?&p=$IBEX&cat=$desired_category&co=$critical_only&av=$all_visits&frm=$FRM&c=$INCHARTVIEW";
+    }
+    $LOC = ( $FRM == 1 || ( $DOPRINT && !$DOONCHART ) ) ? $referer : $HOME;
+    IBEX::Utils::loc($LOC);
+}
+if ( $config->get_entry('RESULT_DIAGNOSIS') eq 'Y' ) {
+    my $sql = "SELECT alienkey FROM trx WHERE ibex=? AND site = $SITE AND status = 'A' AND type = 'Q' AND service IN ( 200, 201, 203 )";
+    while ( my $res = $IDB->select_rows( $sql, $IBEX ) ) {
+        if ( $res->{'alienkey'} ) {
+            $PATIENT_DIAGNOSIS{ $res->{'alienkey'} }++;
+        }
+    }
+    my %cols = ('name' => 'name');
+    my $code_system;
+    if (substr($ORG->{'opts'}, 26, 1) eq 'N') {
+        $cols{'low'} = 'misc';
+        $cols{'high'} = 'misc2'; 
+        $code_system = IBEX::CodeSystem::ICD9_DIAG();
+    }
+    else {
+        $cols{'low'} = 'misc3';
+        $cols{'high'} = 'misc4';
+        $code_system = IBEX::CodeSystem::ICD10_DIAG();
+    }
+    my $sql_cols = join ',', map { "$cols{$_} as $_" } keys %cols;
+    $sql = "SELECT $sql_cols FROM idx WHERE site = $RESULTDIAGCS AND status = 'A' AND type = 'AW'";
+    while ( my $res = $IDB->select_rows($sql) ) {
+        $LOW_DIAG{ $res->{'name'} }  = {'code' => $res->{'low'}, 'system' => $code_system};
+        $HIGH_DIAG{ $res->{'name'} } = {'code' => $res->{'high'}, 'system' => $code_system};
+    }
+}
+
+my %abnormal_res;
+$sql = "select id, misc from idx where site = $SITE and status = 'A' and type = 'BA'";
+while ( my $res = $IDB->select_rows($sql) ) {
+    $abnormal_res{ uc $res->{'id'} } = $res->{'misc'};
+}
+my $levels = new IBEX::Results::Levels( { codes => \%abnormal_res } );
+
+my $EMR = IBEX::EMR->new($SITE, $IBEX);
+foreach my $line (@{$EMR->get_active_emr_lines()}) {
+  next if grep {$line->{'nct'} eq $_} (IBEX::EMR::NCT_FLOWSHEET_VS(), IBEX::EMR::NCT_FLOWSHEET());
+  for my $data_segment (@{IBEX::EMR::Line->new($line)->data()}) {
+    if ($data_segment->chart_writer() eq 'M' && $data_segment->value() =~ /^1-(\d+)$/) {
+      $NUMCHART{$1} = 1;
+    }
+  }
+}
+
+$MP->set_all_params(
+  'screen_name' => ($TEST ? $TEST : 'Results'),
+  'namespace'   => 'IBEX=""',
+  'javascript'  => {
+    '/javascript/chart_menu.js'                   => 'queue',
+    '/fusion/FusionCharts/Charts/FusionCharts.js' => 'load',
+    '/javascript/dashboards.js'                   => 'load',
+  },
+  'unload' => ['disposeAllFusionCharts()'],
+);
+
+if ( $ORG->{'nct'} eq 'Y' && substr( $ORG->{'opts'}, 186, 1 ) eq 'Y' && $FRM == 1 ) {
+  $MP->onload("parent.frames['left'].document.forms['reloadform'].submit();size_table();");
+  $MP->no_pulsecheck_header(1);
+  $MP->no_fixed_header(1);
+} else {
+  $MP->onload('size_table();');
+}
+print $MP->get_display();
+
+my $most_current_results = $dflt_cbox ? ($dflt_cbox eq 'Y' ? 1 : 0) : $overwrite;
+my $phash = {
+  'PROG'                 => PROG,
+  'IBEX'                 => $IBEX,
+  'OIBEX'                => $OIBEX,
+  'main_table'           => 1,
+  'show_toolbar'         => 1,
+  'pr_button_value'      => 'Enter On Chart',
+  'enter_button_value'   => 'Enter',
+  'sa_button_value'      => 'Select/Deselect All',
+  'printer_label'        => 'Printer',
+  'par_button_value'     => 'Print All Results',
+  'critical_only_label'  => 'Abnormal Only',
+  'most_current'         => 'Most Current',
+  'time_label'           => 'Time',
+  'category_label'       => 'Category',
+  'show_label'           => 'Show',
+  'results_list_top'     => RESULTS_LIST_TOP,
+  'most_current_checked' => $most_current_results, 
+};
+
+$phash->{'regular_view'} = 1 unless $INCHARTVIEW;
+if ($FRM == 1) {
+  require 'lib34.ibx';
+  $phash->{'show_menu'} = IBEX::CHARTING::menu( $ROOT, $USER, $SITE, $IBEX, $GRID, $PAT, $ORG );
+}
+
+if ( ( $ORG->{'gotmeds'} eq 'Y' || $ORG->{'gotord'} ne 'N' ) && !$INCHARTVIEW ) {
+    my @header_tabs;
+    $phash->{'top_table'} = 1;
+
+    if ( $GRID->get_perm( IBEX::Permission::ORDERS() ) eq IBEX::Permission::WRITE_PERM() ) {
+        my $p =
+          ( substr( $ORG->{'orderentry'}, 3, 1 ) eq 'Y' ) ? 'site01.ibx' :
+                                                            'ibex6a.ibx';
+        $title_str1_url = $p . '?p=' . $IBEX . ( ($CPW) ? "&n=$CPW" : '' );
+    }
+    if ( $GRID->get_perm( IBEX::Permission::MEDICATION_SVC() ) ne IBEX::Permission::EXCLUDE_PERM() ) {
+        $title_str2_url = 'ibex4p.ibx?p=' . $IBEX . ( ($CPW) ? "&cpw=$CPW" : '' );
+    }
+
+    if ( $ORG->{'gotord'} ne 'N' ) {
+        $title_str1 = 'Orders';
+    }
+    if ( $ORG->{'gotmeds'} eq 'Y' ) {
+        $title_str2 = 'Medication Services';
+    }
+
+    push( @header_tabs, { 'tab_name' => $title_str1, 'href'     => $title_str1_url } );
+    push( @header_tabs, { 'tab_name' => $title_str2, 'href'     => $title_str2_url } );
+    push( @header_tabs, { 'selected' => 1,           'tab_name' => "Results" } );
+    $phash->{'header_tabs'} = \@header_tabs;
+}
+
+# Create custom style classes
+my $status_style_classes = $config->get_entry('status_style_class');
+if ( keys %{$status_style_classes} ) {
+    my @custom_styles;
+    foreach my $key ( keys %{$status_style_classes} ) {
+        push @custom_styles, '.' . $key . ' { ' . $status_style_classes->{$key} .
+                             ($status_style_classes->{$key} =~ /;$/ ? ' }' : '; }');
+    }
+    $phash->{'custom_styles'} = \@custom_styles;
+}
+
+my $less_prominent_columns = $config->get_entry('less_prominent_columns');
+my $entire_row_highlight = ( ( ref( $config->get_entry('highlight entire row') ) ne ref {} ) ? $config->get_entry('highlight entire row') :
+                               1 );
+
+$sql = "SELECT ibex,acctnum FROM pat WHERE acctnum>' ' AND medrec=? AND site=$SITE ORDER BY ibex DESC";
+while ( my $res = $IDB->select_rows( $sql, $MEDREC ) ) {
+    push( @VST, $res );
+}
+
+$sql = "SELECT ibex,acctnum FROM hst WHERE acctnum>' ' AND medrec=? AND site=$SITE ORDER BY ibex DESC";
+while ( my $res = $IDB->select_rows( $sql, $MEDREC ) ) {
+    push( @VST, $res );
+}
+
+if ($TEST) {
+    $phash->{'show_toolbar'} = 0;
+    my @hl7_columns = $config->get_hl7_columns();
+    my( @sets, @HEADINGS );
+    $phash->{'test_table_heading'} = $TEST;
+
+    foreach $fld (@hl7_columns) {
+        my $class = "results_heading";
+        next unless $fld;
+        if ( exists( ${$less_prominent_columns}{$fld} ) ) {
+            $class .= " less_prominent";
+        }
+        else {
+            $class .= " norm";
+        }
+        push( @HEADINGS, { 'value' => $fld, 'class' => $class } );
+        if ( $fld ne $hl7_columns[-1] ) {
+            push( @HEADINGS, { 'value' => '&nbsp;', 'class' => 'pipe_col' } );
+        }
+    }
+    $phash->{'test_table_headings'} = \@HEADINGS;
+
+    for ( $VSX = 0; $VSX < @VST; $VSX++ ) {
+        $FIL = IBEX::Results::results_file($VST[$VSX]->{'acctnum'});
+        last unless $FIL;
+        my $results = load_results( $VST[$VSX]->{'acctnum'}, \%options, $config );
+        foreach my $result ( @{$results} ) {
+            foreach my $test ( @{ $result->{'tests'} } ) {
+                my @test_values = split( /:/, $TESTFIELDS );
+                my $skip_result = 'N';
+                foreach $fldval (@test_values) {
+                    my( $fld, $val ) = split( /\|/, $fldval );
+                    if ( $test->{$fld} ne $val ) {
+                        $skip_result = 'Y';
+                        last;
+                    }
+                }
+
+                if ( $skip_result eq 'N' ) {
+                    my @result_values = split( /:/, $RESULTFIELDS );
+                    foreach $fldval (@result_values) {
+                        my( $fld, $val ) = split( /\|/, $fldval );
+                        if ( $result->{$fld} ne $val ) {
+                            $skip_result = 'Y';
+                            last;
+                        }
+                    }
+                }
+                next unless $skip_result eq 'N';
+
+                my $row_class = '';
+                if ( $test->{'result'} =~ /^\d+(\.\d+)?/ ) {
+                    my @td_vals;
+                    $row_class = $levels->get_style_class($test);
+                    $row_class =~ s/results_//;
+                    $row_class = ($row_class) ? "results $row_class" : "";
+
+                    my $DT = '';
+                    foreach $fld ( $config->get_hl7_columns() ) {
+                        next unless $fld;
+                        my( $tp1, $def ) = split /\^/, $config->get_hl7_column_value($fld);
+                        my $bkupfld = $config->get_hl7_entry( $config->get_hl7_column_value($fld), 'replace' );
+                        my $val = $test->{$def} || $result->{$bkupfld};
+                        if ( $def eq 'date' ) {
+                            $DT = $val;
+                            if ( $DT =~ /(\w+ \d+)( \d+)( \d+:\d+)/ ) {
+                                $DT = $1 . $3;
+                            }
+                        }
+                        $span_class = ( $fld eq 'Result' ? $row_class : '' );
+                        my $is_critical;
+                        if ( $span_class =~ /critical$/i ) { $is_critical = 1; }
+                        $val =~ s/\s/\&nbsp;/g if ( $fld eq 'Date' );
+                        $val ||= '&nbsp;';
+                        push( @td_vals,
+                              {  'value'       => $val,
+                                 'class'       => ( $entire_row_highlight ? $row_class : '' ),
+                                 'span_class'  => $span_class,
+                                 'is_critical' => $is_critical
+                              }
+                            );
+                        push( @td_vals, { 'value' => '&nbsp;', 'class' => 'pipe_col' } )
+                          if ( $fld ne ( $config->get_hl7_columns() )[-1] );
+                    }
+                    push( @test_table_rows, { 'vals' => \@td_vals } );
+                    (my $this_result = $test->{'result'}) =~ s/\D*$//;
+                    push @sets, {'value' => $this_result, 'label' => $DT};
+                }
+            }
+        }
+    }
+    $phash->{'test_table_rows'} = \@test_table_rows;
+    $phash->{'sets'} = [reverse @sets];
+}
+
+my @visits;
+if ( $WINDOW ne 'Y' && $MEDREC =~ /\S/ ) {
+    $sel_this = 1 if $OIBEX eq $IBEX && $most_current_results;
+    @visits = (
+                { 'text'     => 'This Visit',
+                  'value'    => 'p=' . $OIBEX,
+                  'selected' => $sel_this
+                }
+              );
+    push( @visits,
+          {  'text'     => 'All Visits',
+             'value'    => 'av=1',
+             'selected' => $all_visits
+          }
+        );
+
+    foreach (@VST) {
+        ( $IBX, $ACT ) = @{$_}{ 'ibex', 'acctnum' };
+        next if $IBX eq $IBEX;
+        $DTE = IBEX::Time::date2str($IBX);
+        $FIL = IBEX::Results::results_file($ACT);
+        last unless $FIL;
+        push( @visits, { 'text' => $DTE, 'value' => 'p=' . $IBX } );
+    }
+    $phash->{'visits'} = \@visits;
+}
+
+my %acctnums;
+if ($all_visits) {
+  foreach (@visits) {
+    if ( $_->{'value'} =~ /^p=/ ) {
+      my $IBEX = $_->{'value'};
+      $IBEX =~ s/^p=//;
+      $res = $IDB->select_row( 'SELECT ibex,acctnum FROM pat WHERE ibex=? AND site=?', $IBEX, $SITE );
+      if ( $res->{'ibex'} eq '' ) {
+        $res = $IDB->select_row( 'SELECT ibex,acctnum FROM hst WHERE ibex=? AND site=?', $IBEX, $SITE );
+      }
+      $acctnums{ $res->{'acctnum'} } = 1;
+    }
+  }
+} else {
+  $acctnums{$ACCTNUM} = 1;
+}
+
+##### inserts into chart Results viewed entry ######
+$EMR->write_lines(IBEX::EMR::Line->new({
+  'sys_time' => $SYSDATE,
+  'user'     => $USER,
+  'nct'      => IBEX::EMR::NCT_CHART_VIEW(),
+  'section'  => IBEX::EMR::SECT_ADMIN(),
+  'part'     => 'CHART VIEW',
+  'data'     => IBEX::EMR::Line::DataSegment->new({
+    'type'  => IBEX::EMR::Line::DataSegment::TYPE_CHECKBOX(),
+    'value' => 'Results viewed', 
+  }),
+}));
+######################################################
+my $display;
+my %test_count;
+my %categories;
+my @results_list;
+my @ibex_options;
+my $chart_count;
+
+foreach ( keys(%acctnums) ) {
+    $ACCTNUM = $_;
+    my $results = load_results( $ACCTNUM, \%options, $config );
+
+    foreach my $result ( @{$results} ) {
+        my $observation_date = $result->{'observation date'} ||
+          $result->{'specimen date'};
+        my $date_name = get_date_name( 'observation', $result, $config );
+        $result->{'name'} ||= $config->get_entry( 'default test name', $result->{'source'} );
+
+        foreach my $test ( @{ $result->{'tests'} } ) {
+            if ( $test->{'result'} =~ /^\d+(\.\d+)?/ ) {
+                my @test_fields   = split( /:/, $config->get_entry( 'graph match', 'test' ) );
+                my @result_fields = split( /:/, $config->get_entry( 'graph match', 'result' ) );
+                my $test_id       = '';
+                if ( @test_fields > 0 ) {
+                    foreach $fld (@test_fields) {
+                        $test_id .= 't' . $fld . '|' . $test->{$fld} . ':';
+                    }
+                }
+                if ( @result_fields > 0 ) {
+                    foreach $fld (@result_fields) {
+                        $test_id .= 'r' . $fld . '|' . $result->{$fld} . ':';
+                    }
+                }
+                $test_count{$test_id}++ if $test_id;
+            }
+        }
+    }
+
+    my $colspan = $config->get_hl7_columns();
+    if ( $config->get_entry('RESULT_DIAGNOSIS') eq 'Y' ) {
+        $colspan++;
+    }
+    my %col_widths = ( 'Measurement' => '146px',
+                       'Result'      => '22%',
+                       'Units'       => '8%',
+                       'Range'       => '9%',
+                       'Date'        => '110px',
+                       'S'           => '10px'
+                     );
+
+    foreach my $result ( @{$results} ) {
+        my $resultnum = $result->{'line number'};
+        $resultnum .= '-' . $ACCTNUM if $all_visits;
+        my $text = $result->{'name'};    #. " : $date_name$observation_date";
+        $result->{'name'} ||= $config->get_entry( 'default test name', $result->{'source'} );
+        my( $order_number, $provider );
+        if ( $result->{'order number'} ) {
+            $order_number = " [Order #: $result->{'order number'}]";
+        }
+        if ( $result->{'ordering provider lname'} ||
+             $result->{'ordering provider fname'} ) {
+            $provider = "Provider: $result->{'ordering provider lname'}, $result->{'ordering provider fname'}";
+        }
+
+        $category_name = $config->get_entry( 'dept names', $result->{'source'} );
+        if ( ref($category_name) ne ref {} ) {
+            $categories{ $result->{'source'} } = $category_name;
+        }
+        else {
+            $categories{'Other'} = "Other Results";
+        }
+
+        if ($desired_category) {
+            if ( $desired_category eq 'Other' ) {
+                next unless ref($category_name) eq ref {} || !$category_name;
+            }
+            else {
+                next if $result->{'source'} ne $desired_category;
+            }
+        }
+
+        if ( $config->get_entry( 'message types', $result->{'message type'} ) eq 'status' ) {
+            my $date_name = get_date_name( 'specimen', $result, $config );
+            my $datestr = get_datestr( $result, $date_name );
+
+            my $value =
+              qq($result->{'name'}|Status: ) . $config->get_entry( 'status_flags', $result->{'status'} ) . qq( $provider|||) .
+              qq($result->{'name'}|||$datestr||RAD|) . $config->get_entry( 'dept names', $result->{'source'} ) . qq(|$result->{'order number'}|);
+
+            unless ($critical_only) {
+                push( @ibex_options,
+                      {  'value'    => $resultnum,
+                         'text'     => $text,
+                         'posttext' => '<DIV CLASS="status_square ' . $result->{'status'} . '" TITLE="' .
+                           $config->get_entry( 'status_flags', $result->{'status'} ) . '"/>'
+                      }
+                    );
+                push( @results_list,
+                      {  'class'        => $result->{'status'},
+                         'flag'         => $config->get_entry( 'status_flags', $result->{'status'} ),
+                         'resultnum'    => $resultnum,
+                         'order_number' => $order_number,
+                         'date_string'  => $datestr,
+                         'provider'     => $provider,
+                         'testname'     => $result->{'name'}
+                      }
+                    );
+            }
+            next;
+        }
+
+        my $date_name = get_date_name( 'observation', $result, $config );
+        my $datestr = get_datestr( $result, $date_name, 'observation' );
+
+        if ( $config->get_entry( 'lab sources', $result->{'source'} ) eq 'LAB' ) {
+            my @heading_cells;
+            my @results_rows;
+            my $has_abnormal;
+
+            push( @heading_cells,
+                  {  'class' => 'results_heading',
+                     'value' => '&nbsp;',
+                     'style' => 'width:23px;'
+                  }
+                );
+            push( @heading_cells,
+                  {  'class' => 'results_heading',
+                     'value' => '&nbsp;',
+                     'style' => 'width:20px;'
+                  }
+                );
+
+            #lab result
+            $TESTTYPE = 'LAB';
+            foreach $fld ( $config->get_hl7_columns() ) {
+                $class = "results_heading";
+                next unless $fld;
+                if ( exists( ${$less_prominent_columns}{$fld} ) ) {
+                    $class .= " less_prominent";
+                }
+                else {
+                    $class .= " norm";
+                }
+
+                if ( $col_widths{$fld} ) {
+                    $style = 'width:' . $col_widths{$fld} . ';';
+                }
+                else {
+                    $style = '';
+                }
+                push( @heading_cells, { 'style' => $style, 'class' => $class, 'value' => $fld } );
+                push( @heading_cells, { 'class' => 'pipe_col' } );
+            }
+            if ( $config->get_entry('RESULT_DIAGNOSIS') eq 'Y' ) {
+                $results_class = "results_heading";
+                if ( exists( ${$less_prominent_columns}{"Diagnosis"} ) ) {
+                    $results_class .= " less_prominent";
+                }
+                push( @heading_cells, { 'class' => $results_class, 'value' => 'Diagnosis' } );
+            }
+
+            my $has_checkboxes;
+            foreach my $test ( @{ $result->{'tests'} } ) {
+                my @content_cells;
+                $NORMAL = 'D';
+                my $row_class = '';
+                my $diagnosis;
+                my %default_hash = ( 'value' => '&nbsp;' );
+                if ( $test->{'flag'} ) {
+                    my $level = $levels->get_level($test);
+                    if ($level) {
+                        $row_class = $levels->get_style_class($level);
+                        $row_class =~ s/results_//;
+                        $row_class    = $abnormalarrow eq 'N' ? "abnormal" : "results $row_class";
+                        $has_abnormal = 1;
+                        $diagnosis    = &diagnosis( $test->{'name'}, $level );
+                        $NORMAL       = 'U';
+                    }
+                }
+
+                if ( $config->get_entry('RESULT_DIAGNOSIS') eq 'Y'
+                     and not $diagnosis ) {
+                    $diagnosis = \%default_hash;
+                }
+
+                my $test_name     = $test->{'name'};
+                my @test_fields   = split( /:/, $config->get_entry( 'graph match', 'test' ) );
+                my @result_fields = split( /:/, $config->get_entry( 'graph match', 'result' ) );
+                my( $test_id, $url_id1, $url_id2 );
+                if ( @test_fields > 0 ) {
+                    foreach $fld (@test_fields) {
+                        $test_id .= 't' . $fld . '|' . $test->{$fld} . ':';
+                        $url_id1 .= $fld . '|' . $test->{$fld} . ':';
+                    }
+                }
+                if ( @result_fields > 0 ) {
+                    foreach $fld (@result_fields) {
+                        $test_id .= 'r' . $fld . '|' . $result->{$fld} . ':';
+                        $url_id2 .= $fld . '|' . $result->{$fld} . ':';
+                    }
+                }
+
+                if ( $test_count{$test_id} > 1 &&
+                     $test_id &&
+                     $WINDOW ne 'Y' &&
+                     $test->{'result'} =~ /^\d+(\.\d+)?/ ) {
+                    $url_id1 = url_encode($url_id1);
+                    $url_id2 = url_encode($url_id2);
+                    my $en_test_name = url_encode( $test->{'name'} );
+                    my $overwrite = '&o=N' unless $config->get_entry('overwrite');
+                    $test_name =
+                      '<A HREF="' . PROG .
+                      "?p=$IBEX$overwrite&c=$INCHARTVIEW&t=$en_test_name&av=$all_visits&co=$critical_only&t1=$url_id1&t2=$url_id2$FRMLNK\">$test_name</A>";
+                }
+                my( $chart_checkbox, $date_name );
+                if ( $GRID->get_perm( IBEX::Permission::ORDERS() ) ne IBEX::Permission::READ_PERM() ) {
+                    unless ( $NUMCHART{ $test->{'line number'} } ||
+                             $WINDOW eq 'Y' ||
+                             ( $config->get_entry('OMITPRELIMINARY') eq 'Y' &&
+                               $test->{'status'} eq 'P' )
+                      ) {
+						            $chart_count++ if ( $test->{'link'} ne 'RP' );
+                        $date_name = get_date_name( 'specimen', $result, $config );
+                        $test->{'result'} = format_val( $test->{'result'} );
+                        $chart_checkbox = 1;
+                        my $chart_text;
+
+                        #$chart_text doesn't get set to a value, as it does in other places.  This is not an issue as of 6/11/07 because
+                        # LAB types don't use the value in the get_checkbox_value subroutine.
+                        $chart_checkbox_value = get_checkbox_value( $test, $chart_text, $result, $NORMAL, $TESTTYPE, $config, $date_name );
+                    }
+                }
+                $chart_checkbox ||= '&nbsp;';
+                $chart_checkbox = '&nbsp;' if $test->{'link'} eq 'RP';
+
+                my $value = get_hidden_value( $test, $config, $result, $TESTTYPE, $NORMAL, $date_name );
+                my $num_columns = 2;
+
+                push( @content_cells,
+                      {  'valign' => 'top',
+                         'value'  => '<INPUT TYPE="hidden" NAME="prc-' . $resultnum . '" VALUE="' . $value . '">'
+                      }
+                    );
+                if ( $chart_checkbox ne '&nbsp;' ) {
+                    $has_checkboxes = 1;
+                    push( @content_cells,
+                          {  'valign' => 'top',
+                             'style'  => 'width:20px;',
+                             'value'  => '<INPUT TYPE="checkbox" NAME="pc-' . $resultnum . '" VALUE="' .
+                               $chart_checkbox_value . '">'
+                          }
+                        );
+                }
+                else {
+                    push( @content_cells, { 'value' => $chart_checkbox } );
+                }
+
+                foreach $fld ( $config->get_hl7_columns() ) {
+                    next unless $fld;
+
+                    my( $tp1, $def ) = split /\^/, $config->get_hl7_column_value($fld);
+                    my $bkupfld = $config->get_hl7_entry( $config->get_hl7_column_value( $fld ), 'replace' );
+
+                    my $val =
+                      ( $test->{$def} =~ /\S/ ) ? $test->{$def} :
+                                                  $result->{$bkupfld};
+                    $val = $test_name if $def eq 'name';
+                    $val = '&nbsp;' unless $val =~ /\S/;
+                    $val .= ' ' . $test->{'flag'}
+                      if $fld eq 'Result' && $abnormalflag eq 'Y';
+                    $val =~ s/\s/\&nbsp;/g if $fld eq 'Date';
+
+                    $span_class = ( $fld eq 'Result' ? $row_class : '' );
+                    my $is_critical;
+                    if ( $span_class =~ /critical$/i ) { $is_critical = 1; }
+                    if ( exists( ${$less_prominent_columns}{$fld} ) &&
+                         !$entire_row_highlight ) {
+                        $class = "less_prominent";
+                    }
+                    elsif ($entire_row_highlight) {
+                        $class = $row_class;
+                    }
+                    else {
+                        $class = "";
+                    }
+                    push( @content_cells,
+                          {  'valign'      => 'top',
+                             'value'       => $val,
+                             'class'       => $class,
+                             'span_class'  => $span_class,
+                             'is_critical' => $is_critical
+                          }
+                        );
+                    push( @content_cells, { 'class' => 'pipe_col' } );
+                    $num_columns += 2;
+                }
+                if ( exists( ${$less_prominent_columns}{'Diagnosis'} ) &&
+                     !$entire_row_highlight ) {
+                    ${$diagnosis}{'class'} = "less_prominent";
+                }
+                elsif ($entire_row_highlight) {
+                    ${$diagnosis}{'class'} = $class;
+                }
+                push( @content_cells, \%{$diagnosis} );
+                push( @results_rows, { 'content_cells' => \@content_cells } );
+
+                if ( $test->{'comment'} ) {
+                    my @comment_content;
+                    push( @comment_content, { 'value' => '&nbsp;' } );
+                    push( @comment_content, { 'value' => '&nbsp;' } );
+                    push( @comment_content,
+                          {  'colspan' => $num_columns,
+                             'valign'  => 'top',
+                             'value'   => $test->{'comment'}
+                          }
+                        );
+                    push( @results_rows, { 'content_cells' => \@comment_content } );
+                }
+            }
+
+            if ( ( $critical_only && $has_abnormal ) || ( !$critical_only ) ) {
+                push( @results_list,
+                      {  'resultnum'     => $resultnum,
+                         'order_number'  => $order_number,
+                         'date_string'   => $datestr,
+                         'provider'      => $provider,
+                         'testname'      => $result->{'name'},
+                         'has_abnormal'  => $has_abnormal,
+                         'heading_cells' => \@heading_cells,
+                         'results_rows'  => \@results_rows,
+                         'has_checkboxes' => $has_checkboxes,
+                      }
+                    );
+                push( @ibex_options,
+                      {  'value'    => $resultnum,
+                         'text'     => $text,
+                         'posttext' => ( $has_abnormal ? '&nbsp;<IMG CLASS=icon SRC=/rmi/images/icon_critical.gif>' :
+                                           ''
+                                       )
+                      }
+                    );
+            }
+        }
+        else {
+            my (@results_rows, @heading_cells, $has_checkboxes);
+
+            $TESTTYPE = 'RAD';
+            $NORMAL   = 'D';
+            foreach my $test ( @{ $result->{'tests'} } ) {
+                my $chart_checkbox;
+                my $date;
+                my @content_cells;
+                unless (    $NUMCHART{ $test->{'line number'} }
+                         or $config->get_entry('ENTERRAD') eq 'N'
+                         or $WINDOW eq 'Y'
+                         or(     $config->get_entry('OMITPRELIMINARY') eq 'Y'
+                             and $test->{'status'} eq 'P' )
+                  ) {
+                    $chart_count++;
+                    my $chart_text = $test->{'text'};
+                    # $chart_text =~ s/<BR>/<LF>/g; # This would be passed through chart_escape to yield <LT>LF> in nct chart file.
+                    $chart_text           = format_val($chart_text);
+                    $date_name            = get_date_name( 'specimen', $result, $config );
+                    $chart_checkbox       = 1;
+                    $chart_checkbox_value = get_checkbox_value( $test, $chart_text, $result, $NORMAL, $TESTTYPE, $config, $date_name );
+                }
+                $chart_checkbox ||= '&nbsp;';
+
+                #$chart_checkbox = '&nbsp;' if ($test->{'link'} eq 'RP');
+
+                my $value = get_hidden_value( $test, $config, $result, $TESTTYPE, $NORMAL, $date_name );
+                my $status = ( $test->{'status'} ? 'Status: ' . $test->{'status'} : '' );
+
+                if ( $test->{'text'} ) {
+                    push( @content_cells,
+                          {  'valign' => 'top',
+                             'style'  => 'width:27px;',
+                             'value'  => '<INPUT TYPE="hidden" NAME="prc-' . $resultnum . '" VALUE="' . $value . '">'
+                          }
+                        );
+                    if ( $chart_checkbox ne '&nbsp;' ) {
+                        $has_checkboxes = 1;
+                        push( @content_cells,
+                              {  'valign' => 'top',
+                                 'style'  => 'width:20px;',
+                                 'value'  => '<INPUT TYPE="checkbox" NAME="pc-' . $resultnum . '" VALUE="' .
+                                   $chart_checkbox_value . '">'
+                              }
+                            );
+                    }
+                    else {
+                        push( @content_cells,
+                              {  'style' => 'width:20px;',
+                                 'value' => $chart_checkbox
+                              }
+                            );
+                    }
+                    push( @content_cells, { 'value' => $test->{'text'} . "\n" . $status } );
+                }
+
+                if ( $test->{'comment'} ) {
+                    push( @results_rows,
+                          {
+                             'content_cells' => [ { 'value' => '&nbsp;' },
+                                                  { 'value' => '&nbsp;' },
+                                                  {  'valign' => 'top',
+                                                     'value'  => $test->{'comment'}
+                                                  }
+                                                ]
+                          }
+                        );
+                }
+                push( @results_rows, { 'content_cells' => \@content_cells } )
+                  if @content_cells;
+            }
+            if ( ( $critical_only && $has_abnormal ) || ( !$critical_only ) ) {
+                push( @results_list,
+                      {  'resultnum'      => $resultnum,
+                         'order_number'   => $order_number,
+                         'date_string'    => $datestr,
+                         'provider'       => $provider,
+                         'testname'       => $result->{'name'},
+                         'heading_cells'  => \@heading_cells,
+                         'results_rows'   => \@results_rows,
+                         'has_checkboxes' => $has_checkboxes,
+                      }
+                    );
+                push( @ibex_options,
+                      {  'value'    => $resultnum,
+                         'text'     => $text,
+                         'posttext' => ( $has_abnormal ? '&nbsp;<IMG CLASS=icon SRC=/rmi/images/icon_critical.gif>' :
+                                           ''
+                                       )
+                      }
+                    );
+            }
+        }
+    }
+}
+
+if ( !$TEST ) {
+    $phash->{'results'} = \@results_list;
+}
+else {
+    $phash->{'baseurl'} = PROG . "?p=$IBEX&av=$all_visits&co=$critical_only";
+}
+
+unshift( @ibex_options, { 'value' => RESULTS_LIST_TOP, 'text' => 'Results List' } );
+if ( scalar @ibex_options == 1 ) {
+    $phash->{'main_table'}      = 0;
+    $phash->{'no_results_text'} = 'There are no results for this patient';
+    end();
+}
+$phash->{'ibex_options'} = \@ibex_options;
+
+my @categories_list = (
+                        { 'text'     => 'All Categories',
+                          'value'    => '',
+                          'selected' => ( !$desired_category ? 1 : 0 )
+                        }
+                      );
+foreach ( keys(%categories) ) {
+    $selected = ( $_ eq $desired_category ) ? 1 : 0;
+    push( @categories_list,
+          {  'text'     => $categories{$_},
+             'value'    => $_,
+             'selected' => $selected
+          }
+        );
+}
+
+$phash->{'categories'}            = \@categories_list;
+$phash->{'critical_only_checked'} = $critical_only;
+$phash->{'all_visits'}            = $all_visits if $all_visits;
+$phash->{'abnormal_only'}         = 1
+  if ( $config->get_entry('abnormalonly') eq 'Y' );
+
+if ( $GRID->get_perm( IBEX::Permission::ORDERS() ) ne IBEX::Permission::READ_PERM() ) {
+    if ( $HST == 2 ) {
+        $phash->{'show_hstresult_cbx'} = 1;
+        $phash->{'hstresult_cbx_text'} = "Remove from Post Care Report";
+        $phash->{'show_enter_button'}  = 1 unless $chart_count;
+    }
+    if ( $ORG->{'nct'} eq 'Y' &&
+         substr( $ORG->{'opts'}, 186, 1 ) eq 'Y' &&
+         $FRM == 1 ) {
+        $phash->{'show_frm_field'} = 1;
+    }
+    unless ( $config->get_entry('ENTER ON CHART') eq 'N' ) {
+        $phash->{'show_pr_button'} = 1 if $chart_count;
+    }
+    $phash->{'show_prt_button'} = 1
+      if ( ( $ORG->{'resultsprtcopy'} > 0 ) && ( !$INCHARTVIEW ) );
+}
+else {
+    if ( $ORG->{'resultsprtcopy'} > 0 ) {
+        if (     $ORG->{'nct'} eq 'Y'
+             and substr( $ORG->{'opts'}, 186, 1 ) eq 'Y'
+             and $FRM == 1 ) {
+            $phash->{'show_frm_field'} = 1;
+        }
+        $phash->{'show_prt_button'} = 1 unless $INCHARTVIEW;
+    }
+}
+if ( $ORG->{'resultsprtcopy'} > 0 ) {
+    my @results_printers;
+
+    # Get results printer descriptions and numbers
+    my $sql = 'SELECT num,descrip FROM dvc WHERE type IN (?,?,?,?) AND status=? AND site=? AND pfunction=?';
+    while ( my $res = $IDB->select_rows($sql, 'I', 'W', 'P', 'D', 'Y', $SITE, 'R') ) {
+      $RESPRN{ $res->{'descrip'} } = $res->{'num'};
+    }
+
+    if ( scalar keys %RESPRN > 1 ) {
+        foreach ( sort keys %RESPRN ) {
+            push @results_printers,
+              { 'value'    => $RESPRN{$_},
+                'selected' => ( ( $RESPRN{$_} eq $DRS->{'resprn'} ) ? 'SELECTED' : '' ),
+                'text'     => $_
+              };
+        }
+        $phash->{'results_printers'} = \@results_printers;
+    }
+    elsif ( scalar keys %RESPRN == 1 ) {
+        my $printer_key = ( keys %RESPRN )[0];
+        $phash->{'prn_value'} = $RESPRN{$printer_key};
+    }
+    else {
+        $phash->{'prn_value'} = $DRS->{'prn'};
+    }
+}
+
+if ( $WINDOW ne 'Y' ) {
+    if ( substr( $ORG->{'opts'}, 186, 1 ) ne 'Y' or $FRM != 1 ) {
+        end();
+    }
+    else {
+        end1();
+    }
+}
+
+sub html_output {
+    my $phash = shift;
+    my @html = ( '<script>loadJS("client05.js");var baseurl = "',
+                 $phash->{'baseurl'}, '";</script>', '<script>loadJS("/javascript/results.js");</script>', '<style>',
+               );
+    foreach my $style ( @{ $phash->{'custom_styles'} } ) {
+        push( @html, $style, "\n" );
+    }
+    push(
+        @html, '
+  .Blank_mid_normal {
+    background-image:url(\'rmi/images/btn_middle1.gif\');
+  }
+  .Blank_mid_pressed {
+    background-image:url(\'rmi/images/btn_middle2.gif\');
+  }
+
+  .Print_normal {
+    background-image:url(\'rmi/images/btn_Print1.gif\');
+  }
+  .Print_pressed {
+    background-image:url(\'rmi/images/btn_Print2.gif\');
+  }
+
+  .Enter_normal {
+    background-image:url(\'rmi/images/btn_Enter1.gif\');
+  }
+  .Enter_pressed {
+    background-image:url(\'rmi/images/btn_Enter2.gif\');
+  }
+
+  table.expandHeader{
+    border-width:0px;
+    border-style:none;
+    border-collapse:collapse;
+  }
+
+  tr.expandHeader{
+    background-color:#D5E5F5;
+    border-width:0px;
+    padding-left:5px;
+    padding-right:5px;
+    border-style:none;
+  }
+
+  tr.results_row {
+    padding-left:5px;
+    padding-right:5px;
+  }
+
+  th.results_heading {
+    background-image:none;
+    background-color:#F1F1F1;
+    padding-left:5px;
+    padding-right:5px;
+    border:0px;
+    width:auto;
+    text-align:left;
+    font-weight:bold;
+    color:black;
+  }
+
+  .pipe_col {
+    background-image:none;
+    background-color:#F1F1F1;
+    padding-left:0px;
+    padding-right:0px;
+    margin:0px;
+    border:0px;
+    background-color:#3B516C;
+    font-weight:normal;
+    font-size:1px;
+    width:1px;
+  }
+
+  img {
+    display:inline;
+    vertical-align:middle;
+  }
+
+  .results_list_cell {
+    white-space:nowrap;
+    background-color:#D5E5F5;
+    cursor:pointer;
+    border-bottom:1px solid #3B516C;
+    padding:1px 5px 1px 10px;
+    color:#3B5169;
+  }
+
+  div.status_square {
+    margin-top:-12px;
+    width:10px;
+    height:10px;
+    float:right;
+    border:1px solid white;
+    margin-right:15px;
+    overflow:hidden;
+  }
+
+  .less_prominent {
+     color:#999999;
+  }
+
+  .norm {
+    color:#333333;
+  }
+
+  th.heading_title {
+    width:5%;
+    padding-left:10px;
+    font-weight:bold;
+    border:0px;
+  }
+</style>'
+        );
+    push( @html, '<div class="fixed_header" id="fixed_header">', $phash->{'show_menu'}, '</div><div id="fixed_content">', "\n" )
+      if $phash->{'show_menu'};
+
+    push( @html, '<center>' );
+    if ( $phash->{'top_table'} ) {
+        push( @html, '<table class="headerTab" id="hTab"><tr>' );
+        foreach my $tabs ( @{ $phash->{'header_tabs'} } ) {
+            if ( $tabs->{'selected'} ) {
+                push( @html,
+                      '<td class="headerTab_Selected"><span class="title_info" style="white-space:nowrap">',
+                      $tabs->{'tab_name'}, '</span></td>' );
+            }
+            elsif ( $tabs->{'tab_name'} ) {
+                push( @html, '<td class="headerTab"><span class="title_info" style="white-space:nowrap">' );
+                push( @html, '<a class="headerTab" href="', $tabs->{'href'}, '" target="_top">' )
+                  if $tabs->{'href'};
+                push( @html, $tabs->{'tab_name'} );
+                push( @html, '</a>' ) if $tabs->{'href'};
+                push( @html, '</span></td>' );
+            }
+        }
+        push( @html, '<td width="100%">&nbsp;</td></tr></table>' );
+    }
+
+    if ( $phash->{'main_table'} ) {
+        push( @html, '<form method="post" action="', $phash->{'PROG'}, '" name="forma" style="margin:0">' );
+        if ( $phash->{'regular_view'} ) {
+            push( @html, '<table id="hTab2" width="100%" style="border-collapse:collapse;' );
+            push( @html,
+                'margin-right:-1px"><tr>',
+                '<th class="heading_title" align="left" valign="middle">',
+                $phash->{'time_label'},
+                ':</th>',
+'<th align="left" valign="middle" style="width:35%;padding-left:10px;border-left:0px;border-TOP:0px;border-BOTTOM:0px; border-right-color:#D5E5F5;border-right-style:solid;border-right-width:1px">',
+                "\n",
+                '<select name="time" onChange="goto_visit(this.options[this.options.selectedIndex].value)">',
+                "\n" );
+
+            foreach my $visit ( @{ $phash->{'visits'} } ) {
+                push( @html, '<option value="', $visit->{'value'}, '"' );
+                push( @html, ' selected' ) if $visit->{'selected'};
+                push( @html, '>', $visit->{'text'}, '</option>', "\n" );
+            }
+
+            push( @html, '</select>', "\n&nbsp;&nbsp;", '<input type="checkbox" onclick="set_overwrite(this.checked)" ' );
+            push( @html, ' CHECKED' ) if $phash->{'most_current_checked'};
+            push( @html, ' DISABLED' ) if ( !$config->get_entry('checkbox perm') );
+            push( @html,
+                '>&nbsp;<span style="font-weight:normal">',
+                $phash->{'most_current'},
+                '</span>',
+                '</th><th align="left" valign="middle" class="heading_title">',
+                $phash->{'category_label'},
+                ':</th>',
+'<th align="left" valign="middle" style="width:25%;padding-left:10px;border-left:0px;border-TOP:0px;border-BOTTOM:0px; border-right-color:#D5E5F5;border-right-style:solid;border-right-width:1px">',
+                "\n",
+                '<select name="cat" onChange="document.forms[0].submit()">',
+                "\n" );
+
+            foreach my $cat ( @{ $phash->{'categories'} } ) {
+                push( @html, '<option value="', $cat->{'value'}, '"' );
+                push( @html, ' selected' ) if $cat->{'selected'};
+                push( @html, '>', $cat->{'text'}, '</option>', "\n" );
+            }
+            push( @html, '</select>', "\n", '</th>' );
+
+            if ( $phash->{'abnormal_only'} ) {
+                push( @html,
+                      '<th align="left" valign="middle" class="heading_title">',
+                      $phash->{'show_label'},
+                      ':</th>',
+'<th align="left" valign="middle"style="border-left:0px;border-TOP:0px;border-bottom:0px"><input type="checkbox" onclick="document.forms[0].submit()" name="co" '
+                    );
+                push( @html, ' CHECKED' )
+                  if $phash->{'critical_only_checked'};
+                push( @html,
+                      '>&nbsp;<span style="font-weight:normal">',
+                      $phash->{'critical_only_label'},
+                      '</span>&nbsp;<img SRC="rmi/images/icon_critical.gif" class="icon"></th>' );
+            }
+            push( @html, '</tr></table>' );
+        }
+        push( @html,
+              '<table id="tbl" align="left" width="100%" cellpadding="0" cellspacing="0" height="',
+              ( $phash->{'regular_view'} ? '80' : '97' ), '%"><tr>' );
+        if ( $phash->{'regular_view'} ) {
+            push( @html,
+                  '<td style="border-right:1px solid #3B516C" valign="top" height=10 width=10 rowspan=2>',
+                  '<span style="overflow-y:auto;height:100%;width:100%">',
+                  '<table border="0" cellpadding="0" cellspacing="0" width="200">' );
+            foreach my $opts ( @{ $phash->{'ibex_options'} } ) {
+                push( @html,
+                      '<tr><td class="results_list_cell" onclick="goto_result(\'',
+                      $opts->{'value'}, '\');">', $opts->{'pretext'}, $opts->{'text'}, $opts->{'posttext'}, '</td></tr>' );
+            }
+            push( @html, '</table></span></td>' );
+        }
+        push( @html, '<td style="padding-left:5px" valign=TOP height=10 id="righttd">' );
+        if ( $phash->{'show_toolbar'} ) {
+            push( @html,
+                  '<table width="100%" id="toolbar"><tr>',
+                  '<td><img id="results_acc_all" class="icon hand"',
+                  (  $phash->{'regular_view'} || !$phash->{'show_frm_field'} ? '' :
+                       ' style="height:0px;width:21px"'
+                  ),
+                  ' SRC="rmi/images/button_expand_all.gif" onclick="results_accordian_all();"></td>',
+                  '<td style="padding-left:10px;padding-right:4px;white-space:nowrap"><input type="checkbox" onclick="sa(this.checked)" title="',
+                  $phash->{'sa_button_value'},
+                  '"></td>',
+                  '<td class="pipe_col">&nbsp;</td>',
+                  '<td style="white-space:nowrap">'
+                );
+            if ( $phash->{'show_prt_button'} ) {
+                if ( $phash->{'results_printers'} ) {
+                    push( @html, $phash->{'printer_label'}, ':&nbsp;<select name="prn">', "\n" );
+                    foreach my $prt ( @{ $phash->{'results_printers'} } ) {
+                        push( @html, '<option value="', $prt->{'value'}, '" ', $prt->{'selected'}, '>', $prt->{'text'}, '</option>', "\n" );
+                    }
+                    push( @html, '</select>', "\n", '&nbsp;' );
+                }
+                else {
+                    push( @html, '<input type="hidden" name="prn" value="', $phash->{'prn_value'}, '">' );
+                }
+                push( @html,
+'<button class="btn size_lrg Print_normal" name="prt_btn" value="1" onclick="do_btn_clicked(\'prt\')" onmousedown="btnMouseDown(this)" onmouseup="btnMouseUp(this)" onmouseout="btnMouseUp(this)"><span style="margin-left:20px;color:#3B5169;font-weight:bold;font-size:11px">',
+                    $phash->{'par_button_value'}, '</span></button>' );
+            }
+            push(@html, '</td>','<td align="left" width="100%">');
+            push( @html, '<IBEX:IBEX_select id="menu1" class="menu_dark" style="display:none;" width="85">', "\n" );
+            foreach my $opts ( @{ $phash->{'ibex_options'} } ) {
+                push( @html, '<IBEX:IBEX_option value=\'', $opts->{'value'}, '\'' );
+                push( @html, ' selected' ) if $opts->{'selected'};
+                push( @html, ' display=\'',    $opts->{'text'},    '\'' );
+                push( @html, ' PRETEXT=\'', $opts->{'pretext'}, '\'' )
+                  if $opts->{'pretext'};
+                push( @html, ' POSTTEXT=\'', $opts->{'posttext'}, '\'' )
+                  if $opts->{'posttext'};
+                push( @html, '></IBEX:IBEX_option>', "\n" );
+            }
+            push( @html, '</IBEX:IBEX_select>',
+                '
+<script type="text/javascript">
+  var menu1obj = new Ibex_Select(\'menu1\');
+  menu1obj.onChange(goto_result);
+  menu1obj.setDefaultClass(\'standard\');
+  menu1obj.setMouseOverClass(\'highlighted\');
+  menu1obj.setButtonClass(\'downbutton light\');
+  menu1obj.renderDrop_Down();
+</script>', '</td></tr></table>'
+            );
+        }
+    }
+    else {
+        push( @html, '<br><span class="edit_check">', $phash->{'no_results_text'}, '.</span>' );
+    }
+    if ( $phash->{'test_table_heading'} ) {
+        push( @html,
+              '<center><table class="grid"><tr class="grid_header"><th ALIGN=left COLspan="100">',
+              $phash->{'test_table_heading'},
+              '</th></tr><tr class="grid_header">' );
+        foreach my $head ( @{ $phash->{'test_table_headings'} } ) {
+            push( @html, '<th class="', $head->{'class'}, '">', $head->{'value'}, '</th>' );
+        }
+        push( @html, '</tr>' );
+        foreach my $row ( @{ $phash->{'test_table_rows'} } ) {
+            push( @html, '<tr class="results_row">' );
+            foreach my $val ( @{ $row->{'vals'} } ) {
+                push( @html, '<td class="', $val->{'class'}, '">', $val->{'value'}, '</td>' );
+            }
+            push( @html, '</tr>' );
+        }
+        push( @html, '</table>' );
+        if ( $phash->{'sets'} ) {
+            push( @html, '
+              <span id="testContainer">FusionCharts will load here</span>
+              <script type="text/javascript">
+              var testChart = new FusionCharts("/fusion/FusionCharts/Charts/Line.swf?ChartNoDataText=No ', $phash->{'test_table_heading'}, ' Data to Display", "testChartId", "450", "360", "0", "1");
+              testChart.setXMLData(
+                \'<chart basefontcolor="000000" bgalpha="100" bgcolor="FFFFFF" showborder="0" basefontsize="10" showlegend="0">\' + '
+            );
+            foreach my $set (@{$phash->{'sets'}}) {
+              push( @html,
+                '\'<set value="', $set->{'value'}, '" label="', IBEX::Escape::xml_escape($set->{'label'}), '" color="6480ac" />\' +'
+              );
+            }
+            push( @html,
+              '\'</chart>\'',"\n",' );
+              testChart.render("testContainer");
+              </script>',
+            );
+        }
+        push( @html, '</center>' );
+    }
+    if ( @{ $phash->{'results'} } ) {
+        push( @html,
+              '<span id="resultsSpan" style="display:inline-block;margin-bottom:10px;border:1px solid #3B516C;overflow-y:scroll;overflow-x:hidden;height:76%;width:100%;margin-right:3px">',
+              '<a name="', $phash->{'results_list_top'},
+              '"></a>', '<table border="0" cellpadding="0" cellspacing="0" width="100%">' );
+        foreach my $result ( @{ $phash->{'results'} } ) {
+            push( @html,
+                  '<tr style="padding-bottom:1px"><td><a name="',
+                  $result->{'resultnum'},
+                  '"></a>',
+                  '<table class="expandHeader"><tr class="expandHeader">',
+                  '<td style="padding-left:5px" onclick="results_accordian(\'',
+                  $result->{'resultnum'},
+                  '\')"><img id="imgacc_',
+                  $result->{'resultnum'},
+                  '" class="icon hand" SRC="/rmi/images/down.gif"></td>' );
+            if ( $result->{'flag'} ) {
+                push( @html,
+                      '<td width="100%" onclick="results_accordian(\'', $result->{'resultnum'},                    '\')"><span class="',
+                      $result->{'class'},                               '" style="color:white;font-weight:bold">', $result->{'flag'},
+                      '</span>&nbsp;<span style="font-weight:bold">', $result->{'testname'}, '</span> <span style="font-weight:NORMAL">',
+                      $result->{'order_number'},                      ' ',                   $result->{'date_string'},
+                      ' ',                                            $result->{'provider'}, '</span></td>' );
+            }
+            else {
+                push( @html,
+                      '<td align="right"><img width=18 height=0>',
+                      '<input type="checkbox" name="obr" id="obr-',
+                      $result->{'resultnum'}, '" ',
+                      ($result->{'has_checkboxes'} ? ('onclick="ob(\'' . $result->{'resultnum'} . '\')"') : 'style="visibility:hidden" onclick="return false"'),
+                      '>',
+                      '</td>',
+                      '<td width="100%" onclick="results_accordian(\'',
+                      $result->{'resultnum'},
+                      '\')">',
+                      (  $result->{'has_abnormal'} ? '<img class="icon" SRC="/rmi/images/icon_critical.gif">&nbsp;' :
+                           ''
+                      ),
+                      '<span style="font-weight:bold">',
+                      $result->{'testname'},
+                      '</span> <span style="font-weight:NORMAL">',
+                      $result->{'order_number'},
+                      ' ',
+                      $result->{'date_string'},
+                      ' ',
+                      $result->{'provider'},
+                      '</span></td>'
+                    );
+            }
+            push( @html,
+                  '</tr></table><div class="SHOW" id="acc_',
+                  $result->{'resultnum'},
+                  '">', '<table style="margin-left:10px" border=0 CELLPADDING=0 CELLSPACING=0 width="100%">' );
+            if ( $result->{'results_rows'} ) {
+                if ( $result->{'heading_cells'} ) {
+                    push( @html, '<tr class="grid_header">' );
+                    foreach my $heading ( @{ $result->{'heading_cells'} } ) {
+                        push( @html, '<th ',
+                              (  $heading->{'style'} ? 'style="' . $heading->{'style'} . '"' :
+                                   ''
+                              ),
+                              'class="',
+                              $heading->{'class'},
+                              '">',
+                              (  $heading->{'value'} ? $heading->{'value'} :
+                                   '&nbsp;'
+                              ),
+                              '</th>'
+                            );
+                    }
+                    push( @html, '</tr>' );
+                }
+                foreach my $row ( @{ $result->{'results_rows'} } ) {
+                    push( @html, '<tr class="results_row">' );
+                    foreach my $cell ( @{ $row->{'content_cells'} } ) {
+                        push( @html, '<td' );
+                        push( @html, ' colspan=', $cell->{'colspan'} )
+                          if $cell->{'colspan'};
+                        push( @html, ' style="', $cell->{'style'}, '"' )
+                          if $cell->{'style'};
+                        push( @html, ' class="', $cell->{'class'}, '"' )
+                          if $cell->{'class'};
+                        push( @html, ' valign=', $cell->{'valign'} )
+                          if $cell->{'valign'};
+                        push( @html, ' align=', $cell->{'align'} )
+                          if $cell->{'align'};
+                        push( @html, '>' );
+                        push( @html, '<span class="', $cell->{'span_class'}, '">' )
+                          if $cell->{'span_class'};
+                        push( @html, ( $cell->{'value'} =~ /\S/ ? $cell->{'value'} : '&nbsp;' ) );
+                        push( @html, '</span>' ) if $cell->{'span_class'};
+                        push( @html, '<span class=Critical>&nbsp;</span>' )
+                          if $cell->{'is_critical'};
+                        push( @html, '</td>' );
+                    }
+                    push( @html, '</tr>' );
+                }
+            }
+            push( @html, '</table></div></td></tr>' );
+        }
+        push( @html, '</table></span><span id="bottomRow" style="padding-bottom:20px">' );
+        if ( $phash->{'show_pr_button'} ) {
+            push( @html,
+'<button class="btn size_lrg Enter_normal" name="pr_btn" onclick="this.disabled=true; do_btn_clicked(\'pr\')" onmousedown="btnMouseDown(this)" onmouseup="btnMouseUp(this)" onmouseout="btnMouseUp(this)"><span style="margin-left:10px;color:#3B516C;font-weight:bold;font-size:11px">',
+                $phash->{'pr_button_value'}, '</span></button>' );
+        }
+        if ( $phash->{'show_hstresult_cbx'} ) {
+            push( @html, '<input type="checkbox" name="hstresult" value="1"> ', $phash->{'hstresult_cbx_text'} );
+            if ( $phash->{'show_enter_button'} ) {
+                push( @html,
+'&nbsp;&nbsp;<button class="btn size_med Blank_mid_normal" name="enter_btn" onclick="do_btn_clicked(\'pr\')" onmousedown="btnMouseDown(this)" onmouseup="btnMouseUp(this)" onmouseout="btnMouseUp(this)"><span class="btn_text">',
+                    $phash->{'enter_button_value'}, '</span></button>' );
+            }
+        }
+        push( @html, '<input type="hidden" name=pr value="">', "\n", '<input type="hidden" name=prt value="">', "\n" );
+        push( @html, '<input type="hidden" name=c value="1">', "\n" )
+          unless $phash->{'regular_view'};
+        push( @html, '<input type="hidden" name=frm value="1">', "\n" )
+          if $phash->{'show_frm_field'};
+    }
+    if ( $phash->{'end1_output'} ) {
+        push( @html, '<button type="button" class="btn size_med Blank_mid_normal" onmousedown="btnMouseDown(this)" onclick=window.history.go(-1)>' );
+        push( @html, '<span class="btn_text">', $phash->{'back_button_value'}, '</span></button>' );
+    }
+    push( @html,
+          '</span>',              '<input type="hidden" name="p" value="',   $phash->{'IBEX'},
+          '">',                   '<input type="hidden" name="po" value="',  $phash->{'OIBEX'},
+          '">',                   '<input type="hidden" name="o" value="',  ($phash->{'most_current_checked'} ? 'Y' : 'N'), '">', '<input type="hidden" name="av" value="',
+          $phash->{'all_visits'}, '">',                                      '</td></tr></table></form>' );
+    push( @html, '</div>' ) if $phash->{'show_menu'};
+    return join( '', @html );
+}
+
+sub end {
+    print html_output($phash), $MP->bottom();
+    exit;
+}
+
+sub end1 {
+    $phash->{'end1_output'}       = 1;
+    $phash->{'back_button_value'} = "Back";
+    print html_output($phash), $MP->bottom();
+    exit;
+}
+
+sub prtdev {
+    my $IX = 0;
+    my $OLDOBRTESTNAME;
+    my $OLDORDNUMBER;
+
+    foreach $TRUR (@PRTDEV) {
+        $TRUR =~ tr/\n'//d;
+        my( $TEST, $RESULT, $UNITS, $RANGE, $OBRTESTNAME, $LINECT, $NORMAL, $DTE, $COMMENT, $TESTTYPE, $DEPTNAME, $ORDNUM, $STATUS ) = split /\|/,
+          $TRUR;
+        $IX++;
+        if ( $OBRTESTNAME ne $OLDOBRTESTNAME || $ORDNUM ne $OLDORDNUMBER ) {
+            $STR = $OBRTESTNAME;
+            $STR .= ' Order #: ' . $ORDNUM if $ORDNUM;
+            $STR .= ' ' . $DTE if $TESTTYPE ne 'LAB';
+            $STR = fll( $STR, 78, ' ' );
+            write TXT;
+
+            if ( $TESTTYPE eq 'LAB' ) {
+                TXT->format_name('LAB_HEADER');
+                write TXT;
+            }
+        }
+
+        TXT->format_name('TXT');
+        if ( $TESTTYPE eq 'LAB' ) {
+            if ( $NORMAL eq 'U' ) {
+                $TEST = '*' . $TEST;
+            }
+
+            while ( $STR = my_format( ' ', [ \$TEST, 20 ], [ \$RESULT, 12 ], [ \$UNITS, 6 ], [ \$RANGE, 14 ], [ \$DTE, 20 ], [ \$STATUS, 1 ] ) ) {
+                write TXT;
+            }
+        }
+        else {
+            $RESULT = '*' . $RESULT if $NORMAL eq 'U';
+            $RESULT .= ' Status: ' . $STATUS if $STATUS;
+
+            foreach $radline ( split /<BR>/, $RESULT ) {
+                my @STRS = &fll( $radline, 78, ' ', 'end', 1 );
+                foreach (@STRS) {
+                    $STR = $_;
+                    write TXT;
+                }
+            }
+        }
+
+        if ($COMMENT) {
+            foreach my $comment ( split /<BR>/, $COMMENT ) {
+                my @STRS = &fll( $comment, 78, ' ', 'end', 1 );
+                foreach (@STRS) {
+                    $STR = $_;
+                    write TXT;
+                }
+            }
+        }
+        $OLDOBRTESTNAME = $OBRTESTNAME;
+        $OLDORDNUMBER   = $ORDNUM;
+    }
+}
+
+sub format_val {
+    my $VAL1 = $_[0];
+    $VAL1 =~ tr/\"\'//d if $VAL1;
+    return $VAL1;
+}
+
+sub trx {
+    $TRXQTY = 1 if ( $TRXQTY < 1 );
+
+    my %trxhash = ( service  => 200,
+                    type     => 'Q',
+                    name     => $TRXNAME,
+                    qty      => $TRXQTY,
+                    alienkey => $TRXALIENKEY,
+                    dispense => $DISPENSE,
+                    amt      => 0,
+                    face     => ' ',
+                    svctype  => 0,
+                    apc      => ' ',
+                    lvlpts   => 0,
+                    cpt      => $CPT
+                  );
+
+    IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, $PAT, \%trxhash );
+}
+
+sub load_results {
+    my $account_number = shift;
+    my $options        = shift;
+    my $config         = shift;
+    my $filename       = IBEX::Results::results_file($account_number);
+    my @results;
+    my $lastseg;
+    my $msh_line_number;
+    if ( open( RESULTS, $filename ) ) {
+        my @result;
+        my $line_number;
+        while (<RESULTS>) {
+            $line_number++;
+            chomp();
+            if (/^MSH/) {
+                if (@result) {
+
+                    #complete result in array
+                    my @parsed_results = parse_result( \@result, $msh_line_number, $config );
+                    foreach my $parsed_result (@parsed_results) {
+                        if ( $parsed_result->{'account number'} ) {
+                            if ( $most_current_results and $parsed_result->{'order number'} ) {
+                                #remove old results
+                                if ($all_visits) {
+                                    @results = grep {
+                                        $_->{'order number'} . '-' . $account_number ne $parsed_result->{'order number'} . '-' . $account_number
+                                    } @results;
+                                }
+                                else {
+                                    @results = grep { $_->{'order number'} ne $parsed_result->{'order number'} } @results;
+                                }
+                            }
+                            push( @results, $parsed_result );
+                        }
+                    }
+                    @result = ();
+                }
+                $D1              = substr( $_, 3, 1 );
+                $D1e             = '\\' . $D1;
+                $D2              = substr( $_, 4, 1 );
+                $D2e             = '\\' . $D2;
+                $D3              = substr( $_, 5, 1 );
+                $D3e             = '\\' . $D3;
+                $msh_line_number = $line_number;
+            }
+
+            ##  added to display a result with an OBX and NTE mixed
+            if (/^NTE/) {
+                if ( $lastseg eq 'OBR' ) {
+                    push( @result, 'OBX|1|NM|Result Below^Result Below|0|||| H|||F||||' );
+                }
+            }
+            $lastseg = substr( $_, 0, 3 );
+
+            push( @result, $_ );
+        }
+        close(RESULTS);
+        if (@result) {
+
+            #complete result in array
+            my @parsed_results = parse_result( \@result, $msh_line_number, $config );
+            foreach my $parsed_result (@parsed_results) {
+                if ( $parsed_result->{'account number'} ) {
+                    if ( $most_current_results and $parsed_result->{'order number'} ) {
+                        #remove old results
+                        @results = grep { $_->{'order number'} ne $parsed_result->{'order number'} } @results;
+                    }
+                    push( @results, $parsed_result );
+                }
+            }
+            @result = ();
+        }
+    }
+    @results = reverse(@results);
+    return \@results;
+}
+
+sub parse_result {
+    my $result        = shift;
+    my $line_number   = shift;
+    my $config        = shift;
+    my $addpre        = 'N';
+    my $sbfldtype     = '';
+    my %parsed_result = ( 'line number' => $line_number );
+    my @parsed_results;
+    my $whitespace_val = $config->get_entry('preserve comment format') ? '<BR>' : '';
+
+    foreach my $segment ( @{$result} ) {
+        my $TESTTYPE =
+          ( $parsed_result{'source'} and $config->get_entry( 'lab sources', $parsed_result{'source'} ) =~ /\S/ ) ?
+          $config->get_entry( 'lab sources', $parsed_result{'source'} ) :
+          'LAB';
+        my @fields = split /$D1e/, $segment;
+        my $ix     = 0;
+        my $type   = $fields[0];
+        my $whitespace;
+        my $count;
+        if ( $type eq 'OBR' ) {
+            if ( $parsed_result{'name'} ) {
+                my %temp_result = %parsed_result;
+                push( @parsed_results, \%temp_result );
+                my %new_result;
+                $new_result{'line number'}    = $line_number;
+                $new_result{'message type'}   = $parsed_result{'message type'};
+                $new_result{'account number'} = $parsed_result{'account number'};
+                $new_result{'status'}         = $parsed_result{'status'};
+                $new_result{'source'}         = $parsed_result{'source'};
+                %parsed_result                = %new_result;
+            }
+        }
+        if ( $type eq 'OBX' or $type eq 'NTE' ) {
+            $count = $parsed_result{'tests'} ? @{ $parsed_result{'tests'} } : 0;
+
+            if ( $type eq 'NTE' ) {
+                $count-- if $parsed_result{'tests'};
+                $whitespace = $whitespace_val;
+            }
+
+            if ( $TESTTYPE eq 'RAD' and $type eq 'OBX' ) {
+                $count      = 0;
+                $whitespace = $whitespace_val;
+                if ( $config->get_entry('preserve fixed format') == 1) {
+                    $addpre = 'Y';
+                }
+
+            }
+            if ( $type ne 'NTE' ) {
+                $parsed_result{'tests'}[$count]{'line number'} = $line_number;
+            }
+        }
+        #### processing for result segments
+        for ( $ix = 0; $ix < @fields; $ix++ ) {
+            my @subfields = split /$D2e/, $fields[$ix];
+            my $jx = 0;
+            for ( $jx = 0; $jx < @subfields; $jx++ ) {
+                my $placer = $type . '-' . $ix . '.' . $jx;
+                if ( my $hl7field = $config->get_hl7_field( $TESTTYPE, $placer ) ) {
+                    my( $fld, $size ) = split /:/, $hl7field;
+                    my $tp   = $config->get_hl7_entry( $fld, 'repeat_code' );
+                    my $proc = $config->get_hl7_entry( $fld, 'repeat_special' );
+
+                    my $linkloc;
+                    if ( $tp eq 'R' || $tp eq 'A' ) {
+                        my( $fld1, $sbfld ) = split( /\^/, $fld );
+                        if ( $parsed_result{'tests'}[$count]{'link'} eq 'RP' ) {
+                            my $linkref = $config->get_hl7_entry( 'tests^link', 'linkref' );
+                            if ( $linkref eq $placer ) {
+                                $linkloc = 1;
+                            }
+                        }
+                        if ( $tp eq 'R' ) {
+                            $subfields[$jx] =~ s/$D3e/<BR>/g;
+                            if ( $linkloc == 1 ) {
+                                $parsed_result{$fld1}[$count]{$sbfld} = '<A HREF="' . $subfields[$jx] . '" TARGET=NEW>Image</A>';
+                            }
+                            else {
+                                $parsed_result{$fld1}[$count]{$sbfld} = $subfields[$jx];
+                            }
+
+                            if ( $proc eq 'date' ) {
+                                $parsed_result{$fld1}[$count]{$sbfld} = IBEX::Time::date2str( $parsed_result{$fld1}[$count]{$sbfld} );
+                            }
+
+                            if ( $subfields[$jx] !~ /\S/ ) {
+                                $parsed_result{$fld1}[$count]{$sbfld} = $parsed_result{ $config->get_hl7_entry( $fld, 'replace' ) };
+                            }
+                        }
+                        elsif ( $tp eq 'A' ) {
+                            $subfields[$jx] =~ s/$D3e/<BR>/g;
+
+                            my $val =
+                              $linkloc == 1 ? '<A HREF="' . $subfields[$jx] . '" TARGET=NEW>Image</A>' :
+                                              $subfields[$jx];
+
+                            if ( $parsed_result{$fld1}[$count]{$sbfld} ) {
+                                $parsed_result{$fld1}[$count]{$sbfld} .= $whitespace . $val;
+                            }
+                            elsif ( $addpre eq 'Y' ) {
+                                $parsed_result{$fld1}[$count]{$sbfld} = '<pre>' . $val;
+                                $sbfldtype                            = $sbfld;
+                                $savecount                            = $count;
+                            }
+                            else {
+                                $parsed_result{$fld1}[$count]{$sbfld} = $val;
+                            }
+                        }
+                    }
+                    else {
+                        $parsed_result{$fld} = $subfields[$jx];
+                        if ( $proc eq 'date' ) {
+                            $parsed_result{$fld} = IBEX::Time::date2str( $parsed_result{$fld} );
+                        }
+
+                        unless ( $subfields[$jx] ) {
+                            $parsed_result{$fld} = $parsed_result{ $config->get_hl7_entry( $fld, 'replace' ) };
+                        }
+                    }
+                }
+            }
+        }
+        $line_number++;
+    }
+    if ( $addpre eq 'Y' ) {
+        $parsed_result{'tests'}[$savecount]{$sbfldtype} .= '</pre>';
+        $sbfldtype = '';
+        $savecount = '';
+    }
+    push( @parsed_results, \%parsed_result );
+    return @parsed_results;
+}
+
+sub url_encode {
+    my $toencode = shift;
+    $toencode =~ s/([^a-zA-Z0-9_.-])/uc sprintf("%%%02x",ord($1))/eg;
+    return ($toencode);
+}
+
+sub diagnosis {
+    my $name     = shift;
+    my $high_low = shift;
+
+    if ($high_low eq 'a' and $config->get_entry('RESULT_DIAGNOSIS') eq 'Y') {
+      return { 'valign' => 'top', 'value' => 'Abnormal' };
+    }
+
+    my $diag = $high_low =~ /h/ ? \%HIGH_DIAG : \%LOW_DIAG;
+    if ($config->get_entry('RESULT_DIAGNOSIS') eq 'Y' and $diag->{$name}->{'code'} =~ /\S/) {
+        unless ( $PATIENT_DIAGNOSIS{ $diag->{$name}->{'code'} } ) {
+            my $diag_desc = $DIAG_DESC{ $diag->{$name}->{'code'} };
+            unless ($diag_desc) {
+                $res                           = $IDB->select_row("SELECT name FROM icd WHERE code = ? and code_system = ?", $diag->{$name}->{'code'}, $diag->{$name}->{'system'});
+                $DIAG_DESC{ $LOW_DIAG{$name} } = $res->{'name'};
+                $diag_desc                     = $res->{'name'};
+            }
+            return { 'valign' => 'top',
+                     'value'  => qq[<input type="checkbox" name="diag" value="$diag->{$name}->{'code'}|$diag->{$name}->{'system'}">&nbsp;$diag_desc],
+                   };
+        }
+    }
+    return undef;
+}
+
+sub fll {
+    my( $val, $target, $spp, $tpp, $sbs ) = @_;
+    $val =~ s/<.+?>//g;
+    $val = ' '   unless $val;
+    $tpp = 'end' unless $tpp;
+    my $val1 = substr( $val, 0, $target );
+
+    if ( length $val1 < $target ) {
+        my $pad = $spp x ( $target - length $val1 );
+        if ( $tpp eq 'begin' ) {
+            $val1 = $pad . $val1;
+        }
+        elsif ( $tpp eq 'end' ) {
+            $val1 .= $pad;
+        }
+    }
+    my @vals;
+    if ( $sbs and length $val > $target ) {
+        push @vals, $val1;
+        my $val2 = substr( $val, $target );
+        while ( length $val2 > $target ) {
+            my $tmp = substr( $val2, $start, $target );
+            push @vals, $tmp;
+            $val2 = substr( $val2, $target );
+        }
+        push @vals, $val2;
+        return @vals;
+    }
+    else {
+        return $val1;
+    }
+}
+
+sub get_datestr {
+    my $result    = shift;
+    my $date_name = shift;
+    my $desired   = shift || 'specimen';
+
+    my $other = ( $desired eq 'observation' ) ? 'specimen' : 'observation';
+
+    my $date = $result->{ $desired . ' date' } ||
+      $result->{ $other . ' date' };
+    my $datestr = ( $date ? $date_name . $date : '' );
+    return $datestr;
+}
+
+sub get_date_name {
+    my $desired = shift;
+    my $result  = shift;
+    my $config  = shift;
+
+    my $other = ( $desired eq 'observation' ) ? 'specimen' : 'observation';
+    my $date_name =
+      $result->{ $desired . ' date' } ? $config->get_entry( 'date labels', $desired ) :
+                                        $config->get_entry( 'date labels', $other );
+
+    $date_name = "" if ( ref($date_name) eq ref {} );
+    return $date_name;
+}
+
+sub get_checkbox_value {
+    my $test       = shift;
+    my $chart_text = shift;
+    my $result     = shift;
+    my $NORMAL     = shift;
+    my $TESTTYPE   = shift;
+    my $config     = shift;
+    my $date_name  = shift;
+    my $datestr    = get_datestr( $result, $date_name );
+
+    my $resultval =
+      ( $abnormalchart eq 'Y' ) ? $test->{'result'} . ' ' . $test->{'flag'} :
+                                  $test->{'result'};
+
+    my $value = "$test->{'name'}|";
+    $value .= ( $TESTTYPE eq 'RAD' ) ? "$chart_text|" : qq($resultval|);
+    $value .= qq($test->{'units'}|$test->{'range'}|);
+    $value .= qq($result->{'name'}|$test->{'line number'}|$NORMAL|) . qq($datestr|$test->{'comment'}|$TESTTYPE|) .
+      $config->get_entry( 'dept names', $result->{'source'} ) . "|" . $result->{'order number'} . '|' . $test->{'status'};
+
+    if ( $TESTTYPE eq 'RAD' ) {
+        $value =~ s/\<A HREF\=\"?.+?\"? TARGET=NEW\>Image\<\/A\>/IMAGE/g;
+    }
+
+    return $value;
+}
+
+sub get_hidden_value {
+    my $test      = shift;
+    my $config    = shift;
+    my $result    = shift;
+    my $TESTTYPE  = shift;
+    my $NORMAL    = shift;
+    my $date_name = shift;
+    my $datestr   = get_datestr( $result, $date_name );
+
+    my $resultval =
+      ( $abnormalchart eq 'Y' ) ? $test->{'result'} . ' ' . $test->{'flag'} :
+                                  $test->{'result'};
+
+    my $value = $test->{'name'} . '|';
+    $value .= ( $TESTTYPE eq 'LAB' ) ? qq($resultval |) : qq($test->{'text'}|);
+    $value .= $test->{'units'} . '|' . $test->{'range'} . '|';
+    $value .=
+      $result->{'name'} . '|' . $test->{'line number'} . '|' . $NORMAL . '|' . $datestr . '|' . $test->{'comment'} . '|' . $TESTTYPE . '|' .
+      $config->get_entry( 'dept names', $result->{'source'} ) . '|' . $result->{'order number'} . '|' . $test->{'status'};
+    $value = format_val($value);
+    return $value;
+}
+
+# Note that this routine will destroy the text it is passed.  If you want to maintain the original text,
+# make a copy of it before calling this routine.
+sub my_format {
+    my $separator = shift;
+    my @fields    = @_;
+    my @formatted_fields;
+    my $field_processed;    # Flag used to determine if any text was processed
+
+    for my $field (@fields) {
+
+        # $field->[0] => reference to text to format
+        # $field->[1] => field width
+        # $field->[2] => optional padding character, defaults to space
+        # $field->[3] => optional padding location, either 'begin' (for prepend)
+        #                or 'end' (for append) - defaults to 'end'
+
+        next
+          unless $field->[1] > 0;    # Only process positive, non-zero field widths
+        $field_processed = 1 if length ${ $field->[0] };
+
+        # Strip HTML code from text
+        ${ $field->[0] } =~ s/<BR>/ /ig;
+        ${ $field->[0] } =~ s/<.*?>//g;    # Naive attempt to remove remaining HTML
+
+        # Set default values for padding character and padding location if necessary
+        $field->[2] = ' ' unless $field->[2];
+        $field->[3] = 'end' unless $field->[3] eq 'begin';
+
+        my $formatted_field = substr ${ $field->[0] }, 0, $field->[1];
+        ${ $field->[0] } = substr ${ $field->[0] }, $field->[1];
+        if ( length $formatted_field < $field->[1] ) {
+            my $pad = $field->[2] x ( $field->[1] - length $formatted_field );
+            $formatted_field =
+              $field->[3] eq 'end' ? $formatted_field . $pad :
+                                     $pad . $formatted_field;
+        }
+        push @formatted_fields, $formatted_field;
+    }
+
+    # If text was processed, return the formatted line
+    # Otherwise return undef.
+    return ($field_processed) ?
+      join $separator, @formatted_fields :
+      undef;
+}
+
+format TXT =
+@<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+$STR
+.
+
+format LAB_HEADER =
+MEASUREMENT          RESULT       UNITS  RANGE          DATE                 S
+.
+

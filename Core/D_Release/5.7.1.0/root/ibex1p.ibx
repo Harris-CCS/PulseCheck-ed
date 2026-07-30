@@ -1,0 +1,298 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+use IBEX::Permission;
+use IBEX::EMR;
+use Fcntl qw(:DEFAULT :flock);
+use IBEX::HTML::TEMPLATE;
+use constant USE_POSTSCRIPT => 0
+  ; #depending on the input PDF, converting PDF to postscript can be rescource intensive and can lead to large files
+use constant FORMS => IBEX::Permission::FORMS();
+
+my ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex1p', undef, undef, undef,
+                        { 'use_dbi' => 1 } );
+my ( $FORM, $UNIQUE_KEY, $IBEX, $PDFCOPIES, $PRINTER, $LOSECS, $TITLE );
+
+my @PRS = IBEX::Utils::get_params();
+foreach ( @PRS ) {
+  my $NAM = $_->{ 'name' };
+  my $VAL = $_->{ 'val' };
+
+  if ( $NAM eq 'pdf_form' ) {    #PDF form field, filled in by ibex1n
+    $FORM = $VAL;
+  }
+  elsif ( $NAM eq 'pdf_ibex' ) {    #PDF form field, filled in by ibex1n
+    $UNIQUE_KEY = $VAL;
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'pdf_printer_copies' )
+  {    #PDF form field, optional, overrides Admin settings
+    $PDFCOPIES = $VAL;
+    $PDFCOPIES =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'printer' ) {
+    $PRINTER = $VAL;
+    $PRINTER =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'losecs' ) {
+    $LOSECS = $VAL;
+  }
+  elsif ( $NAM eq 'pdf_title' ) {    #PDF form field, required
+    $TITLE = $VAL;
+  }
+}
+$TITLE = $TITLE
+  || $FORM
+  ; #This is in case the users have not properly set up their pdf file to send in the pdf_title
+ #  no pdf_title would cause a data write failure, as the name would not be passed into trx.
+ #The pdf file would have a dumb title, but hopefully they would see that and could fix a little thing like that,
+ #  instead of expecting them to know how to deal with the data write failure.
+
+my $res = $IDB->select_row(
+  "SELECT site,grid,tb,first,last,ip,sess,dept,init,prn,frmprn FROM drs WHERE num=$USER"
+);
+my %DRS  = %{ $res };
+my $SITE = $DRS{ 'site' };
+my $GRID = $DRS{ 'grid' };
+IBEX::Utils::wlr( 'U' ) unless $GRID;
+my $user_grid = IBEX::Permission->new( $GRID );
+IBEX::Utils::wlr( 'G' ) unless $user_grid->is_write( FORMS );
+
+my $res = $IDB->select_row(
+  "SELECT timeout,nct,opts,gottxt,name,ccowclsid,ccowsuffix,ccowpage,generic,maxdepts,root,scanroot
+          FROM org WHERE site=$SITE" );
+my %ORG  = %{ $res };
+my $ROOT = $ORG{ 'root' };
+
+my $cols = 'site,ibex,doctor,drextender,primarynurse,resident,extender';
+my $res = $IDB->select_row(
+  "SELECT $cols,bed,ward,dept FROM pat WHERE ibex='$IBEX' AND site=$SITE"
+);
+unless ( $res->{ 'ibex' } ) {
+  my $res = $IDB->select_row(
+            "SELECT $cols FROM hst WHERE ibex='$IBEX' AND site=$SITE" );
+  IBEX::Utils::wlr( 'K' ) unless $res->{ 'ibex' };
+}
+my %PAT = %{ $res };
+my $DREXTENDER = $PAT{ 'drextender' } || 0;
+
+my $COPIES  = $PDFCOPIES || int( substr( $ORG{ 'opts' }, 145, 1 ) );
+my $TRXDAY  = ( localtime )[6];
+my $TRXDATE = IBEX::Time::timestamp_no_seconds();
+my $SYSDATE = IBEX::Time::timestamp();
+
+my $tempfile    = $ROOT . 'temp' . $IBEX::DIR . $USER;
+my $PCLFILE     = $tempfile . '.pcl';
+my $DATAFILE    = $tempfile . '.fdf';
+my $scanrootdir = $ORG{ 'scanroot' } . substr( $IBEX, 0, 4 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR . substr( $IBEX, 4, 2 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR . substr( $IBEX, 6, 2 );
+mkdir( $scanrootdir ) if ( !-d $scanrootdir );
+$scanrootdir .= $IBEX::DIR;
+
+if ( !$PRINTER )
+{    #if not only printing, we need the losecs from the trx record here
+
+#Adobe Acrobat Reader will sometimes POST the PDF form twice.
+#By checking a unique key that ibex1n generates inside the form, we can detect the second POST and exit early.
+#If we didn't do this, every PDF submission would generate two chart entries and two trx records.
+#I have noticed that it does not always happen, but I could not figure out what condition caused this, it must be a bug in Acrobat.
+  my $res = $IDB->select_row(
+    "SELECT ibex,losecs FROM trx WHERE type='I' AND service=5000 AND ibex='$IBEX' AND site=$SITE AND riskred='$UNIQUE_KEY'"
+  );
+  $LOSECS = $res->{ 'losecs' }
+    || ''
+    ; #needed because of a possible cancelling of the second POST from Acrobat, the losecs does not come from fields inside the PDF form
+  if ( $res->{ 'ibex' } eq $IBEX ) { finish_redirect(); }
+
+  $LOSECS = &trx;
+}
+
+my $PDFOUTPUT = $scanrootdir . $IBEX . $LOSECS . '.pdf';
+my $PDFTEMPLATE =
+  $ROOT . $IBEX::DIR . 'root' . $IBEX::DIR . 'pdf' . $IBEX::DIR . $FORM;
+
+if ( !$PRINTER )
+{     #skip a whole bunch of stuff because we are only printing
+  open( TX, ">$DATAFILE" );
+  print TX '%FDF-1.2',  "\n";
+  print TX '1 0 obj',   "\n";
+  print TX '<</FDF',    "\n";
+  print TX '<</Fields', "\n";
+  print TX '[',         "\n";
+  foreach ( @PRS ) {
+    if ( $_->{ 'name' } ne 'ENTER' ) {
+      print TX ' <</T(', $_->{ 'name' }, ')/V(', $_->{ 'val' }, ')>>',
+        "\n";
+    }
+  }
+  print TX ']',               "\n";
+  print TX '>>',              "\n";
+  print TX '>>',              "\n";
+  print TX 'endobj',          "\n";
+  print TX 'trailer',         "\n";
+  print TX '<</Root 1 0 R>>', "\n";
+  print TX '%%EOF',           "\n";
+  close TX;
+
+  {
+    my $syscmd =
+        $ROOT . 'utils'
+      . $IBEX::DIR
+      . 'pdftk.exe '
+      . $PDFTEMPLATE
+      . ' fill_form '
+      . $DATAFILE
+      . ' output '
+      . $PDFOUTPUT
+      . ' flatten dont_ask';
+    system( $syscmd);
+
+    require 'lib34.ibx';
+    my $emr = IBEX::EMR->new($SITE, $IBEX);
+    $emr->write_lines({'sys_time' => $SYSDATE,
+                       'user'     => $USER,
+                       'losecs'   => $LOSECS,
+                       'nct'      => IBEX::EMR::NCT_FORM(),
+                       'section'  => IBEX::EMR::SECT_FORM(),
+                       'part'     => $TITLE,
+                       'data'     => '',
+                      });
+    IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, \%ORG );
+  }
+}    #end ! $PRINTER
+
+finish_redirect();
+
+sub try_print {
+  if ( $COPIES > 0 ) {
+    my $prn = $PRINTER || $DRS{ 'frmprn' } || $DRS{ 'prn' };
+    my @form_prn;
+    if ( !$PRINTER ) {    #printer already selected
+      my $sql =
+        "SELECT num,descrip FROM dvc WHERE site=$SITE AND status='Y' AND type IN('I','W') AND pfunction='F'";
+      while ( my $res = $IDB->select_rows( $sql ) ) {
+        push(
+              @form_prn,
+              {
+                num     => $res->{ 'num' },
+                descrip => $res->{ 'descrip' },
+                checked => ( $DRS{ 'frmprn' } == $res->{ 'num' } )
+                ? 1
+                : 0
+              }
+            );
+      }
+    }
+    elsif ( $PRINTER != $DRS{ 'frmprn' } ) {
+      $IDB->execute( "UPDATE drs SET frmprn=$PRINTER WHERE num=$USER" );
+    }
+    if ( scalar( @form_prn ) > 1 && !$PRINTER )
+    { #if more than one printer to pick from -> show printer selection, POST back here, second time no printer selection
+      require 'lib14.ibx';
+      push @PRS, { 'name' => 'losecs', 'val' => $LOSECS };
+      my $tmpl = IBEX::HTML::TEMPLATE::create( 'ibex1p.tmpl' );
+      $tmpl->param(
+                    WORDING       => 'Please select a form printer',
+                    PRINTERS      => \@form_prn,
+                    HIDDENS       => \@PRS,
+                    'print_label' => 'Print'
+                  );
+      IBEX::HEADER::header( \%PAT, 'PDF Forms', undef, \%ORG, \%DRS );
+      print $tmpl->output();
+      print IBEX::HEADER::bottom();
+
+      exit( 0 );
+    }
+    elsif ( scalar( @form_prn ) == 1 ) {
+      $prn = $form_prn[0]->{ 'num' };
+    }
+    my $do_print = 1;
+    my $output   = 'ljet3';
+    if ( USE_POSTSCRIPT ) {
+      $output = 'pswrite';
+      my $res = $IDB->select_row(
+        "SELECT num FROM dvc WHERE site=$SITE AND num=$prn AND ptype='P'"
+      );
+      if ( $prn != $res->{ 'num' } ) { $do_print = 0; }
+    }
+    if ( !-e $PDFOUTPUT ) {
+      IBEX::Utils::dtfl( $PDFOUTPUT, 'does not exist', $ROOT, $SITE );
+      IBEX::Utils::wlr( 'K' );
+    }
+    if ( $do_print ) {
+      my $gstype = index( $IBEX::OS, 'unix' ) > -1 ? 'gs' : 'gswin32c';
+      my $syscmd =
+          $ROOT . 'utils'
+        . $IBEX::DIR . 'gs'
+        . $IBEX::DIR . 'bin'
+        . $IBEX::DIR
+        . $gstype
+        . ' -P -dNOPAUSE -dBATCH -q -sDEVICE='
+        . $output
+        . ' -sOutputFile='
+        . $PCLFILE . ' '
+        . $PDFOUTPUT;
+      my $ret = system( $syscmd);
+      $ret = ( $ret >> 8 );
+      if ( $ret != 0 ) {
+        IBEX::Utils::dtfl( $syscmd,
+                        "Ghostscript error converting to $output: $ret",
+                        $ROOT, $SITE );
+        IBEX::Utils::wlr( 'K' );
+      }
+      require IBEX::Print;
+      IBEX::Print::make_print( $prn, $PCLFILE, $COPIES,
+                               USE_POSTSCRIPT ? 'P' : 'C' );
+    }
+  }
+
+}
+
+sub finish_redirect {
+  try_print();
+  my $redirect = '/ibex5b.mpex?w=f&form=full&pdf=y&p=' . $IBEX;
+  if ( $PRINTER ) {   #we came from a normal web page, redirect normally
+    IBEX::Utils::loc( $redirect );
+  }
+  else {    #tell Acrobat reader to redirect, we came from there
+    print 'Content-type: application/vnd.fdf',
+      "\nPragma: no-cache\nExpires: -1\n\n";
+    print '%FDF-1.2', "\n";
+    print '1 0 obj',  "\n";
+    print '<</FDF',   "\n";
+    my $pageref = $ENV{ 'HTTP_REFERER' };
+    $pageref =~ s/\/pdf\/.+$//;
+    print '<</F (', $pageref, $redirect, ')>>', "\n";
+    print '>>',     "\n";
+    print 'endobj', "\n";
+    print 'trailer',         "\n";
+    print '<</Root 1 0 R>>', "\n";
+    print '%%EOF',           "\n";
+  }
+}
+
+sub trx {
+  $TITLE =~ tr/[a-z]/[A-Z]/;
+  my %trxhash = (
+                  service  => 5000,
+                  type     => 'I',
+                  name     => $TITLE,
+                  alienkey => substr( $FORM, 0, 20 ),
+                  riskred  => $UNIQUE_KEY
+                );
+
+  IBEX::Transaction::add_transaction( $IDB, $SITE, $IBEX, $USER, \%PAT,
+                                      \%trxhash );
+}

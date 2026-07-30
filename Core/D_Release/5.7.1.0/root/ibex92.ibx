@@ -1,0 +1,983 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::CodeSystem;
+use IBEX::Constants;
+use IBEX::Interfaces::Trigger;
+use IBEX::OrgOptions;
+use IBEX::Permission;
+use IBEX::Time;
+use IBEX::Transaction;
+use IBEX::Utils;
+
+
+my ($USER, undef, $IDB, $MP) = IBEX::AUTH::ibexinit('ibex92');
+
+use constant TABLE_ID => 'charge_table';
+use constant DIAG_CODE_TYPES => {
+  IBEX::OrgOptions::ICD9()  => [IBEX::CodeSystem::ICD9_DIAG()],
+  IBEX::OrgOptions::ICD10() => [IBEX::CodeSystem::ICD10_DIAG(), IBEX::CodeSystem::ICD10_CA_DIAG()],
+  'custom'                  => [IBEX::CodeSystem::CUSTOM_DIAGNOSIS()],
+};
+use constant CPT_LENGTH   => 5;
+use constant CPT_MOD_SIZE => 2;
+use constant MAX_CPT_MODS => 4;
+
+my $DRS           = $MP->drs();
+my $ORG           = $MP->org();
+my $OPTS          = $ORG->org_options;
+my $EM_LEVEL_TYPE = $OPTS->get_option(IBEX::OrgOptions::EM_LEVEL_CALC());
+my $GOTLYNX       = $OPTS->is_LYNX(IBEX::OrgOptions::CHARGE_CALCULATOR());
+my $VISITSVC      = $ORG->get_field('visitsvc');
+my $MDVISITSVC    = $ORG->get_field('mdvisitsvc');
+
+IBEX::Utils::wlr('U') if $DRS->is_invalid_user();
+my $GRID = $DRS->permissions();
+IBEX::Utils::wlr('G') unless $GRID->is_write(IBEX::Permission::CHART_CODING());
+
+my ($dont_clear_bilstat, $ADMDIAG, $FINDIAG, $PROFFINDIAG, @NTY, $BILSTAT, $BILSTAT2,
+    @ICDLINK, @CPT, @ICD, @PROFICD, @SVCINIT, $REVERSE, $INACTIVATE, $DELRNLEVEL,
+    $DELMDLEVEL, $DX_TYPE, $CHARGE_DATE, $RNLVLSUGGEST, $IBEX, $NOTES, $NOTES2,
+    $INVALID, @SVCINITQTY, @SVC, @CODE_SYSTEM);
+
+my %visitnames;
+my $sql = 'SELECT num, name FROM cde where status=? AND site=? AND (num=? OR num=?)';
+while (my $cderef = $IDB->select_rows($sql, 'A', $ORG->get_field('svccs'), $VISITSVC, $MDVISITSVC)) {
+  $visitnames{ $cderef->{'num'} } = $cderef->{'name'};
+}
+
+my ($last_charge_row, @charge_rows, %url_params);
+foreach (IBEX::Utils::get_params()) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ($NAM eq 'nty' && $VAL !~ /\D/) {
+    push @NTY, $VAL;
+  }
+  elsif ($NAM eq 'admdiag') {
+    $ADMDIAG = $VAL;
+  }
+  elsif ($NAM eq 'findiag') {
+    $FINDIAG = $VAL;
+  }
+  elsif ($NAM eq 'proffindiag') {
+    $PROFFINDIAG = $VAL;
+  }
+  elsif ($NAM eq 'bilstat') {
+    $BILSTAT = $VAL;
+  }
+  elsif ($NAM eq 'bilstat2') {
+    $BILSTAT2 = $VAL;
+  }
+  elsif ($NAM eq 'icdlink') {
+    ## the ICD-SCV/CPT links come in with ICDs first
+    push @ICDLINK, $last_charge_row->{'losecs'};
+    $url_params{'icdlnk'} = 1;
+  }
+  elsif (substr($NAM, 0, 6) eq 'cptmod') {
+    $last_charge_row->{'cpt_mod'} = $VAL;
+  }
+  elsif (substr($NAM, 0, 3) eq 'cpt' && $VAL =~ /\S/) {
+    # The '0' indicates a standard charge
+    push @CPT, [ $VAL, 0 ];
+  }
+  elsif (substr($NAM, 0, 3) eq 'icd' && $VAL =~ /\S/) {
+    # The '0' indicates a standard charge
+    push @ICD, [ $VAL, 0 ];
+  }
+  elsif (substr($NAM, 0, 7) eq 'proficd' && $VAL =~ /\S/) {
+    push @PROFICD, $VAL;
+  }
+  elsif (substr($NAM, 0, 3) eq 'svc') {
+    $VAL =~ s/\s+$//;
+    if (substr($NAM, 3, 3) eq 'qty') {
+      my $num = int(substr($NAM, 6, 1));
+      next if $num < 1 || $num > 3;
+      next if $VAL < 1 || $VAL > 999;
+      $SVCINITQTY[ $num - 1 ] = $VAL;
+    }
+    else {
+      my $num = int(substr($NAM, 3, 1));
+      next if $num < 1 || $num > 3;
+      next if $VAL !~ /\S/;
+      $SVCINIT[ $num - 1 ] = uc $VAL;
+    }
+  }
+  elsif ($NAM eq 'rev') {
+    $REVERSE = 1;
+  }
+  elsif ($NAM eq 'inactivate') {
+    $INACTIVATE = 1;
+  }
+  elsif (substr($NAM, 0, 2) eq '^Q') {
+    my $MDL = 1;    # Nurse level
+
+    # MD Level Uses group selections
+    if (substr($VAL, 0, 1) eq 'G') {
+      $MDL = 2;
+      $VAL = substr($VAL, 1);
+    }
+    if (substr($VAL, 0, 1) eq 'C') {
+      push @CPT, [ substr($VAL, 1), $MDL ];
+    }
+    elsif (substr($VAL, 0, 1) eq 'S') {
+      push @SVC, {'code' => substr($VAL, 1), 'is_md' => $MDL, 'name' => substr($NAM, 3)};
+    }
+    elsif (substr($VAL, 0, 1) eq 'I') {
+      push @ICD, [ substr($VAL, 1), $MDL ];
+    }
+
+    # Don't change value if it's already set of if site has Lynx (ibex6r does
+    # the insert and delete)
+    if ($VAL =~ /\S/) {
+      if (!$GOTLYNX && !$DELRNLEVEL) {
+        $DELRNLEVEL = (substr($NAM, 3) eq $visitnames{$VISITSVC});
+      }
+      if (!$DELMDLEVEL) {
+        $DELMDLEVEL = (substr($NAM, 3) eq $visitnames{$MDVISITSVC});
+      }
+    }
+  }
+  elsif ($NAM eq 'rnlvlsuggest') {
+    $RNLVLSUGGEST = $VAL;
+  }
+  elsif ($NAM eq 'p') {
+    $IBEX = $VAL;
+    $url_params{'p'} = $VAL;
+  }
+  elsif ($NAM eq 'bilstatnotes') {
+    $NOTES = $VAL;
+  }
+  elsif ($NAM eq 'bilstatnotes2') {
+    $NOTES2 = $VAL;
+  }
+  elsif ($NAM eq 'i') {
+    # When inactivating codes or adding via the right side (ibex51), don't
+    # clear the bilstat values
+    $dont_clear_bilstat = 1;
+
+  }
+  elsif ($NAM eq 'invalid') {
+    # If an icd code is incomplete
+    $INVALID = 1;
+  }
+  elsif ($NAM eq 'dx_type') {
+    $DX_TYPE = $VAL;
+    @CODE_SYSTEM = @{DIAG_CODE_TYPES()->{$VAL}} unless @CODE_SYSTEM;
+    $url_params{'dx_type'} = $VAL;
+  }
+  elsif ($NAM eq 'code_system') {
+    foreach my $dx_type (keys %{DIAG_CODE_TYPES()}) {
+      if (grep { $_ eq $VAL } @{DIAG_CODE_TYPES()->{$dx_type}}) {
+        $DX_TYPE = $dx_type;
+        $url_params{'dx_type'} = $DX_TYPE;
+        last;
+      }
+    }
+    @CODE_SYSTEM = ($VAL);
+  }
+  elsif ($NAM eq 'trxdate' || $NAM eq 'charge_date' || $NAM eq 'charge_date_val') {
+    my $charge_date = substr($VAL, 0, 12);
+    $CHARGE_DATE = $charge_date;
+    
+    ## handle either changing the date from the left side of Chart Coding or 
+    ## adding a charge from the right side
+    $last_charge_row->{$NAM} = $charge_date;
+  }
+  elsif ($NAM eq 'id') {
+    $last_charge_row = {'losecs' => $VAL};
+    push @charge_rows, $last_charge_row;
+  }
+  else {
+    $last_charge_row->{$NAM} = $VAL;
+  }
+}
+
+IBEX::Utils::wlr('G') if $INACTIVATE && !$GRID->is_write(IBEX::Permission::CHART_CODING());
+
+my $SVCCS      = $ORG->get_field('svccs');
+my $ROOT       = $ORG->get_field('root');
+my $GOTCHG     = ($ORG->get_field('gotchg') eq 'Y');
+my $CHARTARC   = ($OPTS->get_option(IBEX::OrgOptions::CHG_INF_ARCHIVE_CHT()) eq 'Y');
+my $HCPCSCS    = $ORG->get_field('hcpcscs');
+my $BILSTATCS  = $ORG->get_field('bilstatcs');
+my $BILARC     = ($OPTS->get_option(IBEX::OrgOptions::BILL_INF_QUE_CODING()) eq 'Y');
+my $ECDARC     = ($OPTS->get_option(IBEX::OrgOptions::ECODE_INF_QUE_CODING()) eq 'Y');
+my $GOTBIL     = ($ORG->get_field('gotbil') eq 'Y');
+my $GOTHIE     = ($ORG->get_field('gothie') eq 'Y');
+
+my $TRXDATE = IBEX::Time::timestamp_no_seconds();
+my $SITE    = $DRS->get_field('site');
+
+my $PAT   = $MP->pat($IBEX);
+my $HST   = $PAT->archived();
+
+if (@charge_rows) {  
+  require IBEX::RenderObject;
+  require IBEX::RenderObject::Element;
+  
+  my $ajax_response = IBEX::RenderObject->new();
+  if ($REVERSE) {
+    foreach my $charge_row (@charge_rows) {
+      my $rev_losecs = $charge_row->{'losecs'};
+      my $SQL = 'SELECT * FROM trx WHERE site=? AND ibex=? AND losecs=?';
+      my $transaction = $IDB->select_row($SQL, $SITE, $IBEX, $rev_losecs);
+      $transaction->{'lvlpts'} *= -1;
+      $transaction->{'rvu'} ||= 0;
+      $transaction->{'rvu'} *= -1;
+      $transaction->{'amt'} *= -1;
+      $transaction->{'usr'} = $USER;
+      $transaction->{'cr'}  = 'Y';
+      $transaction->{'status'} = 'A';
+    
+      my %trxopts = (
+        'losecs'  => ($transaction->{'losecs'} * -1),
+        'yesroll' => 1,
+      );
+    
+      $IDB->execute($IBEX::DBSTARTTRANS || 'BEGIN TRANSACTION');
+      IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $transaction, $transaction, \%trxopts);
+    
+      $SQL = 'UPDATE trx SET cr=?, usrchg=?, datechg=? WHERE site=? AND ibex=? AND losecs=?';
+      $IDB->execute($SQL, 'R', $USER, $TRXDATE, $SITE, $IBEX, $rev_losecs);
+      $IDB->execute('COMMIT');
+    
+      chg_queue();
+      bil_queue();
+      ecd_queue();
+    }
+    my $url = get_redirect_url();
+    $ajax_response->add_script("location.href='$url';");
+  }
+  elsif ($INACTIVATE) {
+    my $losecs = $last_charge_row->{'losecs'};
+    
+    my $trx_ref = $IDB->select_row(
+      'SELECT status,cr,losecs,service,type,alienkey,cpt FROM trx WHERE ibex=? AND site=? AND losecs=?',
+      $IBEX, $SITE, $losecs
+    );
+    if ($trx_ref->{'losecs'}) {
+      my $status = $trx_ref->{'status'};      
+    
+      if (is_outbound_cpt(substr($trx_ref->{'alienkey'}, 0, CPT_LENGTH)) || is_outbound_cpt(substr($trx_ref->{'cpt'}, 0, CPT_LENGTH))) {
+        hie_queue(); 
+      }
+      $status = IBEX::Constants::STATUS_INACTIVE() if $status eq IBEX::Constants::STATUS_ACTIVE();
+    
+      # If inactivating a credit trx, don't touch the corresponding real trx
+      # Because you can not double credit a particuar trx. If the user wants the
+      # credit back, they should un-inactivate the credit transaction. This
+      # should be a rare condition?
+      $IDB->execute(
+        'UPDATE trx SET status=?,usrchg=?,datechg=? WHERE ibex=? AND site=? AND losecs=?',
+        $status, $USER, $TRXDATE, $IBEX, $SITE, $losecs
+      );
+      $ajax_response->add_script(find_row_js($losecs));
+      $ajax_response->add_script('rowObject.inactivate()');
+      $ajax_response->add_script('jQuery("#charge_table_row_' . $losecs . ' .link").removeClass("link")');
+      $ajax_response->update('charge_table_row_'.$losecs.'_trx_status_display',{'innerHTML'=>IBEX::Constants::STATUS_DISPLAY()->{$status}});
+    }
+    $ajax_response->add_script(update_table_js());
+    require 'lib57.ibx';
+    my $chartcoding = IBEX::Coding->new($SITE, $IBEX);
+    $ajax_response->update('level_points',{'innerHTML'=>$chartcoding->get_level_pts()});
+  }
+  elsif (@ICDLINK) {
+    my $icd_losecs = $ICDLINK[0];
+    my $svc_cpt_losecs = $ICDLINK[1];
+    my $where = " AND ibex=? AND site=? AND type=? AND status=? ";
+  
+    ## Link the two trx entries together
+    $IDB->execute(
+      "UPDATE trx SET losecslink=?, usrchg=?, datechg=? WHERE losecs=? $where",
+      $icd_losecs, $USER, $TRXDATE, $svc_cpt_losecs, $IBEX, $SITE, 'Q', 'A'
+    );
+    
+    $IDB->execute(
+      "UPDATE trx SET losecslink=?, usrchg=?, datechg=? WHERE losecs=? $where",
+      $svc_cpt_losecs, $USER, $TRXDATE, $icd_losecs, $IBEX, $SITE, 'Q', 'A'
+    );
+    
+    my $url = get_redirect_url();
+    $ajax_response->add_script("location.href='$url';");
+  }
+  else {## loop through the changes made to the row
+    my $outbound_cpt_change;
+    my @invalid_mods;
+    foreach my $charge_row (@charge_rows) {   
+      my $losecs = $charge_row->{'losecs'};
+
+      my %trx_changes = (
+        'usrchg'  => $USER,
+        'datechg' => $TRXDATE, 
+      );
+      
+      $ajax_response->add_script(find_row_js($losecs));
+      
+      my $has_changed;
+      if (my $charge_date = $charge_row->{'trxdate'}) {
+        $has_changed = 1;
+        $trx_changes{'trxdate'} = $charge_date;
+        $ajax_response->add_script('jQuery("#charge_table_row_' . $losecs . '_trxdate_display").text("' . IBEX::Time::date2str($charge_date) . '")');  
+        $ajax_response->add_script("rowObject.fields['trxdate'].inputObject.updateDefault('$charge_date');");
+      }
+      
+      if (my $mods = $charge_row->{'cpt_mod'}) {
+        my $valid_mods = mod_lookup($mods);
+        if ($valid_mods) {
+          my $trx_ref = $IDB->select_row(
+            'SELECT cpt,service,alienkey,dispense FROM trx WHERE ibex=? AND site=? AND losecs=?',
+            $IBEX, $SITE, $losecs
+          );
+          my $cptval = $trx_ref->{'cpt'} || $trx_ref->{'alienkey'};
+          if (length($cptval) && length($cptval) <= CPT_LENGTH) {
+            if ($trx_ref->{'service'} == 220) {## changing a CPT
+              $trx_changes{'dispense'} = $valid_mods;
+            }
+            if ($trx_ref->{'dispense'} !~ /\S/) {
+              $trx_changes{'cpt'} = $cptval . $valid_mods;
+            }
+
+            $outbound_cpt_change ||= is_outbound_cpt($cptval);
+            $has_changed = 1;
+            my $script = 'jQuery("#charge_table_row_' . $losecs . '_cptmod_display").removeClass("link");'
+                       . 'jQuery("#mod_error").hide();';
+            $ajax_response->add_script($script);
+            my $update_cptmod = 'var cptMod = rowObject.fields["cptmod"];' .
+                                q[cptMod.editable = false;] .
+                                q[var $cptMod = jQuery(cptMod.getDisplayElement());] .
+                                q[var origText = $cptMod.text();] .
+                                q[$cptMod.text(origText + '-] . $valid_mods . q[');];
+            $ajax_response->add_script($update_cptmod);
+          }
+        }
+        else {
+          # invalid cpt modifier entered
+          require IBEX::Escape;
+          my $script = qq[rowObject.fields['cptmod'].inputObject.updateDefault("$mods");]
+                     . q[rowObject.enableEdit()];
+          $ajax_response->add_script($script);
+          push @invalid_mods, IBEX::Escape::js_escape($mods);
+        }
+      }
+      elsif ( defined $charge_row->{'cpt_mod'} ) {
+        # empty cpt modifier entered
+        my $script = qq[rowObject.fields['cptmod'].inputObject.updateDefault('');]
+                   . q[jQuery("#mod_error").hide()];
+        $ajax_response->add_script($script);
+      }
+      if ($has_changed) {
+        my $change_cols = join ', ', map { "$_ = ?" } keys %trx_changes;
+        $IDB->execute("update trx set $change_cols where ibex = ? and losecs = ?",
+                      values %trx_changes, $IBEX, $losecs); 
+      }
+    }
+    if ($outbound_cpt_change) {
+      hie_queue(); 
+    }
+    
+    if (@invalid_mods) {
+      my $bad_modifiers = join ', ', @invalid_mods;
+      $ajax_response->add_script(qq[jQuery('#mod_error').html('Invalid CPT modifier: $bad_modifiers').show();goToErrors();]);
+    }
+    
+    $ajax_response->add_script(update_table_js());
+  }  
+  $ajax_response->send_json();
+
+  exit;
+}
+
+# Clean up SVC CODE
+my %SVCQTY;
+foreach my $cnt ( 0 .. $#SVCINIT ) {
+  if ($SVCINIT[$cnt] =~ /\S/) {
+    push @{ $SVCQTY{ $SVCINIT[$cnt] } }, $SVCINITQTY[$cnt];
+    push @SVC, {'code' => $SVCINIT[$cnt], 'is_md' => 0 };  # The '0' indicates a standard charge
+  }
+}
+
+if (@NTY) {
+  my $maildata = $DRS->get_name() .  ' has made a chart coding entry on the chart of patient' . "\n" .
+   $PAT->get_name() . ' at ' . IBEX::Time::date2str(IBEX::Time::timestamp(), 0, 1) .
+   "\n\n\nFacility billing status notes: " . ($NOTES || "N/A") . "\n" .
+   "\nProfee billing status notes: " . ($NOTES2 || "N/A") . "\n" .
+   "\n\nThe chart can be viewed <A HREF=\"ibex70.mpex?f=d&p=$IBEX\">here</A>\n";
+
+  # Get billing code status names
+  my $sql = 'SELECT id,name,type FROM idx WHERE type IN (?,?) AND site=? AND status=?';
+  my %bilcode2name;
+  while (my $idx_ref = $IDB->select_rows($sql, 'AI', 'BD', $BILSTATCS, 'A')) {
+    $bilcode2name{ $idx_ref->{'type'} }{ $idx_ref->{'id'} } = $idx_ref->{'name'};
+  }
+
+  # Facility billing code status
+  my $MODBIL1 = $bilcode2name{'AI'}{$BILSTAT};
+
+  # Profee billing code status
+  my $MODBIL2 = $bilcode2name{'BD'}{$BILSTAT2};
+
+  $maildata .= "\n";
+  my (@stats, $ADD);
+  if ($MODBIL1 || $MODBIL2) {
+    push @stats, "Facility: $MODBIL1" if $MODBIL1;
+    push @stats, "Profee: $MODBIL2"   if $MODBIL2;
+    $ADD = join('; ', @stats);
+  } else {
+    $ADD = 'N/A';
+  }
+  require IBEX::Mail::Internal;
+  my $mail = IBEX::Mail::Internal->new({
+    'db'       => $IDB,
+    'site'     => $SITE,
+    'mailroot' => $ORG->get_field('mailroot'),
+  });
+  foreach (@NTY) {
+    $mail->send_message({
+      'to'      => $_,
+      'from'    => $USER,
+      'subject' => "Chart Entry Notification: Billing Status: $ADD", 'message' => $maildata,
+    });
+  }
+}
+
+
+my @DELLEVEL;
+push @DELLEVEL, $VISITSVC   if $DELRNLEVEL;
+push @DELLEVEL, $MDVISITSVC if $DELMDLEVEL;
+if (@DELLEVEL) {
+  $IDB->execute(
+    'DELETE FROM trx WHERE ibex=? AND status=? AND site=? AND svctype IN(' .
+    join(',', (('?') x @DELLEVEL)) .
+    ') AND type=? AND (cr <> ? AND cr <> ?)',
+    $IBEX, 'A', $SITE, @DELLEVEL, 'Q', 'Y', 'R'
+  );
+}
+
+
+my ($CODE_ERR, @cpterr, @trxinfo);
+my $outbound_cpt_change;
+foreach (@CPT) {
+  my ($CPT, $CPTMD) = @{$_};
+  my $CODE = substr($CPT, 0, CPT_LENGTH);
+  my $info = $IDB->select_row('SELECT name,apc,lvlpts,rvu,outbound_procedure FROM cpt WHERE code=?', $CODE);
+  if ($info->{'name'} =~ /\S/) {
+    $info->{'service'}  = 220;
+    $info->{'alienkey'} = $CODE;
+    $info->{'cpt'}      = $CODE;
+    $info->{'svctype'}  = (($CPTMD == 2) ? $MDVISITSVC : 0);
+    my $mods = substr($CPT, CPT_LENGTH);
+    if ($mods =~ /\S/) {
+      $info->{'dispense'} = mod_lookup($mods);
+    }
+    if ($info->{'outbound_procedure'} eq 'Y' && $HST) {
+      $outbound_cpt_change = 1;
+    }
+    
+    push @trxinfo, $info;
+
+    # If code is invalid
+  } else {
+    push @cpterr, $CODE;
+    $CODE_ERR = 1;
+  }
+}
+if (@trxinfo) {
+  trx($_) foreach (@trxinfo);
+  bil_queue();
+  ecd_queue();
+}
+
+my @icderr;
+@trxinfo = ();
+foreach (@ICD) {
+  my ($ICD, $ICDMD) = @{$_};
+  store_icd({'err' => \@icderr, 'num' => 200, 'code' => $ICD, 'icdmd' => $ICDMD});
+}
+store_icd({'err' => \@icderr, 'num' => 203, 'code' => $ADMDIAG, 'prefix' => 'adm',
+           'iprefix' => 'adm', 'icdmd' => 0}
+);
+store_icd({'err' => \@icderr, 'num' => 201, 'code' => $FINDIAG, 'prefix' => 'fin',
+           'iprefix' => 'fin', 'icdmd' => 0, 'update' => 200}
+);
+
+my @proficderr;
+foreach (@PROFICD) {
+  store_icd({'err' => \@proficderr, 'num' => 300, 'code' => $_, 'prefix' => '',
+             'iprefix' => 'prof', 'icdmd' => 0});
+}
+store_icd({'err' => \@proficderr, 'num' => 301, 'code' => $PROFFINDIAG, 'prefix' => 'fin',
+           'iprefix' => 'pfin', 'icdmd' => 0, 'update' => 300});
+trx($_) foreach (@trxinfo);
+
+if (@PROFICD || $FINDIAG =~ /\S/ || $PROFFINDIAG =~ /\S/) {
+  bil_queue();
+  ecd_queue();
+}
+
+my @svcerr;
+
+@trxinfo = ();
+foreach my $svc_info (@SVC) {
+  my $SVC = $svc_info->{'code'};
+  my $SVCMD = $svc_info->{'is_md'};
+  my $svc_name = $svc_info->{'name'};
+  my $info = $IDB->select_row(
+    'SELECT name,amt,svctype,face,apc,lvlpts,cpt,cptmods FROM svc WHERE status in (?,?) AND code=? AND site=?',
+    'A', 'H', $SVC, $SVCCS
+  );
+  if ($info->{'name'} =~ /\S/) {
+    $info->{'service'} = 210;
+
+    # For RN Levels, the 'svctype' from the DB is correct.
+    if ($SVCMD == 2) {
+      $info->{'svctype'} = $MDVISITSVC;
+    }
+    elsif ($svc_name =~ /\S/ && $visitnames{$VISITSVC} eq $svc_name) {
+      $info->{'trxdate'} = $IBEX;## Visit levels should use ibex number for the charge date 
+    }
+    $info->{'alienkey'} = $SVC;
+    $info->{'qty'}      = pop @{ $SVCQTY{ $info->{'alienkey'} } };
+    $info->{'cpt'} .= $info->{'cptmods'};
+    # delete 'cptmpds' since it doesn't exist in trx table
+    delete $info->{'cptmods'} if defined $info->{'cptmods'};
+    $outbound_cpt_change ||= is_outbound_cpt($info->{'cpt'});
+    $info->{'cpt'} =~ s/\s+$//;
+
+    # If the site is using a particular level type other than points,
+    # store the level type id associated with this SVC
+    if (!$GOTLYNX) {
+      $info->{'riskgreen'} = $EM_LEVEL_TYPE;
+
+      if ($EM_LEVEL_TYPE ne IBEX::OrgOptions::POINT_ADDITION()) {
+        my $sql = 'SELECT * FROM svc_level WHERE site=? AND code=? AND misc2=?';
+        my $res = $IDB->select_rows($sql, $SVCCS, $SVC, $EM_LEVEL_TYPE);
+        $info->{'riskred'} = $res->{'id'};
+      }
+    }
+    push @trxinfo, $info;
+
+    # If code is invalid
+  } else {
+    # quantity shouldn't be 0 since the frontend restricts it
+    push @svcerr, $SVC . '|' . $SVCQTY{$SVC}->[0];
+    $CODE_ERR = 1;
+  }
+}
+if (@trxinfo) {
+  require 'lib57.ibx';
+  my $chartcoding = IBEX::Coding->new($SITE, $IBEX);
+  foreach my $info (@trxinfo) {
+    trx($info);
+    if ($RNLVLSUGGEST && $info->{'svctype'} == $chartcoding->get_visitsvc()) {
+
+      # Store the suggested and selected level charges when appropriate
+      if ('S' . $info->{'alienkey'} ne $RNLVLSUGGEST) {
+
+        # The suggested level could be different if using Lynx
+        $chartcoding->set_suggested_level($RNLVLSUGGEST);
+        $chartcoding->store_diff_level('S' . $info->{'alienkey'}, $USER, $PAT->get_all_fields());
+      }
+    }
+  }
+  chg_queue();
+  bil_queue();
+  ecd_queue();
+}
+
+unless ($dont_clear_bilstat) {
+  my $table = $PAT->get_table();
+  $BILSTAT  = '' if $BILSTAT  eq 'EMPTY';
+  $BILSTAT2 = '' if $BILSTAT2 eq 'EMPTY';
+  $IDB->execute(
+    "UPDATE $table SET bilstatus=?,bilstatusnotes=?,bilstatus2=?,bilstatusnotes2=?
+    WHERE ibex=? AND site=?",
+    $BILSTAT, $NOTES, $BILSTAT2, $NOTES2, $IBEX, $SITE
+  );
+}
+
+# If there are any invalid or incomplete codes, form up the strings to pass as
+# hidden variables to the chart coding screen.
+if ($CODE_ERR == 1) {
+  my @valid;
+  my $icderr = check_valid_codes(\@valid, \@icderr);
+  my $proficderr = check_valid_codes(\@valid, \@proficderr);
+  my $cpterr   = join ',', @cpterr;
+  my $svcerr   = join ',', @svcerr;
+
+  # If icd code is incomplete, pass them separately from the invalid codes
+  my $validerr = join ',', @valid;
+
+  code_err($cpterr, $icderr, $proficderr, $svcerr, $validerr);
+}
+
+IBEX::Utils::loc(get_redirect_url());
+
+# Method:  bil_queue
+#
+# Purpose: If the appropriate criteria is met, generate a billing interface
+#          queue file for the patient
+#
+# Params:  None
+#
+# Returns: None
+sub bil_queue {
+  if ( $HST && $BILARC ) {
+    # Write to new trigger file
+     my $arguments = {
+       archive   => $HST,
+       interface => 'bil',
+       ibex      => $IBEX,
+       userid    => $DRS->get_field('num'),
+       source    => '92',
+       org       => $ORG
+     };
+
+     my $error = IBEX::Interfaces::Trigger::create( $arguments );
+     die $error if ( defined $error );
+  }
+
+  return;
+}
+
+# Method:  hie_queue
+#
+# Purpose: If the appropriate criteria is met, generate an HIE interface
+#          queue file for the patient
+#
+# Params:  None
+#
+# Returns: None
+sub hie_queue {
+  if ($GOTHIE && $OPTS->get_option(IBEX::OrgOptions::CCD_QUE_CPT_CODING()) eq 'Y') {
+    my $path = $ROOT . 'link' . $IBEX::DIR . 'hie' . $IBEX::DIR . $SITE;
+    IBEX::Utils::create_directory($path);
+    my $file = $path . $IBEX::DIR . $IBEX;
+    
+    require IBEX::Constants;
+    open my $queue, '>', $file;
+    my $DRS_TYPE = $DRS->is_physician() ? IBEX::Constants::ROLE_PHYSC() : IBEX::Constants::ROLE_ADMIN();
+    print $queue "92|$DRS_TYPE|$USER";
+    close $queue;
+  }
+}
+# Method:  check_valid_codes
+#
+# Purpose: Given a list icd codes, add valid icd codes to a provided list and
+#          return a comma-delimited string of invalid/incomplete codes
+#
+# Params:  0: Reference to the list where valid codes should be stored
+#          1: Reference to the list of codes to check
+#
+# Returns: Comma-delimited string of invalid codes
+sub check_valid_codes {
+  my ($valid_list, $check_list) = @_;
+
+  my @tmp;
+  foreach (@{$check_list}) {
+    # If icd code is incomplete, pass them separately from the invalid codes
+    if ($_ =~ /^valid(.*)/) {
+      push @{$valid_list}, $_;
+    } else {
+      push @tmp, $_;
+    }
+  }
+
+  return join ',', @tmp;
+}
+
+# Method:  chg_queue
+#
+# Purpose: If the appropriate criteria is met, generate a charge interface
+#          queue file for the patient
+#
+# Params:  None
+#
+# Returns: None
+sub chg_queue {
+  if ( $HST && $CHARTARC ) {
+    # Write to new trigger file
+     my $arguments = {
+       archive   => $HST,
+       interface => 'chg',
+       ibex      => $IBEX,
+       userid    => $DRS->get_field('num'),
+       source    => '92',
+       org       => $ORG
+     };
+
+     my $error = IBEX::Interfaces::Trigger::create( $arguments );
+     die $error if ( defined $error );
+  }
+
+  return;
+}
+
+# Method:  code_err
+#
+# Purpose: Add invalid and incomplete codes to the Chart Coding screen as
+#          hidden inputs
+#
+# Params:  0: CPT error string
+#          1: ICD error string
+#          2: Profee ICD error string
+#          3: SVC error string
+#          4: Valid codes string
+#
+# Returns: None. This routine exits.
+sub code_err {
+  my ($err_cpt, $err_icd, $err_proficd, $err_svc, $err_valid) = @_;
+
+  # Pass all invalid codes and incomplete icd codes to the chart coding screen as hidden variables.
+  print "Content-type:text/html\n\n";
+  print '<form method="POST" action="ibex91.ibx" name="forma">';
+  print hid('p',           $IBEX);
+  print hid('f',           'c');
+  print hid('err_cpt',     $err_cpt) if $err_cpt;
+  print hid('err_icd',     $err_icd) if $err_icd;
+  print hid('err_proficd', $err_proficd) if $err_proficd;
+  print hid('err_svc',     $err_svc) if $err_svc;
+  print hid('err_valid',   $err_valid) if $err_valid;
+  print hid('dx_type',     $DX_TYPE) if $DX_TYPE;
+  print '</form><script>document.forma.submit();</script></html>';
+
+  exit 0;
+}
+
+# Method:  ecd_queue
+#
+# Purpose: If the appropriate criteria is met, generate an ecode interface
+#          queue file for the patient
+#
+# Params:  None
+#
+# Returns: None
+sub ecd_queue {
+  if ( $HST && $ECDARC ) {
+    # Write to new trigger file
+    my $arguments = {
+      interface => 'ecd',
+      ibex      => $IBEX,
+      userid    => $DRS->get_field('num'),
+      source    => '92',
+      org       => $ORG
+    };
+
+    my $error = IBEX::Interfaces::Trigger::create( $arguments );
+    die $error if ( defined $error );
+  }
+
+  return;
+}
+
+# Method:  hid
+#
+# Purpose: Generate a string for a hidden input HTML element with a given
+#          name and value
+#
+# Params:  0: Hidden input name attribute value
+#          1: Hidden input value attribute value
+#
+# Returns: HTML element string
+sub hid {
+  my ($name, $value) = @_;
+
+  return "<INPUT TYPE=\"HIDDEN\" NAME=\"$name\" VALUE=\"$value\">\n";
+}
+
+sub is_outbound_cpt {
+  my $cpt = shift;
+
+  if ($cpt =~ /\S/ && $HST) {
+    return ($IDB->select_row('SELECT outbound_procedure FROM cpt WHERE code=?', $cpt)->{'outbound_procedure'} eq 'Y');
+  }
+
+  return 0;
+}
+
+# Method:  mod_lookup
+#
+# Purpose: Look up modifiers for codes
+#
+# Params:  0: string of Lookup ids
+#
+# Returns: String of modifiers found in the database
+sub mod_lookup {
+  my $ids = shift;
+
+  my $found;
+  return $found if length($ids) < 2;
+
+  my (@modlist, %modhash);
+  foreach my $num (1 .. MAX_CPT_MODS) {
+    my $mod = substr($ids, CPT_MOD_SIZE*($num-1), CPT_MOD_SIZE);
+    last if $mod !~ /\S/;
+    next if $modhash{$mod};
+    push @modlist, $mod;
+    $modhash{$mod} = 1;
+  }
+  return $found unless @modlist;
+
+  my $sql   = 'SELECT id FROM idx WHERE type=? AND status=? AND site=? AND id IN ('.(join ',', ('?') x @modlist).')';
+  while (my $idx_ref = $IDB->select_rows($sql, 'J', 'A', $HCPCSCS, @modlist)) {
+    $found .= $idx_ref->{'id'};
+  }
+
+  return $found;
+}
+
+# Method:  store_icd
+#
+# Purpose: Store icd codes for the patient
+#
+# Params: Hash ref with the following keys
+#          err: Reference to an array where errors should be stored
+#          num: Code number
+#          code: Code id
+#          prefix: Code prefix
+#          iprefix: Code incomplete prefix
+#          icdmd: icd MD level flag
+#          update: Update flag
+#
+# Returns: None. May add scalars to the array referenced in param 0
+sub store_icd {
+  my $icd_data = shift;
+
+  $icd_data->{'code'} =~ s/\s+$//;
+  return unless $icd_data->{'code'} =~ /\S/;
+
+  my $info = $IDB->select_row('SELECT name,valid,code_system FROM icd WHERE code=? AND code_system in(' . (join ',', ('?') x @CODE_SYSTEM). ')', 
+                              $icd_data->{'code'}, @CODE_SYSTEM
+  );
+
+  if ($info->{'name'} =~ /\S/) {
+    if ($info->{'code_system'} eq IBEX::CodeSystem::CUSTOM_DIAGNOSIS() || $info->{'valid'} ne 'I' || $INVALID || $icd_data->{'icdmd'} == 2) {
+      # If a valid code, or the checkbox is checked to override incomplete icd codes,
+      # then enter the codes for the patient
+      $info->{'service'}   = $icd_data->{'num'};
+      $info->{'alienkey'}  = $icd_data->{'code'};
+      $info->{'svctype'}   = (($icd_data->{'icdmd'} == 2) ? $MDVISITSVC : 0);
+      $info->{'riskgreen'} = IBEX::CodeSystem->new($info->{'code_system'})->get_oid;
+      $info->{'trxdate'}   = $TRXDATE;
+
+      if ($icd_data->{'update'}) {
+        # Change the previous entry code as specified when specified
+        $IDB->execute(
+          'UPDATE trx SET service=? WHERE ibex=? AND site=? AND type=? AND status=? AND service=?',
+          $icd_data->{'update'}, $IBEX, $SITE, 'Q', 'A', $icd_data->{'num'});
+      }
+      push @trxinfo, $info;
+    }
+    else {# The checkbox is not checked to override these incomplete codes, display a message
+      push @{$icd_data->{'err'}}, 'valid' . $icd_data->{'iprefix'} . $icd_data->{'code'};
+      $CODE_ERR = 1;
+    }
+  }
+  else {# If code is invalid
+    push @{$icd_data->{'err'}}, $icd_data->{'prefix'} . $icd_data->{'code'};
+    $CODE_ERR = 1;
+  }
+
+  return;
+}
+
+# Method:  trx
+#
+# Purpose: Generate trx records
+#
+# Params:  0: Reference to a hash of transaction data
+#
+# Returns: The result of IBEX::Transaction::add_transaction
+sub trx {
+  my $trxdata = shift;
+
+  # Set up the Default values
+  my %TRX = (
+    # 'service' is not initialized.  If it is not properly passed, this should fail.
+    'name'      => '',
+    'qty'       => 1,
+    'alienkey'  => '',
+    'dispense'  => '',
+    'amt'       => 0,
+    'face'      => '',
+    'svctype'   => 0,
+    'apc'       => '',
+    'rvu'       => 0,
+    'lvlpts'    => 0,
+    'cpt'       => '',
+    'riskred'   => '',
+    'riskgreen' => '',
+    'type'      => 'Q',
+    'trxdate'   => $CHARGE_DATE,
+  );
+
+  # Load the passed values that are to be written
+  foreach (keys %{$trxdata}) {
+    $TRX{$_} = $trxdata->{$_} if (defined $trxdata->{$_});
+  }
+
+  # Make any adjustments necessary
+  $TRX{'name'} = substr($TRX{'name'}, 0, 80);
+
+  # If the rvu does not exist and the charge code is service, try to get the rvu
+  if ($TRX{'service'} == 210 and $TRX{'rvu'} == 0) {
+    if ($TRX{'cpt'} =~ /\S/) {
+      $TRX{'rvu'} = $IDB->select_row('SELECT rvu FROM cpt WHERE code=?', $TRX{'cpt'})->{'rvu'};
+    }
+
+    # One more try to get the rvu
+    elsif ($TRX{'alienkey'} =~ /\S/) {
+      my $rvu = $IDB->select_row(
+        'SELECT rvu FROM svc INNER JOIN cpt ON svc.cpt=cpt.code WHERE svc.code=?',
+        $TRX{'alienkey'})->{'rvu'};
+      $TRX{'rvu'} = $rvu if ($rvu);
+    }
+  }
+
+  return IBEX::Transaction::add_transaction($IDB, $SITE, $IBEX, $USER, $PAT->get_all_fields(), \%TRX);
+}
+
+
+## Method:  find_row_js
+##
+## Purpose: js string for updating charge rowObject
+##
+## Params:  0 - losecs for the charge row
+##
+## Returns: js string that can update the necessary row
+sub find_row_js {
+  my $losecs = shift;
+  
+  my $row_id = TABLE_ID().'_row_'.$losecs;
+  my $js =<<JS;
+var rowElement = document.getElementById('$row_id');
+var rowObject = rowElement.rowObject ? rowElement.rowObject : new AjaxTableRow(rowElement);
+rowObject.disableEdit();
+rowObject.enableUpdate();
+JS
+
+  return $js;
+}
+
+# Method:  update_table_js
+# Purpose: js string for updating tableObject
+# Params:  none
+# Returns: js string
+sub update_table_js {
+  my $table_id = TABLE_ID();
+  my $js =<<JS;
+var tableElement = document.getElementById('$table_id');
+var tableObject = tableElement.tableObject ? tableElement.tableObject : new AjaxTable(tableElement);
+tableObject.setRefresh(false);
+JS
+}
+
+sub get_redirect_url {
+  my $url = join '&', map { $_ . '=' . $url_params{$_} } keys %url_params;
+  return 'ibex91.ibx?' . $url;
+}

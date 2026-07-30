@@ -1,0 +1,1581 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+use strict;
+use IBEX::die_handler;
+use IBEX::AUTH;
+use IBEX::EMR;
+use IBEX::EMR::Line;
+use IBEX::Escape;
+use IBEX::HTML::TEMPLATE;
+use IBEX::OrgOptions;
+use IBEX::Patient;
+use IBEX::Permission;
+use IBEX::Results::ProcessResultsFiles;
+use IBEX::Signatures::AuditEntry;
+use IBEX::Time;
+use IBEX::Utils;
+
+use constant {
+  PHYSICIAN_CHART  => IBEX::Permission::PHYSICIAN_CHART(),
+  NURSE_CHART      => IBEX::Permission::NURSE_CHART(),
+  CARE_COORD_CHART => IBEX::Permission::CARE_COORD_CHART(),
+};
+
+my ( $USER, undef, $IDB, $MP ) = IBEX::AUTH::ibexinit('ibex1m');
+
+our ($EMR, %SCRIBE, $SCRIBE, $scribe_cnt);
+
+my %SIGNS;   # For a given user, most recent sys_time at which chart was signed
+my %SENT;    # losecs values of sent orders, which cannot be moved or deleted
+my %SKIP;    # chartlines which have losecs values in %SENT and therefore cannot be moved or deleted
+my @DROPNAM; # repeated chart phrases
+my @SCORETYPES;
+my %FLAGTYPES;
+
+my ($WHAT, $DELETEONLY, $IBEX, $MOVETO, %MOVETXT);
+
+require 'lib34.ibx';
+
+foreach ( IBEX::Utils::get_params() ) {
+  my $NAM = $_->{'name'};
+  my $VAL = $_->{'val'};
+
+  if ( $NAM eq 'w' ) {
+    $WHAT = $VAL;
+  }
+  elsif ( $NAM eq 'e' ) {
+    $DELETEONLY = 'Y';
+  }
+  elsif ( $NAM eq 'p' ) {
+    $IBEX = substr( $VAL, 0, 14 );
+    $IBEX =~ tr/0-9//dc;
+  }
+  elsif ($NAM eq 'sc') {
+    $SCRIBE = 'Y';
+  }
+  elsif ($NAM eq 'sc_cnt') {
+  	$scribe_cnt = $VAL;
+  }
+  elsif ( $NAM eq 't' ) {
+    $MOVETO = substr( $VAL, 0, 14 );
+    $MOVETO =~ tr/0-9//dc;
+  }
+  elsif ( $NAM eq 'qq' ) {
+    foreach ( split /,/, $VAL ) {
+      $MOVETXT{$_} = 1;
+    }
+    next;
+  }
+}
+
+$WHAT = 'd' unless $WHAT eq 'q' || $WHAT eq 'qq' || $WHAT eq 's';
+
+my $DRS = $MP->drs()->get_all_fields();
+my $SITE = $DRS->{'site'};
+
+IBEX::Utils::wlr('U') if ( $DRS->{'grid'} eq '' );
+
+my $GRID = IBEX::Permission->new( $DRS->{'grid'} );
+my $num  = 0;
+
+IBEX::Utils::wlr('G') if ( !$GRID->is_write(PHYSICIAN_CHART) && !$GRID->is_write(NURSE_CHART) && !$GRID->is_write(CARE_COORD_CHART) );
+
+my $ORG = $MP->org()->get_all_fields();
+my $ROOT = $ORG->{'root'};
+my $VSCS = $ORG->{'vscs'};
+
+my $prog = "ibex4b.mpex?p=$IBEX&w=";
+if ( ( $DRS->{'type'} eq 'N' || $DRS->{'type'} eq 'S' ) && $GRID->is_write(NURSE_CHART) ) {
+  $prog .= $MP->org->org_options->is_PROCEDURES(IBEX::OrgOptions::DEFAULT_NURSE_TMPL()) ? 'P' : 'A';
+}
+elsif ( $DRS->{'type'} eq 'D' && $GRID->is_write(PHYSICIAN_CHART) ) {
+  $prog .= 'C';
+}
+elsif ( $GRID->is_write(CARE_COORD_CHART) ) {
+  $prog .= 'CC';
+}
+else {
+  $prog = "ibex5b.mpex?p=$IBEX&w=S";
+}
+
+my $idxtype;
+if ( $WHAT eq 'q' ) {
+  $idxtype = 'AV';
+}
+elsif ( $WHAT eq 'qq' ) {
+  $idxtype = 'Y';
+}
+
+if ($idxtype) {
+  my $sql = "SELECT id,name,misc,type,misc2 FROM idx WHERE site=$ORG->{nctcs} AND type='$idxtype' AND status='A' ORDER BY name";
+  while ( my $res = $IDB->select_rows($sql) ) {
+    if ( $res->{'type'} eq 'AV' ) {
+      push( @DROPNAM, $res->{'name'} );
+      next;
+    }
+    else {
+      if ( substr( $res->{'misc'}, 7, 1 ) eq 'Y' ) {
+        push( @SCORETYPES, $res->{'id'} );
+      }
+      $FLAGTYPES{ $res->{'id'} } = $res->{'misc2'};
+    }
+  }
+
+  $sql = "SELECT losecs FROM trx WHERE site=$SITE AND ibex='$IBEX' AND status='S'";
+  while ( my $res = $IDB->select_rows($sql) ) {
+    $SENT{ $res->{'losecs'} } = 1;
+  }
+}
+
+my $patient;
+my $pat = $MP->pat($IBEX);
+if ($pat) {
+  $patient = $pat->get_all_fields();
+}
+
+my $TABLE = 'pat';
+if ($pat->archived) {
+  $TABLE = 'hst';
+}
+
+my $TRXDATE = IBEX::Time::timestamp_no_seconds();
+my $TRXDAY  = (localtime)[6];
+
+$EMR = IBEX::EMR->new($patient->{'site'}, $patient->{'ibex'}, { 'idb' => $IDB });
+scribe_perm_lookup($EMR->get_users());
+
+if ($SCRIBE eq 'Y') {
+  my (@DATS, @POSTS, @NEW_ENTRY, @ORIG_LINE);
+  foreach ( @{$EMR->get_emr_lines()} ) {
+    push @DATS, $_;
+  }
+
+  my $scribe_done = 0;
+  my %section_done;
+  foreach my $line ( @DATS ) {
+    my $line_match_scribe = match_line_by($line, 'scribe');
+    my $line_match_move   = match_line_by($line, 'move');
+    next unless $MOVETXT{$line_match_move};
+
+    if (exists $SCRIBE{$line->{'user'}}) {
+      foreach ( keys %MOVETXT ) {
+        my $movetxt_scribe = match_line_by($_, 'scribe');
+
+        if ($line_match_scribe eq $movetxt_scribe && !$section_done{$line_match_move}) {
+          push @POSTS, $line;
+          push @ORIG_LINE, $line->{'line_number'};
+          $section_done{$line_match_move} = 1;
+          # We have to skip these sections because everything is treated as one entry so the scribe_done count is accurate
+          next if ($line->{'nct'} == IBEX::EMR::NCT_FLOWSHEET_VS() && $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET());
+          next if ($line->{'nct'} == IBEX::EMR::NCT_TRIAGE() && $line->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS());
+          next if ($line->{'nct'} == IBEX::EMR::NCT_FLOWSHEET() && $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB());
+          $scribe_done++;
+        }
+      }
+    }
+  }
+
+  my $system_time = IBEX::Time::timestamp();
+  foreach (@POSTS) {
+    push @NEW_ENTRY, { 'sys_time'      => $system_time,
+                       'user'          => $USER,
+                       'inactive_user' => $_->{'user'},
+                       'user_time'     => $_->{'user_time'},
+                       'nct'           => $_->{'nct'},
+                       'section'       => $_->{'section'},
+                       'part'          => $_->{'part'},
+                       'data'          => $_->{'data'},
+                     };
+  }
+
+  $EMR->inactive(@ORIG_LINE)    if (@ORIG_LINE && @NEW_ENTRY);
+  $EMR->write_lines(@NEW_ENTRY) if (@NEW_ENTRY);
+
+  if ($scribe_done == $scribe_cnt) {
+    if ($patient->{'scribe_status'} ne '' || $patient->{'scribe_status'} ne 'NULL') {
+      $IDB->execute('UPDATE ' . $TABLE . ' SET scribe_status=? WHERE ibex=? AND site=?', '', $IBEX, $SITE);
+    }
+  }
+  
+  my $signature_audit = IBEX::Signatures::AuditEntry->new({
+      'db' => $IDB,
+      'ibex' => $IBEX,
+      'user' => $USER,
+      'site' => $SITE
+    });
+  $signature_audit->save();
+  
+  IBEX::Utils::loc("ibex70.mpex?f=d&p=$IBEX&scribe=$system_time");
+}
+
+if ( $WHAT eq 'qq' ) {
+  my $NEWDATE = $TRXDATE . '00';
+  my $PREV    = '';
+  my $LOSECS;
+
+  # Destination chart.  The chart object needs to be visible throughout this if block, but is only defined for a move (as opposed to a delete).
+  my $EMR_moveto;
+  $EMR_moveto = IBEX::EMR->new($SITE, $MOVETO) if $MOVETO;
+  my @chartlines_moveto; # Used for scoring, which is why we can't just do a get_emr_lines() as needed.
+
+  if ( $DELETEONLY ) {
+    $LOSECS = 1;
+  }
+  else {
+    $LOSECS = IBEX::Time::diff_seconds($MOVETO);
+    my $pat = $MP->pat($MOVETO);
+    if ($pat) {
+      $patient = $pat->get_all_fields(); # If we are moving data, then all the trx table updates below should be pointing to the new patient.
+    }
+
+    # Protect against a 'move' making an entry timestamped earlier than ones already entered.....
+    # Avoids possibility of doing two moves within the same minute, improperly duplicating timestamps...
+    foreach my $chartline (@{$EMR_moveto->get_active_emr_lines()}) {
+      push(@chartlines_moveto, $chartline);
+      my $date = $chartline->{'sys_time'};
+      $NEWDATE = $date + 1 if ( $date > $NEWDATE );
+    }
+  }
+
+  # Read the file.  Also determine which entries will cause other entries to not be moved (by 'key').
+  foreach my $chartline (@{$EMR->get_emr_lines()}) {
+    ## collect all the signed dates
+    $SIGNS{$chartline->{'user'}} = $chartline->{'sys_time'} if $chartline->{'nct'} eq IBEX::EMR::NCT_DIG_SIG;
+
+    my $line_match_move = match_line_by($chartline, 'move');
+
+    ## collect the losecs times and check to see if it was sent across the interface
+    ## if it was we need to skip it and not move it or delete it
+    my @LSX = split(/\&/, $chartline->{'losecs'});
+    foreach (@LSX) {
+      $SKIP{$line_match_move} = 1 if $SENT{$_};
+    }
+  }
+
+  my @DATS = @{$EMR->get_active_emr_lines()};
+  my @NEWS;
+
+  # Inactivate entries being deleted/moved. Also create list of entries to be moved to the destination chart.
+  my @ORIG_IA = ();
+  my ( %uniq_sections, %section_cnt, %section_done, %delete_done );
+
+  my $scribe_done = 0;
+  my ( @results_data, @deleted_entries, %NEWS_SYS, %LSXSWAP );
+  for my $chartline (@DATS) {
+    my $usr_chtnum = match_line_by($chartline);
+    my $line_match_move = match_line_by($chartline, 'move');
+
+    next
+      if $SKIP{$line_match_move}
+        || $chartline->{'user'} ne $USER
+        || $SIGNS{$chartline->{'user'}} >= $chartline->{'sys_time'};
+
+    if ($chartline->{'nct'} eq IBEX::EMR::NCT_RESULTS()) {
+      push(@results_data, $chartline);
+    RESULT_LINES: foreach my $move (grep {/^rl=\d+$/} keys %MOVETXT) {
+        my $result_line = substr($move,3);
+        for my $data_segment (@{IBEX::EMR::Line->new($chartline)->data()}) {
+          if ($data_segment->chart_writer() eq 'M' && $data_segment->value() =~ /^1-($result_line)$/) {
+            $line_match_move = $move;
+            last RESULT_LINES;
+          }
+        }
+      }
+    }
+
+    foreach ( keys %MOVETXT ) {
+      my $movetxt  = match_line_by($_);
+
+      if ( $usr_chtnum eq $movetxt && !$section_done{$line_match_move} ) {
+        $section_cnt{$usr_chtnum}++;
+        $section_done{$line_match_move} = 1;
+        $scribe_done++ if (exists $SCRIBE{$chartline->{'user'}});
+      }
+    }
+
+    next unless ( $MOVETXT{$line_match_move} );
+
+    # Set the inactive flag in the current 'pat' entry array.
+    push( @ORIG_IA, $chartline->{'line_number'} );
+    $chartline->{'status'} = IBEX::EMR::INACTIVE(); # Does not affect emr file, @DATS only used for remove_clinical_ids() and scr() after this.
+
+    # Create the new list of entries. 'delete' only needs this for checking whether anything can be deleted.
+    push @deleted_entries, $chartline;
+
+    if ( $line_match_move ne $PREV ) {
+      # Check if there is a flowsheet to flowsheet attr or a template vital sign to flowsheet comparison.
+      # If there is one, don't increment the sys_time($NEWDATE) since the three lines should have the same sys_time.
+      # Unequal sys_times was breaking the move operation (back and forth).
+      if ( ( $PREV !~ /${\IBEX::EMR::SECT_FLOWSHEET}/ || $line_match_move !~ /${\IBEX::EMR::SECT_FLOWSHEET_ATTRIB}/ ) &&
+           ( $PREV !~ /${\IBEX::EMR::SECT_VITAL_SIGNS}/ || $line_match_move !~ /${\IBEX::EMR::SECT_FLOWSHEET}/ ) ) {
+        $NEWDATE++;
+      }
+      $PREV = $line_match_move;
+    }
+
+    my $new_chartline = {%{$chartline}}; # Copy of original, to be modified and moved to another patient.
+    $new_chartline->{'status'} = '';
+    my $old_sysdate = $new_chartline->{'sys_time'};
+    $new_chartline->{'sys_time'} = $NEWDATE;
+    my $NEWLOSECS = '';
+
+    my @LSX = split( /\&/, $new_chartline->{'losecs'} );
+    foreach (@LSX) {
+      $LSXSWAP{$LOSECS} = $_;
+      $NEWLOSECS .= $LOSECS . '&';
+      $LOSECS++;
+    }
+
+    if ($NEWLOSECS) {
+      chop $NEWLOSECS;
+      $new_chartline->{'losecs'} = $NEWLOSECS;
+    }
+
+    push( @NEWS, $new_chartline );
+    $NEWS_SYS{ $new_chartline->{'line_number'} } = $old_sysdate;
+
+    if ( !$delete_done{$line_match_move} ) {
+      $uniq_sections{$usr_chtnum}++;
+      $delete_done{$line_match_move} = 1;
+    }
+  }
+
+  my %removed_results;
+  if (@results_data && @NEWS) {
+    my $parsed_results = parse_results(\@results_data);
+    my @targets;
+
+    foreach my $test (@{$parsed_results}) {
+      foreach my $result (@{$test->{'rows'}}) {
+        next unless exists $MOVETXT{'rl=' . $result->{'line'}};
+        my $target = [];
+        for my $matched_segment (map{$_->{'val'}} @{$result->{'data'}}) {
+          my $this_chart_writer = $matched_segment->chart_writer();
+          my $this_value = $matched_segment->value();
+          push @$target, {'chart_writer' => qr/^\Q$this_chart_writer\E$/,
+                          'value'        => qr/^\Q$this_value\E$/,
+                         };
+        }
+        push @targets, $target;
+      }
+    }
+
+    my @NEWS_deleted_results;
+    foreach my $new_chartline (@NEWS) {
+      next if $new_chartline->{'nct'} ne IBEX::EMR::NCT_RESULTS();
+
+      my $parsed_new_chartline = IBEX::EMR::Line->new($new_chartline);
+      my @data_segments = @{$parsed_new_chartline->data()};
+      for my $target (@targets) {
+        # If this line matches data we want to remove, strip out the data
+        my @matches = IBEX::EMR::Line::match_data_segments(\@data_segments, $target);
+        if (@matches) {
+          my %deletes;
+          for my $matching_sequence (@matches) {
+            my @match_indices = map {$_->{'index'}} @{$matching_sequence};
+            @deletes{@match_indices} = ();
+            $matching_sequence->[-1]{'val'}{'value'} =~ /^1-(\d+)$/;
+            my $result_line = $1;
+            $removed_results{$result_line}++;
+          }
+          @data_segments = @data_segments[grep {!exists($deletes{$_})} 0..$#data_segments];
+        }
+      }
+
+      # If all results have been removed from the line, omit it.
+      if (grep {$_->chart_writer() eq 'M' && $_->value() =~ /^1-\d+$/} @data_segments) {
+        $parsed_new_chartline->data(\@data_segments);
+        push @NEWS_deleted_results, $parsed_new_chartline->emr_line();
+      }
+    }
+    @NEWS = @NEWS_deleted_results if $DELETEONLY;
+  }
+
+  my %section_complete;
+  foreach ( keys %section_cnt ) {
+    $section_complete{$_} = 1
+      if $section_cnt{$_} == $uniq_sections{$_};
+  }
+
+  # If nothing changed, exit with a message.
+  unless (@NEWS || %removed_results ) {
+    $MP->editchecks('No documentation changed');
+    print $MP->get_display(), $MP->bottom();
+    exit;
+  }
+
+  # Re-write the original 'pat' chart with the moved/deleted entries marked inactive.
+  $EMR->inactive(@ORIG_IA);
+  IBEX::CHART::on_chart_write($IDB, $IBEX, $USER, $SITE, $ORG);
+  scr($IBEX, \@DATS);
+  remove_clinical_ids(\@deleted_entries) if $DELETEONLY;
+
+  # Write update results entries to the chart after inactivating originals
+  if ( %removed_results ) {
+    $EMR->write_lines(@NEWS);
+    IBEX::Results::ProcessResultsFiles::remove_posted_results_from_db($patient->{'ibex'}, $patient->{'site'}, [keys %removed_results]);
+  # Write the 'move' entries to the destination chart.
+  }
+  elsif ( !$DELETEONLY ) {
+    $EMR_moveto->write_lines(@NEWS);
+    push(@chartlines_moveto, @NEWS);
+    foreach my $new_chartline (@NEWS) {
+      move_clinical_ids($MOVETO, \@NEWS, \%NEWS_SYS);
+    }
+    scr($MOVETO, \@chartlines_moveto); # Calculates overall scores for destination patient, using original chart lines plus moved
+  }
+
+  my %DONE;
+  foreach my $chartline (@NEWS) {
+    if ( $chartline->{'nct'} > 199 ) {
+      my $usr_chtnum = match_line_by($chartline);
+
+      unless ( $DONE{$usr_chtnum} ) {
+        my $curribx = $IBEX;
+        my ( $movetoibx, $movetopts );
+
+        if ( !$DELETEONLY ) {
+          my $res = $IDB->select_row("SELECT ibex,lvlpts FROM trx WHERE site=$SITE AND ibex='$MOVETO' AND usr=$USER AND type='I' " .
+                                  "AND service=$chartline->{'nct'} AND STATUS='A'");
+          $movetoibx = $res->{'ibex'};
+          $movetopts = $res->{'lvlpts'};
+        }
+
+        my $SQL;
+        if ( $section_complete{$usr_chtnum} ) {
+          if ( $DELETEONLY ) {
+            $SQL = "UPDATE trx SET status='I',usrchg=$USER,datechg='$TRXDATE'";
+          }
+          else {
+            my $ibex_dt = substr($MOVETO,0,4) . '-' . substr($MOVETO,4,2) . '-' . substr($MOVETO,6,2) . ' ' . substr($MOVETO,8,2) . ':' . substr($MOVETO,10,2) . ':' . substr($MOVETO,12,2);
+            if ( !$movetoibx ) {
+              $SQL = "UPDATE trx SET ibex='$MOVETO',losecs=$LOSECS,trxdate='$TRXDATE',trxday=$TRXDAY,
+                    bed='$patient->{bed}',ward='$patient->{ward}',dept='$patient->{dept}',
+                    doctor=$patient->{doctor},resident=$patient->{resident},nurse=$patient->{primarynurse},
+                    extender=$patient->{extender},drextender=$patient->{drextender},ibex_dt='$ibex_dt'";
+            }
+            else {
+              my $res = $IDB->select_row("SELECT lvlpts FROM trx WHERE site=$SITE AND ibex='$IBEX' AND usr=$USER AND type='I' " .
+                                      "AND service=$chartline->{'nct'} AND STATUS='A'");
+
+              my $oldlvlpts = $res->{'lvlpts'};
+              my $newlvlpts = $movetopts + $oldlvlpts;
+
+              $IDB->execute("UPDATE trx SET status='I',usrchg=$USER,datechg='$TRXDATE' WHERE site=$SITE AND ibex='$IBEX' AND usr=$USER " .
+                            "AND type='I' AND service=$chartline->{'nct'} AND STATUS='A'");
+              $curribx = $MOVETO;
+
+              # on a move, ensure that ibex_dt is set
+              $SQL     = "UPDATE trx SET lvlpts=$newlvlpts,usrchg=$USER,datechg='$TRXDATE',ibex_dt='$ibex_dt'";
+            }
+          }
+        } else {
+          my $nctpts = $IDB->select_row("SELECT lvlpts FROM nct WHERE num=$chartline->{'nct'} AND site=$SITE")->{'lvlpts'};
+
+          my $res = $IDB->select_row("SELECT lvlpts FROM trx WHERE site=$SITE AND ibex='$IBEX' AND usr=$USER AND type='I' " .
+                                     "AND service=$chartline->{'nct'} AND STATUS='A'");
+          my $oldlvlpts = $res->{'lvlpts'};
+          my $removepts = $nctpts * $uniq_sections{$usr_chtnum};
+          my $newlvlpts = $oldlvlpts - $removepts;
+
+          $newlvlpts = ( $newlvlpts < 0 ) ? 0 : $newlvlpts;
+
+          $IDB->execute("UPDATE trx SET lvlpts=$newlvlpts,usrchg=$USER,datechg='$TRXDATE' WHERE site=$SITE AND ibex='$IBEX' AND usr=$USER " .
+                        "AND type='I' AND service=$chartline->{'nct'} AND STATUS='A'");
+
+          if ( !$DELETEONLY ) {
+            if ( !$movetoibx ) {
+              require IBEX::Transaction;
+              # on a move, add a new trx entry
+              my %trx_dflt;
+              @trx_dflt{'losecs','trxdate','trxday','status','usrchg','datechg','lvlpts','type','service','svctype','face','amt','qty','mins','name','thrudate','tid','alienkey','dispense'} =
+                       ($LOSECS,$TRXDATE,$TRXDAY,'A',$USER,$TRXDATE,$removepts,'I',$chartline->{'nct'},0,'','.00',1,0,$chartline->{'section'},'','','A','');
+              my $trx_losecs = IBEX::Transaction::add_transaction($IDB, $SITE, $MOVETO, $USER, $patient, \%trx_dflt);
+            }
+            else {
+              $curribx = $MOVETO;
+
+              my $addpts = $movetopts + $removepts;
+
+              # on a move, ensure that ibex_dt is set
+              my $ibex_dt = substr($curribx,0,4) . '-' . substr($curribx,4,2) . '-' . substr($curribx,6,2) . ' ' . substr($curribx,8,2) . ':' . substr($curribx,10,2) . ':' . substr($curribx,12,2);
+              $SQL = "UPDATE trx SET lvlpts=$addpts,usrchg=$USER,datechg='$TRXDATE',ibex_dt='$ibex_dt'";
+            }
+          }
+        }
+
+        if ($SQL) {
+          $SQL .= " WHERE site=$SITE AND ibex='$curribx' AND usr=$USER AND type='I' AND service=$chartline->{'nct'} AND STATUS='A'";
+          $IDB->execute($SQL);
+        }
+
+        $DONE{$usr_chtnum} = 1;
+        $LOSECS++;
+      }
+    }
+
+    my @LSX = split /\&/, $chartline->{'losecs'};
+    foreach (@LSX) {
+      my $SQL;
+      if ( $DELETEONLY ) {
+        $SQL = "UPDATE trx SET status='I',usrchg=$USER,datechg='$TRXDATE'";
+      }
+      else {
+        my $ibex_dt = substr($MOVETO,0,4) . '-' . substr($MOVETO,4,2) . '-' . substr($MOVETO,6,2) . ' ' . substr($MOVETO,8,2) . ':' . substr($MOVETO,10,2) . ':' . substr($MOVETO,12,2);
+        $SQL = "UPDATE trx SET ibex='$MOVETO',losecs=$_,trxdate='$TRXDATE',trxday=$TRXDAY,
+                bed='$patient->{bed}',ward='$patient->{ward}',dept='$patient->{dept}',
+                doctor=$patient->{doctor},resident=$patient->{resident},nurse=$patient->{primarynurse},
+                extender=$patient->{extender},drextender=$patient->{drextender},ibex_dt='$ibex_dt'";
+      }
+
+      $SQL .= " WHERE site=$SITE AND ibex='$IBEX' AND usr=$USER AND losecs=$LSXSWAP{$_}";
+      $IDB->execute($SQL);
+      $LOSECS++;
+    }
+  }
+
+  if ($scribe_done == $scribe_cnt) {
+    if ($patient->{'scribe_status'} ne '' || $patient->{'scribe_status'} ne 'NULL') {
+      $IDB->execute('UPDATE ' . $TABLE . ' SET scribe_status=? WHERE ibex=? AND site=?', '', $IBEX, $SITE);
+    }
+    if ( !$DELETEONLY ) {
+      $IDB->execute('UPDATE ' . $TABLE . ' SET scribe_status=? WHERE ibex=? AND site=?', 'E', $MOVETO, $SITE);
+    }
+  }
+
+  ## update patient header
+  $EMR->reload_emr();
+  update_vitals($IBEX, $EMR);
+
+  IBEX::CHART::on_chart_write( $IDB, $IBEX, $USER, $SITE, $ORG );
+
+  ## update patient header for the patient the vitals were moved to
+  if ( !$DELETEONLY ) {
+    $EMR_moveto->reload_emr();
+    update_vitals($MOVETO, $EMR_moveto);
+  }
+
+  IBEX::Utils::loc('ibex70.mpex?f=d&p=' . ($MOVETO || $IBEX));
+}
+
+$MP->set_all_params(
+  'screen_name' => 'Charting',
+  'onload'      => 'resizeMoveDeleteContent()',
+  'javascript'  => '/javascript/chart_menu.js',
+  'no_fixed_header' => 1,
+);
+
+my $tmpl = IBEX::HTML::TEMPLATE::create('ibex1m.tmpl');
+
+if ($IBEX) {
+  $tmpl->param( show_menu => IBEX::CHARTING::menu( $ROOT, $USER, $SITE, $IBEX, $GRID, $patient, $ORG ) );
+}
+
+$tmpl->param(
+  'pat_num'      => $IBEX,
+  'move_to'      => $MOVETO,
+  'delete_only'  => ( $DELETEONLY eq 'Y' ),
+  'delete_label' => 'Delete',
+  'move_label'   => 'Move',
+  'delete_txt'   => 'Select documentation to delete',
+  'doc_sel'      => 'Select Documentation:',
+  'pat_sel'      => 'Select a patient',
+  'document_sel' => 'Select Documentation',
+  'doc_pat_sel'  => 'Select Documentation and Patient',
+  'default_loc'  => $prog,
+);
+
+if ( $WHAT eq 'd' || $WHAT eq 'q' || $WHAT eq 's' ) {
+  my @DATS;
+  $tmpl->param( doc_select => 1 );
+  my $action = 'Delete';
+  if ($WHAT eq 's') {
+    $tmpl->param('scribe_label' => 'Scribe Documentation:');
+    $tmpl->param('scribe_perm' => $GRID->is_write(IBEX::Permission::SCRIBE()));
+    $action = 'Take Ownership'
+  }
+
+  my @results_data;
+  foreach my $line ( @{$EMR->get_active_emr_lines()} ) {
+    if ($WHAT eq 's') {
+    	next if !exists $SCRIBE{$line->{'user'}};
+    } else {
+      next if $line->{'user'} ne $USER;
+    }
+
+    if ( $line->{'nct'} eq IBEX::EMR::NCT_DIG_SIG() ) {
+      $SIGNS{ $line->{'user'} } = $line->{'sys_date'};
+      next;
+    }
+
+    next if $line->{'section'} eq IBEX::EMR::SECT_ADMIN();
+
+    my $MATCH = 'N';
+
+    if ( grep { $line->{'nct'} eq $_ } (IBEX::EMR::NCT_ROS,
+                                        IBEX::EMR::NCT_PAST_MEDICAL_HISTORY,
+                                        IBEX::EMR::NCT_PHYSICAL_EXAM) ) {
+      $MATCH = 'Y';
+    }
+    elsif ( $line->{'nct'} eq IBEX::EMR::NCT_RESULTS() ) {
+      push(@results_data, $line);
+      next;
+    }
+    elsif ( grep { $line->{'nct'} eq $_ } (IBEX::EMR::NCT_EKG_INTERPRETATION,
+                                           IBEX::EMR::NCT_DOCTOR_NOTES,
+                                           IBEX::EMR::NCT_LAB_INTERPRETATION,
+                                           IBEX::EMR::NCT_RAD_INTERPRETATION,
+                                           IBEX::EMR::NCT_NURSE_NOTES,
+                                           IBEX::EMR::NCT_NURSE_PROC_RESTRAINT,
+                                           IBEX::EMR::NCT_NURSE_PROC_SEDATION,
+                                           IBEX::EMR::NCT_CALL_BACK,
+                                           IBEX::EMR::NCT_ATTENDING,
+                                           IBEX::EMR::NCT_ADDENDUM,
+                                           IBEX::EMR::NCT_PHYSICIAN_ADDENDUM,
+                                           IBEX::EMR::NCT_COMMUNICATIONS,
+                                          )) {
+      $MATCH = 'Y';
+    }
+    elsif ( $line->{'nct'} > 399 ) {
+      $MATCH = 'Y';
+    }
+
+    next if $MATCH eq 'N';
+
+    my $line_match_skip = match_line_by($line, 'skip');
+    my @LSX = split /\&/, $line->{'losecs'};
+
+    foreach (@LSX) {
+      $SKIP{$line_match_skip} = 1 if $SENT{$_};
+    }
+
+    push @DATS, $line;
+  }
+
+  # Results cannot be moved. They can only be deleted. If the user is on the
+  # view screen, turn the results data into something that the delete screen
+  # can display, and add them to the array of chart lines.
+  if ($WHAT eq 'q') {
+    my $results = parse_results(\@results_data, 1);
+
+    # Determine which (if any) results have been archived. Archived results
+    # cannot be deleted.
+    my @lines = map { $_->{'line'} } @{$results};
+    my $sql = 'SELECT line_num FROM ' . IBEX::Results::ProcessResultsFiles::RESULTS_ARCHIVE_DB() . '..' .
+      IBEX::Results::ProcessResultsFiles::RESULTS_TABLE() . ' WHERE ibex=? AND site=? AND line_num IN(' . join(',', (('?') x @lines)) . ')';
+    my %archived_results;
+    while(my $res = $IDB->select_rows($sql, $IBEX, $SITE, @lines)) {
+      $archived_results{$res->{'line_num'}} = 1;
+    }
+    foreach(@{$results}) {
+      push(@DATS, $_->{'dat'}) unless exists $archived_results{$_->{'line'}};
+    }
+  }
+
+
+  $tmpl->param( data_to_delete => 1 ) if (@DATS);
+  $tmpl->param( doc_label      => 'Documentation:' );
+  $tmpl->param( sel_desel      => 'Select/Clear All' );
+
+  my %delsec;
+
+  for my $chartline ( @DATS ) {
+    next if $SIGNS{$USER} ge $chartline->{'sys_time'} || $WHAT eq 's' && $SIGNS{$chartline->{'user'}} > $chartline->{'systime'};
+    next if ( $SKIP{ match_line_by($chartline, 'skip') } );
+
+    my $part = $chartline->{'part'} ? $chartline->{'part'} : IBEX::EMR::SECT_VITAL_SIGNS;
+
+    my $chartline_copy_for_match = {%{$chartline}};
+
+    my $parsed_line = IBEX::EMR::Line->new($chartline);
+    my @PAIRS = @{$parsed_line->data()};
+
+    # For results data, start off the line with a number that is incremented
+    # so that when sorting occurs, results will appear in the same order that
+    # they appear on that chart.
+    my $result_counter = 0;
+    if ($chartline->{'nct'} eq IBEX::EMR::NCT_RESULTS()) {
+      my $result_line = $PAIRS[-1]->{'value'};
+      $result_line =~ s/1-(\d+)/$1/;
+      $chartline_copy_for_match->{'part'} = sprintf('%04d', $result_counter++) . 'rl=' . $result_line;
+    }
+
+    my $line_match_move = match_line_by($chartline_copy_for_match, 'move');
+
+    my $divhead;
+    if ($chartline->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS()) {
+      my %vs;
+      my %vs_value;
+      my %vs_attribute;
+      for ( @{$parsed_line->data()} ) {
+        my $val_id = $_->{'javascript'};
+        $val_id =~ s/^VVE//;
+        if ( $val_id =~ /^A([^_]*)/ ) {
+          my $key = $1;
+          $key =~ s/^(BP).*$/$1/;
+          push @{$vs_attribute{$key}}, $_->{'value'};
+        }
+        else {
+          my $vs_id = $val_id eq 'BPS' || $val_id eq 'BPD' ? 'BP' : $val_id;
+          $vs{$vs_id} = 1;
+          $vs_value{$vs_id}{$val_id} = $_->{'value'};
+        }
+      }
+      
+      my @parts;
+      for ( 'BP', 'MAP', 'Pulse', 'Resp', 'Temp', 'Pain', , 'O21', 'EndTidal' ) {
+        if ( $vs{$_} ) {
+          my $name = $_;
+          $name = 'O2 sat' if $name eq 'O21';
+          $name = 'End-Tidal C02' if $name eq 'EndTidal';
+          my $part = $name . ': ';
+          if ( $_ eq 'BP' ) {
+            $part .= $vs_value{$_}{'BPS'} . '/' . $vs_value{$_}{'BPD'};
+          }
+          else {
+            $part .= $vs_value{$_}{$_};
+          }
+          
+          if ( exists $vs_attribute{$_} ) {
+            $part .= ' (' . join ( ', ', @{$vs_attribute{$_}} ) . ')';
+          }
+          
+          push @parts, $part;
+        }
+      }
+      $divhead = join ( ', ', @parts );
+    }
+    else {
+      $divhead = cht(@PAIRS);
+      # Code higher in this block converts the slash to markup distinguishing systolic from diastolic, but then cht returns them as comma-separated.
+      $divhead =~ s/(BP: \d+), (\d+)/$1\/$2/;
+      $divhead =~ s/^\s+//;
+      $divhead = IBEX::Escape::chart_unescape($divhead);
+      $divhead =~ s/(?:\n,)?\s*,\s*\n/<br>/g;
+      $divhead =~ s/\n,\s+,/<br>/g;
+      $divhead =~ s/<\/?(?:td|tr|div|pre)>//gi;
+      $divhead =~ s/(?:<LF>\n?)+/<BR>/g;
+    }
+  
+    $delsec{$line_match_move}{$part} = $divhead;
+    $delsec{$line_match_move}{'user_time'} = $chartline->{'user_time'};
+  }
+
+  my @del;
+  my $CTR  = 0;
+  my $PREV = '';
+  for my $line_match_move ( sort { $a cmp $b } keys %delsec ) {
+    my %del;
+
+    if ( $line_match_move ne $PREV ) {
+      $del{scribe} = ($WHAT eq 's');
+      $del{section_cnt}  = $CTR;
+
+      # This actually yields a garbled chartline: the values sent to %MOVETXT look like "sys_time:user:doc_id|nct|section|part", so this will have a doc_id
+      # value in the 'losecs' field.  But we only need the header, user, nct, and section fields anyway; and header is preserved as it was in the input.
+      my $line_match_asif_chart = IBEX::EMR::emr_line($line_match_move);
+
+      # Display timestamp/user next to the scribe entries when MD views them on the scribe view pane
+      $del{section_date} = IBEX::Time::date2str($delsec{$line_match_move}->{'user_time'}) . ' ' . $SCRIBE{$line_match_asif_chart->{'user'}} if ($WHAT eq 's');
+      $del{section_name} = $line_match_asif_chart->{'section'};
+      $del{section_val}  = $line_match_move;
+
+      # For results, only send the result line number to the backend.
+      if ($line_match_asif_chart->{'nct'} eq IBEX::EMR::NCT_RESULTS()) {
+        $del{section_val} =~ s/^.*\d+(rl=\d+)$/$1/;
+      } else {
+        if ( $line_match_asif_chart->{'part'} eq IBEX::EMR::SECT_VITAL_SIGNS() ) {
+          $del{section_val} .= ',' . join('|', $line_match_asif_chart->{'header'}, IBEX::EMR::NCT_FLOWSHEET(), IBEX::EMR::SECT_FLOWSHEET(), '');
+        }
+        $del{section_val} .= ',' . join('|', $line_match_asif_chart->{'header'}, IBEX::EMR::NCT_FLOWSHEET(), IBEX::EMR::SECT_FLOWSHEET_ATTRIB(), '');
+      }
+
+      $PREV = $line_match_move;
+      $CTR++;
+    }
+
+    my @deldata;
+    for my $part ( sort { $a cmp $b } keys %{ $delsec{$line_match_move} } ) {
+      push @deldata, {
+        'subsection_nam'  => $part,
+        'subsection_data' => $delsec{$line_match_move}->{$part},
+        } if ($part ne 'user_time');
+    }
+
+    $del{section_data} = \@deldata;
+    push @del, \%del;
+  }
+  $tmpl->param(scribe_cnt => $CTR);
+
+  $tmpl->param( section_details => \@del );
+  $action = 'Move' if ( $WHAT eq 'd' );
+  if ( $WHAT eq 'd' && @DATS ) {
+    $tmpl->param( {
+        pat_select        => 1,
+        patient_selection => 'Select a patient',
+        pat_label         => 'Patient',
+        bed_label         => 'Bed',
+        age_label         => 'Age',
+        complaint_label   => 'Complaint',
+        ascsort_label     => 'Ascending sort',
+      }
+    );
+
+    my $row = 0;
+    my @move;
+    my $sql = "SELECT ibex,lname,fname,mname,suffix,age,ageunits,gender,complaint,bed,ward,dept,ward2 FROM pat WHERE site=$SITE AND ibex<>'$IBEX' ORDER BY lname,fname,mname";
+    while ( my $data = $IDB->select_rows($sql) ) {
+      my $patage = $data->{'age'};
+      $patage .= $data->{'ageunits'} unless $data->{'ageunits'} eq 'Y';
+      $patage = ' ' if ( $patage eq '0' );
+
+      my $tr_class = 'data_row' . ( $row % 2 );
+      my $patient = IBEX::Patient->new('ibex' => $data, 'site' => $ORG);
+      push @move, {
+        'tr_class'   => $tr_class,
+        'pat_id'     => $data->{'ibex'},
+        'pat_name'   => $patient->get_name($data),
+        'dept'       => ( ( $ORG->{'maxdepts'} > 1 ) ? $data->{'dept'} : undef ),
+        'ward'       => $data->{'ward'},
+        'bed'        => ( $data->{'bed'} =~ /\S/ ? $data->{'bed'} : undef ),
+        'ward2'      => ( $data->{'ward2'} =~ /\S/ ? $data->{'ward2'} : undef ),
+        'age_gender' => ( $data->{'gender'} . $patage ),
+        'complaint'  => $data->{'complaint'},
+        };
+      $row++;
+    }
+
+    $tmpl->param( pat_details => \@move );
+  }
+
+  $tmpl->param( do_action => 1 ) if ( $CTR > 0 );
+  $tmpl->param( cancel_label => 'Cancel' );
+  $tmpl->param(
+    nodoc_msg => ( $WHAT eq 'd' )
+    ? 'There is no unsigned documentation to move.'
+    : ($WHAT eq 's')
+    ? 'There is no scribe documentation to review.'
+    : 'There is no unsigned documentation to delete.'
+  );
+  $tmpl->param( action => $action );
+  print $MP->get_display(), $tmpl->output, $MP->bottom();
+  exit 0;
+}
+
+sub cht {
+  my @PAIRS = @_; # List of IBEX::EMR::Line::DataSegments in the chartline being processed
+  my $passval = '';
+  my $currentpre = '';
+  my $DROPPREV = '';
+  my $ECPREV   = '';
+  foreach my $data_segment ( @PAIRS ) {
+    my $PC = substr( $data_segment->chart_writer(), 0, 1 );
+    my $EC = substr( $data_segment->chart_writer(), 1 );
+    my $VAL      = $data_segment->value();
+    my $POSITIVE = $data_segment->abnormal();
+    my $POSLT    = '';
+    my $POSRT    = '';
+    my $found_phrase = 1;
+
+    for my $DROPTHIS ( @DROPNAM ) {
+      if ( index( $VAL, $DROPTHIS ) == 0 ) {
+        $found_phrase = 1;
+        if ($DROPPREV eq $DROPTHIS) {
+          $VAL =~ s/$DROPTHIS //;
+        } else  {
+          $passval =~ s/, $/. /;
+        }
+        $DROPPREV = $DROPTHIS;
+        last;
+      }
+    }
+    $DROPPREV = '' unless $found_phrase;
+
+    if ( $EC eq $ECPREV ) {
+      $EC = '';
+    }
+    else {
+      $ECPREV = $EC;
+    }
+    if ( $PC eq 'U' && $VAL ne '' ) { $POSITIVE = 'U'; $PC = 'C'; }
+    if ( $PC eq 'u' && $VAL ne '' ) { $POSITIVE = 'U'; $PC = 'c'; }
+
+    if ( $POSITIVE eq 'U' ) {
+      $POSLT = '<SPAN CLASS="abnormal_data">';
+      $POSRT = '</SPAN>';
+    }
+
+    my $prefix = "$EC ";
+    my $suffix = ', ';
+
+    if ( $PC eq 'D' || $PC eq 'd' || $PC eq 'N' || $PC eq 'n' ) {
+      $prefix = '';
+    }
+    if ( $PC eq 'Y' || $PC eq 'S' || $PC eq 's') {
+      next unless $VAL =~ /\S/;
+    }
+    if ( $PC eq 'C' || $PC eq 'c' ) {
+      next unless $VAL ne '';
+    }
+    if ( $PC eq 'E' ) {
+      next unless $VAL =~ /\S/;
+      $POSLT = $POSRT = '';
+    }
+    if ( $PC eq 'h' ) {
+      if ( $VAL =~ /\S/ ) {
+        $currentpre = $VAL;
+      }
+      next;
+    }
+
+    $passval .= join('', $prefix, $POSLT, $VAL, $POSRT, $suffix);
+  }
+  $passval =~ s/, $//;
+  $passval =~ s/\s+/ /g;
+  $passval =~ s/(\<LF\>)$//;
+  $passval =~ s/\s+$//;
+  $passval =~ s/(\.(\s)?\.)$/./;
+  if ( substr( $passval, -1 ) ne '.'
+       && substr( $passval, -8 ) ne '.</SPAN>'
+       && $passval =~ /[a-zA-Z0-9]/ ) {
+    $passval .= '.';
+    $passval = "$currentpre $passval" if $currentpre;
+  }
+  return $passval;
+}
+
+# Take chart lines that contain results, and turn them into a structure
+# that can be used by this program to display and delete individual test
+# results.
+sub parse_results {
+  my $results_lines = shift;
+  my $chart_format  = shift;
+
+  my @results;
+  my @sub_fields = (@{IBEX::EMR::Line::HEADER_SEGMENTS()}, 'nct', 'section', 'part');
+
+  foreach my $line (@{$results_lines}) {
+    my $sub = {map {$_ => $line->{$_}} @sub_fields};
+    my $parsed_line = IBEX::EMR::Line->new($line);
+    my @data_segments = @{$parsed_line->data()};
+
+    # This has table markup
+    if (grep {$_->chart_writer() eq 'G2'} @data_segments) {
+      my $name = '';
+      my @result_row;
+      while (my $data_segment = shift @data_segments) {
+        # The first row of the results table contains the name of the test the results are associated with
+        if ($data_segment->chart_writer() eq 'D') {
+          $name = $data_segment->value();
+          push(@results, {'name' => $name, 'rows' => []});
+          last;
+        }
+      }
+      my @matches = IBEX::EMR::Line::match_data_segments([@data_segments], [{'chart_writer' => qr/^G1?$/, 'value' => qr/^$/},
+                                                                            {'chart_writer' => qr/^g$/},
+                                                                            '*?',
+                                                                            {'chart_writer' => qr/^M$/, 'value' => qr/^1-\d+$/},
+                                                                           ]);
+
+      foreach my $match (@matches) {
+        my @match_segments = @{$match};
+        $match_segments[-1]{'val'}{'value'} =~ /^1-(\d+)$/;
+        my $result_num = $1;
+        push @{$results[-1]->{'rows'}}, {'sub' => $sub,
+                                         'line' => $result_num,
+                                         'data' => [@match_segments],
+                                        };
+      }
+
+    # This is just a text-based result
+    } elsif (my @name_match = IBEX::EMR::Line::match_data_segments([@data_segments], [{'chart_writer' => qr/^D$/}])) {
+      # The first segment of text results contains the name of the test the results are associated with
+      my $name = $name_match[0][0]{'val'}{'value'};
+      push @results, {'name' => $name, 'rows' => []};
+      my @row_matches = IBEX::EMR::Line::match_data_segments([@data_segments], [{'chart_writer' => qr/^[DU]$/},
+                                                                                {'chart_writer' => qr/^M$/, 'value' => qr/^1-\d+$/},
+                                                                               ]);
+      foreach my $match (@row_matches) {
+        my @match_segments = @{$match};
+        $match_segments[-1]{'val'}{'value'} =~ /^1-(\d+)$/;
+        my $result_num = $1;
+        push @{$results[-1]->{'rows'}}, {'sub'  => $sub,
+                                         'line' => $result_num,
+                                         'data' => [@match_segments],
+                                        };
+      }
+    }
+  }
+
+  # If the chart format flag is provided, turn the parsed data into scalars
+  # that can be added to the chart and will display one test name and component
+  # entry for each component
+  if ($chart_format) {
+    my @results_dats;
+    foreach my $test (@results) {
+      foreach my $result (@{$test->{'rows'}}) {
+        my $new_dat = IBEX::EMR::Line->new($result->{'sub'});
+        my @data_segments = map {$_->{'val'}} @{$result->{'data'}};
+        my $name_segment = IBEX::EMR::Line::DataSegment->new({'chart_writer' => 'D',
+                                                              'value' => $test->{'name'} . "\n"}); # not <LF>, because emr_line
+                                                                                                   # below calls chart_escape
+        unshift @data_segments, $name_segment;
+        $new_dat->data(\@data_segments);
+        push(@results_dats, {'dat' => $new_dat->emr_line(), 'line' => $result->{'line'} });
+      }
+    }
+    return \@results_dats;
+  } else {
+    return \@results;
+  }
+}
+
+sub scr {
+  my $THISIBEX =    shift;
+  my @DATS     = @{(shift)};
+  my $NUMS     = '';
+  my %HPIS     = ();
+  my $ORD8EKG  = ' ';
+  my $ORD7LAB  = ' ';
+  my $ORD6RAD  = ' ';
+  my $ORD32ATT = ' ';
+  my @ncts;
+  my %seen;
+  for my $chartline (@DATS) {
+    next if $chartline->{'section'} eq IBEX::EMR::SECT_ADMIN;
+    if    ( $chartline->{'nct'} eq IBEX::EMR::NCT_EKG_INTERPRETATION ) { $ORD8EKG  = 'E'; }
+    elsif ( $chartline->{'nct'} eq IBEX::EMR::NCT_LAB_INTERPRETATION ) { $ORD7LAB  = 'L'; }
+    elsif ( $chartline->{'nct'} eq IBEX::EMR::NCT_RAD_INTERPRETATION ) { $ORD6RAD  = 'X'; }
+    elsif ( $chartline->{'nct'} eq IBEX::EMR::NCT_ATTENDING          ) { $ORD32ATT = 'Y'; }
+    push @ncts, $chartline->{'nct'} unless $seen{$chartline->{'nct'}};
+    $seen{$chartline->{'nct'}}++;
+  }
+  $NUMS = join(',', @ncts);
+  my $PATORD = '';
+  if ( $NUMS =~ /\S/ ) {
+    my $scores = "'" . ( join "', '", @SCORETYPES ) . "'";
+    my $sql = "SELECT DISTINCT num FROM nct WHERE num IN ($NUMS) AND site=$ORG->{nctcs} AND doctype IN ($scores)";
+    while ( my $res = $IDB->select_rows($sql) ) {
+      $HPIS{$res->{'num'}}++;
+    }
+    $sql = "SELECT DISTINCT doctype FROM nct WHERE num IN ($NUMS) AND site=$ORG->{nctcs}";
+    while ( my $res = $IDB->select_rows($sql) ) {
+      my @FLAGS = split( /\|/, $FLAGTYPES{ $res->{'doctype'} } );
+      if ( $FLAGS[2] && $FLAGS[3] ) {
+        $PATORD .= 'ord' . $FLAGS[2] . "='" . $FLAGS[3] . "',";
+      }
+    }
+    chop $PATORD;
+  }
+  $PATORD = ',' . $PATORD if $PATORD;
+  my $PATOFF;
+  foreach (%FLAGTYPES) {
+    my @FLAGS = split( /\|/, $FLAGTYPES{$_} );
+    if ( $FLAGS[2] && $FLAGS[3] ) {
+      $PATOFF .= 'ord' . $FLAGS[2] . "=' ',";
+    }
+  }
+  chop $PATOFF;
+  my $HPI = 0;
+  my $ROS = 0;
+  my $HIS = 0;
+  my $PHY = 0;
+  my $COM = 0;
+  my $SOCHIS = 0;
+  my $FAMHIS = 0;
+  my    $HIS = 0;
+  if ( keys %HPIS ) {
+
+    for my $chartline ( @DATS ) {
+      my $hist = 'N';
+      $hist = 'Y'
+        if ( $HPIS{$chartline->{'nct'}} || grep { $chartline->{'nct'} eq $_ } (IBEX::EMR::NCT_ROS,
+                                                                               IBEX::EMR::NCT_PAST_MEDICAL_HISTORY,
+                                                                               IBEX::EMR::NCT_PHYSICAL_EXAM) );
+
+      if ( $hist eq 'Y' ) {
+        my $PX = 0;
+        my $parsed_line = IBEX::EMR::Line->new($chartline);
+        foreach my $data_segment ( @{$parsed_line->data()} ) {
+          my $PC = substr( $data_segment->chart_writer(), 0, 1 );
+          my $EC = substr( $data_segment->chart_writer(), 1 );
+          my $VAL      = $data_segment->value();
+          if ( $PC eq 'D' || ( $PC eq 'S' && $VAL ) ) { $PX++; }
+          if ( $PC eq 'n' ) { $PX++; $ROS = 10; }
+          if ( $PC eq 'N' ) { $PX = $PX + substr( $EC, 0, 1 ); }
+
+          if ( $PC eq 'E' && $VAL ) {
+            $HIS = 3;
+            $ROS = 10;
+            $HPI = 5;
+          }
+        }
+
+        if ( $chartline->{'nct'} eq IBEX::EMR::NCT_ROS ) {
+          $ROS++;
+        }
+        elsif ( $chartline->{'nct'} eq IBEX::EMR::NCT_PAST_MEDICAL_HISTORY ) {
+          if   ( $chartline->{'part'} =~ /Social history/i ) { $SOCHIS = 1; }
+          if   ( $chartline->{'part'} =~ /Family history/i ) { $FAMHIS = 1; }
+          else                                               { $HIS    = 1; }
+        }
+        elsif ( $chartline->{'nct'} eq IBEX::EMR::NCT_PHYSICAL_EXAM ) {
+          $PHY++;
+          $COM++ if $PX > 1;
+        }
+        else {
+          $HPI++;
+        }
+      }
+    }
+  }
+
+  my $CMS = 5;
+  my $HC  = 0;
+  if ( $HPI > 0 ) {
+    if    ( $HPI < 2 ) { $HC = 1; }
+    elsif ( $HPI < 3 ) { $HC = 2; }
+    elsif ( $HPI < 4 ) { $HC = 3; }
+    else               { $HC = 5; }
+  }
+
+  if ( $HC < $CMS ) { $CMS = $HC; }
+
+  $HC = 0;
+  if    ( $ROS < 1 )  { $HC = 1; }
+  elsif ( $ROS < 2 )  { $HC = 3; }
+  elsif ( $ROS < 10 ) { $HC = 4; }
+  else                { $HC = 5; }
+
+  if ( $HC < $CMS ) { $CMS = $HC; }
+
+  $HC  = 0;
+  $HIS = $HIS + $FAMHIS + $SOCHIS;
+  if    ( $HIS < 1 ) { $HC = 3; }
+  elsif ( $HIS < 2 ) { $HC = 4; }
+  else               { $HC = 5; }
+
+  if ( $HC < $CMS ) { $CMS = $HC; }
+
+  $HC = 0;
+  if ( $PHY > 0 )   { $HC  = 1; }
+  if ( $PHY > 5 )   { $HC  = 3; }
+  if ( $COM > 5 )   { $HC  = 4; }
+  if ( $COM > 8 )   { $HC  = 5; }
+  if ( $HC < $CMS ) { $CMS = $HC; }
+
+  $IDB->execute("UPDATE pat SET $PATOFF WHERE ibex='$THISIBEX' AND site=$SITE")
+    if $THISIBEX eq $IBEX && $PATOFF;
+
+  $IDB->execute(
+    "UPDATE pat SET cms='$CMS',ord6='$ORD6RAD',ord7='$ORD7LAB',ord8='$ORD8EKG',ord32='$ORD32ATT' $PATORD
+            WHERE ibex='$THISIBEX' AND site=$SITE"
+  );
+
+  my $ERR = $IDB->error();
+  $IDB->execute("UPDATE hst SET cms='$CMS' WHERE ibex='$THISIBEX' AND site=$SITE")
+    if $ERR->num();
+}
+
+sub update_vitals {
+  my $ibex = shift;
+  my $EMR  = shift;
+  my $current_patient_info = $IDB->select_row('SELECT * FROM pat WHERE ibex=? AND site=?', $ibex, $SITE);
+
+  my (%flowsheet_entry, %flowsheet_attribute_entry);
+  my (%inact_flowsheet, %inact_flowsheet_attribute);
+  foreach my $line ( @{$EMR->get_emr_lines( IBEX::EMR::NCT_FLOWSHEET() ) } ) {
+    if ( $line->{'status'} ne IBEX::EMR::INACTIVE() ) {
+      if ( $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB() ) {
+        $flowsheet_attribute_entry{$line->{'user_time'}} = $line;
+      }
+      elsif ( $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET() ) {
+        $flowsheet_entry{$line->{'user_time'}} = $line;
+      }
+    } else {
+      if ( $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET_ATTRIB() ) {
+        $inact_flowsheet_attribute{$line->{'user_time'}} = $line;
+      }
+      elsif ( $line->{'section'} eq IBEX::EMR::SECT_FLOWSHEET() ) {
+        $inact_flowsheet{$line->{'user_time'}} = $line;
+      }
+    }
+  }
+
+  my ( $bp, $pulse, $resp, $temp, $pain, $o2_sat,$map, $end_tidal );
+  my ( %info );
+  my ( $bps, $bpd );
+  my ( $o21, $o22 );
+  my $vitaltime_no_secs;
+  my %VS;
+  my %patvs;
+  my $most_recent_vs;
+  foreach my $key ( sort { $b cmp $a } keys %flowsheet_entry ) {
+    $vitaltime_no_secs = substr( $key, 0, 12 ) if $vitaltime_no_secs < substr( $key, 0, 12 );
+
+    my $fs_entry = $flowsheet_entry{$key};
+    my @vitals = split /\^/, $fs_entry->{'data'};
+    my @attribs = split /\^/, $flowsheet_attribute_entry{$key}->{'data'};
+    my $sys_time = $fs_entry->{'sys_time'};
+    my $user_time = $fs_entry->{'user_time'};
+
+    if ($bp !~ /\S/) {
+      $bp = $vitals[0];
+      $info{'BP'} = {
+        'attr' => $attribs[0],
+        'time' => $user_time,
+      };
+    }
+    if ($pulse !~ /\S/) {
+      $pulse  = $vitals[1];
+      $info{'Pulse'} = {
+        'attr' => $attribs[1],
+        'time' => $user_time,
+      }
+    }
+    if ($resp !~ /\S/) {
+      $resp = $vitals[2];
+      $info{'Resp'} = {
+        'attr' => $attribs[2],
+        'time' => $user_time,
+      };
+    }
+    if ($temp !~ /\S/) {
+      $temp = $vitals[3];
+      $info{'Temp'} = {
+        'attr' => $attribs[3],
+        'time' => $user_time,
+      };
+    }
+    if ($pain !~ /\S/) {
+      $pain = $vitals[4];
+      $info{'Pain'} = {
+        'attr' => $attribs[4],
+        'time' => $user_time,
+      };
+    }
+    if ($o2_sat !~ /\S/) {
+      $o2_sat = $vitals[5];
+      $info{'O2'} = {
+        'attr' => $attribs[5],
+        'time' => $user_time,
+      }
+    }
+
+    if ($bps !~ /\S/ && $bpd !~ /\S/ && $bp =~ /\S/) {
+      ($bps, $bpd) = split /\//, $bp;
+      $info{'BPS'} = $info{'BPD'} = $info{'BP'};
+    }
+
+    if ( $o2_sat =~ /\son\s/ ) {
+      ( $o21, $o22 ) = split /\son\s/, $o2_sat if $o21 !~ /\S/ && $o22 !~ /\S/;
+    }
+    else {
+      $o21 = $o2_sat if $o21 !~ /\S/;
+      $o22 = $attribs[5] if $o22 !~ /\S/;
+    }
+     if ($map !~ /\S/) {
+      $map = $vitals[7];
+      $info{'MAP'} = {
+        'attr' => $attribs[7],
+        'time' => $user_time,
+      }
+    }
+    if ($end_tidal !~ /\S/) {
+      $end_tidal= $vitals[8];
+      $info{'EndTidal'} = {
+        'attr' => $attribs[8],
+        'time' => $user_time,
+      }
+    }
+
+    if ($most_recent_vs) {    ## if already collected the most recent vitals get the rest
+      if ( $pulse =~ /\S/
+        || $resp =~ /\S/
+        || $temp =~ /\S/
+        || $pain =~ /\S/
+        || $bps  =~ /\S/
+        || $bpd  =~ /\S/
+        || $o21  =~ /\S/
+        || $o22  =~ /\S/
+         || $map  =~ /\S/
+         || $end_tidal =~ /\S/ )
+      {
+        %patvs = (
+          'vspulse' => $pulse,
+          'vsresp'  => $resp,
+          'vstemp'  => $temp,
+          'vspain'  => $pain,
+          'vso21'   => $o21,
+          'vsdia'   => $bpd,
+          'vssys'   => $bps,
+          'vso22'   => $o22,
+          'vsmap'   => $map,
+          'vsendtidal' => $end_tidal,
+        );
+      }
+    }
+    else {    ## collect the most recent vitals from the chart
+      if ( $pulse =~ /\S/
+        || $resp =~ /\S/
+        || $temp =~ /\S/
+        || $pain =~ /\S/
+        || $bps  =~ /\S/
+        || $bpd  =~ /\S/
+        || $o21  =~ /\S/
+        || $o22  =~ /\S/ 
+        || $map  =~ /\S/
+        || $end_tidal =~ /\S/)
+      {
+        %VS = (
+          'vspulse' => $pulse,
+          'vsresp'  => $resp,
+          'vstemp'  => $temp,
+          'vspain'  => $pain,
+          'vso21'   => $o21,
+          'vsdia'   => $bpd,
+          'vssys'   => $bps,
+          'vsbp'    => $bp,
+          'vso22'   => $o22,
+          'vsmap'   => $map,
+          'vsendtidal' => $end_tidal,
+        );
+        $most_recent_vs = 1;
+      }
+    }
+
+    if ( $pulse =~ /\S/
+      && $resp =~ /\S/
+      && $temp =~ /\S/
+      && $pain =~ /\S/
+      && $bps  =~ /\S/
+      && $bpd  =~ /\S/
+      && $o21  =~ /\S/
+      && $o22  =~ /\S/
+      && $map =~ /\S/
+      && $end_tidal =~ /\S/  )
+    {
+      last;
+    }
+  }
+
+  my $there_is_data;
+
+  if ( $pulse =~ /\S/
+    || $resp =~ /\S/
+    || $temp =~ /\S/
+    || $pain =~ /\S/
+    || $bps  =~ /\S/
+    || $bpd  =~ /\S/
+    || $o21  =~ /\S/
+    || $o22  =~ /\S/ 
+    || $map  =~ /\S/
+    || $end_tidal =~ /\S/)
+  {
+    $there_is_data = 1;
+  }
+
+  my $ord16 = "ord16 = ''," unless $there_is_data;
+
+  if ($there_is_data) {
+    require 'lib04.ibx';
+    my $pat = $IDB->select_row('SELECT age, ageunits FROM pat WHERE ibex=? AND site=?', $ibex, $SITE);
+    my %vsflags = IBEX::VITALS::vscompare( $pat->{'age'}, $pat->{'ageunits'}, \%VS, \%patvs, undef, $ROOT, $VSCS );
+
+    # Check if this is a new vital
+    # If so, then start vital trigger file processing
+    if ($MP->org->org_options->is_TRIGGER_VITALS_ALL(IBEX::OrgOptions::PRIOR_VITALS_TRIGGERS()) || $vitaltime_no_secs >= $current_patient_info->{'vsdate'}) {
+      my %mapping = (
+        'BP'    => 'vsbp',
+        'Pulse' => 'vspulse',
+        'Resp'  => 'vsresp',
+        'Temp'  => 'vstemp',
+        'Pain'  => 'vspain',
+        'O2'    => 'vsO2',
+        'MAP'   => 'vsmap',
+        'EndTidal' => 'vsendtidal',
+      );
+      my %vitals;
+      foreach my $type (@{IBEX::VITALS::VS_INPUT_LIST()}) {
+        # Skip vitals that are for the 'to' patient and are not new
+        next if ($ibex eq $MOVETO && $VS{$mapping{$type}} =~ /^-.+\-$/);
+        my $new_val = remove_dashes($VS{$mapping{$type}});
+        if ($new_val =~ /\S/) {
+          $vitals{uc $type} = {
+            'value' => $new_val,
+            'attr'  => $info{$type}->{'attr'},
+            'time'  => $info{$type}->{'time'},
+          }
+        }
+      }
+      if (%vitals && !$DELETEONLY) {
+        IBEX::VITALS::vs_triggers(\%vitals, $current_patient_info, $ORG, $DRS);
+      }
+    }
+
+    $IDB->execute(
+      "UPDATE pat SET vsuser = $USER, vsdate = '$vitaltime_no_secs', vssys = '$VS{'vssys'}',
+             vsdia = '$VS{'vsdia'}', vsmap='$VS{'vsmap'}', vspulse = '$VS{'vspulse'}', vsresp = '$VS{'vsresp'}',
+             vstemp = '$VS{'vstemp'}', vspain = '$VS{'vspain'}', vso2 = '$VS{'vsO2'}',vsendtidal = '$VS{'vsendtidal'}',
+             vsmaplevel = '$vsflags{'vsmap'}',
+            vsendtidallevel = '$vsflags{'vsendtidal'}',
+             ord11 = '$vsflags{'vsbp'}', ord12 = '$vsflags{'vspulse'}',
+             ord13 = '$vsflags{'vsresp'}', ord14 = '$vsflags{'vstemp'}',
+             ord15 = '$vsflags{'vspain'}', $ord16 ord23 = '$vsflags{'vso21'}'
+      WHERE ibex=? AND site=?", $ibex, $SITE,
+    );
+  } else {
+    $IDB->execute(
+      "UPDATE pat SET vsuser = '', vsdate = '', vssys = '', vsdia = '', vsmap = '', vspulse = '', vsresp = '',
+            vstemp = '', vspain = '', vso2 = '', vsendtidal = '', vsmaplevel = '', vsendtidallevel = '', ord11 = '', ord12 = '', ord13 = '',
+            ord14 = '', ord15 = '', $ord16 ord23 = ''
+      WHERE ibex=? AND site=?", $ibex, $SITE
+    );
+  }
+  if ( $DELETEONLY || $MOVETO ) {
+    # process vitals trigger file
+    require 'lib04.ibx';
+    my @flow_lines;
+    foreach my $key ( sort { $a cmp $b } keys %inact_flowsheet ) {
+      my $line = $inact_flowsheet{$key};
+      my $move_str = join( ':', (@{$line}{'sys_time','user','doc_id'})) . '|' . join( '|', (@{$line}{'nct','section'})) . '|';
+      if ( $MOVETXT{$move_str} ) {
+        push @flow_lines, $line;
+        push @flow_lines, $inact_flowsheet_attribute{$key};
+        my $vitals = IBEX::VITALS::vs_trigger_prep(\@flow_lines);
+        IBEX::VITALS::vs_triggers($vitals, $current_patient_info, $ORG, $DRS, 1);
+        @flow_lines = ();
+      }
+    }
+  }
+}
+
+sub move_clinical_ids {
+  my ($new_ibex, $new_chartlines, $old_sysdates) = @_;
+
+  foreach my $chartline (@{$new_chartlines}) {
+    my $sysdate = $old_sysdates->{$chartline->{'line_number'}};
+    my $parsed_line = IBEX::EMR::Line->new($chartline);
+
+    foreach my $segment ( @{$parsed_line->data()} ) {
+      next unless ref $segment; # data() returns DataSegment objects, unless the line was a vital signs entry, in which case there won't be clinical ids anyway
+      my $clinical_id = $segment->clinical_id();
+      next unless $clinical_id =~ /\S/;
+      my %mcli = (
+                  'id'      => $clinical_id,
+                  'site'    => $SITE,
+                  'ibex'    => $IBEX,
+                  'drs_num' => $USER,
+                  'nct_num' => $parsed_line->nct(),
+                  'tname'   => $parsed_line->section(),
+                  'hname'   => $parsed_line->part(),
+                  'sysdate' => $sysdate,
+                 );
+
+      $IDB->execute(
+                    'UPDATE clinical_id SET ibex=?, sysdate=? WHERE ' . (join(' AND ', map { "$_=?" } keys %mcli)),
+                    $new_ibex, $parsed_line->sys_time(), values %mcli,
+                   );
+    }
+  }
+}
+
+sub remove_clinical_ids {
+  my $inactivated_entries = shift;
+  my @remove_clis;
+
+  foreach my $deleted (@{$inactivated_entries}) {
+    my $parsed_line = IBEX::EMR::Line->new($deleted);
+    foreach my $del_cli ( @{$parsed_line->data()} ) {
+      next unless ref $del_cli; # data() returns DataSegment objects, unless the line was a vital signs entry, in which case there won't be clinical ids anyway
+      if ($del_cli->clinical_id() =~ /\S/) {
+        push( @remove_clis, {
+                             'id'      => $del_cli->clinical_id(),
+                             'site'    => $SITE,
+                             'ibex'    => $IBEX,
+                             'drs_num' => $USER,
+                             'nct_num' => $deleted->{'nct'},
+                             'tname'   => $deleted->{'section'},
+                             'hname'   => $deleted->{'part'},
+                             'sysdate' => $deleted->{'sys_time'},
+                            }
+	    );
+      }
+    }
+  }
+
+  foreach my $cli (@remove_clis) {
+    $IDB->execute("DELETE FROM clinical_id WHERE " . (join(' AND ', map { "$_=?" } keys %{$cli})), values %{$cli});
+  }
+}
+
+# Remove dashes from vital values, but only if the value has
+# leading and trailing dashes (we'll allow true negative values just
+# in case.)
+sub remove_dashes {
+  my $val = shift;
+
+  # While loop in case values enclosed in dashes are entered initially,
+  # then new vitals are added (which might add more dashes around the
+  # value)
+  while ($val =~ /^-.+\-$/) {
+    $val =~ s/^-//;
+    $val =~ s/-$//;
+  }
+
+  return $val =~ /\S/ ? $val : undef;
+}
+
+sub scribe_perm_lookup {
+  my @nums = @_;
+
+  @nums = grep { !$SCRIBE{$_} && int($_) > 0 } @nums;
+  if (@nums) {
+    my $sql = 'SELECT num,last,first,grid FROM drs WHERE num IN(' . join(',', @nums) . ')';
+    while (my $res = $IDB->select_rows($sql)) {
+      my $GRID = IBEX::Permission->new($res->{'grid'});
+      my $name = $res->{'last'} . ', ' . $res->{'first'};
+      $SCRIBE{ $res->{'num'} } = $name if ($GRID->is_write(IBEX::Permission::SCRIBE()));
+    }
+  }
+
+  return (@nums > 1) ? 1 : $SCRIBE{ $_[0] };
+}
+
+
+# Constructs a 'key' from chartline elements, in order to determine whether a given
+# chartline matches a target (for moving, deletion, etc.)
+sub match_line_by {
+  my $line = shift;
+  my $type = shift;
+  $type ||= 'default';
+
+  my %criteria = ('move'    => {'header' => ['sys_time', 'user', 'doc_id'],
+                                'body'   => ['nct', 'section', 'part'],
+                               },
+                  'scribe'  => {'header' => [],
+                                'body'   => ['sys_time', 'user', 'nct', 'section', 'part'],
+                               },
+                  'skip'    => {'header' => ['sys_time', 'user'],
+                                'body'   => ['nct'],
+                               },
+                  'default' => {'header' => [],
+                                'body'   => ['user', 'nct'],
+                               },
+                 );
+
+  return unless exists($criteria{$type});
+
+  if (ref($line) ne ref({})) {
+    $line = IBEX::EMR::emr_line($line);
+  }
+
+  my @header_raw = @{$line}{@{$criteria{$type}{'header'}}};
+  my @header = @header_raw ? (join(IBEX::EMR::Line::DELIMITER_HEADER, @header_raw)) : (); # If there are no header items, we want to use an empty list so
+                                                                                          # we don't get a leading pipe in the output (after the empty header)
+  my @body = @{$line}{@{$criteria{$type}{'body'}}};
+
+  return join(IBEX::EMR::Line::DELIMITER_LINE, @header, @body);
+}

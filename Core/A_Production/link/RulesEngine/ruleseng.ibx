@@ -1,0 +1,174 @@
+### Picis Rules Engine 4.1
+###
+### Copyright Picis 2006
+###
+### Component based version of the ibex rules engine that use dynamic class loading (plugins)
+###
+
+
+#
+# This startup routine is the Windows system dependent code
+#
+# The base Rules Engine is in the lib_rules_engine.ibx
+#
+use strict;
+
+use Win32::Service;
+use File::Basename;
+use File::Spec;
+use DBI;
+use Config;
+use Cwd;
+use IO::Socket;
+use XML::Simple;
+
+my $config_file = $ARGV[0];
+my $status = $ARGV[1];
+my $reloads = $ARGV[2];
+
+# allow all InSight ED and PulseCheck require/use requests to be processed using
+# the local filesystem that the Rules Engine executes from.
+BEGIN {
+  foreach my $try_dir ( grep{ $_ ? 1 : 0 } ( $0, $ARGV[0], cwd() ) ) {
+    my ( $file, $dir ) = fileparse ( $try_dir );
+    my $root_dir = my $actual_dir = File::Spec->rel2abs( $dir );
+    if ( -e $actual_dir ) {
+      push @INC, $actual_dir.'\\'; # The location of the Rules Engine folder
+      chdir $actual_dir;
+      if ( $root_dir =~ /link./ ) {
+        $root_dir =~ s/link.*/root\\/;
+        push @INC, $root_dir;    # The location of the PulseCheck root folder used by InSight ED
+      }
+      last;
+    }
+  }
+}
+
+# This include assures that all InSight ED packages share the same IBEX::Time methods/values.
+use IBEX::Time;
+
+use constant WINDOWS_SERVICE => 'InSight ED Rules Engine';
+
+open STDERR, '>>', 'ruleseng.log';
+STDERR->autoflush( 1 );
+print STDERR '[' . localtime() . '] Rules Engine ' . ( $status ? ( ucfirst $status ) : 'Launched' ) . "\n";
+
+my $config = XMLin (
+	$config_file,
+	'ForceArray'    => [ 'config_set' ],
+	'ContentKey'    => 'class',
+	'KeyAttr'       => {'name' => 'name'},
+	'SuppressEmpty' => 1
+);
+my $local_root = $config->{'settings'}->{'local_root'};
+
+my $log;
+
+if ( $status eq 'start' || $status eq 'reload' ) {	
+	$status = execute_rules_engine( $status );
+	exit ( $status ne 'reload' ? 1 : 0 );
+}
+elsif ( $status eq '' ) {
+	my $db = DBI->connect('dbi:ODBC:ibex');
+	my $sth = $db->prepare( 'SELECT rules_ip, rules_port FROM org WHERE site=1' );
+	$sth->{ChopBlanks} = 1;
+	$sth->{LongReadLen} = 65536;
+	$sth->execute();
+	my $res = $sth->fetchrow_hashref();
+	$sth->finish();
+	
+	foreach ( 'INT', 'ABRT', 'TERM' ) {
+		my $sig = $_;
+		$SIG{$sig} = sub {
+			print STDERR '[' . localtime() . "] Caught $sig signal\n";
+			my $socket = IO::Socket::INET->new( PeerAddr => $res->{'rules_ip'}, PeerPort => $res->{'rules_port'}, Proto => 'tcp' );
+			if ( $socket ) {
+				$socket->timeout ( 3 );
+				if ( $socket->send ( 'SHUTDOWN' ) ) {
+					my $msg;
+					$socket->recv( $msg, 10000000 );
+					$socket->close();
+					if ( $msg =~ /fail:\s*(.*)/i ) {
+						print STDERR '[' . localtime() . "] Error: $1\n";
+					}
+				} else {
+					print STDERR '[' . localtime() . "] Error: socket communication failed\n";
+				}
+			}
+			else {
+				print STDERR '[' . localtime() . "] Socket not connected\n";
+			}
+		}
+	}
+	
+	my $exit_code = 0;
+	while ( $exit_code == 0 ) {
+		$status = $reloads ? 'reload' : 'start';
+		$exit_code = system ( qq[$Config{'perlpath'} -I"$local_root" ruleseng.ibx "$config_file" $status $reloads] );
+		$reloads++;
+	}
+}
+do_shutdown();
+
+
+sub execute_rules_engine {
+	require 'RULE/ENGINE.pm';
+	my ( $ENGINE, @errors ) = RULE::ENGINE->new ( $ARGV[0] );
+
+	# the engine object will always be created with the 'log' object attached even when there are errors
+	my $log = $ENGINE->{'log'};
+
+	if ( @errors ) {
+		$ENGINE->{'log'}->print ( "Unable to start the Rules Engine", @errors );
+
+	} else {
+		# Force the current working directory to the directory named in 'root'
+		chdir $ENGINE->{'settings'}->{'root'};
+		push @INC, $ENGINE->{'settings'}->{'root'};
+
+		if ( $ENGINE->{'settings'}->{'priority'} ne 'high' ) {
+			use Win32::Process;
+			Win32::Process::Open ( my $p, $$, undef );
+			$p->SetPriorityClass(IDLE_PRIORITY_CLASS);
+		}
+		# handle various signals in version 5.8 and above
+		# these signals, signal a shutdown request to the Engine
+		$log->debug("Install INT ABRT and TERM signal handlers to shutdown the engine");
+		foreach ( 'INT', 'ABRT', 'TERM' ){
+			my $sig = $_;
+			$SIG{$sig} = sub {
+				my $s = $sig;
+				$log->print ( "Caught $s signal" );
+				$ENGINE->shutdown();
+			};
+		}
+
+		# Repeat the execution of the engine until it is shut down.
+		while ( $status = $ENGINE->process_next($status) ) {
+		  return $status if $status eq 'reload' || $status eq 'shutdown';
+		}
+	}
+	return 'shutdown';
+}
+
+
+#process is shutting down
+sub do_shutdown {
+  # stop my windows service
+  my %status;
+  my $aservice = WINDOWS_SERVICE;
+	if ( Win32::Service::GetStatus ( '', $aservice, \%status ) ) {
+		if ( $status{'CurrentState'} == Win32::Service::SERVICE_RUNNING() ) {
+			print STDERR '[' . localtime() . "] Asking Windows service ($aservice) to stop\n";
+			unless ( Win32::Service::StopService ( '', $aservice ) ) {
+				print STDERR '[' . localtime() . "] FAIL stopping Windows service '$aservice'\n";
+			}
+		} else {
+			print STDERR '[' . localtime() . "] The Windows service '$aservice' is not started\n";
+		}
+	}
+	else {
+		print STDERR '[' . localtime() . "] FAIL getting status of service $aservice\n", $@;
+	}
+	print STDERR "\n";
+}

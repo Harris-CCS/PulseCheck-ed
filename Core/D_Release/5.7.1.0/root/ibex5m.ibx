@@ -1,0 +1,630 @@
+#################################################################
+### Copyright 2019 Picis Clinical Solutions, Inc. hereinafter referred to as “PulseCheck”. - All rights reserved. ###
+### 844-240-9554                       ###
+#################################################################
+
+#
+# File Transfer Utility
+#
+# This is a script to display directory structure
+# and provide navigation links
+#
+# Created: June 3, 2004 - John S. Humanski
+#
+use IBEX::die_handler;
+
+use IBEX::AUTH;
+use IBEX::Time;
+our ( $USER, undef, $IDB ) =
+  IBEX::AUTH::ibexinit( 'ibex5m', undef, undef, undef,
+                        { 'use_dbi' => 1 } );
+use File::Basename;
+use File::Copy;
+use Archive::Zip qw( :ERROR_CODES );
+
+if ( $ENV{ 'REQUEST_METHOD' } eq 'GET' ) { close( STDIN ); }
+
+sub top {
+  print <<'  END_OF_TOP';
+Content-type: text/html
+Cache-Control: no-cache
+Pragma: no-cache
+Expires: Thu, 25 May 2000 16:00:00 GMT
+
+<HTML><HEAD>
+<script>
+function confirmDelete()
+{
+  var files = '';
+
+  for (var i = 0; i < document.form.selfile.length; i++)
+  {
+    if (document.form.selfile[i].checked) {
+      var file = decodeURI( document.form.selfile[i].value );
+      files = files + file.substr(file.lastIndexOf('/') + 1) + "\n";
+    }
+  }
+  if (files.length) {
+    var msg = "The following files are to be deleted:\n\n" + files;
+    return confirm(msg);
+  }
+}
+
+function selectAll() {
+   selBoxes = document.form.elements['selfile'];
+   act = document.form.selectOp.value;
+   sel = (act == "Select All") ? true : false;
+   if (selBoxes) {
+      for(var i=0; i<selBoxes.length; i++) {
+         selBoxes[i].checked = sel;
+      }
+      document.form.selectOp.value = sel ? "Deselect All" : "Select All";
+   }
+}
+
+//function renameFile( file, type )
+//{
+//  var url = "ibex5m.ibx?op=renamefile&" + type + "=" + file;
+//  var cmn = "toolbar=0,location=0,status=0,menubar=0,scrollbars=no,alwaysRaised=yes,";
+//  var newWindow = window.open(url,"ibex5m",cmn+"resizable=no");
+//  newWindow.focus();    // Make sure window is raised to front
+//}
+
+function renameFile( basename, file, type )
+{
+  var dtype = type;
+  if (type == "dir")
+    dtype = "directory";
+  var newfile = window.prompt( "Rename " + dtype + " " + basename + " to:", basename );
+  if (newfile != null) {
+    newfile = newfile.replace( /^\s+/, "" );
+    newfile = newfile.replace( /\s+$/, "" );
+    if (newfile == "") {
+      window.alert( "No filename provided!" );
+    } else if (basename == newfile) {
+      window.alert( "Filenames are the same: " + newfile );
+    } else if (window.confirm( "Renaming " + dtype + " " + basename + " to " + newfile )) {
+      document.form.nfile.value = newfile;
+      if (type == "file")
+        document.form.file.value = file;
+      else
+        document.form.directory.value = file;
+      document.form.submit();
+    }
+  }
+}
+
+</script>
+<TITLE>Ibex File Transfer</TITLE>
+<STYLE>BODY{font-family:sans-serif;background-color:White;}
+      TABLE{font-family:sans-serif;}
+      .err{font-family:sans-serif;font-weight:bold;color:RED;}
+      .blue{color:BLUE;}</STYLE>
+</HEAD>
+<BODY LINK=000000 ALINK=000000 VLINK=000000>
+  END_OF_TOP
+}
+
+sub header {
+  my $dir = shift || 'Unknown';
+  $dir =~ s/$IBEX::DIR+/$IBEX::DIR/g
+    ;   # Squash multiple directory delimiters for display purposes only
+  print "<!-- dir delimiter = |$IBEX::DIR| -->\n";
+  print <<"  END_OF_HEAD";
+  <h1>Index of $dir</h1>
+  <hr>
+  <table style="font-family:courier new">
+    <tr>
+      <th width=2%></th>
+      <th>&nbsp;</th>
+      <th width=40% align=left>Name</th>
+      <th width=40% align=left>Last Modified</th>
+      <th width=15% align=left>Size</th>
+    </tr>
+  END_OF_HEAD
+}
+
+sub err {
+  my $error = shift;
+  print "<SPAN CLASS='err'>$error</SPAN><P>\n";
+}
+
+sub bye {
+  print <<'  END_OF_BYE';
+  <hr>
+  <FORM METHOD=POST ACTION=dummy.ibx>
+  <INPUT TYPE=BUTTON VALUE=" Back " ONCLICK=window.history.go(-1)>
+  </FORM></BODY></HTML>
+  END_OF_BYE
+  exit 0;
+}
+
+sub url_decode {
+  my $t = shift;
+  $t =~ tr/\+/ /;
+  $t =~ s/%([a-f0-9][a-f0-9])/chr( hex ($1) )/egi;
+  return $t;
+}
+
+sub goto_login {
+  print "Location:ibex23.mpex\n\n";
+}
+
+sub get_cookie_value {
+  my $CNAM = $_[0];
+  my %CHASH;
+  @cookies = split( /;/, $ENV{ 'HTTP_COOKIE' } );
+  foreach $cookie ( @cookies ) {
+    ( $nam, $val ) = split( /=/, $cookie );
+    $nam =~ s/^\s+//;
+    if ( $nam eq $CNAM ) { return $val }
+  }
+  return "";
+}
+
+$res  = $IDB->select_row( "SELECT site,dept FROM drs WHERE num=$USER" );
+$SITE = $res->{ 'site' };
+$DEPT = $res->{ 'dept' };
+
+$res  = $IDB->select_row( "SELECT root FROM org WHERE site=$SITE" );
+$ROOT = $res->{ 'root' };
+
+# Check cookies...  If the auth cookie is not properly set,
+# go back to ibex23.
+$SECFILE = $ROOT . 'temp' . $IBEX::DIR . 'secfile.dat';
+
+open SF, "<$SECFILE";
+@lines = <SF>;
+close( SF );
+
+chomp( $sesskey = $lines[0] );
+
+@cookies = split /; /, $ENV{ 'HTTP_COOKIE' };
+$cname = get_cookie_value( 'seedG77a' );
+foreach $cookie ( @cookies ) {
+  ( $NAM, $VAL ) = split( /=/, $cookie );
+  $NAM =~ s/^\s+//;
+  if ( ( $NAM eq $cname ) && ( $VAL eq $sesskey ) ) { $OK = 1 }
+}
+
+if ( !$OK ) { goto_login }
+
+# Force CGI to write temp files to temp dir
+$TempFile::TMPDIRECTORY = "$ROOT${IBEX::DIR}temp";
+
+use CGI;
+$CGI::POST_MAX        = $ENV{ CONTENT_LENGTH };    # Set download size
+$CGI::DISABLE_UPLOADS = 0;                         # Enable downloads
+my $q = new CGI;
+if ( $q->cgi_error ) {
+  &top;
+  &err( $q->cgi_error );
+  &bye;
+}
+
+# If we got a session ID then this is the first time into this
+# routine.  Check the ID against the stored key.
+
+my $errs;
+my $opt   = $q->param( 'op' );
+my $file  = $q->param( 'file' );
+my $nfile = $q->param( 'nfile' );
+my $dir   = url_decode( $q->param( 'dir' ) ) || $ROOT;
+
+my $destfile   = url_decode( $q->param( 'destfile' ) );
+my $sourcefile = $q->param( 'filename' );
+
+if ( $destfile ) {
+  my $tfile = $q->tmpFileName( $sourcefile );
+
+  $dir = $destfile;
+  if ( -d $destfile ) {
+    my $sfile = basename( $sourcefile );
+    $destfile .= "$IBEX::DIR$sfile";
+  }
+  else {
+    $dir = dirname( $destfile );
+  }
+  $dir .= $IBEX::DIR if $dir =~ /:$/;
+
+  if ( -e $destfile ) {
+    my $bfile = basename( $destfile );
+    if ( $q->param( 'backup' ) ) {
+      my ( $sec, $min, $hour, $day, $month, $year ) =
+        IBEX::Time::formatted_times();
+      $backupfile =
+        $destfile . "." . $year . $month . $day . $hour . $min . $sec;
+
+#    	$backupfile = $destfile . "." . ((localtime)[5] + 1900) . substr("0" . ((localtime)[4] + 1), -2) . substr(("0" . (localtime)[3]), -2) . substr(("0" . (localtime)[2]), -2) . substr(("0" . (localtime)[1]), -2) . substr(("0" . (localtime)[0]), -2);
+      if ( copy $destfile, $backupfile ) {
+        my $attrib = `attrib $destfile`;
+        system( "attrib -r $destfile" )
+          if substr( $attrib, 5, 1 ) eq 'R';
+        copy $tfile, $destfile
+          or $errs .= "Cannot copy file to $destfile: $!<br>";
+      }
+      else {
+        $errs .= "Cannot backup file to $backupfile: $!<br>";
+      }
+    }
+    else {
+      $errs .= "File $bfile already exists in current directory!<br>";
+    }
+  }
+  else {
+    my $attrib = `attrib $destfile`;
+    system( "attrib -r $destfile" )
+      if substr( $attrib, 5, 1 ) eq 'R';
+
+    copy $tfile, $destfile
+      or $errs .= "Cannot copy file to $destfile: $!<br>";
+  }
+
+  # Since CGI carries around an open file handle
+  # for its temp files, get it and close it so
+  # we can delete the file
+  my $fh = $q->upload( 'filename' );
+  close $fh;
+  unlink $tfile
+    or $errs .= "Cannot unlink $tfile: $!<br>";
+}
+elsif ( $opt ) {
+
+  # Note that op=Refresh does nothing so it is not checked for
+  if ( $opt =~ /delete/i ) {
+    my @selfiles = $q->param( 'selfile' );
+    $errs .= 'No files to delete<br>' unless @selfiles;
+
+    for ( @selfiles ) {
+      $_ = url_decode( $_ );
+      if ( -d ) {
+        rmdir or $errs .= "Cannot delete directory $_: $!<br>";
+      }
+      else {
+        unlink or $errs .= "Cannot delete file $_: $!<br>";
+      }
+    }
+  }
+  elsif ( $opt =~ /create *directory/i ) {
+    my $newdir = url_decode( $q->param( 'newdir' ) );
+    $newdir = basename( $newdir );    # Only keep basename
+
+    if ( -e "$dir$IBEX::DIR$newdir" ) {
+      $errs .= "Directory $newdir already exists<br>";
+    }
+    else {
+      mkdir "$dir$IBEX::DIR$newdir"
+        or $errs .= "Cannot create $newdir: $!<br>";
+    }
+  }
+  elsif ( $opt =~ /login/i ) {
+
+    # Reset cookie
+    IBEX::AUTH::logout();
+  }
+  elsif ( $opt =~ /^unzip *files$/i ) {
+    my @selfiles = $q->param( 'selfile' );
+    $errs .= 'No files to unzip<br>' unless @selfiles;
+    for my $zfile ( @selfiles ) {
+      $zfile = url_decode( $zfile );
+      if ( -d $zfile ) {
+        $errs .= "Cannot unzip a directory - $zfile<br>";
+        next;
+      }
+      my $zip    = Archive::Zip->new();
+      my $status = $zip->read( $zfile );
+      unless ( $status == AZ_OK ) {
+        $errs .= "Unable to read $zfile - $status<br>";
+        next;
+      }
+
+      # Get all non-directory members of the zip file
+      my @members = grep !m#$IBEX::DIR$#, $zip->memberNames();
+      for ( @members ) {
+        my $base = basename( $_ );
+        my $file = "$dir$IBEX::DIR$base";
+        if ( -e $file ) {
+          $errs .= "Cannot extract $base - already exists<br>";
+        }
+        else {
+
+          # Extract file in the current directory
+          $status = $zip->extractMember( $_, $file );
+          $errs .= "Unable to extract $base - $status<br>"
+            unless $status == AZ_OK;
+        }
+      }
+    }
+  }
+  elsif ( $opt =~ /^zip *files$/i ) {
+    my $zipfile = $q->param( 'newzip' );
+    if ( $zipfile ) {
+      $zipfile = url_decode( $zipfile );
+      $zipfile = basename( $zipfile );
+      $zipfile .= '.zip' unless $zipfile =~ /\.zip$/;
+      if ( -e "$dir$IBEX::DIR$zipfile" ) {
+        $errs .= "Zip file $zipfile already exists<br>";
+      }
+      else {
+        my @selfiles = $q->param( 'selfile' );
+        my $zip      = Archive::Zip->new();
+        for my $zfile ( @selfiles ) {
+          $zfile = url_decode( $zfile );
+          my $base = basename( $zfile );
+          if ( -d $zfile ) {
+            $errs .= "Cannot zip directories - $base<br>";
+            next;
+          }
+
+          # Add file to archive without full path
+          # i.e., create a zip file with relative paths
+          # instead of absolute paths
+          $zip->addFile( $zfile, $base );
+        }
+
+        # Create zip file
+        if ( $zip->numberOfMembers() ) {
+          my $status =
+            $zip->writeToFileNamed( "$dir$IBEX::DIR$zipfile" );
+          $errs .= "Unable to write zip file - $status<br>"
+            unless $status == AZ_OK;
+        }
+      }
+    }
+    else {
+      $errs .= "No zip file provided<br>";
+    }
+  }
+}
+elsif ( $nfile ) {
+
+  # Rename file
+  my $type = 'file';
+  unless ( $file ) {
+    $file = url_decode( $q->param( 'directory' ) );
+    $type = 'directory';
+  }
+  my $pdir  = dirname( $file );
+  my $bfile = basename( $file );
+  if ( $bfile eq $nfile ) {
+
+    # javascript should catch this error
+    $errs .=
+      "Rename of $bfile unsuccessful!<br>New file $nfile same as old file $bfile.<br>";
+  }
+  elsif ( lc $bfile eq lc $nfile ) {
+
+# Names of old and new file differ in case
+# Move old file to temp file (oldfile.PID) and then move temp file to newfile
+    if ( rename $file, "$file.$$" ) {
+      unless ( rename "$file.$$", "$pdir/$nfile" ) {
+        $errs .= "Rename of $bfile unsuccessful!<br>$!<br>";
+      }
+    }
+    else {
+      $errs .= "Rename of $bfile unsuccessful!<br>$!<br>";
+    }
+  }
+  elsif ( -e "$pdir/$nfile" ) {
+    $errs .=
+      "Rename of $bfile unsuccessful!<br>File $nfile already exists.<br>";
+  }
+  else {
+    unless ( rename $file, "$pdir/$nfile" ) {
+      $errs .= "Rename of $bfile unsuccessful!<br>$!<br>";
+    }
+  }
+}
+elsif ( $file ) {
+
+  # Download file
+  my $fname = basename( $file );
+  open FILE, $file;
+  binmode FILE;
+  binmode STDOUT;
+
+  print "Content-Disposition: file; filename=$fname\n";
+  print "Content-Type: application/ibex\n\n";
+  my $buf;
+  print $buf while read FILE, $buf, 4 * 1024;
+  close FILE;
+  exit;
+}
+
+top;
+  err ( $errs ) if $errs;
+
+# Provide pulldown for all active drives
+print <<'EOD';
+<table width=100%>
+  <tr>
+    <td width=50%>
+      <form method=post action=ibex5m.ibx>
+      <select name=dir>
+        <option value=''>Select Drive</option>
+EOD
+
+# Get all active drives
+for ( 'c' .. 'z' ) {
+  print "        <option value='$_:$IBEX::DIR'>$_</option>\n"
+    if -e "$_:$IBEX::DIR";
+}
+
+( my $edir = $dir ) =~ s/ /%20/g;
+my $fname = basename( $dir );
+$fname = $IBEX::DIR unless $fname;
+print <<"EOF";
+      </select>
+      <input type=submit value="Go">
+      </form>
+    </td>
+    <td width=50% align=right rowspan=2>
+      <form method=post action="ibex5m.ibx" enctype="multipart/form-data">
+
+              <input type=hidden name=destfile value='$edir'>
+              <input type=file name=filename><P>
+              <input type=checkbox name=backup><b>Backup/Overwrite</b></input>
+              <input type=submit name=upload value='Upload to $fname'>
+
+      </form>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <form method=post action="ibex23.mpex?n=$SITE&d=$DEPT">
+        <input type=submit name=op value="Login to PulseCheck">
+      </form>
+    </td>
+  </tr>
+</table>
+EOF
+
+# Expand directory
+opendir( DIR, $dir );
+
+# Get all files in dir, skipping .
+my @allfiles = grep { $_ ne '.' } readdir DIR;
+closedir DIR;
+
+# Create full pathnames for each file by prepending the directory
+# If the directory is .. then just set the pathname to the directory
+# If we are at a drive root make sure there is a slash
+# Squash multiple '/'s
+my $pdir;
+my @fullfiles =
+  map { ( /:$/ and $_ .= $IBEX::DIR ) or $_ }
+  map { ( /\.\.$/ and dirname( $dir ) ) or "$dir$IBEX::DIR$_" }
+  @allfiles;
+
+# Need to keep directories separate from files
+my ( %dirs, %files );
+for ( my $idx = 0; $idx < @allfiles; $idx++ ) {
+
+  # Get size in bytes and modified time
+  my ( $size, $mtime ) = ( stat $fullfiles[$idx] )[ 7, 9 ];
+  if ( -d $fullfiles[$idx] ) {
+    $fullfiles[$idx] =~ s/ /%20/g;
+    $dirs{ $allfiles[$idx] }{ FNAME } = $fullfiles[$idx];
+    $dirs{ $allfiles[$idx] }{ SIZE }  = ' ' x 10 . '-';
+    $dirs{ $allfiles[$idx] }{ MTIME } = localtime $mtime;
+  }
+  else {
+    $fullfiles[$idx] =~ s/ /%20/g;
+    $files{ $allfiles[$idx] }{ FNAME } = $fullfiles[$idx];
+    $files{ $allfiles[$idx] }{ SIZE } = sprintf "%10.0fk", $size / 1024;
+    $files{ $allfiles[$idx] }{ SIZE } = '1k'
+      if $files{ $allfiles[$idx] }{ SIZE } == 0 and $size > 0;
+    $files{ $allfiles[$idx] }{ MTIME } = localtime $mtime;
+  }
+}
+
+header( $dir );
+print <<"EOF";
+<form name=form method=post action=ibex5m.ibx>
+<input type=hidden name=dir value='$edir'>
+<input type=hidden name=nfile>
+<input type=hidden name=file>
+<input type=hidden name=directory>
+EOF
+
+# List directories first
+for ( sort { lc $a cmp lc $b } keys %dirs ) {
+
+  # Format file name to fit 36 chars
+  my $nfile = $_;
+  my $title;
+
+  # Grab only the first 33 chars and pad with '..>'
+  if ( length $nfile > 36 ) {
+    $title = qq(title="$nfile");
+    $nfile =~ s/^(.{33}).*$/$1..>/;
+  }
+
+  print "<tr>\n<td>\n";
+  print "<input type=checkbox name=selfile value=$dirs{$_}{FNAME}>\n"
+    unless $nfile eq '..';
+  print <<"  EOL";
+  </td>
+  <td>
+  EOL
+  print
+    qq(<input type=button value=R onclick='renameFile("$_","$dirs{$_}{FNAME}","dir");'>\n)
+    unless $nfile eq '..';
+  print <<"  EOL";
+  </td>
+  <td>
+    <a href=ibex5m.ibx?dir=$dirs{$_}{FNAME} $title><span class=blue>$nfile</span></a>
+  </td>
+  <td>
+    $dirs{$_}{MTIME}
+  </td>
+  <td align=right>
+    $dirs{$_}{SIZE}
+  </td>
+  </tr>
+  EOL
+}
+
+for ( sort { lc $a cmp lc $b } keys %files ) {
+
+  # Format file name to fit 36 chars
+  my $nfile = $_;
+  my $title;
+
+  # Grab only the first 33 chars and pad with '..>'
+  if ( length $nfile > 36 ) {
+    $title = qq(title="$nfile");
+    $nfile =~ s/^(.{33}).*$/$1..>/;
+  }
+
+  print <<"  EOL";
+  <tr>
+  <td>
+  <input type=checkbox name=selfile value=$files{$_}{FNAME}>
+  </td>
+  <td>
+    <input type=button value=R onclick='renameFile("$_","$files{$_}{FNAME}","file");'>
+  </td>
+  <td>
+    <a href=ibex5m.ibx?file=$files{$_}{FNAME} $title>$nfile</a>
+  </td>
+  <td>
+    $files{$_}{MTIME}
+  </td>
+  <td align=right>
+    $files{$_}{SIZE}
+  </td>
+  </tr>
+  EOL
+}
+
+print <<EOF;
+</table>
+<br>
+<input type=button value="Select All" name=selectOp onclick="selectAll();">
+<br>
+<br>
+<table width=100%>
+  <tr>
+    <td width=10%>
+      <input type=submit value=Delete name=op onclick="return confirmDelete();">
+    </td>
+    <td width=10%>
+      <input type=submit value=Refresh name=op>
+    </td>
+    <td width=10%>
+      <input type=submit value="Unzip Files" name=op>
+    </td>
+    <td width=30% align=right> 
+      <input type=text name=newzip>
+      <input type=submit value="Zip Files" name=op>
+    </td>
+    <td width=40% align=right> 
+      <input type=text name=newdir>
+      <input type=submit value="Create directory" name=op>
+    </td>
+  </tr>
+</table>
+</form>
+EOF
+&bye;
